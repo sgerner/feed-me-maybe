@@ -233,9 +233,12 @@ export function canSwipeCardLeft(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
   } = {},
 ): boolean {
-  return !options.savedOnly && !options.isBoostReview;
+  return (
+    !options.savedOnly && !options.isBoostReview && options.canHide !== false
+  );
 }
 
 export function clampCardSwipeOffset(
@@ -243,9 +246,14 @@ export function clampCardSwipeOffset(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
+    canSave?: boolean;
   } = {},
 ): number {
   if (!canSwipeCardLeft(options) && dx <= 0) {
+    return 0;
+  }
+  if (options.canSave === false && dx >= 0) {
     return 0;
   }
 
@@ -259,6 +267,9 @@ export function resolveCardSwipeAction(input: {
   swipeDirection: CardSwipeDirection;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
 }): CardSwipeAction | null {
   if (
     input.swipeDirection !== 'horizontal' ||
@@ -268,7 +279,7 @@ export function resolveCardSwipeAction(input: {
   }
 
   if (canSwipeCardLeft(input)) {
-    if (input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
+    if (input.canDislike !== false && input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
       return 'thumbs_down';
     }
     if (input.dx < -SWIPE_ACTION_THRESHOLD) {
@@ -276,7 +287,7 @@ export function resolveCardSwipeAction(input: {
     }
   }
 
-  if (input.dx > SWIPE_ACTION_THRESHOLD) {
+  if (input.canSave !== false && input.dx > SWIPE_ACTION_THRESHOLD) {
     return 'save';
   }
 
@@ -288,8 +299,11 @@ export function getCardSwipeIndicator(input: {
   saved?: boolean | number | null;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
 }): CardSwipeIndicator | null {
-  if (input.swipeOffset > 0) {
+  if (input.swipeOffset > 0 && input.canSave !== false) {
     const willUnsave = Boolean(input.savedOnly || input.saved);
     return {
       direction: 'right',
@@ -309,6 +323,7 @@ export function getCardSwipeIndicator(input: {
     return {
       direction: 'left',
       label:
+        input.canDislike !== false &&
         input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD
           ? 'Dislike + Hide'
           : 'Hide',

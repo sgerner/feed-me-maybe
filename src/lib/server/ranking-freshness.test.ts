@@ -1001,7 +1001,7 @@ describe('ranking freshness after explicit feedback', () => {
     ).toEqual({ requested_revision: revAfterUndo });
   });
 
-  it('increments revision and refreshes sibling and visible cohorts on zero-feature read, unread, and first open', async () => {
+  it('increments revision and refreshes visible cohorts while preserving siblings on zero-feature read, unread, and first open', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState } = await import('./article-state');
     const { recordInteraction } = await import('./interactions');
@@ -1020,7 +1020,7 @@ describe('ranking freshness after explicit feedback', () => {
        VALUES ('rss-visible', 'vis-feed', 'https://vis.example.com/1', 'OS 19', 0.7, 50, 69, ?, ?, ?)`,
     ).run(now - 90 * 86400000, now, now);
 
-    // 1. State API read -> unread on zero-feature RSS item
+    // 1. State API read -> unread on zero-feature RSS item refreshes interacted + visible, not same-feed sibling
     const rev0 = getRankingFeedbackRevision();
     applyArticleState({
       articleIds: ['rss-item'],
@@ -1028,11 +1028,16 @@ describe('ranking freshness after explicit feedback', () => {
       visibleArticleIds: ['rss-visible'],
     });
     expect(getRankingFeedbackRevision()).toBe(rev0 + 1);
-    for (const id of ['rss-item', 'rss-sibling', 'rss-visible']) {
+    for (const id of ['rss-item', 'rss-visible']) {
       expect(
         db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
       ).toEqual({ jev_score: null });
     }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.75 });
 
     // Repopulate jev_score before unread transition
     db.prepare(
@@ -1045,7 +1050,7 @@ describe('ranking freshness after explicit feedback', () => {
       visibleArticleIds: ['rss-visible'],
     });
     expect(getRankingFeedbackRevision()).toBe(rev0 + 2);
-    for (const id of ['rss-item', 'rss-sibling', 'rss-visible']) {
+    for (const id of ['rss-item', 'rss-visible']) {
       expect(
         db
           .prepare(
@@ -1054,8 +1059,13 @@ describe('ranking freshness after explicit feedback', () => {
           .get(id),
       ).toEqual({ jev_score: null, combined_score: null });
     }
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.82, combined_score: 72 });
 
-    // 2. First open via recordInteraction refreshes cohort; repeat open does not bump revision
+    // 2. First open via recordInteraction refreshes interacted + visible cohort; repeat open does not bump revision
     db.prepare(
       'UPDATE articles SET jev_score = 0.79, combined_score = 70',
     ).run();
@@ -1063,11 +1073,16 @@ describe('ranking freshness after explicit feedback', () => {
       visibleArticleIds: ['rss-visible'],
     });
     expect(getRankingFeedbackRevision()).toBe(rev0 + 3);
-    for (const id of ['rss-item', 'rss-sibling', 'rss-visible']) {
+    for (const id of ['rss-item', 'rss-visible']) {
       expect(
         db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
       ).toEqual({ jev_score: null });
     }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.79 });
 
     db.prepare(
       'UPDATE articles SET jev_score = 0.79, combined_score = 70',
@@ -1195,5 +1210,162 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.revision).toBe(result.revision + 1);
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('auto-hides unread scored and unscored siblings on repeated rejections, removes them from refresh queue, skips read/saved, and reconciles on positive votes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('other-feed', 'https://example.com/other.xml', 'Other', now, now);
+
+    const insertObit = (
+      id: string,
+      opts: {
+        feedId?: string;
+        score?: number | null;
+        read?: number;
+        saved?: number;
+        fetchedOffsetMs?: number;
+      } = {},
+    ) => {
+      const ts = now - (opts.fetchedOffsetMs ?? 0);
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'In memoriam obituary tribute.', '["Obituaries"]', ?, ?, ?, 50, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        opts.feedId ?? 'fresh-feed',
+        `https://example.com/${id}`,
+        `Obituary: Tribute ${id}`,
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.score === undefined ? 0.75 : opts.score,
+        ts,
+        now,
+        now,
+      );
+    };
+
+    insertObit('rej-1', { fetchedOffsetMs: 50_000 });
+    insertObit('rej-2', { fetchedOffsetMs: 49_000 });
+    insertObit('rej-3', { fetchedOffsetMs: 48_000 });
+    insertObit('sib-scored', { fetchedOffsetMs: 40_000, score: 0.8 });
+    insertObit('sib-unscored-cross-feed', {
+      feedId: 'other-feed',
+      fetchedOffsetMs: 45_000,
+      score: null,
+    });
+    insertObit('sib-read', { fetchedOffsetMs: 39_000, read: 1, score: null });
+    insertObit('sib-saved', { fetchedOffsetMs: 38_000, saved: 1, score: 0.8 });
+    insertObit('sib-pos-vote', { fetchedOffsetMs: 37_000, score: 0.8 });
+
+    applyArticleState({ articleIds: ['rej-1'], action: 'reject' });
+    applyArticleState({ articleIds: ['rej-2'], action: 'reject' });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 0 });
+
+    applyArticleState({ articleIds: ['rej-3'], action: 'reject' });
+
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-scored'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-read'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-saved'),
+    ).toEqual({ hidden: 0 });
+
+    recordInteraction('sib-pos-vote', 'boost');
+    insertObit('sib-pos-vote-2', { fetchedOffsetMs: 36_000, score: 0.8 });
+    recordInteraction('sib-pos-vote-2', 'boost');
+
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-scored'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 0 });
+  });
+
+  it('executes global profile refresh in a single articles pass without correlated subqueries', async () => {
+    await article('global-single-pass');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-global-sp', 'topic:science', 'topic', 'positive', 0.8, 3, ?, '', ?)`,
+    ).run(now, now);
+
+    const updatePlans: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/UPDATE\s+articles\b/i.test(sql)) {
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          ...(sql.includes('json_each(?)') ? ['{}'] : []),
+        ) as Array<{ detail: string }>;
+        updatePlans.push(...planRows.map((row) => row.detail));
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    db.exec(`
+      CREATE TEMP TABLE _global_writes (writes INTEGER NOT NULL);
+      INSERT INTO _global_writes VALUES (0);
+      CREATE TEMP TRIGGER _count_global_writes AFTER UPDATE ON main.articles
+      BEGIN
+        UPDATE _global_writes SET writes = writes + 1;
+      END;
+    `);
+
+    const totalArticles = (
+      db.prepare('SELECT COUNT(*) AS count FROM articles').get() as {
+        count: number;
+      }
+    ).count;
+
+    try {
+      refreshRankingAfterGlobalProfileMutation();
+    } finally {
+      prepareSpy.mockRestore();
+      db.exec('DROP TRIGGER IF EXISTS temp._count_global_writes;');
+    }
+
+    const writes = (
+      db.prepare('SELECT writes FROM _global_writes').get() as {
+        writes: number;
+      }
+    ).writes;
+    db.exec('DROP TABLE IF EXISTS temp._global_writes;');
+
+    expect(writes).toBe(totalArticles);
+    expect(
+      updatePlans.filter((detail) =>
+        /CORRELATED SCALAR SUBQUERY/i.test(detail),
+      ),
+    ).toHaveLength(0);
   });
 });

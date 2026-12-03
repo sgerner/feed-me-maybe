@@ -339,29 +339,34 @@ export function clearFeedArticles(feedId: string): {
   preservedSaved: number;
 } {
   const db = getDb();
-  return db.transaction(() => {
-    const now = Date.now();
-    const preserved = db
-      .prepare(
-        'SELECT COUNT(*) AS count FROM articles WHERE feed_id = ? AND COALESCE(saved, 0) = 1 AND COALESCE(hidden, 0) = 0',
-      )
-      .get(feedId) as { count: number };
-    const result = db
-      .prepare(
-        `UPDATE articles
+  return db
+    .transaction(() => {
+      const now = Date.now();
+      const preserved = db
+        .prepare(
+          'SELECT COUNT(*) AS count FROM articles WHERE feed_id = ? AND COALESCE(saved, 0) = 1 AND COALESCE(hidden, 0) = 0',
+        )
+        .get(feedId) as { count: number };
+      const result = db
+        .prepare(
+          `UPDATE articles
          SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
              read = 1, read_at = COALESCE(read_at, ?),
              cleared_at = ?, updated_at = ?, state_version = state_version + 1
          WHERE feed_id = ? AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
-      )
-      .run(now, now, now, now, feedId);
-    cancelQueuedWorkForClearedArticles(feedId, db);
-    db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(now, feedId);
-    return {
-      cleared: result.changes,
-      preservedSaved: Number(preserved.count || 0),
-    };
-  })();
+        )
+        .run(now, now, now, now, feedId);
+      cancelQueuedWorkForClearedArticles(feedId, db);
+      db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(
+        now,
+        feedId,
+      );
+      return {
+        cleared: result.changes,
+        preservedSaved: Number(preserved.count || 0),
+      };
+    })
+    .immediate();
 }
 
 export function serializeRedditSourceMetadata(

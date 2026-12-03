@@ -505,7 +505,7 @@ describe('interaction side effects', () => {
         "UPDATE articles SET jev_score = 0.8, combined_score = 71 WHERE id IN ('zf-int-a', 'zf-int-sib', 'zf-int-vis')",
       ).run();
     };
-    const assertCohortCleared = () => {
+    const assertExplicitCohortCleared = () => {
       for (const id of ['zf-int-a', 'zf-int-sib', 'zf-int-vis']) {
         expect(
           db
@@ -516,6 +516,27 @@ describe('interaction side effects', () => {
         ).toEqual({ jev_score: null, combined_score: null });
       }
     };
+    const assertImplicitCohortCleared = (expectedSibling: {
+      jev_score: number;
+      combined_score: number;
+    }) => {
+      for (const id of ['zf-int-a', 'zf-int-vis']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get('zf-int-sib'),
+      ).toEqual(expectedSibling);
+    };
 
     let expectedRev = getRankingFeedbackRevision();
 
@@ -525,7 +546,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertImplicitCohortCleared({ jev_score: 0.75, combined_score: 68 });
 
     recordInteraction('zf-int-a', 'read', {
       visibleArticleIds: ['zf-int-vis'],
@@ -538,7 +559,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertImplicitCohortCleared({ jev_score: 0.8, combined_score: 71 });
 
     recordInteraction('zf-int-a', 'unread', {
       visibleArticleIds: ['zf-int-vis'],
@@ -552,7 +573,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     recordInteraction('zf-int-a', 'save', {
       visibleArticleIds: ['zf-int-vis'],
@@ -565,7 +586,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     recordInteraction('zf-int-a', 'unsave', {
       visibleArticleIds: ['zf-int-vis'],
@@ -579,7 +600,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     resetScores();
     recordInteraction('zf-int-a', 'unthumbs_up', {
@@ -587,7 +608,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     recordInteraction('zf-int-a', 'unthumbs_up', {
       visibleArticleIds: ['zf-int-vis'],
@@ -601,7 +622,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     recordInteraction('zf-int-a', 'hide', {
       visibleArticleIds: ['zf-int-vis'],
@@ -614,11 +635,539 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertExplicitCohortCleared();
 
     recordInteraction('zf-int-a', 'unhide', {
       visibleArticleIds: ['zf-int-vis'],
     });
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
+  });
+
+  it('exposes hide_reason in reader load, clears hide_on_open on recordInteraction(unread), and preserves other hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-provenance',
+      'https://example.com/provenance.xml',
+      'Provenance Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-provenance-cleared',
+      'https://example.com/provenance-cleared.xml',
+      'Cleared Provenance Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, saved, hidden, hidden_at, thumbs_down, rejected, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'prov-open',
+      'feed-provenance',
+      'https://example.com/prov-open',
+      'Open Provenance',
+      'Provenance Open Author',
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'prov-saved',
+      'feed-provenance',
+      'https://example.com/prov-saved',
+      'Saved Provenance',
+      'Saved Author',
+      1,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'prov-model',
+      'feed-provenance',
+      'https://example.com/prov-model',
+      'Model Provenance',
+      'Model Author',
+      0,
+      1,
+      now,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-prov-model',
+      'prov-model',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    insertArticle.run(
+      'prov-cleared',
+      'feed-provenance-cleared',
+      'https://example.com/prov-cleared',
+      'Cleared Provenance',
+      'Cleared Author',
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    clearFeedArticles('feed-provenance-cleared');
+
+    const loadedOpen = (await load({
+      params: { id: 'prov-open' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-open'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(loadedOpen.article).toMatchObject({
+      id: 'prov-open',
+      read: 1,
+      hidden: 1,
+      hide_reason: 'hide_on_open',
+    });
+
+    const loadedSaved = (await load({
+      params: { id: 'prov-saved' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-saved'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(loadedSaved.article).toMatchObject({
+      id: 'prov-saved',
+      read: 1,
+      hidden: 0,
+      hide_reason: null,
+    });
+
+    const loadedModel = (await load({
+      params: { id: 'prov-model' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-model'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(loadedModel.article).toMatchObject({
+      id: 'prov-model',
+      read: 0,
+      hidden: 1,
+      hide_reason: 'preference_model',
+    });
+
+    const loadedCleared = (await load({
+      params: { id: 'prov-cleared' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-cleared'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(loadedCleared.article).toMatchObject({
+      id: 'prov-cleared',
+      read: 1,
+      hidden: 1,
+      hide_reason: 'cleared',
+    });
+
+    recordInteraction('prov-open', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-open'),
+    ).toEqual({ read: 0, hidden: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_preference_memory WHERE label = 'author:provenance_open_author'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
+
+    recordInteraction('prov-cleared', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-cleared'),
+    ).toEqual({ read: 0, hidden: 1 });
+    db.prepare("DELETE FROM app_settings WHERE key = 'hide_on_open'").run();
+  });
+
+  it('skips open side effects and positive preference deltas on hidden, rejected, and disliked articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-guarded-open',
+      'https://example.com/guarded-open.xml',
+      'Guarded Open Source',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, read, hidden, rejected, thumbs_down, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'guarded-hidden',
+      'feed-guarded-open',
+      'https://example.com/guarded-hidden',
+      'Auto Hidden Candidate',
+      'Guarded Hidden Author',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'auto-hide-guarded',
+      'guarded-hidden',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    insertArticle.run(
+      'guarded-rejected',
+      'feed-guarded-open',
+      'https://example.com/guarded-rejected',
+      'Rejected Candidate',
+      'Guarded Rejected Author',
+      0,
+      1,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'guarded-disliked',
+      'feed-guarded-open',
+      'https://example.com/guarded-disliked',
+      'Disliked Candidate',
+      'Guarded Disliked Author',
+      1,
+      1,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    expect(recordInteraction('guarded-hidden', 'open')).toEqual({
+      read: false,
+      hidden: true,
+    });
+    expect(recordInteraction('guarded-rejected', 'open')).toEqual({
+      read: false,
+      hidden: false,
+    });
+
+    const apiRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: 'guarded-disliked', type: 'open' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(apiRes.status).toBe(200);
+    expect(await apiRes.json()).toEqual({
+      success: true,
+      read: false,
+      hidden: true,
+    });
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id IN ('guarded-hidden', 'guarded-rejected', 'guarded-disliked') AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+  });
+
+  it('retracts preference_model markers on unhide and boost, reconciles auto-hidden siblings on reversal, and unhides rejected items on thumbs_up unless manually hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle, reconcileAutoHiddenArticles } =
+      await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    // Flush any synthetic preference_model rows left by earlier tests in this file
+    reconcileAutoHiddenArticles();
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-reconcile-int',
+      'https://example.com/reconcile-int.xml',
+      'Reconcile Interactions',
+      now,
+      now,
+    );
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, categories, hidden, rejected, thumbs_up, thumbs_down, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-reconcile-int', ?, ?, 'Noisy Commentator', '["clickbait","gossip","rumors"]', 0, 0, 0, 0, 1, ?, ?, ?)`,
+    );
+    for (const id of [
+      'int-neg-1',
+      'int-neg-2',
+      'int-neg-3',
+      'int-pm-sibling',
+      'int-pm-direct',
+      'int-manual-reject',
+      'int-boost-open',
+    ]) {
+      insertArticle.run(
+        id,
+        `https://example.com/${id}`,
+        `Noisy Story ${id}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    db.prepare(
+      `UPDATE articles
+       SET author = 'Exempt Author', categories = '["exempt"]', title = 'Exempt Item', hidden = 1, hidden_at = ?
+       WHERE id IN (?, ?)`,
+    ).run(now, 'int-pm-direct', 'int-boost-open');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+    ).run(
+      'int-pm-marker',
+      'int-pm-direct',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+      'int-pm-boost-marker',
+      'int-boost-open',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    recordInteraction('int-pm-direct', 'unhide');
+    recordInteraction('int-boost-open', 'boost');
+    recordInteraction('int-pm-direct', 'open');
+    recordInteraction('int-boost-open', 'open');
+    expect(reconcileAutoHiddenArticles()).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT id, hidden FROM articles WHERE id IN ('int-pm-direct', 'int-boost-open') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'int-boost-open', hidden: 1 },
+      { id: 'int-pm-direct', hidden: 1 },
+    ]);
+
+    recordInteraction('int-neg-1', 'thumbs_down');
+    recordInteraction('int-neg-2', 'thumbs_down');
+    recordInteraction('int-neg-3', 'thumbs_down');
+    applyPreferenceModelToArticle('int-pm-sibling');
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('int-pm-sibling'),
+    ).toEqual({ hidden: 1 });
+
+    recordInteraction('int-neg-1', 'unhide');
+    recordInteraction('int-neg-2', 'unhide');
+    recordInteraction('int-neg-3', 'thumbs_up');
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('int-pm-sibling'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('int-neg-3'),
+    ).toEqual({ hidden: 0, rejected: 0, thumbs_down: 0, thumbs_up: 1 });
+
+    recordInteraction('int-manual-reject', 'hide');
+    recordInteraction('int-manual-reject', 'thumbs_down');
+    recordInteraction('int-manual-reject', 'thumbs_up');
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('int-manual-reject'),
+    ).toEqual({ hidden: 1, rejected: 0, thumbs_down: 0, thumbs_up: 1 });
+  });
+
+  it('treats repeated online save, hide, and read calls as no-ops without inflating preference evidence, revisions, or jev_score', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { POST } = await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-online-idempotent',
+      'https://example.com/idempotent.xml',
+      'Idempotent Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, jev_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-online-idempotent', ?, ?, ?, 0.82, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'online-save-1',
+      'https://example.com/online-save-1',
+      'Online Save',
+      'Repeat Save Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-hide-1',
+      'https://example.com/online-hide-1',
+      'Online Hide',
+      'Repeat Hide Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-read-1',
+      'https://example.com/online-read-1',
+      'Online Read',
+      'Repeat Read Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-cohort-peer',
+      'https://example.com/online-cohort-peer',
+      'Cohort Peer',
+      'Repeat Hide Author',
+      now,
+      now,
+      now,
+    );
+
+    const insertAi = db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES (?, 'Summary', '["zig"]', '[]', 'essay', 0.7, 0.7, 0.7, '[]', 'ready', ?)`,
+    );
+    for (const id of [
+      'online-save-1',
+      'online-hide-1',
+      'online-read-1',
+      'online-cohort-peer',
+    ]) {
+      insertAi.run(id, now);
+    }
+
+    const sendOnline = (articleId: string, type: 'save' | 'hide' | 'read') =>
+      POST({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ articleId, type }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    expect(await (await sendOnline('online-save-1', 'save')).json()).toEqual({
+      success: true,
+    });
+    expect(await (await sendOnline('online-hide-1', 'hide')).json()).toEqual({
+      success: true,
+    });
+    expect(await (await sendOnline('online-read-1', 'read')).json()).toEqual({
+      success: true,
+    });
+
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.77, hidden = 0 WHERE id = 'online-cohort-peer'",
+    ).run();
+    const revAfterFirst = getRankingFeedbackRevision();
+    const evidenceBeforeRepeats = db
+      .prepare(
+        "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label IN ('author:repeat_save_author', 'author:repeat_hide_author', 'author:repeat_read_author', 'topic:zig') ORDER BY label, polarity",
+      )
+      .all();
+
+    for (let i = 0; i < 3; i += 1) {
+      await sendOnline('online-save-1', 'save');
+      await sendOnline('online-hide-1', 'hide');
+      await sendOnline('online-read-1', 'read');
+    }
+
+    expect(getRankingFeedbackRevision()).toBe(revAfterFirst);
+    expect(
+      db
+        .prepare(
+          "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label IN ('author:repeat_save_author', 'author:repeat_hide_author', 'author:repeat_read_author', 'topic:zig') ORDER BY label, polarity",
+        )
+        .all(),
+    ).toEqual(evidenceBeforeRepeats);
+    expect(
+      db
+        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+        .get('online-cohort-peer'),
+    ).toEqual({ hidden: 0, jev_score: 0.77 });
   });
 });

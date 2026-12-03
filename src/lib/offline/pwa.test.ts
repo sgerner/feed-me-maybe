@@ -914,6 +914,61 @@ describe('offline PWA contract', () => {
 
       expect(env.document.activeElement).toBe(env.heading);
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+
+      // Opening a hidden/rejected cached article in the offline reader must not auto-queue 'read'
+      const hiddenReaderEnv = await bootOfflinePage({
+        pathname: '/articles/reader-rejected',
+        articles: [
+          {
+            id: 'reader-rejected',
+            title: 'Rejected Cached Story',
+            read: false,
+            saved: true,
+            hidden: true,
+            thumbs_down: true,
+            rejected: true,
+          },
+        ],
+      });
+      expect(
+        hiddenReaderEnv.results.querySelector('button[data-action="read"]')
+          ?.textContent,
+      ).toBe('Mark read');
+      expect(Array.from(hiddenReaderEnv.outboxStore.values())).toEqual([]);
+
+      // Open-hidden cached reader story shows 'Hide' (not 'Restore') and clears hide_on_open on 'Mark unread'
+      const openHiddenEnv = await bootOfflinePage({
+        pathname: '/articles/reader-open-hidden',
+        articles: [
+          {
+            id: 'reader-open-hidden',
+            title: 'Open Hidden Cached Story',
+            read: true,
+            saved: false,
+            hidden: true,
+            thumbs_down: false,
+            rejected: false,
+            hide_reason: 'hide_on_open',
+          },
+        ],
+      });
+      const openHideBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(openHideBtn.textContent).toBe('Hide');
+      const openReadBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(openReadBtn.textContent).toBe('Mark unread');
+      openReadBtn.click();
+      await openHiddenEnv.flush();
+      expect(
+        openHiddenEnv.articleStore.get('admin\u0000reader-open-hidden'),
+      ).toMatchObject({
+        read: false,
+        hidden: false,
+        hide_reason: null,
+      });
     });
 
     it('queues offline actions with distinct UUIDs when crypto.randomUUID is available', async () => {

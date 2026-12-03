@@ -99,3 +99,29 @@ export function refreshCombinedScore(articleId: string): number | null {
   );
   return combined;
 }
+
+/** Clear active provider scores and recompute fallback combined scores in a single pass. */
+export function clearProviderScoresAndRefreshCombinedScores(): void {
+  const db = getDb();
+  db.prepare(
+    `WITH ready_ai AS (
+       SELECT article_id,
+              COALESCE(ai_relevance_score, 0) * 0.7 +
+              COALESCE(quality_score, 0) * 0.2 +
+              COALESCE(novelty_score, 0) * 0.1 AS ai_composite
+       FROM article_ai_metadata
+       WHERE analysis_status = 'ready'
+     )
+     UPDATE articles AS a
+     SET jev_score = NULL,
+         jev_processed_at = NULL,
+         jev_error = '',
+         combined_score = (
+           SELECT ROUND(MAX(0, MIN(100,
+             COALESCE(a.heuristic_score, 50) * 0.6 + ready_ai.ai_composite * 40
+           )))
+           FROM ready_ai
+           WHERE ready_ai.article_id = a.id
+         )`,
+  ).run();
+}

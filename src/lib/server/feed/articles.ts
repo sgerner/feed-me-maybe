@@ -54,6 +54,9 @@ type FeedArticlesQueryOptions = {
 export function buildAutoHiddenWhereClause(alias: string): string {
   return `
     ${alias}.hidden = 1
+    AND ${alias}.cleared_at IS NULL
+    AND COALESCE(${alias}.rejected, 0) = 0
+    AND COALESCE(${alias}.thumbs_down, 0) = 0
     AND EXISTS (
       SELECT 1
       FROM user_interactions ui
@@ -81,7 +84,7 @@ export function buildAutoHiddenWhereClause(alias: string): string {
 function buildFeedArticleSelect(): string {
   return `
     SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down,
            a.heuristic_score, a.combined_score,
            f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
     FROM articles a
@@ -135,7 +138,7 @@ export function getFeedArticles(
   const offset = options.offset ?? (page - 1) * limit;
   const sort = parseArticleSort(options.sort);
 
-  const filterWhere = ['a.hidden = 0', 'a.feed_id = ?'];
+  const filterWhere = ['a.hidden = 0', 'a.cleared_at IS NULL', 'a.feed_id = ?'];
   const filterParams: Array<string | number> = [options.feedId];
   if (options.unreadOnly) {
     filterWhere.push('a.read = 0');
