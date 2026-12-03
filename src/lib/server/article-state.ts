@@ -1232,6 +1232,9 @@ export function applyArticleState(
   ) {
     throw new ArticleStateError('Unsupported article state action');
   }
+  if (input.hideOnOpen !== undefined && typeof input.hideOnOpen !== 'boolean') {
+    throw new ArticleStateError('hideOnOpen must be a boolean', 400);
+  }
   const articleIds = normalizeArticleIds(input.articleIds);
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
   const replay = existingMutation(idempotencyKey, input.action);

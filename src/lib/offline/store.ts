@@ -209,6 +209,8 @@ function hasCachedArticleChanged(
   return (
     previous.id !== next.id ||
     previous.url !== next.url ||
+    (previous.external_url ?? null) !== (next.external_url ?? null) ||
+    (previous.comments_url ?? null) !== (next.comments_url ?? null) ||
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||

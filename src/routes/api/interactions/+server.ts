@@ -98,8 +98,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
   const articleId = rawArticleId.trim();
   const visibleArticleIds = readVisibleArticleIds(body.visibleArticleIds);
-  const hideOnOpen =
-    typeof body.hideOnOpen === 'boolean' ? body.hideOnOpen : undefined;
+  if (body.hideOnOpen !== undefined && typeof body.hideOnOpen !== 'boolean') {
+    return Response.json(
+      { error: 'hideOnOpen must be a boolean' },
+      { status: 400 },
+    );
+  }
+  const hideOnOpen = body.hideOnOpen;
   const rawQueuedAt =
     typeof body.queuedAt === 'number'
       ? body.queuedAt

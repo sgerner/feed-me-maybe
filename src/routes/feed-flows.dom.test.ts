@@ -1,0 +1,798 @@
+import {
+  createRawSnippet,
+  flushSync,
+  getContext,
+  mount,
+  tick,
+  unmount,
+} from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
+import {
+  setInputValue,
+  setupDomTestEnv,
+  type DomTestEnv,
+} from '#lib/test-utils/dom.ts';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+
+const navMocks = vi.hoisted(() => ({
+  afterNavigate: vi.fn(),
+  goto: vi.fn(async () => undefined),
+  invalidate: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+const pageState = vi.hoisted(() => ({
+  page: {
+    url: new URL('http://localhost/'),
+    data: {
+      userId: 'admin',
+      feedCategories: ['Tech'],
+    } as Record<string, unknown>,
+  },
+  navigating: { to: null },
+}));
+
+vi.mock('$app/navigation', () => navMocks);
+vi.mock('$app/state', () => pageState);
+vi.mock('#lib/client/csrf.ts', () => ({
+  FEED_DISCOVERY_TIMEOUT_MS: 30_000,
+  DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
+  fetchWithCsrf: csrfMocks.fetchWithCsrf,
+}));
+vi.mock('#lib/feeds.ts', () => ({
+  importOpmlWithToasts: vi.fn(),
+  reconcileOpmlOfflineCache: vi.fn(async () => undefined),
+  openOpmlImportPicker: vi.fn(),
+  syncFeeds: vi.fn(async () => undefined),
+  syncFeed: vi.fn(async () => 'completed'),
+}));
+vi.mock('#lib/offline/index.ts', () => ({
+  activateOfflineUser: vi.fn(async () => undefined),
+  applyMutationToArticle: vi.fn((a) => a),
+  OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
+  dismissBlockedOfflineMutations: vi.fn(async () => undefined),
+  clearOfflinePrivateData: vi.fn(async () => undefined),
+  enqueueOfflineMutation: vi.fn(async () => undefined),
+  getOfflineSyncStatus: vi.fn(async () => ({
+    pendingCount: 0,
+    state: 'online',
+    needsSignIn: false,
+  })),
+  getCachedArticles: vi.fn(async () => []),
+  installOfflineSync: vi.fn(() => () => undefined),
+  isOfflineQueueDrained: vi.fn(async () => true),
+  persistOfflineGlobalSettings: vi.fn(async () => undefined),
+  retryBlockedOfflineMutations: vi.fn(async () => ({
+    remaining: 0,
+    blocked: 0,
+    conflicts: 0,
+    synced: 0,
+  })),
+  reconcileCachedFeed: vi.fn(async () => undefined),
+}));
+vi.mock('#lib/components/PWABanner.svelte', () => ({
+  default: () => {},
+}));
+vi.mock('#lib/components/KeyboardShortcuts.svelte', () => ({
+  default: () => {},
+}));
+vi.mock('#lib/components/ArticleList.svelte', () => ({
+  default: () => {},
+}));
+
+import Layout from './+layout.svelte';
+import OnboardingPage from './onboarding/+page.svelte';
+import FeedDetailPage from './feeds/[id]/+page.svelte';
+
+function makePreviewCandidate(
+  overrides: Partial<FeedPreviewCandidate> & { url: string; title: string },
+): FeedPreviewCandidate {
+  const format = overrides.format ?? overrides.type ?? 'rss';
+  return {
+    description: '',
+    siteUrl: 'https://example.com',
+    format,
+    type: format,
+    alreadySubscribed: false,
+    totalItems: 2,
+    latestPostAt: Date.now() - 86_400_000,
+    recentPostCount30d: 2,
+    postsPerWeek: 0.5,
+    hasPublishDates: true,
+    isDormant: false,
+    sampleItems: [],
+    ...overrides,
+  };
+}
+
+describe('modal focus & dismissal, multi-feed onboarding, and feed settings discovery', () => {
+  let env: DomTestEnv;
+  let mounted: Record<string, unknown> | null = null;
+
+  beforeEach(() => {
+    csrfMocks.fetchWithCsrf.mockReset();
+    navMocks.goto.mockClear();
+    navMocks.refreshAll.mockReset();
+    navMocks.refreshAll.mockResolvedValue(undefined);
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    pageState.page.url = new URL('http://localhost/');
+    pageState.page.data = { userId: 'admin', feedCategories: ['Tech'] };
+    env = setupDomTestEnv();
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await unmount(mounted);
+      mounted = null;
+    }
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    env.cleanup();
+  });
+
+  it('focuses #modal-feed-url on modal open, falls back to dialog focus when input is absent, and blocks Escape/backdrop/Close while busy', async () => {
+    let openAddFeed: (() => void) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<button id="page-trigger" type="button">Trigger</button>',
+      setup: () => {
+        openAddFeed = getContext<() => void>('openAddFeed');
+      },
+    }));
+
+    let resolveSubmit: ((res: Response) => void) | undefined;
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    expect(openAddFeed).toBeTypeOf('function');
+    openAddFeed!();
+    flushSync();
+    env.flushRaf();
+
+    const modalInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    const dialog = env.container.querySelector(
+      '[role="dialog"]',
+    ) as HTMLDivElement;
+    expect(modalInput).toBeTruthy();
+    expect(env.document.activeElement).toBe(modalInput);
+
+    // Fallback check when #modal-feed-url is absent
+    const closeBtn = dialog.querySelector(
+      'button[aria-label="Close"]',
+    ) as HTMLButtonElement;
+    closeBtn.click();
+    flushSync();
+    await tick();
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+    openAddFeed!();
+    flushSync();
+    const reopenedDialog = env.container.querySelector(
+      '[role="dialog"]',
+    ) as HTMLDivElement;
+    const reopenedInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    reopenedInput.remove();
+    env.flushRaf();
+    expect(env.document.activeElement).toBe(reopenedDialog);
+
+    // Re-open cleanly to test busy guards
+    (
+      reopenedDialog.querySelector(
+        'button[aria-label="Close"]',
+      ) as HTMLButtonElement
+    ).click();
+    flushSync();
+    await tick();
+    openAddFeed!();
+    flushSync();
+    env.flushRaf();
+
+    const activeInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(activeInput, 'example.com');
+    flushSync();
+
+    const busyDialog = env.container.querySelector(
+      '[role="dialog"]',
+    ) as HTMLDivElement;
+    const form = busyDialog.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    flushSync();
+
+    const busyCloseBtn = busyDialog.querySelector(
+      'button[aria-label="Close"]',
+    ) as HTMLButtonElement;
+    const cancelBtn = Array.from(
+      busyDialog.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Cancel')!;
+    const backdrop = busyDialog.parentElement as HTMLDivElement;
+
+    expect(busyCloseBtn.disabled).toBe(true);
+    expect(cancelBtn.disabled).toBe(true);
+
+    // Escape key blocked while busy
+    env.document.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
+
+    // Backdrop click blocked while busy
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
+
+    // Close and Cancel button clicks blocked while busy
+    busyCloseBtn.click();
+    cancelBtn.click();
+    flushSync();
+    expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
+
+    // Once request completes with an error, busy clears and Escape closes the modal
+    resolveSubmit!(
+      Response.json(
+        { error: 'Unable to fetch', field: 'url' },
+        { status: 422 },
+      ),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(busyCloseBtn.disabled).toBe(false);
+    });
+
+    env.document.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    await tick();
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('keeps Onboarding Step 1 open across multiple feeds, switches secondary button to Continue, and supports Back in Step 2', async () => {
+    pageState.page.url = new URL('http://localhost/onboarding');
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://one.example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://one.example.com/rss.xml',
+              title: 'First Feed',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'f-1',
+              url: 'https://one.example.com/rss.xml',
+              title: 'First Feed',
+              category: 'News',
+            },
+          },
+          { status: 201 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://two.example.com/atom.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://two.example.com/atom.xml',
+              title: 'Second Feed',
+              format: 'atom',
+              type: 'atom',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'f-2',
+              url: 'https://two.example.com/atom.xml',
+              title: 'Second Feed',
+              category: 'Tech',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+
+    mounted = mount(OnboardingPage, {
+      target: env.container,
+    });
+    flushSync();
+
+    expect(env.container.textContent).toContain('Step 1 of 2');
+    expect(env.container.textContent).toContain("I'll add feeds later");
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    const urlInput = env.document.getElementById(
+      'onboarding-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'one.example.com');
+    flushSync();
+    // Preview first feed
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // Confirm first feed
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Added feeds (1)');
+    });
+    await tick();
+    flushSync();
+
+    // Still on Step 1! Secondary button switched to Continue
+    expect(env.container.textContent).toContain('Step 1 of 2');
+    expect(env.container.textContent).toContain('First Feed');
+    expect(env.container.textContent).not.toContain("I'll add feeds later");
+    expect(env.container.textContent).toContain('Continue (1)');
+
+    // Add a second feed without leaving Step 1
+    const nextUrlInput = env.document.getElementById(
+      'onboarding-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(nextUrlInput, 'two.example.com');
+    flushSync();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Added feeds (2)');
+    });
+    expect(env.container.textContent).toContain('Second Feed');
+
+    // Click Continue -> advances to Step 2
+    const continueBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim().startsWith('Continue'))!;
+    continueBtn.click();
+    flushSync();
+
+    expect(env.container.textContent).toContain('Step 2 of 2');
+    expect(env.container.textContent).toContain("You're ready to read");
+
+    // Click Back -> returns to Step 1 with both feeds still listed
+    const backBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Back')!;
+    expect(backBtn).toBeTruthy();
+    backBtn.click();
+    flushSync();
+
+    expect(env.container.textContent).toContain('Step 1 of 2');
+    expect(env.container.textContent).toContain('First Feed');
+    expect(env.container.textContent).toContain('Second Feed');
+    expect(env.container.textContent).toContain('Continue (2)');
+  });
+
+  it('renders candidate selection in feeds/[id]/+page.svelte when PATCH returns multiple feeds and resubmits the confirmed stream', async () => {
+    pageState.page.url = new URL('http://localhost/feeds/feed-1');
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            {
+              url: 'https://site.example.com/taken.xml',
+              title: 'Taken Stream',
+              type: 'rss',
+              format: 'rss',
+              description: 'Already subscribed stream',
+              alreadySubscribed: true,
+            },
+            {
+              url: 'https://site.example.com/engineering.atom',
+              title: 'Engineering Stream',
+              type: 'atom',
+              format: 'atom',
+              description: 'Engineering posts',
+              alreadySubscribed: false,
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-1',
+            url: 'https://site.example.com/engineering.atom',
+            title: 'Engineering Stream',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+        }),
+      );
+
+    mounted = mount(FeedDetailPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-1',
+            url: 'https://old.example.com/rss.xml',
+            title: 'Old Stream',
+            category: 'Tech',
+            enabled: true,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+          feedId: 'feed-1',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: true,
+        },
+      },
+    });
+    flushSync();
+
+    // Open settings panel
+    const settingsBtn = env.container.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    flushSync();
+
+    const inputs = Array.from(
+      env.container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+    );
+    const feedUrlInput = inputs.find(
+      (el) => el.getAttribute('inputmode') === 'url',
+    )!;
+    expect(feedUrlInput).toBeTruthy();
+    expect(feedUrlInput.getAttribute('type')).toBe('text');
+
+    setInputValue(feedUrlInput, 'site.example.com');
+    flushSync();
+
+    const saveBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Save Changes'))!;
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    const radios = Array.from(
+      env.container.querySelectorAll<HTMLInputElement>('input[type="radio"]'),
+    );
+    expect(radios[0].disabled).toBe(true);
+    expect(radios[1].disabled).toBe(false);
+    expect(radios[1].checked).toBe(true);
+    expect(env.container.textContent).toContain('Engineering posts');
+
+    const confirmBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Confirm & Save Changes'))!;
+    expect(confirmBtn.disabled).toBe(false);
+    confirmBtn.click();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    });
+
+    const [, firstInit] = csrfMocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit & { timeoutMs?: number | null },
+    ];
+    expect(firstInit.timeoutMs).toBeNull();
+    expect(firstInit.signal).toBeUndefined();
+
+    const [, secondInit] = csrfMocks.fetchWithCsrf.mock.calls[1] as [
+      string,
+      RequestInit & { timeoutMs?: number | null },
+    ];
+    expect(secondInit.timeoutMs).toBeNull();
+    expect(secondInit.signal).toBeUndefined();
+    expect(JSON.parse(String(secondInit.body))).toMatchObject({
+      url: 'https://site.example.com/engineering.atom',
+      discover: false,
+      candidateTitle: 'Engineering Stream',
+    });
+  });
+
+  it('lets PATCH /api/feeds/[id] settle past 30s without client abort, false timeout error, or duplicate retry state', async () => {
+    vi.useFakeTimers();
+    try {
+      pageState.page.url = new URL('http://localhost/feeds/feed-1');
+      let resolvePatch!: (res: Response) => void;
+      let capturedInit:
+        | { signal?: AbortSignal; timeoutMs?: number | null; body?: string }
+        | undefined;
+
+      csrfMocks.fetchWithCsrf.mockImplementationOnce(
+        (
+          _url: string,
+          init?: {
+            signal?: AbortSignal;
+            timeoutMs?: number | null;
+            body?: string;
+          },
+        ) => {
+          capturedInit = init;
+          return new Promise<Response>((resolve) => {
+            resolvePatch = resolve;
+          });
+        },
+      );
+
+      mounted = mount(FeedDetailPage, {
+        target: env.container,
+        props: {
+          data: {
+            articles: [],
+            feed: {
+              id: 'feed-1',
+              url: 'https://old.example.com/rss.xml',
+              title: 'Old Stream',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              use_proxy: 0,
+              fetch_full_text: 0,
+              css_selector: '',
+            },
+            feedId: 'feed-1',
+            page: 1,
+            totalPages: 1,
+            proxyAvailable: true,
+          },
+        },
+      });
+      flushSync();
+
+      const settingsBtn = env.container.querySelector(
+        'button[aria-label="Settings"]',
+      ) as HTMLButtonElement;
+      settingsBtn.click();
+      flushSync();
+
+      const feedUrlInput = Array.from(
+        env.container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((el) => el.getAttribute('inputmode') === 'url')!;
+      setInputValue(feedUrlInput, 'slow-commit.example.com/feed.xml');
+      flushSync();
+
+      const saveBtn = Array.from(
+        env.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((btn) => btn.textContent?.includes('Save Changes'))!;
+      saveBtn.click();
+      flushSync();
+
+      expect(capturedInit?.timeoutMs).toBeNull();
+      expect(capturedInit?.signal).toBeUndefined();
+
+      // Advance past 35s (> 30s lookup timeout): PATCH must remain in flight with zero false timeout error
+      await vi.advanceTimersByTimeAsync(35_000);
+      flushSync();
+      expect(env.container.textContent).not.toContain('timed out');
+      expect(env.container.textContent).not.toContain('Failed to save');
+
+      // Server commits and responds 200
+      resolvePatch(
+        Response.json({
+          feed: {
+            id: 'feed-1',
+            url: 'https://slow-commit.example.com/feed.xml',
+            title: 'Committed Stream',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+        }),
+      );
+
+      await vi.waitFor(() => {
+        flushSync();
+        expect(env.container.textContent).toContain('Settings saved');
+      });
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+      expect(feedUrlInput.value).toBe(
+        'https://slow-commit.example.com/feed.xml',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the saved feed as a success and reports refresh failure independently when refreshAll rejects in Add Feed modal', async () => {
+    let openAddFeed: (() => void) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<button id="page-trigger" type="button">Trigger</button>',
+      setup: () => {
+        openAddFeed = getContext<() => void>('openAddFeed');
+      },
+    }));
+
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://example.com/rss.xml',
+              title: 'Example Feed',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'f-99',
+              url: 'https://example.com/rss.xml',
+              title: 'Example Feed',
+              category: 'Tech',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+    navMocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    openAddFeed!();
+    flushSync();
+    env.flushRaf();
+
+    const activeInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(activeInput, 'example.com');
+    flushSync();
+
+    const dialog = env.container.querySelector(
+      '[role="dialog"]',
+    ) as HTMLDivElement;
+    const form = dialog.querySelector('form') as HTMLFormElement;
+    // Preview step
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // Confirm step
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+      expect(getToasts()).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+    expect(env.container.textContent).not.toContain('Failed to add feed');
+    expect(
+      getToasts().map((t) => ({ message: t.message, type: t.type })),
+    ).toEqual([
+      { message: 'Feed added successfully', type: 'success' },
+      {
+        message: 'Feed added, but failed to refresh the view.',
+        type: 'warning',
+      },
+    ]);
+  });
+});

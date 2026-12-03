@@ -563,248 +563,6 @@ describe('offline mutation outbox', () => {
     expect([...memory.stores.get('outbox')!.keys()]).toEqual([queuedOpen.id]);
   });
 
-  it('advances queuedAt on conflict retries while preserving queuedAt and idempotencyKey on HTTP 401 and 404 blocked records', () => {
-    const unauthorized = mutation(1, 'article-1', 'save', {
-      state: 'blocked',
-      blockedStatus: 401,
-      queuedAt: 1_000,
-      idempotencyKey: 'auth-key-1',
-    });
-    const missing = mutation(2, 'article-missing', 'open', {
-      state: 'blocked',
-      blockedStatus: 404,
-      queuedAt: 1_100,
-      idempotencyKey: 'missing-open-key',
-      hideOnOpen: true,
-    });
-    const conflict = mutation(3, 'article-2', 'open', {
-      state: 'conflict',
-      blockedStatus: 409,
-      queuedAt: 1_200,
-      idempotencyKey: 'conflict-key-2',
-      hideOnOpen: false,
-    });
-
-    const requeued = requeueBlockedMutations(
-      [unauthorized, missing, conflict],
-      2_500,
-    );
-
-    expect(requeued[0]).toMatchObject({
-      id: unauthorized.id,
-      state: 'pending',
-      queuedAt: 1_000,
-      idempotencyKey: 'auth-key-1',
-      nextAttemptAt: 2_500,
-    });
-    expect(requeued[1]).toMatchObject({
-      id: missing.id,
-      state: 'pending',
-      queuedAt: 1_100,
-      idempotencyKey: 'missing-open-key',
-      hideOnOpen: true,
-      nextAttemptAt: 2_500,
-    });
-    expect(requeued[2]).toMatchObject({
-      id: conflict.id,
-      state: 'pending',
-      queuedAt: 2_500,
-      hideOnOpen: false,
-      nextAttemptAt: 2_500,
-    });
-    expect(requeued[2].idempotencyKey).not.toBe('conflict-key-2');
-
-    // Monotonic guard under clock skew
-    const skewed = requeueBlockedMutations([conflict], 1_100);
-    expect(skewed[0].queuedAt).toBe(1_201);
-    expect(skewed[0].hideOnOpen).toBe(false);
-  });
-
-  it('clears a 409 conflict on POST /api/interactions via retryBlockedOfflineMutations while preserving 401 queuedAt', async () => {
-    const enqueued = await enqueueOfflineMutation('test-user', {
-      articleId: 'article-conflict',
-      type: 'save',
-      queuedAt: 1_000,
-    });
-    const serverExplicitEditAt = 2_000;
-    const seenRequests: Array<{
-      queuedAt: number;
-      idempotencyKey: string | null;
-      queuedHeader: string | null;
-    }> = [];
-
-    const fetchImpl: typeof fetch = async (input, init) => {
-      if (String(input) !== '/api/interactions') {
-        return Response.json({ articles: [], savedArticles: [] });
-      }
-      const headers = new Headers(init?.headers);
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        queuedAt: number;
-      };
-      seenRequests.push({
-        queuedAt: body.queuedAt,
-        idempotencyKey: headers.get('X-Offline-Idempotency-Key'),
-        queuedHeader: headers.get('X-Offline-Queued-At'),
-      });
-      if (body.queuedAt < serverExplicitEditAt) {
-        return new Response('Article state changed on the server', {
-          status: 409,
-        });
-      }
-      return Response.json({ ok: true }, { status: 200 });
-    };
-
-    const initialReplay = await replayOfflineMutations('test-user', {
-      fetchImpl,
-      now: 1_500,
-    });
-    expect(initialReplay).toMatchObject({
-      state: 'blocked',
-      conflicts: 1,
-      synced: 0,
-      remaining: 1,
-    });
-
-    const retried = await retryBlockedOfflineMutations('test-user', {
-      fetchImpl,
-      now: 2_500,
-    });
-    expect(retried).toMatchObject({
-      state: 'idle',
-      synced: 1,
-      conflicts: 0,
-      blocked: 0,
-      remaining: 0,
-    });
-    expect(seenRequests).toHaveLength(2);
-    expect(seenRequests[0]).toEqual({
-      queuedAt: 1_000,
-      idempotencyKey: enqueued.idempotencyKey,
-      queuedHeader: '1000',
-    });
-    expect(seenRequests[1].queuedAt).toBe(2_500);
-    expect(seenRequests[1].queuedHeader).toBe('2500');
-    expect(seenRequests[1].idempotencyKey).not.toBe(enqueued.idempotencyKey);
-    expect(await getOfflineMutations('test-user')).toEqual([]);
-
-    // Verify 401 blocked record keeps original queuedAt across retry so server still detects newer edits
-    const authEnqueued = await enqueueOfflineMutation('test-user', {
-      articleId: 'article-401',
-      type: 'hide',
-      queuedAt: 1_000,
-    });
-    await replayOfflineMutations('test-user', {
-      fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
-      now: 1_500,
-    });
-
-    let retriedAuthBodyQueuedAt = 0;
-    let retriedAuthKey: string | null = null;
-    await retryBlockedOfflineMutations('test-user', {
-      fetchImpl: async (input, init) => {
-        if (String(input) !== '/api/interactions') {
-          return Response.json({ articles: [], savedArticles: [] });
-        }
-        const headers = new Headers(init?.headers);
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          queuedAt: number;
-        };
-        retriedAuthBodyQueuedAt = body.queuedAt;
-        retriedAuthKey = headers.get('X-Offline-Idempotency-Key');
-        return Response.json({ ok: true }, { status: 200 });
-      },
-      now: 3_000,
-    });
-    expect(retriedAuthBodyQueuedAt).toBe(1_000);
-    expect(retriedAuthKey).toBe(authEnqueued.idempotencyKey);
-  });
-
-  it('emits outbox change events immediately on enqueue, replay, retry, and dismiss', async () => {
-    const target = new EventTarget();
-    vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
-    const events: OfflineOutboxChangeDetail[] = [];
-    target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
-      events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
-    });
-
-    await enqueueOfflineMutation('test-user', {
-      articleId: 'article-1',
-      type: 'save',
-      queuedAt: 100,
-    });
-    expect(events.at(-1)).toEqual({
-      scope: 'test-user',
-      pendingCount: 1,
-      blocked: false,
-      needsSignIn: false,
-    });
-
-    await enqueueOfflineMutation('test-user', {
-      articleId: 'article-2',
-      type: 'restore',
-      queuedAt: 200,
-    });
-    expect(events.at(-1)).toEqual({
-      scope: 'test-user',
-      pendingCount: 2,
-      blocked: false,
-      needsSignIn: false,
-    });
-
-    await replayOfflineMutations('test-user', {
-      fetchImpl: async (_input, init) => {
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          articleId: string;
-        };
-        return body.articleId === 'article-1'
-          ? Response.json({ ok: true }, { status: 200 })
-          : new Response('Conflict', { status: 409 });
-      },
-      now: 300,
-    });
-    expect(events.at(-1)).toEqual({
-      scope: 'test-user',
-      pendingCount: 0,
-      blocked: true,
-      needsSignIn: false,
-    });
-
-    await retryBlockedOfflineMutations('test-user', {
-      fetchImpl: async (input) =>
-        String(input) === '/api/interactions'
-          ? Response.json({ ok: true }, { status: 200 })
-          : Response.json({ articles: [], savedArticles: [] }),
-      now: 400,
-    });
-    expect(events.at(-1)).toEqual({
-      scope: 'test-user',
-      pendingCount: 0,
-      blocked: false,
-      needsSignIn: false,
-    });
-
-    await enqueueOfflineMutation('test-user', {
-      articleId: 'article-3',
-      type: 'hide',
-      queuedAt: 500,
-    });
-    await replayOfflineMutations('test-user', {
-      fetchImpl: async () => new Response('Conflict', { status: 409 }),
-      now: 600,
-    });
-    expect(events.at(-1)?.blocked).toBe(true);
-
-    await dismissBlockedOfflineMutations('test-user', {
-      fetchImpl: async () => Response.json({ articles: [], savedArticles: [] }),
-    });
-    expect(events.at(-1)).toEqual({
-      scope: 'test-user',
-      pendingCount: 0,
-      blocked: false,
-      needsSignIn: false,
-    });
-  });
-
   it('surfaces visibly blocked missing items (HTTP 404) with explicit retry and discard while preserving cached save bodies until resolved', async () => {
     await cacheOfflineSnapshot('test-user', {
       articles: [
@@ -999,7 +757,7 @@ describe('offline mutation outbox', () => {
     expect(await getCachedSavedArticles('test-user')).toEqual([]);
   });
 
-  it('preserves captured hideOnOpen intent across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {
+  it('preserves captured hideOnOpen intent and idempotencyKey when hideOnOpen changes while offline across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {
     await persistOfflineGlobalSettings('test-user', { hideOnOpen: true });
     await cacheArticles('test-user', [
       {
@@ -1018,53 +776,98 @@ describe('offline mutation outbox', () => {
         saved: false,
         hidden: false,
       },
+      {
+        id: 'open-coalesced',
+        url: 'https://example.com/open-coalesced',
+        title: 'Coalesced Open',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
     ]);
 
-    await enqueueOfflineMutation('test-user', {
+    // Enqueue first open while hideOnOpen is true (captured from live offline settings)
+    const firstQueued = await enqueueOfflineMutation('test-user', {
       articleId: 'open-retry-true',
       type: 'open',
       queuedAt: 1_000,
-      hideOnOpen: true,
     });
-    await enqueueOfflineMutation('test-user', {
+    expect(firstQueued.hideOnOpen).toBe(true);
+
+    // User flips hideOnOpen to false while still offline
+    await persistOfflineGlobalSettings('test-user', { hideOnOpen: false });
+    const secondQueued = await enqueueOfflineMutation('test-user', {
       articleId: 'open-retry-false',
       type: 'open',
       queuedAt: 1_100,
-      hideOnOpen: false,
+    });
+    expect(secondQueued.hideOnOpen).toBe(false);
+
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'open-coalesced',
+      type: 'open',
+      queuedAt: 1_150,
     });
 
-    // User flips global hideOnOpen setting in another tab/view before retries run
+    // User flips hideOnOpen back to true while still offline and re-opens open-coalesced
+    await persistOfflineGlobalSettings('test-user', { hideOnOpen: true });
+    const coalescedQueued = await enqueueOfflineMutation('test-user', {
+      articleId: 'open-coalesced',
+      type: 'open',
+      queuedAt: 1_200,
+    });
+    expect(coalescedQueued.hideOnOpen).toBe(true);
+
+    expect(await getCachedArticles('test-user')).toMatchObject([
+      { id: 'open-coalesced', read: true, hidden: true },
+      { id: 'open-retry-false', read: true, hidden: false },
+      { id: 'open-retry-true', read: true, hidden: true },
+    ]);
+
+    // User flips global hideOnOpen setting again before retries run
     await persistOfflineGlobalSettings('test-user', { hideOnOpen: false });
 
-    const seenBodies: Array<Record<string, unknown>> = [];
+    const seenRequests: Array<{
+      body: Record<string, unknown>;
+      idempotencyKey: string | null;
+    }> = [];
     let phase: '503' | '401' | '409' | '200' = '503';
     const fetchImpl: typeof fetch = async (input, init) => {
       if (String(input) !== '/api/interactions') {
         return Response.json({ articles: [], savedArticles: [] });
       }
+      const headers = new Headers(init?.headers);
       const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<
         string,
         unknown
       >;
-      seenBodies.push(parsed);
+      seenRequests.push({
+        body: parsed,
+        idempotencyKey: headers.get('X-Offline-Idempotency-Key'),
+      });
       if (phase === '503') return new Response('Unavailable', { status: 503 });
       if (phase === '401') return new Response('Unauthorized', { status: 401 });
       if (phase === '409') return new Response('Conflict', { status: 409 });
       return Response.json({ ok: true }, { status: 200 });
     };
 
-    // 1. Transient 503 retry preserves hideOnOpen
+    // 1. Transient 503 retry preserves hideOnOpen and idempotencyKey
     const backoff = await replayOfflineMutations('test-user', {
       fetchImpl,
       now: 1_500,
     });
     expect(backoff.state).toBe('retrying');
-    expect(seenBodies.at(-1)).toMatchObject({
-      articleId: 'open-retry-true',
-      hideOnOpen: true,
+    expect(seenRequests.at(-1)).toEqual({
+      body: {
+        articleId: 'open-retry-true',
+        type: 'open',
+        queuedAt: 1_000,
+        hideOnOpen: true,
+      },
+      idempotencyKey: firstQueued.idempotencyKey,
     });
 
-    // 2. 401 auth block + re-authenticated replay preserves hideOnOpen
+    // 2. 401 auth block + re-authenticated replay preserves hideOnOpen and idempotencyKey
     phase = '401';
     const authBlocked = await replayOfflineMutations('test-user', {
       fetchImpl,
@@ -1080,13 +883,13 @@ describe('offline mutation outbox', () => {
     });
     expect(conflicted).toMatchObject({
       state: 'blocked',
-      conflicts: 2,
-      remaining: 2,
+      conflicts: 3,
+      remaining: 3,
     });
 
-    // 3. Explicit conflict Retry advances queuedAt while preserving both captured hideOnOpen booleans
+    // 3. Explicit conflict Retry advances queuedAt while preserving captured hideOnOpen AND original idempotencyKey
     await persistOfflineGlobalSettings('test-user', { hideOnOpen: true });
-    seenBodies.length = 0;
+    seenRequests.length = 0;
     phase = '200';
     const resolved = await retryBlockedOfflineMutations('test-user', {
       fetchImpl,
@@ -1094,23 +897,619 @@ describe('offline mutation outbox', () => {
     });
     expect(resolved).toMatchObject({
       state: 'idle',
-      synced: 2,
+      synced: 3,
       conflicts: 0,
       remaining: 0,
     });
-    expect(seenBodies).toEqual([
+    expect(seenRequests).toEqual([
       {
-        articleId: 'open-retry-true',
+        body: {
+          articleId: 'open-retry-true',
+          type: 'open',
+          queuedAt: 5_000,
+          hideOnOpen: true,
+        },
+        idempotencyKey: firstQueued.idempotencyKey,
+      },
+      {
+        body: {
+          articleId: 'open-retry-false',
+          type: 'open',
+          queuedAt: 5_000,
+          hideOnOpen: false,
+        },
+        idempotencyKey: secondQueued.idempotencyKey,
+      },
+      {
+        body: {
+          articleId: 'open-coalesced',
+          type: 'open',
+          queuedAt: 5_000,
+          hideOnOpen: true,
+        },
+        idempotencyKey: coalescedQueued.idempotencyKey,
+      },
+    ]);
+  });
+
+  it('replays offline opens queued across changing offline hideOnOpen settings against POST /api/interactions while preserving idempotent open evidence across conflict retries', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+
+    const testDb = createTestDb('feed-me-maybe-outbox-open-settings-');
+    try {
+      const db = getDb();
+      const baseTime = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-offline-open',
+        'https://example.com/feed.xml',
+        'Offline Open Feed',
+        baseTime - 30_000,
+        baseTime - 30_000,
+      );
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-offline-open', ?, ?, ?, '["offline"]', ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'offline-setting-true',
+        'https://example.com/offline-setting-true',
+        'Opened While Hide True',
+        'Offline Setting Author A',
+        baseTime - 20_000,
+        baseTime - 20_000,
+        baseTime - 20_000,
+      );
+      insertArticle.run(
+        'offline-setting-false',
+        'https://example.com/offline-setting-false',
+        'Opened While Hide False',
+        'Offline Setting Author B',
+        baseTime - 20_000,
+        baseTime - 20_000,
+        baseTime - 20_000,
+      );
+
+      // While offline: user opens first article with hideOnOpen=true, then toggles hideOnOpen=false and opens second article
+      await persistOfflineGlobalSettings('test-user', { hideOnOpen: true });
+      const firstOpen = await enqueueOfflineMutation('test-user', {
+        articleId: 'offline-setting-true',
         type: 'open',
-        queuedAt: 5_000,
+        queuedAt: baseTime - 10_000,
+      });
+      await persistOfflineGlobalSettings('test-user', { hideOnOpen: false });
+      const secondOpen = await enqueueOfflineMutation('test-user', {
+        articleId: 'offline-setting-false',
+        type: 'open',
+        queuedAt: baseTime - 9_000,
+      });
+
+      // Meanwhile on server: hide_on_open flips to true and an explicit read/unread edit creates a 409 conflict on offline-setting-true
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+      ).run(baseTime - 5_000);
+      applyArticleState({
+        articleIds: ['offline-setting-true'],
+        action: 'read',
+      });
+      applyArticleState({
+        articleIds: ['offline-setting-true'],
+        action: 'unread',
+      });
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        if (String(input) === '/api/interactions') {
+          return postInteractions({
+            request: new Request('http://localhost/api/interactions', init),
+            locals: { sessionId: 'sess-offline-open' },
+          } as never);
+        }
+        return Response.json({ articles: [], savedArticles: [] });
+      };
+
+      const initialReplay = await replayOfflineMutations('test-user', {
+        fetchImpl,
+        now: baseTime,
+      });
+      expect(initialReplay).toMatchObject({
+        state: 'blocked',
+        synced: 1,
+        conflicts: 1,
+        remaining: 1,
+      });
+
+      // Second article replayed cleanly using its captured hideOnOpen=false despite server hide_on_open='true'
+      expect(getArticleState('offline-setting-false')).toMatchObject({
+        read: true,
+        hidden: false,
+      });
+
+      // Server flips hide_on_open to 'false' before user clicks Retry on conflicted first open
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+      ).run(baseTime + 1_000);
+
+      const retried = await retryBlockedOfflineMutations('test-user', {
+        fetchImpl,
+        now: baseTime + 5_000,
+      });
+      expect(retried).toMatchObject({
+        state: 'idle',
+        synced: 1,
+        conflicts: 0,
+        remaining: 0,
+      });
+
+      // First article honored its captured hideOnOpen=true despite server hide_on_open='false'
+      expect(getArticleState('offline-setting-true')).toMatchObject({
+        read: true,
+        hidden: true,
+      });
+
+      // Re-sending the retried open with its preserved idempotencyKey hits existingMutation (idempotent: true) and keeps evidence_count at 1
+      const duplicateRes = await postInteractions({
+        request: new Request(
+          'http://localhost/api/interactions',
+          buildInteractionRequest({
+            ...firstOpen,
+            queuedAt: baseTime + 5_000,
+          }),
+        ),
+        locals: { sessionId: 'sess-offline-open' },
+      } as never);
+      expect(duplicateRes.status).toBe(200);
+      expect(await duplicateRes.json()).toMatchObject({ idempotent: true });
+      expect(
+        db
+          .prepare(
+            "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:offline_setting_author_a'",
+          )
+          .all(),
+      ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+      expect(
+        db
+          .prepare(
+            "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:offline_setting_author_b'",
+          )
+          .all(),
+      ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+      expect(secondOpen.hideOnOpen).toBe(false);
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('advances queuedAt on conflict retries (rotating non-open keys while keeping open keys stable) and preserves queuedAt on HTTP 401 and 404 blocked records', () => {
+    const unauthorized = mutation(1, 'article-1', 'save', {
+      state: 'blocked',
+      blockedStatus: 401,
+      queuedAt: 1_000,
+      idempotencyKey: 'auth-key-1',
+    });
+    const missingOpen = mutation(2, 'article-missing', 'open', {
+      state: 'blocked',
+      blockedStatus: 404,
+      queuedAt: 1_100,
+      idempotencyKey: 'missing-open-key',
+      hideOnOpen: true,
+    });
+    const conflictHide = mutation(3, 'article-2', 'hide', {
+      state: 'conflict',
+      blockedStatus: 409,
+      queuedAt: 1_200,
+      idempotencyKey: 'conflict-key-2',
+    });
+    const conflictOpen = mutation(4, 'article-3', 'open', {
+      state: 'conflict',
+      blockedStatus: 409,
+      queuedAt: 1_300,
+      idempotencyKey: 'conflict-open-key-3',
+      hideOnOpen: false,
+    });
+
+    const requeued = requeueBlockedMutations(
+      [unauthorized, missingOpen, conflictHide, conflictOpen],
+      2_500,
+    );
+
+    expect(requeued[0]).toMatchObject({
+      id: unauthorized.id,
+      state: 'pending',
+      queuedAt: 1_000,
+      idempotencyKey: 'auth-key-1',
+      nextAttemptAt: 2_500,
+    });
+    expect(requeued[1]).toMatchObject({
+      id: missingOpen.id,
+      state: 'pending',
+      queuedAt: 1_100,
+      idempotencyKey: 'missing-open-key',
+      hideOnOpen: true,
+      nextAttemptAt: 2_500,
+    });
+    expect(requeued[2]).toMatchObject({
+      id: conflictHide.id,
+      state: 'pending',
+      queuedAt: 2_500,
+      nextAttemptAt: 2_500,
+    });
+    expect(requeued[2].idempotencyKey).not.toBe('conflict-key-2');
+    expect(requeued[3]).toMatchObject({
+      id: conflictOpen.id,
+      state: 'pending',
+      queuedAt: 2_500,
+      idempotencyKey: 'conflict-open-key-3',
+      hideOnOpen: false,
+      nextAttemptAt: 2_500,
+    });
+
+    // Monotonic guard under clock skew
+    const skewed = requeueBlockedMutations([conflictHide, conflictOpen], 1_100);
+    expect(skewed[0].queuedAt).toBe(1_301);
+    expect(skewed[1]).toMatchObject({
+      queuedAt: 1_301,
+      idempotencyKey: 'conflict-open-key-3',
+      hideOnOpen: false,
+    });
+  });
+
+  it('clears a 409 conflict on POST /api/interactions via retryBlockedOfflineMutations while preserving 401 queuedAt', async () => {
+    const enqueued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-conflict',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+    const serverExplicitEditAt = 2_000;
+    const seenRequests: Array<{
+      queuedAt: number;
+      idempotencyKey: string | null;
+      queuedHeader: string | null;
+    }> = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (String(input) !== '/api/interactions') {
+        return Response.json({ articles: [], savedArticles: [] });
+      }
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        queuedAt: number;
+      };
+      seenRequests.push({
+        queuedAt: body.queuedAt,
+        idempotencyKey: headers.get('X-Offline-Idempotency-Key'),
+        queuedHeader: headers.get('X-Offline-Queued-At'),
+      });
+      if (body.queuedAt < serverExplicitEditAt) {
+        return new Response('Article state changed on the server', {
+          status: 409,
+        });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    };
+
+    const initialReplay = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: 1_500,
+    });
+    expect(initialReplay).toMatchObject({
+      state: 'blocked',
+      conflicts: 1,
+      synced: 0,
+      remaining: 1,
+    });
+
+    const retried = await retryBlockedOfflineMutations('test-user', {
+      fetchImpl,
+      now: 2_500,
+    });
+    expect(retried).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      conflicts: 0,
+      blocked: 0,
+      remaining: 0,
+    });
+    expect(seenRequests).toHaveLength(2);
+    expect(seenRequests[0]).toEqual({
+      queuedAt: 1_000,
+      idempotencyKey: enqueued.idempotencyKey,
+      queuedHeader: '1000',
+    });
+    expect(seenRequests[1].queuedAt).toBe(2_500);
+    expect(seenRequests[1].queuedHeader).toBe('2500');
+    expect(seenRequests[1].idempotencyKey).not.toBe(enqueued.idempotencyKey);
+    expect(await getOfflineMutations('test-user')).toEqual([]);
+
+    // Verify 401 blocked record keeps original queuedAt across retry so server still detects newer edits
+    const authEnqueued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-401',
+      type: 'hide',
+      queuedAt: 1_000,
+    });
+    await replayOfflineMutations('test-user', {
+      fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
+      now: 1_500,
+    });
+
+    let retriedAuthBodyQueuedAt = 0;
+    let retriedAuthKey: string | null = null;
+    await retryBlockedOfflineMutations('test-user', {
+      fetchImpl: async (input, init) => {
+        if (String(input) !== '/api/interactions') {
+          return Response.json({ articles: [], savedArticles: [] });
+        }
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          queuedAt: number;
+        };
+        retriedAuthBodyQueuedAt = body.queuedAt;
+        retriedAuthKey = headers.get('X-Offline-Idempotency-Key');
+        return Response.json({ ok: true }, { status: 200 });
+      },
+      now: 3_000,
+    });
+    expect(retriedAuthBodyQueuedAt).toBe(1_000);
+    expect(retriedAuthKey).toBe(authEnqueued.idempotencyKey);
+  });
+
+  it('emits outbox change events immediately on enqueue, replay, retry, and dismiss', async () => {
+    const target = new EventTarget();
+    vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
+    const events: OfflineOutboxChangeDetail[] = [];
+    target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
+      events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+    });
+
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'article-1',
+      type: 'save',
+      queuedAt: 100,
+    });
+    expect(events.at(-1)).toEqual({
+      scope: 'test-user',
+      pendingCount: 1,
+      blocked: false,
+      needsSignIn: false,
+    });
+
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'article-2',
+      type: 'restore',
+      queuedAt: 200,
+    });
+    expect(events.at(-1)).toEqual({
+      scope: 'test-user',
+      pendingCount: 2,
+      blocked: false,
+      needsSignIn: false,
+    });
+
+    await replayOfflineMutations('test-user', {
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          articleId: string;
+        };
+        return body.articleId === 'article-1'
+          ? Response.json({ ok: true }, { status: 200 })
+          : new Response('Conflict', { status: 409 });
+      },
+      now: 300,
+    });
+    expect(events.at(-1)).toEqual({
+      scope: 'test-user',
+      pendingCount: 0,
+      blocked: true,
+      needsSignIn: false,
+    });
+
+    await retryBlockedOfflineMutations('test-user', {
+      fetchImpl: async (input) =>
+        String(input) === '/api/interactions'
+          ? Response.json({ ok: true }, { status: 200 })
+          : Response.json({ articles: [], savedArticles: [] }),
+      now: 400,
+    });
+    expect(events.at(-1)).toEqual({
+      scope: 'test-user',
+      pendingCount: 0,
+      blocked: false,
+      needsSignIn: false,
+    });
+
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'article-3',
+      type: 'hide',
+      queuedAt: 500,
+    });
+    await replayOfflineMutations('test-user', {
+      fetchImpl: async () => new Response('Conflict', { status: 409 }),
+      now: 600,
+    });
+    expect(events.at(-1)?.blocked).toBe(true);
+
+    await dismissBlockedOfflineMutations('test-user', {
+      fetchImpl: async () => Response.json({ articles: [], savedArticles: [] }),
+    });
+    expect(events.at(-1)).toEqual({
+      scope: 'test-user',
+      pendingCount: 0,
+      blocked: false,
+      needsSignIn: false,
+    });
+  });
+
+  it('retries conflict mutations with a fresh queuedAt and idempotencyKey and clears blocked status', async () => {
+    await cacheArticles('test-user', [
+      {
+        id: 'article-retry',
+        url: 'https://example.com/retry',
+        title: 'Retry Story',
+        saved: false,
+      },
+    ]);
+    const staleConflict = mutation(1, 'article-retry', 'save', {
+      queuedAt: 100,
+      idempotencyKey: 'old-conflict-key',
+      state: 'conflict',
+      blockedStatus: 409,
+      lastError: 'Article state changed more recently on the server',
+    });
+    memory.stores.get('outbox')!.set(staleConflict.id, staleConflict);
+
+    const seenInteractionRequests: Array<{
+      queuedAtHeader: string | null;
+      idempotencyHeader: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const result = await retryBlockedOfflineMutations('test-user', {
+      now: 9_500,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === '/api/interactions') {
+          const headers = new Headers(init?.headers);
+          seenInteractionRequests.push({
+            queuedAtHeader: headers.get('x-offline-queued-at'),
+            idempotencyHeader: headers.get('x-offline-idempotency-key'),
+            body: JSON.parse(String(init?.body || '{}')) as Record<
+              string,
+              unknown
+            >,
+          });
+          return Response.json({ success: true }, { status: 200 });
+        }
+        return Response.json({
+          articles: [],
+          savedArticles: [
+            {
+              id: 'article-retry',
+              url: 'https://example.com/retry',
+              title: 'Retry Story',
+              saved: true,
+            },
+          ],
+        });
+      },
+    });
+
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      conflicts: 0,
+      blocked: 0,
+      remaining: 0,
+    });
+    expect(seenInteractionRequests).toHaveLength(1);
+    expect(seenInteractionRequests[0].queuedAtHeader).toBe('9500');
+    expect(seenInteractionRequests[0].body.queuedAt).toBe(9_500);
+    expect(seenInteractionRequests[0].idempotencyHeader).not.toBe(
+      'old-conflict-key',
+    );
+    expect(await getOfflineSyncStatus('test-user')).toMatchObject({
+      state: 'idle',
+      pendingCount: 0,
+    });
+    expect(await getCachedArticles('test-user')).toMatchObject([
+      { id: 'article-retry', saved: true },
+    ]);
+
+    // Conflicted open retries advance queuedAt without rotating idempotencyKey and preserve captured hideOnOpen
+    const conflictedOpen = mutation(2, 'article-retry', 'open', {
+      queuedAt: 200,
+      idempotencyKey: 'stable-open-key',
+      hideOnOpen: true,
+      state: 'conflict',
+      blockedStatus: 409,
+      lastError: 'Article state changed more recently on the server',
+    });
+    const requeuedOpen = requeueBlockedMutations([conflictedOpen], 12_000);
+    expect(requeuedOpen).toMatchObject([
+      {
+        id: conflictedOpen.id,
+        type: 'open',
+        idempotencyKey: 'stable-open-key',
         hideOnOpen: true,
+        queuedAt: 12_000,
+        state: 'pending',
       },
+    ]);
+  });
+
+  it('dismisses conflict and non-auth blocked entries, preserves 401 entries when present, and refreshes cached articles', async () => {
+    await cacheArticles('test-user', [
       {
-        articleId: 'open-retry-false',
-        type: 'open',
-        queuedAt: 5_000,
-        hideOnOpen: false,
+        id: 'article-conflict',
+        url: 'https://example.com/conflict',
+        title: 'Conflict Story',
+        saved: true,
+        hidden: true,
       },
+    ]);
+    const conflictEntry = mutation(1, 'article-conflict', 'save', {
+      state: 'conflict',
+      blockedStatus: 409,
+      lastError: 'Conflict',
+    });
+    const nonAuthBlocked = mutation(2, 'article-conflict', 'hide', {
+      state: 'blocked',
+      blockedStatus: 400,
+      lastError: 'Invalid request',
+    });
+    memory.stores.get('outbox')!.set(conflictEntry.id, conflictEntry);
+    memory.stores.get('outbox')!.set(nonAuthBlocked.id, nonAuthBlocked);
+
+    const dismissed = await dismissBlockedOfflineMutations('test-user', {
+      fetchImpl: async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'article-conflict',
+              url: 'https://example.com/conflict',
+              title: 'Conflict Story',
+              saved: false,
+              hidden: false,
+            },
+          ],
+          savedArticles: [],
+        }),
+    });
+
+    expect(dismissed).toEqual({
+      dismissed: 2,
+      remaining: 0,
+      refreshed: true,
+    });
+    expect(await getOfflineSyncStatus('test-user')).toMatchObject({
+      state: 'idle',
+      needsSignIn: false,
+      pendingCount: 0,
+    });
+    expect(await getCachedArticles('test-user')).toMatchObject([
+      { id: 'article-conflict', saved: false, hidden: false },
+    ]);
+
+    // 401 auth-blocked entries remain queued with original queuedAt preserved
+    const authBlocked = mutation(3, 'article-auth', 'save', {
+      queuedAt: 777,
+      state: 'blocked',
+      blockedStatus: 401,
+      lastError: 'Unauthorized',
+    });
+    memory.stores.get('outbox')!.set(authBlocked.id, authBlocked);
+
+    const authResult = await dismissBlockedOfflineMutations('test-user', {
+      fetchImpl: async () => Response.json({ articles: [], savedArticles: [] }),
+    });
+    expect(authResult.dismissed).toBe(0);
+    expect(await getOfflineMutations('test-user')).toMatchObject([
+      { id: authBlocked.id, queuedAt: 777, blockedStatus: 401 },
     ]);
   });
 
@@ -1200,12 +1599,14 @@ describe('offline mutation outbox', () => {
       await replayDone;
       await new Promise((resolve) => setTimeout(resolve, 25));
 
+      // 401 expiration kept its original queuedAt (4242) and replayed in sequence order before 5000
       expect(replayedQueuedAts).toEqual([4242, 5000]);
       expect(snapshotRefreshes).toBeGreaterThanOrEqual(1);
       expect(await getCachedArticles('sync-scope')).toMatchObject([
         { id: 'story-1', saved: false, hidden: false },
       ]);
 
+      // Triggering visibilitychange within 5 minutes still forces a refresh when another conflict occurs
       const nextConflict = mutation(3, 'story-1', 'thumbs_down', {
         scope: 'sync-scope',
         queuedAt: 6000,

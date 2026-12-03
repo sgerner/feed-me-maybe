@@ -69,8 +69,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         ? body.queuedAt
         : undefined;
     const action = actionFromBody(body);
-    const hideOnOpen =
-      typeof body.hideOnOpen === 'boolean' ? body.hideOnOpen : undefined;
+    if (body.hideOnOpen !== undefined && typeof body.hideOnOpen !== 'boolean') {
+      throw new ArticleStateError('hideOnOpen must be a boolean', 400);
+    }
+    const hideOnOpen = body.hideOnOpen;
     const result = applyArticleState({
       articleIds: articleIds(body),
       action,

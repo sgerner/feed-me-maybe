@@ -237,5 +237,20 @@ describe('interaction API freshness context', () => {
       idempotencyKey: 'offline:offline-read-1',
       queuedAt: 456790,
     });
+
+    for (const invalidHideOnOpen of ['false', 0, null, []]) {
+      const invalidRes = await post(
+        {
+          articleId: 'article-invalid-hide',
+          type: 'open',
+          hideOnOpen: invalidHideOnOpen,
+        },
+        'session-1',
+      );
+      expect(invalidRes.status).toBe(400);
+      expect(await invalidRes.json()).toEqual({
+        error: 'hideOnOpen must be a boolean',
+      });
+    }
   });
 });

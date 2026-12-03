@@ -326,7 +326,9 @@ export function requeueBlockedMutations(
           ...mutation,
           ...(mutation.state === 'conflict'
             ? {
-                idempotencyKey: createId('offline-idempotency'),
+                ...(mutation.type !== 'open'
+                  ? { idempotencyKey: createId('offline-idempotency') }
+                  : {}),
                 queuedAt: conflictQueuedAt,
               }
             : {}),
