@@ -767,6 +767,67 @@ const migrations: Migration[] = [
       ).run();
     },
   },
+  {
+    version: 138,
+    name: 'rebuild_fts_preserved_escaped_code',
+    apply: (db) => {
+      const hasFts = db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
+        )
+        .get();
+      if (!hasFts) return;
+      db.exec(`
+        DELETE FROM article_search;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a JOIN feeds f ON f.id = a.feed_id;
+      `);
+    },
+  },
+  {
+    version: 160,
+    name: 'article_body_origin_provenance',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET body_origin = CASE
+          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+           AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
+          THEN 'empty'
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND CASE WHEN json_valid(j.payload) = 1
+                       THEN json_extract(j.payload, '$.articleId') END = articles.id
+              AND json_valid(j.result) = 1
+              AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
+          )
+          THEN 'crawled'
+          WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
+               length(TRIM(strip_html(COALESCE(summary, ''))))
+          THEN 'summary'
+          WHEN length(TRIM(strip_html(COALESCE(summary, '')))) >= 450
+           AND length(TRIM(strip_html(COALESCE(content, '')))) < 1200
+           AND length(RTRIM(RTRIM(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 400
+           AND substr(
+                 TRIM(strip_html(COALESCE(content, ''))),
+                 1,
+                 length(RTRIM(RTRIM(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+               ) = RTRIM(RTRIM(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+          THEN 'summary'
+          ELSE 'full'
+        END
+        WHERE COALESCE(body_origin, '') = '';
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -828,6 +889,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",

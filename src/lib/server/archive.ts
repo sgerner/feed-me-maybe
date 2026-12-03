@@ -1,11 +1,15 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
+import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import {
   formatContent,
   sanitizeHtml as sanitizeContent,
+  stripHtmlToText,
 } from '../utils/format';
 import {
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -40,22 +44,97 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
+export { MIN_CSS_SELECTOR_TEXT_LENGTH };
+
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+};
+
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  permanent: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+  cause?: unknown;
+};
+
+type PublisherDiagnosticsStore = {
+  failure: PublisherFetchFailure | null;
+};
+
+const publisherDiagnosticsStorage =
+  new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherDiagnosticsStorage.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
+  const store: PublisherDiagnosticsStore = { failure: null };
+  const value = await publisherDiagnosticsStorage.run(store, fn);
+  return { value, failure: store.failure };
+}
+
+export type PublisherFetchErrorOptions = {
+  retryable: boolean;
+  httpStatus?: number;
+  status?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+  cause?: unknown;
+};
+
 export class PublisherFetchError extends Error {
   readonly retryable: boolean;
+  readonly permanent: boolean;
   readonly status?: number;
+  readonly httpStatus?: number;
   readonly retryAt?: number;
+  readonly ssrfBlocked: boolean;
 
   constructor(
     message: string,
-    retryable: boolean,
+    retryableOrOptions: boolean | PublisherFetchErrorOptions,
     status?: number,
     retryAt?: number,
+    cause?: unknown,
   ) {
-    super(message);
+    const resolvedCause =
+      typeof retryableOrOptions === 'object'
+        ? retryableOrOptions.cause
+        : cause;
+    super(
+      message,
+      resolvedCause !== undefined ? { cause: resolvedCause } : undefined,
+    );
     this.name = 'PublisherFetchError';
-    this.retryable = retryable;
-    this.status = status;
-    this.retryAt = retryAt;
+    if (typeof retryableOrOptions === 'object') {
+      const resolvedStatus =
+        retryableOrOptions.httpStatus ?? retryableOrOptions.status;
+      this.retryable = retryableOrOptions.retryable;
+      this.permanent = !retryableOrOptions.retryable;
+      this.status = resolvedStatus;
+      this.httpStatus = resolvedStatus;
+      this.retryAt = retryableOrOptions.retryAt;
+      this.ssrfBlocked = Boolean(retryableOrOptions.ssrfBlocked);
+    } else {
+      this.retryable = retryableOrOptions;
+      this.permanent = !retryableOrOptions;
+      this.status = status;
+      this.httpStatus = status;
+      this.retryAt = retryAt;
+      this.ssrfBlocked = false;
+    }
   }
 }
 
@@ -86,7 +165,12 @@ function parseRetryAfterMs(headerValue: string | null): number | undefined {
 }
 
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
 }
 
 type FetchPageOutcome =
@@ -97,6 +181,8 @@ type FetchPageOutcome =
       reason: string;
       status?: number;
       retryAt?: number;
+      ssrfBlocked?: boolean;
+      cause?: unknown;
     };
 
 function buildHeaders(): HeadersInit {
@@ -149,11 +235,20 @@ async function fetchPageDetailed(
     );
     if (!response.ok) {
       const retryAt = parseRetryAfterMs(response.headers.get('retry-after'));
+      const retryable = isRetryableHttpStatus(response.status);
+      const reason = `Publisher returned HTTP ${response.status}`;
+      recordPublisherFailure({
+        error: reason,
+        retryable,
+        permanent: !retryable,
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
       return {
         ok: false,
-        retryable: isRetryableHttpStatus(response.status),
-        reason: `Publisher returned HTTP ${response.status}`,
+        retryable,
+        reason,
         status: response.status,
         retryAt,
       };
@@ -161,25 +256,51 @@ async function fetchPageDetailed(
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { ok: true, url: finalUrl, html };
   } catch (error) {
-    if (error instanceof Error && error.name === 'SafeFetchError') {
+    if (
+      error instanceof SafeFetchError ||
+      (error instanceof Error && error.name === 'SafeFetchError')
+    ) {
       const code = (error as { code?: string }).code;
+      const retryable = code === 'dns_failure';
+      const ssrfBlocked =
+        code === 'private_network' ||
+        code === 'invalid_url' ||
+        code === 'unsafe_redirect';
+      const reason = error.message || 'Blocked publisher network request';
+      recordPublisherFailure({
+        error: reason,
+        retryable,
+        permanent: !retryable,
+        ssrfBlocked,
+        cause: error,
+      });
       return {
         ok: false,
-        retryable: code === 'dns_failure',
-        reason: error.message || 'Blocked publisher network request',
+        retryable,
+        reason,
+        ssrfBlocked,
+        cause: error,
       };
     }
     const isTimeout =
       error instanceof Error &&
       (error.name === 'TimeoutError' || error.name === 'AbortError');
+    const reason = isTimeout
+      ? 'Publisher request timed out'
+      : error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed';
+    recordPublisherFailure({
+      error: reason,
+      retryable: true,
+      permanent: false,
+      cause: error,
+    });
     return {
       ok: false,
       retryable: true,
-      reason: isTimeout
-        ? 'Publisher request timed out'
-        : error instanceof Error && error.message
-          ? error.message
-          : 'Publisher network request failed',
+      reason,
+      cause: error,
     };
   }
 }
@@ -1384,7 +1505,75 @@ function normalizeContent(
   return sanitizeContent(html, baseUrl, originalUrl);
 }
 
-function filterTopLevelMatches<T extends { parentNode: unknown }>(
+const STRIPPED_SELECTOR_CHROME_TAGS = new Set([
+  'button',
+  'dialog',
+  'form',
+  'label',
+  'nav',
+  'select',
+]);
+
+type SelectorDomElement = {
+  tagName?: string;
+  parentNode?: unknown;
+  outerHTML?: string;
+  innerHTML?: string;
+  hasAttribute?: (name: string) => boolean;
+  getAttribute?: (name: string) => string | null;
+  cloneNode?: (deep?: boolean) => SelectorDomElement;
+  querySelectorAll?: (selector: string) => Iterable<SelectorDomElement>;
+  remove?: () => void;
+};
+
+function hasHiddenInlineStyle(styleValue: string | null | undefined): boolean {
+  if (!styleValue) return false;
+  return (
+    /(?:^|;)\s*display\s*:\s*none\b/i.test(styleValue) ||
+    /(?:^|;)\s*visibility\s*:\s*hidden\b/i.test(styleValue)
+  );
+}
+
+function isExcludedSelectorChromeNode(node: SelectorDomElement): boolean {
+  const tag = node.tagName?.toLowerCase() || '';
+  if (STRIPPED_SELECTOR_CHROME_TAGS.has(tag)) return true;
+  if (node.hasAttribute?.('hidden')) return true;
+  if (node.getAttribute?.('aria-hidden')?.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  if (node.getAttribute?.('role')?.trim().toLowerCase() === 'navigation') {
+    return true;
+  }
+  if (hasHiddenInlineStyle(node.getAttribute?.('style'))) {
+    return true;
+  }
+  return false;
+}
+
+function isInsideOrMatchesExcludedChrome(candidate: SelectorDomElement): boolean {
+  if (isExcludedSelectorChromeNode(candidate)) return true;
+  let ancestor = candidate.parentNode as SelectorDomElement | null;
+  while (ancestor && typeof ancestor === 'object') {
+    if (isExcludedSelectorChromeNode(ancestor)) return true;
+    ancestor = (ancestor.parentNode as SelectorDomElement | null) ?? null;
+  }
+  return false;
+}
+
+function serializePrunedSelectorMatch(element: SelectorDomElement): string {
+  const cloned = element.cloneNode ? element.cloneNode(true) : element;
+  if (cloned.querySelectorAll) {
+    const descendants = Array.from(cloned.querySelectorAll('*'));
+    for (const child of descendants) {
+      if (isExcludedSelectorChromeNode(child)) {
+        child.remove?.();
+      }
+    }
+  }
+  return cloned.outerHTML || cloned.innerHTML || '';
+}
+
+function filterTopLevelMatches<T extends { parentNode?: unknown }>(
   matches: T[],
 ): T[] {
   if (matches.length <= 1) return matches;
@@ -1413,16 +1602,18 @@ function extractFromDocumentWithCssSelector(
   }
 
   try {
-    const matches = Array.from(
-      document.querySelectorAll(validation.normalized),
-    );
+    const matches = (
+      Array.from(
+        document.querySelectorAll(validation.normalized),
+      ) as SelectorDomElement[]
+    ).filter((candidate) => !isInsideOrMatchesExcludedChrome(candidate));
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => serializePrunedSelectorMatch(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1430,7 +1621,11 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    if (
+      !content.trim() ||
+      stripHtmlToText(content).length < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
@@ -1501,25 +1696,39 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
+): Promise<PublisherArticleResult | null> {
   const page = await fetchPageDetailed(url, 12000, proxyBaseUrl);
   if (!page.ok) {
     if (page.retryable) {
-      throw new PublisherFetchError(
-        page.reason,
-        true,
-        page.status,
-        page.retryAt,
-      );
+      throw new PublisherFetchError(page.reason, {
+        retryable: true,
+        httpStatus: page.status,
+        retryAt: page.retryAt,
+        ssrfBlocked: page.ssrfBlocked,
+        cause: page.cause,
+      });
     }
     return null;
   }
-  if (isCloudflareChallenge(page.html)) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(page.html));
-  } catch {
+  } catch (error) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      cause: error,
+    });
     return null;
   }
 
@@ -1536,7 +1745,7 @@ export async function fetchPublisherArticle(
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1548,10 +1757,15 @@ export async function fetchPublisherArticle(
     !readabilityParsed.content.trim() ||
     isGarbageContent(readabilityParsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+    });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
 }
 
 function extractWithFallback(

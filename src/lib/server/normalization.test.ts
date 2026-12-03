@@ -57,22 +57,64 @@ describe('provider value normalization', () => {
     expect(coerceText({ x: 'ignored', count: 42 })).toBe('');
   });
 
-  it('decodes entity-encoded scripts and tags before stripping markup', async () => {
+  it('strips raw comments, scripts, styles, and tags before decoding HTML entities once', async () => {
     const { stripHtml } = await import('./normalization');
+    expect(
+      stripHtml(
+        '<script>alert(1)</script><style>.x{color:red}</style><img src=x><p>Use <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code> when <code>a &lt; b &amp;&amp; c &gt; d</code></p>',
+      ),
+    ).toBe('Use Vec<String> & <Button /> when a < b && c > d');
     expect(
       stripHtml(
         '&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src=x&gt;Hello &amp;amp; Co.',
       ),
-    ).toBe('Hello & Co.');
-    expect(stripHtml('&lt;img src="https://example.com/a.png"&gt;')).toBe('');
+    ).toBe('<script>alert(1)</script><img src=x>Hello &amp; Co.');
+    expect(stripHtml('&lt;img src="https://example.com/a.png"&gt;')).toBe(
+      '<img src="https://example.com/a.png">',
+    );
+    expect(
+      stripHtml(
+        '<!--<script>-->Keep commented script prose<!--</script>--><script>dropMe()</script>',
+      ),
+    ).toBe('Keep commented script prose');
+    expect(
+      stripHtml(
+        '<script src="/bundle.js" /><style href="/theme.css" /><p>Later prose after self-closing tags</p><iframe src="https://example.com"><p>More prose</p>',
+      ),
+    ).toBe('Later prose after self-closing tags More prose');
   });
 
-  it('preserves double-entity decoding, valid HTML behavior, and literal angle brackets', () => {
+  it('escapes plain-text summaries and drops incomplete trailing entities within 500 chars', async () => {
+    const { truncateSummary } = await import('./normalization');
+    expect(
+      truncateSummary(
+        '<p>Compare <code>Vec&lt;String&gt;</code> &amp; <code>a &lt; b &gt; c</code></p>',
+      ),
+    ).toBe('Compare Vec&lt;String&gt; &amp; a &lt; b &gt; c');
+
+    const cutInsideAmp = `<p>${'x'.repeat(497)}&amp;tail</p>`;
+    const truncatedAmp = truncateSummary(cutInsideAmp);
+    expect(truncatedAmp).toBe('x'.repeat(497));
+    expect(truncatedAmp.length).toBeLessThanOrEqual(500);
+
+    const cutAfterSpaceBeforeLt = `<p>${'x'.repeat(496)} &lt;T&gt;</p>`;
+    const truncatedLt = truncateSummary(cutAfterSpaceBeforeLt);
+    expect(truncatedLt).toBe('x'.repeat(496));
+    expect(truncatedLt.length).toBeLessThanOrEqual(500);
+
+    const exactBoundaryLt = `<p>${'x'.repeat(496)}&lt;T&gt;</p>`;
+    expect(truncateSummary(exactBoundaryLt)).toBe(`${'x'.repeat(496)}&lt;`);
+  });
+
+  it('preserves single-pass entity decoding, valid HTML behavior, and literal angle brackets', () => {
+    expect(
+      stripHtml('<p>Use &lt;T&gt; &amp; &#x26; &ldquo;quotes&rdquo;</p>'),
+    ).toBe('Use <T> & & “quotes”');
     expect(
       stripHtml(
         '&lt;p&gt;Use &amp;lt;T&amp;gt; &amp;amp; &amp;#x26; &amp;ldquo;quotes&amp;rdquo;&lt;/p&gt;',
       ),
-    ).toBe('Use <T> & & “quotes”');
+    ).toBe('<p>Use &lt;T&gt; &amp; &#x26; &ldquo;quotes&rdquo;</p>');
     expect(
       stripHtml(
         'İstanbul <SCRIPT type="module">const fake = "</script-widget>";</SCRIPT><STYLE media="screen">body > p { color: red; }</STYLE><!-- hidden <script> --><style-scope>Merhaba</style-scope>',
@@ -87,34 +129,36 @@ describe('provider value normalization', () => {
     );
   });
 
-  it('consumes unclosed comments, script blocks, style blocks, and tags at end of input', () => {
+  it('consumes unclosed comments, script blocks, style blocks, and tags at end of input while keeping entity-encoded text', () => {
     expect(stripHtml('Visible <!-- unclosed comment with trailing text')).toBe(
       'Visible',
     );
     expect(stripHtml('Visible &lt;!-- unclosed entity comment')).toBe(
-      'Visible',
+      'Visible <!-- unclosed entity comment',
     );
     expect(stripHtml('Visible <script>alert("unclosed")')).toBe('Visible');
     expect(stripHtml('Visible &lt;script&gt;alert("unclosed")')).toBe(
-      'Visible',
+      'Visible <script>alert("unclosed")',
     );
     expect(stripHtml('Visible <style>.hidden { display: none;')).toBe(
       'Visible',
     );
     expect(stripHtml('Visible &lt;style&gt;.hidden { display: none;')).toBe(
-      'Visible',
+      'Visible <style>.hidden { display: none;',
     );
     expect(stripHtml('Visible <div class="unclosed" data-x="1"')).toBe(
       'Visible',
     );
-    expect(stripHtml('Visible &lt;div class="unclosed"')).toBe('Visible');
+    expect(stripHtml('Visible &lt;div class="unclosed"')).toBe(
+      'Visible <div class="unclosed"',
+    );
     expect(stripHtml('Visible </section')).toBe('Visible');
   });
 
-  it('scales linearly from 3000 to 12000 unclosed entity-encoded openers', () => {
+  it('scales linearly from 3000 to 12000 unclosed openers', () => {
     const marker = 'feed-summary-marker';
-    const smallBody = `${marker} ${'&lt;!--'.repeat(3000)}`;
-    const largeBody = `${marker} ${'&lt;!--'.repeat(12000)}`;
+    const smallBody = `${marker} ${'<!--'.repeat(3000)}`;
+    const largeBody = `${marker} ${'<!--'.repeat(12000)}`;
 
     // Warm up JIT before timing comparisons.
     expect(stripHtml(smallBody)).toBe(marker);
@@ -129,7 +173,7 @@ describe('provider value normalization', () => {
       const samples: number[] = [];
       for (let trial = 0; trial < 5; trial++) {
         const start = performance.now();
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 200; i++) {
           if (stripHtml(input) !== marker) {
             throw new Error('Unexpected stripHtml output');
           }
@@ -144,11 +188,16 @@ describe('provider value normalization', () => {
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
-    for (const token of ['&lt;script&gt;', '&lt;style&gt;', '&lt;div a=1 ']) {
+    for (const token of ['<script>', '<style>', '<div a=1 ', '<script a=1 ']) {
       const payload = `${marker} ${token.repeat(12000)}`;
       const start = performance.now();
       expect(stripHtml(payload)).toBe(marker);
       expect(performance.now() - start).toBeLessThan(800);
     }
+
+    const entityPayload = `${marker} ${'&lt;!--'.repeat(12000)}`;
+    const entityStart = performance.now();
+    expect(stripHtml(entityPayload)).toBe(`${marker} ${'<!--'.repeat(12000)}`);
+    expect(performance.now() - entityStart).toBeLessThan(800);
   });
 });

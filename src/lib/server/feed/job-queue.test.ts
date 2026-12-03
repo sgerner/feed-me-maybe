@@ -3407,10 +3407,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at current migration version 14
+    // Schema includes unique migration versions up through 160
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(160);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
