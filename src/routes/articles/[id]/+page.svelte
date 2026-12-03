@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
-  import { onMount, tick, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { getContext, onMount, tick, untrack } from 'svelte';
+  import { goto, refreshAll } from '$app/navigation';
   import {
     closeDisclosureMenu,
     disclosureMenu,
@@ -13,7 +13,9 @@
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
-    isModalTargetOrOpen,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampSpeechRate,
@@ -37,6 +39,7 @@
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
+    resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     stripHtmlToText,
     type ReaderHeading,
@@ -53,12 +56,14 @@
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
   import { page } from '$app/state';
   import RedditComments from '#lib/components/RedditComments.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     applyQueuePageResponse,
     buildQueueNextPageRequest,
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -108,14 +113,21 @@
 
   const article = $derived(pageData.article);
   const mode = $derived(page.url.searchParams.get('mode') || 'app');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
 
   // Reactive interaction state
-  let liked = $state(false);
-  let disliked = $state(false);
-  let saved = $state(false);
-  let hidden = $state(false);
-  let explicitlyHidden = $state(false);
-  let read = $state(false);
+  let liked = $state(untrack(() => Boolean(article.thumbs_up)));
+  let disliked = $state(
+    untrack(() => Boolean(article.thumbs_down || article.rejected)),
+  );
+  let saved = $state(untrack(() => Boolean(article.saved)));
+  let hidden = $state(untrack(() => Boolean(article.hidden)));
+  let explicitlyHidden = $state(
+    untrack(() => Boolean(article.explicitly_hidden)),
+  );
+  let read = $state(untrack(() => Boolean(article.read)));
   let pendingAction = $state<InteractionType | null>(null);
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
@@ -137,6 +149,8 @@
   let outlineHeadings = $state<ReaderHeading[]>([]);
   let outlineOpen = $state(true);
   let activeHeadingId = $state('');
+  let readerOutlineButton = $state<HTMLButtonElement | null>(null);
+  let readerOutlineList = $state<HTMLOListElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
@@ -211,6 +225,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const isSavedQueue = $derived(
+    isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -580,8 +597,37 @@
     };
 
     main?.addEventListener('scroll', updateProgress, { passive: true });
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onCloseMenu: (menu) => {
+        readerMoreOpen = false;
+        const focusWasInside =
+          typeof document !== 'undefined' &&
+          menu instanceof Element &&
+          menu.contains(document.activeElement);
+        closeDisclosureMenu(
+          menu instanceof Element ? menu : readerMoreSummaryEl,
+          {
+            focusSummary: false,
+            onOpenChange: (open) => {
+              readerMoreOpen = open;
+            },
+          },
+        );
+        if (focusWasInside) {
+          shortcutShell?.focusMainContent();
+        }
+      },
+      onEscape: (event) => {
+        if (lightboxOpen) return false;
+        event.preventDefault();
+        void goto(returnPath, { replace: true });
+        return true;
+      },
+      onShortcut: handleReaderShortcut,
+    });
 
     return () => {
+      unregisterShortcuts?.();
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
@@ -1034,13 +1080,19 @@
 
     const opener = lightboxPreviouslyFocused;
     lightboxPreviouslyFocused = null;
-    return attachFocusTrap({
+    const disposeTrap = attachFocusTrap({
       container: () => lightboxBackdropEl,
       initialFocus: 'container',
       initialFocusTiming: 'raf',
       previouslyFocused: opener,
       listenKeydown: false,
     });
+    document.addEventListener('keydown', handleLightboxKeydown);
+
+    return () => {
+      document.removeEventListener('keydown', handleLightboxKeydown);
+      disposeTrap();
+    };
   });
 
   $effect(() => {
@@ -1115,6 +1167,16 @@
     activeHeadingId = current;
   }
 
+  function openClosedDetailsAncestors(startEl: Element | null): void {
+    let ancestor = startEl?.parentElement ?? null;
+    while (ancestor && ancestor !== readerArticleEl) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+
   function scrollToReaderAnchor(rawId: string): boolean {
     if (typeof document === 'undefined' || !readerArticleEl) return false;
     const normalizedId = normalizeUserContentId(rawId);
@@ -1125,12 +1187,10 @@
     );
     if (!targetEl) return false;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== readerArticleEl) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
+    openClosedDetailsAncestors(targetEl);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, readerArticleEl);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl);
     }
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
@@ -1141,26 +1201,30 @@
 
     if (main) {
       const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
+      const focusRect = focusEl.getBoundingClientRect();
       const scrollMarginTop =
-        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
+        Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
+        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
+        40;
       const nextTop = Math.max(
         0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
+        main.scrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
       );
       main.scrollTo({ top: nextTop, behavior });
     } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
+      focusEl.scrollIntoView({ behavior, block: 'start' });
     }
 
     if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
       activeHeadingId = normalizedId;
+    } else if (
+      focusEl.id &&
+      outlineHeadings.some((heading) => heading.id === focusEl.id)
+    ) {
+      activeHeadingId = focusEl.id;
     }
 
-    if (!targetEl.hasAttribute('tabindex')) {
-      targetEl.setAttribute('tabindex', '-1');
-    }
-    targetEl.focus({ preventScroll: true });
+    focusEl.focus({ preventScroll: true });
     return true;
   }
 
@@ -1305,41 +1369,27 @@
   }
 
   function handleLightboxKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || !lightboxOpen) return;
 
-    if (lightboxOpen) {
-      if (
-        !handleFocusTrapKeydown(event, {
-          container: lightboxBackdropEl,
-          onEscape: closeLightbox,
-          wrapContainerBackward: true,
-          wrapContainerForward: false,
-        })
-      ) {
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault();
-          goToLightboxImage(-1);
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          goToLightboxImage(1);
-        }
-      }
-      return;
-    }
-
-    const openMenu = document.querySelector<HTMLDetailsElement>(
-      '[data-reader-more][open]',
-    );
     if (
-      event.key === 'Escape' &&
-      openMenu &&
-      !isModalTargetOrOpen(event.target)
+      !handleFocusTrapKeydown(event, {
+        container: lightboxBackdropEl,
+        onEscape: closeLightbox,
+        wrapContainerBackward: true,
+        wrapContainerForward: false,
+      })
     ) {
-      event.preventDefault();
-      closeReaderMore();
-      return;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        goToLightboxImage(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        goToLightboxImage(1);
+      }
     }
+  }
 
+  function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     const speechAction = resolveReaderSpeechShortcut(event, {
       isReaderMode,
       lightboxOpen,
@@ -1355,13 +1405,13 @@
       else if (speechAction === 'rate-up') adjustSpeechRate(SPEECH_RATE_STEP);
       else if (speechAction === 'skip-prev') skipSpeechBlock(-1);
       else if (speechAction === 'skip-next') skipSpeechBlock(1);
-      return;
+      return true;
     }
 
-    if (!canTriggerSingleKeyShortcut(event)) return;
+    if (!canTriggerSingleKeyShortcut(event)) return false;
 
     if (
-      shouldToggleReaderOutline(event, {
+      shouldToggleReaderOutline(event as KeyboardEvent, {
         singleKeyShortcutsEnabled: getSingleKeyShortcutsEnabled(),
         lightboxOpen,
         isReaderMode,
@@ -1369,57 +1419,78 @@
       })
     ) {
       event.preventDefault();
+      if (
+        outlineOpen &&
+        document.activeElement &&
+        readerOutlineList?.contains(document.activeElement)
+      ) {
+        readerOutlineButton?.focus();
+      }
       outlineOpen = !outlineOpen;
-      return;
+      return true;
     }
 
-    const key = event.key.toLowerCase();
-    if (key === 'u' || (event.key === 'Escape' && !event.shiftKey)) {
+    if (event.shiftKey) return false;
+
+    const key = event.key;
+    if (key === 'u') {
       event.preventDefault();
       void goto(returnPath, { replace: true });
-      return;
+      return true;
     }
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      void goto(readerHref(destination), { replace: true });
-      return;
+      shortcutShell?.focusMainContent();
+      void goto(readerHref(destination), { replace: true }).then(() => {
+        shortcutShell?.focusMainContent();
+      });
+      return true;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
       event.preventDefault();
+      shortcutShell?.focusMainContent();
       failedPrefetchKey = null;
-      void prefetchNextQueuePage().then(() => {
+      void prefetchNextQueuePage().then(async () => {
         if (nextId) {
-          void goto(readerHref(nextId), { replace: true });
+          await goto(readerHref(nextId), { replace: true });
+          shortcutShell?.focusMainContent();
         }
       });
-      return;
+      return true;
+    }
+    if (key === 'j' || key === 'k') {
+      event.preventDefault();
+      shortcutShell?.focusMainContent();
+      return true;
     }
     if (key === 'o') {
       event.preventDefault();
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
-      return;
+      return true;
     }
     if (key === 'v') {
       event.preventDefault();
       window.open(article.url, '_blank', 'noopener,noreferrer');
-      return;
+      return true;
     }
     if (key === 'd') {
       event.preventDefault();
       if (!isEmbeddedMode) void loadFullText();
-      return;
+      return true;
     }
     if (key === 'h' || key === 's' || key === 'm') {
       event.preventDefault();
       if (key === 'm') void toggleRead();
       else void interact(key === 'h' ? 'hide' : 'save');
-      return;
+      return true;
     }
     if ((key === 'l' || key === 'x') && !reactionsLocked) {
       event.preventDefault();
       void interact(key === 'l' ? 'thumbs_up' : 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   function closeReaderMore(): void {
@@ -1437,6 +1508,21 @@
     if (pendingAction) return;
 
     const targetArticleId = article.id;
+    const targetArticleSnapshot = {
+      id: article.id,
+      feed_id: article.feed_id,
+      url: article.url,
+      title: article.title,
+      summary: article.summary ?? '',
+      content: String(articleContent || article.content || ''),
+      image_url: article.image_url,
+      published_at: article.published_at,
+      fetched_at: article.fetched_at,
+      feed_title: article.feed_title,
+      feed_url: article.feed_url,
+      feed_site_url: article.feed_site_url,
+      feed_open_mode: article.feed_open_mode,
+    };
     const visibleArticleIds =
       type === 'thumbs_up' ||
       type === 'thumbs_down' ||
@@ -1482,7 +1568,11 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
+    if (isSavedQueue) {
+      if (type === 'save') {
+        markQueueArticleDismissed(targetArticleId, !saved);
+      }
+    } else if (shouldHide) {
       markQueueArticleDismissed(targetArticleId, true);
     } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
       markQueueArticleDismissed(targetArticleId, false);
@@ -1507,7 +1597,7 @@
         action: actualType,
         scope: offlineScope(),
         visibleArticleIds,
-        onUndo: () => {
+        onUndo: async () => {
           if (article.id === targetArticleId) {
             liked = prevLiked;
             disliked = prevDisliked;
@@ -1518,18 +1608,21 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
           );
-          void cacheReaderState(
+          void cacheArticles(offlineScope(), [
             {
+              ...targetArticleSnapshot,
               read: prevRead,
               saved: prevSaved,
               hidden: prevHidden,
-              thumbsUp: prevLiked,
-              thumbsDown: prevDisliked,
+              thumbs_up: prevLiked,
+              thumbs_down: prevDisliked,
             },
-            targetArticleId,
-          );
+          ]).catch(() => undefined);
+          if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
+            await refreshAll();
+          }
         },
       });
 
@@ -1556,6 +1649,9 @@
           hidden = state.hidden;
           liked = state.thumbsUp;
           disliked = state.thumbsDown;
+          if (isSavedQueue) {
+            markQueueArticleDismissed(targetArticleId, !state.saved);
+          }
         }
         if (actualType === 'hide') explicitlyHidden = true;
         else if (
@@ -1566,6 +1662,38 @@
           explicitlyHidden = false;
         }
         void cacheReaderState(state, targetArticleId);
+      } else if (result.mode === 'offline') {
+        void cacheArticles(offlineScope(), [
+          {
+            ...targetArticleSnapshot,
+            read,
+            saved,
+            hidden,
+            thumbs_up: liked,
+            thumbs_down: disliked,
+          },
+        ]).catch(() => undefined);
+      }
+
+      if (shouldHide && article.id === targetArticleId) {
+        closeDisclosureMenu(readerMoreSummaryEl, {
+          focusSummary: false,
+          onOpenChange: (open) => {
+            readerMoreOpen = open;
+          },
+        });
+        readerMoreOpen = false;
+        let destinationId = nextId;
+        if (!destinationId && queueCanLoadMore(readerQueue)) {
+          failedPrefetchKey = null;
+          await prefetchNextQueuePage();
+          destinationId = nextId;
+        }
+        const destinationHref = destinationId
+          ? readerHref(destinationId)
+          : returnPath;
+        pendingAction = null;
+        await goto(destinationHref, { replace: true }).catch(() => undefined);
       }
     } catch (err) {
       // Revert on failure
@@ -1577,7 +1705,10 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(
+        targetArticleId,
+        isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+      );
       if (!isUnauthorizedError(err)) {
         addToast('Action failed', 'error');
       }
@@ -1806,8 +1937,6 @@
 <svelte:head>
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
-
-<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
@@ -2077,6 +2206,7 @@
             style="background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
+              bind:this={readerOutlineButton}
               type="button"
               class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-white/[0.03]"
               style="color: var(--color-surface-200);"
@@ -2115,6 +2245,7 @@
               </span>
               <span class="flex items-center gap-2">
                 <kbd
+                  aria-hidden="true"
                   class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
                   title="Press [ to toggle table of contents">[</kbd
                 >
@@ -2140,6 +2271,7 @@
 
             {#if outlineOpen}
               <ol
+                bind:this={readerOutlineList}
                 id="reader-outline-list"
                 class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
@@ -2529,9 +2661,19 @@
           aria-label="Decrease speech speed"
           title="Decrease speech speed (,)"
         >
-          <span class="text-xs font-bold leading-none" aria-hidden="true"
-            >−</span
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+            aria-hidden="true"
           >
+            <path d="M5 12h14" />
+          </svg>
         </button>
 
         <span
@@ -2553,9 +2695,20 @@
           aria-label="Increase speech speed"
           title="Increase speech speed (.)"
         >
-          <span class="text-xs font-bold leading-none" aria-hidden="true"
-            >+</span
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+            aria-hidden="true"
           >
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
         </button>
 
         <div class="reader-bar-divider" aria-hidden="true"></div>
@@ -2633,54 +2786,78 @@
 
       <div class="reader-bar-divider" aria-hidden="true"></div>
 
-      <button
-        type="button"
+      <ToggleButton
         class="reader-bar-btn"
-        class:reader-bar-btn-saved={saved}
+        pressedClass="reader-bar-btn-saved"
         disabled={Boolean(pendingAction)}
         onclick={() => interact('save')}
-        aria-label={saved ? 'Unsave article' : 'Save article'}
-        aria-pressed={saved}
+        pressed={saved}
+        label="Save article"
+        iconOnly
         title={saved ? 'Saved (s)' : 'Save article (s)'}
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill={saved ? 'currentColor' : 'none'}
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
-        >
-      </button>
+        {#snippet icon()}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill={saved ? 'currentColor' : 'none'}
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path
+              d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+            /></svg
+          >
+        {/snippet}
+      </ToggleButton>
 
-      <button
-        type="button"
+      <ToggleButton
         class="reader-bar-btn"
-        class:reader-bar-btn-active={!read}
+        pressedClass="reader-bar-btn-read"
         disabled={Boolean(pendingAction)}
         onclick={() => void toggleRead()}
-        aria-label={read ? 'Mark as unread' : 'Mark as read'}
-        aria-pressed={!read}
+        pressed={read}
+        label="Read article"
+        iconOnly
         title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
-        >
-      </button>
+        {#snippet icon()}
+          {#if read}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <path d="m8.5 12.5 2.5 2.5 4.5-5" />
+            </svg>
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+            >
+          {/if}
+        {/snippet}
+      </ToggleButton>
 
       {#if isReaderMode && speechState === 'idle'}
         <button
@@ -2779,39 +2956,40 @@
           style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
         >
           <div class="flex w-full items-center gap-1">
-            <button
-              type="button"
-              class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
-                ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
-                : ''}"
+            <ToggleButton
+              class="action-btn min-h-11 flex-1 rounded-full px-3"
+              pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
                 closeReaderMore();
                 void interact('thumbs_up');
               }}
-              aria-label={liked ? 'Remove like' : 'Like article'}
-              aria-pressed={liked}
+              pressed={liked}
+              label="Like"
+              accessibleLabel="Like article"
+              labelClass="ml-1.5"
               title={liked ? 'Remove like' : 'Like'}
             >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill={liked ? 'currentColor' : 'none'}
-                stroke="currentColor"
-                stroke-width="2"
-                aria-hidden="true"
-                ><path d="M7 10v12" /><path
-                  d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                /></svg
-              >
-              <span class="ml-1.5">{liked ? 'Liked' : 'Like'}</span>
-            </button>
+              {#snippet icon()}
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill={liked ? 'currentColor' : 'none'}
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                  ><path d="M7 10v12" /><path
+                    d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                  /></svg
+                >
+              {/snippet}
+            </ToggleButton>
             <button
               type="button"
               class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
-                ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
+                ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
                 : ''}"
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
@@ -2819,7 +2997,6 @@
                 void interact('thumbs_down');
               }}
               aria-label="Dislike and hide article"
-              aria-pressed={disliked}
               title="Dislike and hide"
             >
               <svg
@@ -2835,7 +3012,7 @@
                   d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
                 /></svg
               >
-              <span class="ml-1.5">{disliked ? 'Disliked' : 'Dislike'}</span>
+              <span class="ml-1.5">Dislike</span>
             </button>
           </div>
 
@@ -2846,15 +3023,50 @@
                 class="action-btn min-h-11 flex-1 rounded-full px-3"
                 onclick={() => adjustFontScale(-0.05)}
                 aria-label="Decrease text size"
-                title="Decrease text size">A−</button
+                title="Decrease text size"
               >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3.5 18 8 6l4.5 12" />
+                  <path d="M5.2 14h5.6" />
+                  <path d="M15 12h6" />
+                </svg>
+              </button>
               <button
                 type="button"
                 class="action-btn min-h-11 flex-1 rounded-full px-3"
                 onclick={() => adjustFontScale(0.05)}
                 aria-label="Increase text size"
-                title="Increase text size">A+</button
+                title="Increase text size"
               >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3.5 18 8 6l4.5 12" />
+                  <path d="M5.2 14h5.6" />
+                  <path d="M18 9v6" />
+                  <path d="M15 12h6" />
+                </svg>
+              </button>
             </div>
 
             <div
@@ -2863,20 +3075,32 @@
               aria-label="Read aloud controls"
             >
               <div class="flex w-full items-center gap-1">
-                {#if speechState === 'idle'}
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3"
-                    onclick={startSpeech}
-                    aria-label="Read article aloud"
-                    title="Listen to article (p)"
-                  >
+                <ToggleButton
+                  class="action-btn min-h-11 flex-1 rounded-full px-3"
+                  pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+                  onclick={() => {
+                    closeReaderMore();
+                    if (speechState === 'idle') {
+                      startSpeech();
+                    } else {
+                      stopSpeech();
+                    }
+                  }}
+                  pressed={speechState !== 'idle'}
+                  label="Listen"
+                  accessibleLabel="Listen to article"
+                  labelClass="ml-1.5"
+                  title={speechState !== 'idle'
+                    ? 'Stop reading aloud (Shift+P)'
+                    : 'Listen to article (p)'}
+                >
+                  {#snippet icon()}
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
                       width="16"
                       height="16"
                       viewBox="0 0 24 24"
-                      fill="none"
+                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
                       stroke="currentColor"
                       stroke-width="2"
                       stroke-linecap="round"
@@ -2886,12 +3110,13 @@
                         d="M19.07 4.93a10 10 0 0 1 0 14.14"
                       /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
                     >
-                    <span class="ml-1.5">Listen</span>
-                  </button>
-                {:else}
+                  {/snippet}
+                </ToggleButton>
+
+                {#if speechState !== 'idle'}
                   <button
                     type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3 !text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
                     onclick={toggleSpeech}
                     aria-label={speechState === 'speaking'
                       ? 'Pause reading aloud'
@@ -2930,25 +3155,6 @@
                       <span class="ml-1.5">Resume</span>
                     {/if}
                   </button>
-
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3"
-                    onclick={stopSpeech}
-                    aria-label="Stop reading aloud"
-                    title="Stop reading aloud (Shift+P)"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      aria-hidden="true"
-                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
-                    >
-                    <span class="ml-1.5">Stop</span>
-                  </button>
                 {/if}
               </div>
 
@@ -2962,7 +3168,7 @@
                     aria-label="Previous spoken block"
                     title="Previous spoken block (←)"
                   >
-                    <span>Prev</span>
+                    <span>Previous</span>
                   </button>
                   <button
                     type="button"
@@ -2982,7 +3188,7 @@
                       closeReaderMore();
                       jumpToSpokenBlock();
                     }}
-                    aria-label="Jump to spoken block"
+                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
                     title="Jump to spoken block"
                   >
                     <span
@@ -2999,10 +3205,23 @@
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
                   disabled={speechRate <= MIN_SPEECH_RATE}
                   onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
-                  aria-label="Decrease speech speed"
+                  aria-label="Slower speech speed"
                   title="Decrease speech speed (,)"
                 >
-                  <span>Speed −</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M5 12h14" />
+                  </svg>
+                  <span class="ml-1">Slower</span>
                 </button>
                 <span
                   class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
@@ -3018,10 +3237,24 @@
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
                   disabled={speechRate >= MAX_SPEECH_RATE}
                   onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
-                  aria-label="Increase speech speed"
+                  aria-label="Faster speech speed"
                   title="Increase speech speed (.)"
                 >
-                  <span>Speed +</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 5v14" />
+                    <path d="M5 12h14" />
+                  </svg>
+                  <span class="ml-1">Faster</span>
                 </button>
               </div>
             </div>
@@ -3034,8 +3267,8 @@
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
             onclick={closeReaderMore}
             aria-label={mode === 'archive'
-              ? 'Open archived source'
-              : 'Open original source'}
+              ? 'Source (archived)'
+              : 'Source (original)'}
             title={mode === 'archive'
               ? 'Open Archived Source'
               : 'Open Original Source'}
@@ -3072,7 +3305,6 @@
               void interact('hide');
             }}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
-            aria-pressed={explicitlyHidden}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >
             {#if canRestore}

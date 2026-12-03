@@ -170,7 +170,7 @@ export const load: PageServerLoad = async ({ locals }) => {
                f.title AS feed_title,
                j.attempts,
                j.max_attempts,
-               j.started_at
+               COALESCE(j.started_at, j.created_at) AS started_at
         FROM jobs j
         LEFT JOIN articles a ON a.id = CASE
           WHEN json_valid(j.payload) = 1
@@ -182,7 +182,7 @@ export const load: PageServerLoad = async ({ locals }) => {
                THEN json_extract(j.payload, '$.feedId') END
         )
         WHERE j.type = ? AND j.status = 'processing'
-        ORDER BY j.started_at ASC, j.id ASC
+        ORDER BY COALESCE(j.started_at, j.created_at) ASC, j.id ASC
         LIMIT 10
       `,
       )
