@@ -33,6 +33,7 @@ export type FeedArticleRow = {
   hidden: number;
   thumbs_up: number;
   thumbs_down: number;
+  hide_reason?: 'preference_model' | null;
   heuristic_score: number | null;
   combined_score: number | null;
   feed_title: string | null;
@@ -145,7 +146,11 @@ export function getFeedArticles(
       .get(options.feedId) as { count: number };
 
     const articles = db
-      .prepare(buildAutoHiddenFeedQuery(FEED_ARTICLE_COLUMNS))
+      .prepare(
+        buildAutoHiddenFeedQuery(
+          `${FEED_ARTICLE_COLUMNS}, 'preference_model' as hide_reason`,
+        ),
+      )
       .all(options.feedId, HIDDEN_FEED_CONTENT_LIMIT) as FeedArticleRow[];
 
     return {

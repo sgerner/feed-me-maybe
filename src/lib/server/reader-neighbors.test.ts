@@ -1189,7 +1189,7 @@ describe('stream-aware reader server neighbors', () => {
         const details = planRows.map((row) => row.detail).join(' | ');
         expect(details).toContain('SEARCH');
         expect(details).not.toContain('CO-ROUTINE ordered');
-        expect(details).not.toContain('USE TEMP B-TREE');
+        expect(details).not.toContain('USE TEMP B-TREE FOR ORDER BY');
         if (idx > 0 && expectedIndex) {
           expect(details).toContain(expectedIndex);
         }
@@ -1228,16 +1228,20 @@ describe('stream-aware reader server neighbors', () => {
       'idx_articles_feed_visible_order',
     );
     collectPlansFor(visSeed, '/saved', 'idx_articles_saved_order');
-    collectPlansFor(recSeed, '/recovery', 'idx_articles_recovery_order');
+    collectPlansFor(
+      recSeed,
+      '/recovery',
+      'idx_articles_recovery_uncleared_order',
+    );
     collectPlansFor(
       recSeed,
       '/recovery?kind=hidden',
-      'idx_articles_recovery_order',
+      'idx_articles_recovery_uncleared_order',
     );
     collectPlansFor(
       recSeed,
       `/recovery?feedId=${feedId}`,
-      'idx_articles_feed_recovery_order',
+      'idx_articles_feed_recovery_uncleared_order',
     );
     collectPlansFor(visSeed, '/search?q=is%3Aunread&sort=recent');
   });

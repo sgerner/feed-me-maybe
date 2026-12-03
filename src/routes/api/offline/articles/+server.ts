@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
+import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildFeedDiversityCte,
@@ -12,6 +13,7 @@ import {
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
+const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
 
 export const GET: RequestHandler = async ({ locals }) => {
@@ -19,18 +21,24 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   const db = getDb();
   const snapshotAt = Date.now();
+  const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
+                   a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   (${hideReasonExpr}) AS hide_reason,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
-                   f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,
-                   f.enabled AS feed_enabled`;
+                   f.site_url AS feed_site_url, f.category AS feed_category,
+                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const savedArticles = db
     .prepare(
-      `SELECT ${columns}
+      `SELECT ${columns},
+              CASE
+                WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+                THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+              END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
        ORDER BY ${savedOrderByClause('a')}
@@ -65,8 +73,33 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  const recoveryArticles = db
+    .prepare(
+      `WITH recovery_items AS (
+         SELECT ${columns},
+                COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.saved = 0
+           AND a.cleared_at IS NULL
+           AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+       )
+       SELECT id, feed_id, url, external_url, comments_url, title, author, summary, content,
+              image_url, categories, published_at, fetched_at, read, saved,
+              hidden, rejected, thumbs_up, thumbs_down, cleared_at,
+              hide_reason, state_changed_at, heuristic_score, combined_score,
+              feed_title, feed_url, feed_site_url, feed_category,
+              feed_open_mode, feed_enabled
+       FROM recovery_items
+       ORDER BY CASE WHEN hide_reason != 'hide_on_open' THEN 0 ELSE 1 END ASC,
+                state_changed_at DESC,
+                id DESC
+       LIMIT ?`,
+    )
+    .all(MAX_BODY_CHARS, RECOVERY_ARTICLE_LIMIT) as OfflineArticle[];
+
   return Response.json(
-    { articles, savedArticles, snapshotAt },
+    { articles, savedArticles, recoveryArticles, snapshotAt },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',
