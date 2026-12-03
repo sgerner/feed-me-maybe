@@ -104,8 +104,8 @@ function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
   previous?: CachedArticle,
+  timestamp: number = now(),
 ): CachedArticle {
-  const timestamp = now();
   const normalized = normalizeArticleFlags(article);
   const candidate: CachedArticle = {
     ...normalized,
@@ -128,6 +128,8 @@ function hasCachedArticleChanged(
   return (
     previous.id !== next.id ||
     previous.url !== next.url ||
+    (previous.external_url ?? null) !== (next.external_url ?? null) ||
+    (previous.comments_url ?? null) !== (next.comments_url ?? null) ||
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
@@ -206,6 +208,10 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
+  return mutation.state === 'pending' || mutation.state === 'processing';
+}
+
 function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
@@ -214,7 +220,9 @@ function applyPendingIntent(
   return mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && mutation.articleId === article.id,
+        mutation.scope === scope &&
+        mutation.articleId === article.id &&
+        isActiveOutboxMutation(mutation),
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
@@ -259,6 +267,7 @@ function getPendingSaveKeys(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
+        isActiveOutboxMutation(candidate) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -306,6 +315,7 @@ export async function cacheArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -328,7 +338,10 @@ export async function cacheArticles(
           },
           pending,
         );
-        merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
+        merged.set(
+          key,
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+        );
       }
     }
     const kept = trimArticles(
@@ -346,6 +359,7 @@ export async function cacheSavedArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -357,6 +371,7 @@ export async function cacheSavedArticles(
           scope,
           applyPendingIntent(scope, article, pending),
           article,
+          timestamp,
         ),
       )
       .filter(
@@ -381,7 +396,7 @@ export async function cacheSavedArticles(
         },
         pending,
       );
-      return makeCachedArticle(scope, withLocalIntent, previous);
+      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
@@ -878,22 +893,33 @@ export async function cacheOfflineSnapshot(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   await serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
-        .filter((mutation) => mutation.scope === scope)
+        .filter(
+          (mutation) =>
+            mutation.scope === scope && isActiveOutboxMutation(mutation),
+        )
         .map((mutation) => scopedKey(scope, mutation.articleId)),
     );
     const existingByKey = new Map(
       existing.map((article) => [article.key, article]),
     );
     const reconciled = new Map<string, CachedArticle>();
+    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
+      ? new Set(snapshot.savedArticles.map((article) => article.id))
+      : null;
 
     const incomingArticles = [
-      ...(snapshot.articles ?? []),
+      ...(snapshot.articles ?? []).map((article) =>
+        savedSnapshotIds && article.saved === undefined
+          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          : article,
+      ),
       ...(snapshot.savedArticles ?? []).map((article) => ({
         ...article,
         saved: true,
@@ -917,7 +943,12 @@ export async function cacheOfflineSnapshot(
       );
       reconciled.set(
         key,
-        makeCachedArticle(scope, withLocalIntent, existingByKey.get(key)),
+        makeCachedArticle(
+          scope,
+          withLocalIntent,
+          existingByKey.get(key),
+          timestamp,
+        ),
       );
     }
 
@@ -937,7 +968,7 @@ export async function cacheOfflineSnapshot(
         );
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, withLocalIntent, previous),
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
         );
       }
     }
@@ -969,6 +1000,7 @@ export async function reconcileCachedFeed(
       },
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
@@ -1003,6 +1035,7 @@ export async function reconcileCachedFeed(
               : {}),
           },
           article,
+          timestamp,
         ),
       );
     }
