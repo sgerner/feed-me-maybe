@@ -329,7 +329,8 @@
       );
 
       const mapped: RecoveryArticle[] = hiddenOrRejected.map((item) => {
-        const hideReason: HideReason = item.thumbs_down
+        const isRejected = Boolean(item.thumbs_down || item.rejected);
+        const hideReason: HideReason = isRejected
           ? 'rejected'
           : item.hide_reason === 'preference_model' ||
               item.hide_reason === 'manual_hide' ||
@@ -345,8 +346,8 @@
           read: Boolean(item.read),
           saved: Boolean(item.saved),
           hidden: Boolean(item.hidden),
-          rejected: Boolean(item.thumbs_down),
-          thumbsDown: Boolean(item.thumbs_down),
+          rejected: isRejected,
+          thumbsDown: isRejected,
           hideReason,
           stateChangedAt: item.updatedAt,
           cached: item,
@@ -809,6 +810,7 @@
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
       thumbs_down: Boolean(article.rejected || article.thumbsDown),
+      rejected: Boolean(article.rejected || article.thumbsDown),
       hide_reason: hideReason,
     };
   }

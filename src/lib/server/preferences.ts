@@ -621,21 +621,18 @@ export function getDecayedStrength(
     typeof nowOrOptions === 'object' && nowOrOptions !== null
       ? Boolean(nowOrOptions.decayMissingFromEpoch)
       : false;
-  const clampedStrength = Math.max(
-    0,
-    Math.min(1, Number.isFinite(strength) ? strength : 0),
-  );
+  const safeStrength = Number.isFinite(strength) ? strength : 0;
   if (
     !decayMissingFromEpoch &&
     (!lastReinforced || !Number.isFinite(lastReinforced))
   ) {
-    return clampedStrength;
+    return Math.max(0, Math.min(1, safeStrength));
   }
   return Math.max(
     0,
     Math.min(
       1,
-      clampedStrength *
+      safeStrength *
         getDecayMultiplier(lastReinforced, now, decayMissingFromEpoch),
     ),
   );
@@ -1677,7 +1674,10 @@ export function restorePreferenceMemoryDeltasBatch(
         );
         const decayedStrength = storedStrength * rowDecayMultiplier;
         const decayedMass = storedMass * rowDecayMultiplier;
-        existing.strength = Math.max(0, Math.min(1, decayedStrength + scaledDelta));
+        existing.strength = Math.max(
+          0,
+          Math.min(1, decayedStrength + scaledDelta),
+        );
         existing.raw_mass = Math.max(0, decayedMass + scaledDelta);
         existing.evidence_count = (existing.evidence_count || 0) + 1;
         existing.last_reinforced = now;
@@ -2351,11 +2351,7 @@ export function reconcileAutoHiddenArticles(
 }
 
 export type ArticleHideReason =
-  | 'preference_model'
-  | 'manual_hide'
-  | 'rejected'
-  | 'hide_on_open'
-  | 'cleared';
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
 
 export function getArticleHideReason(
   articleId: string,
@@ -2694,8 +2690,7 @@ export function hasExplicitHide(
     `,
     )
     .get(articleId) as
-    | { interaction_type: string; is_training_reset: number }
-    | undefined;
+    { interaction_type: string; is_training_reset: number } | undefined;
 
   return (
     state?.interaction_type === 'hide' &&

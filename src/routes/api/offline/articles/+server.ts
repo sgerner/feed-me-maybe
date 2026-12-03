@@ -50,7 +50,7 @@ export const GET: RequestHandler = async ({ locals }) => {
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
                    a.hidden, (${hideReasonExpr}) AS hide_reason,
-                   a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,

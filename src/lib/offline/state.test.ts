@@ -16,6 +16,13 @@ describe('offline article visibility', () => {
     expect(matchesOfflineVisibility({ hidden: false, thumbs_down: true })).toBe(
       false,
     );
+    expect(
+      matchesOfflineVisibility({
+        hidden: false,
+        thumbs_down: false,
+        rejected: true,
+      }),
+    ).toBe(false);
   });
 
   it('keeps explicit hidden and rejected views available', () => {
@@ -24,6 +31,12 @@ describe('offline article visibility', () => {
     ).toBe(true);
     expect(
       matchesOfflineVisibility({ hidden: true, thumbs_down: true }, 'rejected'),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, rejected: true },
+        'rejected',
+      ),
     ).toBe(true);
   });
 
@@ -70,8 +83,58 @@ describe('offline article visibility', () => {
     });
     expect(applyMutationToArticle(base, 'boost')).toMatchObject({
       thumbs_up: true,
+      boosted: true,
       thumbs_down: false,
       hidden: false,
+    });
+    const boostedArticle = applyMutationToArticle(base, 'boost');
+    expect(applyMutationToArticle(boostedArticle, 'unthumbs_up')).toMatchObject(
+      {
+        thumbs_up: false,
+        boosted: false,
+      },
+    );
+    expect(applyMutationToArticle(boostedArticle, 'thumbs_down')).toMatchObject(
+      {
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        hidden: true,
+        hide_reason: 'rejected',
+      },
+    );
+
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hidden: true,
+          hide_reason: 'hide_on_open',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hidden: true,
+          hide_reason: 'manual_hide',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'manual_hide',
     });
 
     expect(mutationDedupeKey('article-1', 'thumbs_up')).toBe(

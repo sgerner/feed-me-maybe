@@ -138,6 +138,7 @@
     read?: boolean | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | number | null;
     thumbs_down?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
@@ -164,6 +165,7 @@
 
   // Reactive interaction state
   let liked = $state(untrack(() => Boolean(article.thumbs_up)));
+  let boosted = $state(untrack(() => Boolean(article.boosted)));
   let disliked = $state(
     untrack(() => Boolean(article.thumbs_down || article.rejected)),
   );
@@ -594,6 +596,7 @@
   $effect(() => {
     const nextArticleId = article.id;
     liked = !!article.thumbs_up;
+    boosted = !!article.boosted;
     disliked = !!article.thumbs_down || !!article.rejected;
     saved = !!article.saved;
     hidden = !!article.hidden;
@@ -711,6 +714,7 @@
     hidden: boolean;
     hideReason: ReaderHideReason | null;
     thumbsUp: boolean;
+    boosted?: boolean;
     thumbsDown: boolean;
   };
 
@@ -763,7 +767,9 @@
           hidden: state.hidden,
           hide_reason: state.hidden ? state.hideReason : null,
           thumbs_up: state.thumbsUp,
+          boosted: state.boosted ?? boosted,
           thumbs_down: state.thumbsDown,
+          rejected: state.thumbsDown,
         },
       ]);
     } catch {
@@ -964,6 +970,7 @@
         hidden,
         hideReason,
         thumbsUp: liked,
+        boosted,
         thumbsDown: disliked,
       },
       currentId,
@@ -2624,6 +2631,7 @@
 
     // Optimistic UI updates
     const prevLiked = liked;
+    const prevBoosted = boosted;
     const prevDisliked = disliked;
     const prevSaved = saved;
     const prevHidden = hidden;
@@ -2652,6 +2660,11 @@
     const shouldHide = queueDismissal === 'dismiss';
 
     liked = optimistic.liked;
+    if (actualType === 'boost') {
+      boosted = true;
+    } else if (actualType === 'unthumbs_up' || actualType === 'thumbs_down') {
+      boosted = false;
+    }
     disliked = optimistic.disliked;
     saved = optimistic.saved;
     hidden = optimistic.hidden;
@@ -2677,6 +2690,7 @@
         onUndo: async () => {
           if (article.id === targetArticleId) {
             liked = prevLiked;
+            boosted = prevBoosted;
             disliked = prevDisliked;
             saved = prevSaved;
             hidden = prevHidden;
@@ -2693,7 +2707,9 @@
               hidden: prevHidden,
               hide_reason: prevHidden ? prevHideReason : null,
               thumbs_up: prevLiked,
+              boosted: prevBoosted,
               thumbs_down: prevDisliked,
+              rejected: prevDisliked,
             },
           ]).catch(() => undefined);
           if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
@@ -2729,6 +2745,7 @@
               hidden: after.hidden,
               hideReason: after.hidden ? nextHideReason : null,
               thumbsUp: after.thumbsUp,
+              boosted: after.boosted ?? boosted,
               thumbsDown: after.thumbsDown,
             }
           : {
@@ -2737,6 +2754,7 @@
               hidden,
               hideReason: hidden ? nextHideReason : null,
               thumbsUp: liked,
+              boosted,
               thumbsDown: disliked,
             };
         read = state.read;
@@ -2744,6 +2762,7 @@
           saved = state.saved;
           hidden = state.hidden;
           liked = state.thumbsUp;
+          boosted = state.boosted;
           disliked = state.thumbsDown;
           if (isSavedQueue) {
             markQueueArticleDismissed(targetArticleId, !state.saved);
@@ -2759,7 +2778,9 @@
             hidden,
             hide_reason: hidden ? hideReason : null,
             thumbs_up: liked,
+            boosted,
             thumbs_down: disliked,
+            rejected: disliked,
           },
         ]).catch(() => undefined);
       }
@@ -2788,6 +2809,7 @@
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
+        boosted = prevBoosted;
         disliked = prevDisliked;
         saved = prevSaved;
         hidden = prevHidden;

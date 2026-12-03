@@ -850,8 +850,8 @@
     hideBtn.setAttribute('data-action', 'hide');
     const canRestore = Boolean(
       article.thumbs_down ||
-        article.rejected ||
-        (article.hidden && article.hide_reason !== 'hide_on_open'),
+      article.rejected ||
+      (article.hidden && article.hide_reason !== 'hide_on_open'),
     );
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
@@ -914,7 +914,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1352,7 +1352,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,

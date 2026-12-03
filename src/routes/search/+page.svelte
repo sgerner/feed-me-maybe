@@ -61,6 +61,7 @@
     read?: boolean | null;
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
     rejected?: boolean | null;
   };
@@ -233,6 +234,7 @@
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      boosted: Boolean(article.boosted),
       thumbs_down: Boolean(
         article.thumbsDown ?? article.thumbs_down ?? article.rejected,
       ),
@@ -430,7 +432,8 @@
               (searchFilter === 'saved' && article.saved === true) ||
               (searchFilter === 'read' && article.read === true) ||
               (searchFilter === 'hidden' && article.hidden === true) ||
-              (searchFilter === 'rejected' && article.thumbs_down === true));
+              (searchFilter === 'rejected' &&
+                (article.thumbs_down === true || article.rejected === true)));
           if (!stateMatches) return false;
           if (!term) return true;
           return `${article.title} ${article.summary || ''} ${article.content || ''} ${article.feed_title || ''}`

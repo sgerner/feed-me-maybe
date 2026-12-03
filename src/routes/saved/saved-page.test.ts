@@ -340,8 +340,8 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     db.prepare(
       `INSERT INTO articles (
         id, feed_id, url, external_url, comments_url, title, summary, content,
-        saved, saved_at, published_at, fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        saved, saved_at, thumbs_up, boosted, rejected, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       'saved-linkpost',
       'feed-hn',
@@ -353,6 +353,9 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       '<p>Body</p>',
       1,
       now,
+      1,
+      1,
+      0,
       now,
       now,
       now,
@@ -373,6 +376,9 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       feed_id: 'feed-hn',
       external_url: 'https://publisher.example/post',
       comments_url: 'https://news.ycombinator.com/item?id=99999',
+      thumbs_up: 1,
+      boosted: 1,
+      rejected: 0,
     });
     expect('content' in loaded.articles[0]!).toBe(false);
 
@@ -389,6 +395,9 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       id: 'saved-linkpost',
       external_url: 'https://publisher.example/post',
       comments_url: 'https://news.ycombinator.com/item?id=99999',
+      thumbs_up: 1,
+      boosted: 1,
+      rejected: 0,
     });
 
     const apiByIdRes = await GET({
@@ -402,6 +411,9 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       id: 'saved-linkpost',
       external_url: 'https://publisher.example/post',
       comments_url: 'https://news.ycombinator.com/item?id=99999',
+      thumbs_up: 1,
+      boosted: 1,
+      rejected: 0,
     });
   });
 });

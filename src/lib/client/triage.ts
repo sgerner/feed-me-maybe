@@ -285,9 +285,9 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
           ? {
               boosted: Boolean(
                 article.boosted &&
-                  !article.hidden &&
-                  !article.thumbs_down &&
-                  !article.rejected,
+                !article.hidden &&
+                !article.thumbs_down &&
+                !article.rejected,
               ),
             }
           : {}),

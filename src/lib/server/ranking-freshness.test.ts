@@ -943,4 +943,195 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it('reserves sibling score invalidation for explicit preference actions and preserves sibling scores on open/read/unread', async () => {
+    await article('implicit-target', { title: 'Rust async runtime internals' });
+    await article('implicit-sibling', {
+      title: 'Rust async runtime benchmarks',
+    });
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+
+    const resetSiblingScore = () => {
+      db.prepare(
+        'UPDATE articles SET jev_score = 0.88, combined_score = 81 WHERE id = ?',
+      ).run('implicit-sibling');
+      db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
+        'implicit-sibling',
+      );
+    };
+
+    resetSiblingScore();
+    recordInteraction('implicit-target', 'open');
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('implicit-sibling'),
+    ).toBeUndefined();
+
+    const readRes = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'unread',
+      idempotencyKey: 'implicit-unread-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+
+    const markReadRes = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'read',
+      idempotencyKey: 'implicit-read-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+
+    undoArticleState({ operationId: markReadRes.operationId });
+    undoArticleState({ operationId: readRes.operationId });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+
+    // Explicit preference actions DO invalidate sibling scores and queue refresh
+    const explicitUp = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'thumbs_up',
+      idempotencyKey: 'explicit-up-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    resetSiblingScore();
+    expect(
+      undoArticleState({ operationId: explicitUp.operationId }),
+    ).toMatchObject({
+      restoredArticleIds: ['implicit-target'],
+      conflicts: [],
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'thumbs_up',
+      idempotencyKey: 'explicit-up-2',
+    });
+    resetSiblingScore();
+    const explicitBoost = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'boost',
+      idempotencyKey: 'explicit-boost-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    resetSiblingScore();
+    expect(
+      undoArticleState({ operationId: explicitBoost.operationId }),
+    ).toMatchObject({
+      restoredArticleIds: ['implicit-target'],
+      conflicts: [],
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    // Clean up active like before testing explicit vs visibility-only hide reversals
+    applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'unthumbs_up',
+      idempotencyKey: 'explicit-cleanup-up-2',
+    });
+
+    // Explicit manual_hide and its restore/undo DO invalidate sibling scores
+    resetSiblingScore();
+    const explicitHide = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'hide',
+      idempotencyKey: 'explicit-hide-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    resetSiblingScore();
+    const explicitRestore = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'restore',
+      idempotencyKey: 'explicit-restore-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    resetSiblingScore();
+    undoArticleState({ operationId: explicitRestore.operationId });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: null, combined_score: null });
+
+    // After reset_training converts that hide into a visibility-only marker (training_reset_at),
+    // restoring or undoing it only updates the target article and preserves sibling scores!
+    const { applySettingsMutation } = await import('./settings');
+    applySettingsMutation('reset_training', 'true');
+    resetSiblingScore();
+    const visibilityOnlyRestore = applyArticleState({
+      articleIds: ['implicit-target'],
+      action: 'restore',
+      idempotencyKey: 'visibility-only-restore-1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+
+    undoArticleState({ operationId: visibilityOnlyRestore.operationId });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+
+    undoArticleState({ operationId: explicitHide.operationId });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('implicit-sibling'),
+    ).toEqual({ jev_score: 0.88, combined_score: 81 });
+  });
 });

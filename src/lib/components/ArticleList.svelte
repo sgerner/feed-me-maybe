@@ -986,8 +986,7 @@
               ...(previousArticle.rejected !== undefined
                 ? { rejected: after.thumbsDown }
                 : {}),
-              ...(previousArticle.boosted !== undefined &&
-              after.boosted !== undefined
+              ...(after.boosted !== undefined
                 ? { boosted: after.boosted }
                 : {}),
             }
@@ -1018,7 +1017,9 @@
             cacheSnapshot.read !== after.read ||
             cacheSnapshot.saved !== after.saved ||
             cacheSnapshot.thumbs_up !== after.thumbsUp ||
-            cacheSnapshot.thumbs_down !== after.thumbsDown)
+            cacheSnapshot.thumbs_down !== after.thumbsDown ||
+            (after.boosted !== undefined &&
+              cacheSnapshot.boosted !== after.boosted))
         ) {
           void cacheArticles(offlineScope(), [
             {
@@ -1031,8 +1032,7 @@
               ...(cacheSnapshot.rejected !== undefined
                 ? { rejected: after.thumbsDown }
                 : {}),
-              ...(cacheSnapshot.boosted !== undefined &&
-              after.boosted !== undefined
+              ...(after.boosted !== undefined
                 ? { boosted: after.boosted }
                 : {}),
             },
