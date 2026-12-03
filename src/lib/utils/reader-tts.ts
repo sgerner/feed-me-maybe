@@ -295,17 +295,25 @@ function extractInlineRunText(nodes: readonly ChildNode[]): string {
 }
 
 function segmentSentences(text: string): string[] {
-  const segmenter = new Intl.Segmenter(undefined, {
-    granularity: 'sentence',
-  });
-  const segments: string[] = [];
-  for (const part of segmenter.segment(text)) {
-    const trimmed = part.segment.trim();
-    if (trimmed) {
-      segments.push(trimmed);
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const segmenter = new Intl.Segmenter(undefined, {
+      granularity: 'sentence',
+    });
+    const segments: string[] = [];
+    for (const part of segmenter.segment(text)) {
+      const trimmed = part.segment.trim();
+      if (trimmed) {
+        segments.push(trimmed);
+      }
+    }
+    if (segments.length > 0) {
+      return segments;
     }
   }
-  return segments;
+
+  const matches = text.match(/[^.!?。！？]+(?:[.!?。！？]+['"”’)\]]*)?\s*/gu);
+  if (!matches) return [text];
+  return matches.map((entry) => entry.trim()).filter(Boolean);
 }
 
 function splitLongSegmentByWords(segment: string, hardLimit: number): string[] {
