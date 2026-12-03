@@ -755,6 +755,34 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 14,
+    name: 'article_job_lookup_index',
+    apply: (db) => {
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+         ON jobs(
+           type,
+           CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END,
+           status
+         )`,
+      ).run();
+    },
+  },
+  {
+    version: 15,
+    name: 'articles_comments_url',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET comments_url = url
+        WHERE (comments_url IS NULL OR comments_url = '')
+          AND url LIKE '%reddit.com/%/comments/%'
+      `);
+    },
+  },
+  {
     version: 18,
     name: 'separate_bounded_strength_and_raw_mass',
     apply: (db) => {
@@ -878,6 +906,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
@@ -988,6 +1017,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.articleId') END,
+       status
+     )`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

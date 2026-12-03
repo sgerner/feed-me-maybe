@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -307,7 +308,7 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 18, 19,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19,
       ]);
       expect(db.pragma('table_info(articles)')).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'boosted' })]),
@@ -324,6 +325,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -588,14 +596,10 @@ describe('Database initialization', () => {
        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, '', ?)`,
     ).run('mig18-over-1', 'rust', 'topic', 'positive', 1.75, 4, now, now);
 
-    // Simulate sibling branches having already applied versions 14-17 (plus higher ledger slots).
+    // Simulate sibling branches having already applied versions 16-17 alongside merged 14-15.
     db.prepare(
-      'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?), (16, ?, ?), (17, ?, ?)',
+      'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (16, ?, ?), (17, ?, ?)',
     ).run(
-      'article_body_origin_provenance',
-      now,
-      'article_search_normalized_fts_map',
-      now,
       'recovery_visibility_and_uncleared_indexes',
       now,
       'articles_read_order_index',
@@ -664,9 +668,7 @@ describe('Database initialization', () => {
     ).toEqual([14, 15, 16, 17, 18, 19]);
 
     // Clean up simulated sibling rows so subsequent tests see canonical versions.
-    db.prepare(
-      'DELETE FROM schema_migrations WHERE version IN (14, 15, 16, 17)',
-    ).run();
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
   });
 
   it('restores uncheckpointed .db-wal rows in local file copies and enforces /app/data ownership in docs', () => {
@@ -743,5 +745,46 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });

@@ -39,6 +39,36 @@ export function normalizeSourceUrl(
   }
 }
 
+export function normalizeFeedInputUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  if (/^\/?(?:r|u)\//i.test(trimmed)) {
+    return `https://www.reddit.com/${trimmed.replace(/^\/+/, '')}`;
+  }
+
+  if (trimmed.startsWith('/')) {
+    return trimmed;
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const colonMatch = /^([a-z][a-z0-9+.-]*):(.*)$/i.exec(trimmed);
+  if (colonMatch) {
+    const [, prefix, rest] = colonMatch;
+    const isHostPort =
+      (prefix.includes('.') || prefix.toLowerCase() === 'localhost') &&
+      /^\d+(?:[/?#]|$)/.test(rest);
+    if (!isHostPort) {
+      return trimmed;
+    }
+  }
+
+  return `https://${trimmed}`;
+}
+
 export function normalizeFeedSourceUrl(value: string): string {
   if (!value) return '';
   try {
