@@ -811,4 +811,78 @@ describe('offline article cache', () => {
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
+
+  it('compares settled online saves against server snapshotAt across clock skew and clears on unsave or scope switch', async () => {
+    const { activateOfflineUser, applyMutationToCachedArticle } =
+      await import('./store');
+    const { beginOnlineSave, clearOnlineSaves } =
+      await import('./online-saves');
+    clearOnlineSaves();
+
+    const bookmark = cachedArticle('skewed-save', 100);
+    bookmark.content = '<p>Saved offline body</p>';
+    memory.stores.get('articles')!.set(bookmark.key, bookmark);
+
+    // Simulate client clock lagging server clock by 5 minutes:
+    // Server committed save at T_server = 2_000_000_000_000 while client Date.now() is 5 min behind.
+    const serverSaveTs = 2_000_000_000_000;
+    const finishSave = beginOnlineSave('reader', 'skewed-save');
+    finishSave({ committed: true, serverTimestamp: serverSaveTs });
+
+    // 1. Stale snapshot taken BEFORE serverSaveTs omits `skewed-save`: must stay protected even under articles: 1!
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'older-saved',
+          url: 'https://example.com/older',
+          title: 'Older Saved',
+          saved: true,
+        },
+      ],
+      { articles: 1, snapshotAt: serverSaveTs - 500 },
+    );
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).toContain('skewed-save');
+
+    // 2. Background refreshOfflineArticleBodies forwards stale snapshotAt -> still protected!
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        snapshotAt: serverSaveTs - 100,
+      }),
+    );
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).toContain('skewed-save');
+
+    // 3. Authoritative newer snapshot (snapshotAt > serverSaveTs) omits `skewed-save` (e.g. unsaved in another tab):
+    // must NOT resurrect `skewed-save` even though <15s elapsed on the client clock!
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        snapshotAt: serverSaveTs + 1_000,
+      }),
+    );
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+
+    // 4. Local unsave and account switch clear online-save state across user scopes
+    const bookmark2 = cachedArticle('scoped-save', 200);
+    memory.stores.get('articles')!.set(bookmark2.key, bookmark2);
+    const finishSave2 = beginOnlineSave('reader', 'scoped-save');
+    finishSave2({ committed: true, serverTimestamp: serverSaveTs + 5_000 });
+    await applyMutationToCachedArticle('reader', 'scoped-save', 'unsave');
+    await cacheSavedArticles('reader', [], { snapshotAt: serverSaveTs });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+
+    const finishSave3 = beginOnlineSave('reader', 'private-save');
+    finishSave3({ committed: true, serverTimestamp: serverSaveTs + 9_000 });
+    await activateOfflineUser('other-user');
+    await cacheSavedArticles('reader', [], { snapshotAt: serverSaveTs });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+    clearOnlineSaves();
+  });
 });

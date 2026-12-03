@@ -630,6 +630,19 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       const settingsBtn = env.container.querySelector(
         'button[aria-label="Settings"]',
       ) as HTMLButtonElement;
+      const sortGroup = env.container.querySelector(
+        '[role="group"][aria-label="Sort feed articles"]',
+      ) as HTMLElement | null;
+      expect(sortGroup).not.toBeNull();
+      const newestBtn = Array.from(
+        sortGroup!.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((btn) => btn.textContent?.trim() === 'Newest')!;
+      newestBtn.click();
+      expect(navMocks.goto).toHaveBeenCalledWith(
+        expect.stringContaining('sort=newest'),
+        { replace: true, reset: false },
+      );
+
       settingsBtn.click();
       flushSync();
 

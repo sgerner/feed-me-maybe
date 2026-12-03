@@ -508,108 +508,471 @@ describe('stream-aware reader server neighbors', () => {
     }
   });
 
-  it('skips resolveStreamNeighbors on queued data requests while preserving SSR reloads and returnPath validation', async () => {
-    const neighborsMod = await import('#lib/server/reader-neighbors.ts');
-    const neighborSpy = vi.spyOn(neighborsMod, 'resolveStreamNeighbors');
+  it('omits unread AI metadata columns and proxyBaseUrl while preserving ai_summary, returnPath, and 401 guard', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'meta-feed', now });
+    insertTestArticle(db, { id: 'meta-1', feedId, now });
+
+    db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata (
+        id, article_id, summary, topics, content_type, explanation, analysis_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)`,
+    ).run(
+      'am-meta-1',
+      'meta-1',
+      'Concise AI summary',
+      '["sqlite","sveltekit"]',
+      'deep_dive',
+      'Detailed ranking explanation',
+      now,
+    );
+
+    await expect(
+      load({
+        params: { id: 'meta-1' },
+        locals: {},
+        url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
+      } as never),
+    ).rejects.toMatchObject({ status: 401 });
+
+    const loaded = (await load({
+      params: { id: 'meta-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
+    } as never)) as Record<string, unknown> & {
+      article: Record<string, unknown>;
+      returnPath: string;
+    };
+
+    expect(loaded.returnPath).toBe('/saved');
+    expect(loaded).not.toHaveProperty('proxyBaseUrl');
+    expect(loaded.article.ai_summary).toBe('Concise AI summary');
+    expect(loaded.article).not.toHaveProperty('topics');
+    expect(loaded.article).not.toHaveProperty('content_type');
+    expect(loaded.article).not.toHaveProperty('explanation');
+  });
+
+  it('preserves explicit mode, falls back per-article when mode is omitted, and skips neighbor SQL only on queued data requests', async () => {
     const { load } = await import('../../routes/articles/[id]/+page.server');
     const db = testDb.db;
     const now = Date.now();
 
+    const iframeFeed = insertTestFeed(db, {
+      id: 'feed-iframe',
+      title: 'Iframe Feed',
+      now,
+    });
+    const tabFeed = insertTestFeed(db, {
+      id: 'feed-tab',
+      title: 'Tab Feed',
+      now,
+    });
+    const defaultFeed = insertTestFeed(db, {
+      id: 'feed-default',
+      title: 'Default Feed',
+      now,
+    });
+    db.prepare('UPDATE feeds SET open_mode = ? WHERE id = ?').run(
+      'iframe',
+      iframeFeed,
+    );
+    db.prepare('UPDATE feeds SET open_mode = ? WHERE id = ?').run(
+      'tab',
+      tabFeed,
+    );
+
+    insertTestArticle(db, {
+      id: 'mode-1',
+      feedId: iframeFeed,
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'mode-2',
+      feedId: tabFeed,
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'mode-3',
+      feedId: defaultFeed,
+      publishedAt: now - 3_000,
+      fetchedAt: now - 3_000,
+      now,
+    });
+
     db.prepare(
       'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
-    ).run('hide_on_open', 'false', now);
+    ).run('article_open_mode', 'proxy', now);
 
-    const feedId = insertTestFeed(db, { id: 'q-feed', now });
+    // Omitted ?mode= resolves per-article feed_open_mode -> global article_open_mode -> 'app'
+    const omittedIframe = (await load({
+      params: { id: 'mode-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/mode-1?from=%2F%3Fsort%3Dnewest'),
+      isDataRequest: false,
+    } as never)) as {
+      effectiveMode: string;
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(omittedIframe.effectiveMode).toBe('iframe');
+    expect(omittedIframe.neighbors).toEqual({
+      previous: null,
+      next: 'mode-2',
+    });
+
+    //Explicit ?mode=app overrides feed_open_mode='iframe'
+    const explicitApp = (await load({
+      params: { id: 'mode-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/mode-1?mode=app&from=%2F%3Fsort%3Dnewest',
+      ),
+      isDataRequest: false,
+    } as never)) as { effectiveMode: string };
+    expect(explicitApp.effectiveMode).toBe('app');
+
+    // feed_open_mode='tab' normalizes to 'app' in the in-app reader
+    const tabNormalized = (await load({
+      params: { id: 'mode-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/mode-2?from=%2F%3Fsort%3Dnewest'),
+      isDataRequest: false,
+    } as never)) as { effectiveMode: string };
+    expect(tabNormalized.effectiveMode).toBe('app');
+
+    // Feed without open_mode falls back to global article_open_mode ('proxy')
+    const globalFallback = (await load({
+      params: { id: 'mode-3' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/mode-3?from=%2F%3Fsort%3Dnewest'),
+      isDataRequest: false,
+    } as never)) as { effectiveMode: string };
+    expect(globalFallback.effectiveMode).toBe('proxy');
+
+    // Queued client `/__data.json` transition (`isDataRequest: true` + `queued=1`) skips server neighbor SQL
+    const queuedDataLoad = (await load({
+      params: { id: 'mode-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/mode-2?from=%2F%3Fsort%3Dnewest&queued=1',
+      ),
+      isDataRequest: true,
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(queuedDataLoad.returnPath).toBe('/?sort=newest');
+    expect(queuedDataLoad.neighbors).toEqual({ previous: null, next: null });
+
+    // Full SSR reload (`isDataRequest: false`) on `?queued=1` STILL computes server neighbors
+    const ssrQueuedReload = (await load({
+      params: { id: 'mode-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/mode-2?from=%2F%3Fsort%3Dnewest&queued=1',
+      ),
+      isDataRequest: false,
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(ssrQueuedReload.neighbors).toEqual({
+      previous: 'mode-1',
+      next: 'mode-3',
+    });
+  });
+
+  it('preserves filter parity across streams and treats removed items strictly as ordering anchors', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const techFeed = insertTestFeed(db, {
+      id: 'parity-tech',
+      title: 'Parity Tech',
+      category: 'Tech',
+      now,
+    });
+    const sciFeed = insertTestFeed(db, {
+      id: 'parity-sci',
+      title: 'Parity Science',
+      category: 'Science',
+      now,
+    });
+
+    // Seed 3 Tech articles (pt-1, pt-2, pt-3) and 1 Science article (ps-1)
     insertTestArticle(db, {
-      id: 'q-1',
-      feedId,
+      id: 'pt-1',
+      feedId: techFeed,
+      title: 'SQLite Keyset One',
+      content: 'sqlite cursor pagination guide',
+      heuristicScore: 90,
       publishedAt: now - 10_000,
       fetchedAt: now - 10_000,
+      saved: 1,
       now,
     });
     insertTestArticle(db, {
-      id: 'q-2',
-      feedId,
+      id: 'pt-2',
+      feedId: techFeed,
+      title: 'SQLite Keyset Two',
+      content: 'sqlite neighbor anchor middle',
+      heuristicScore: 80,
       publishedAt: now - 20_000,
       fetchedAt: now - 20_000,
+      saved: 1,
       now,
     });
     insertTestArticle(db, {
-      id: 'q-3',
-      feedId,
+      id: 'pt-3',
+      feedId: techFeed,
+      title: 'SQLite Keyset Three',
+      content: 'sqlite tail item',
+      heuristicScore: 70,
       publishedAt: now - 30_000,
       fetchedAt: now - 30_000,
+      saved: 1,
       now,
     });
+    insertTestArticle(db, {
+      id: 'ps-1',
+      feedId: sciFeed,
+      title: 'Biology Notes',
+      content: 'non matching topic',
+      heuristicScore: 85,
+      publishedAt: now - 15_000,
+      fetchedAt: now - 15_000,
+      saved: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'pt-1',
+    );
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'pt-2',
+    );
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'pt-3',
+    );
 
-    try {
-      // 1. Queued client data transition (`isDataRequest: true` + `queued=1`) runs zero neighbor queries
-      const queuedDataLoad = (await load({
-        params: { id: 'q-2' },
-        locals: { sessionId: 'sess' },
-        isDataRequest: true,
-        url: new URL(
-          'http://localhost/articles/q-2?mode=app&from=%2Finbox%3Fsort%3Dnewest&queued=1',
-        ),
-      } as never)) as {
-        neighbors: { previous: string | null; next: string | null };
-        returnPath: string;
-      };
+    // Cache a 14-day digest before mutating `pt-2`
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+    await getWeeklyDigestArticles({ now, windowDays: 14 });
 
-      expect(neighborSpy).not.toHaveBeenCalled();
-      expect(queuedDataLoad.returnPath).toBe('/inbox?sort=newest');
-      expect(queuedDataLoad.neighbors).toEqual({ previous: null, next: null });
+    // 1. `/saved`: unsave `pt-2` via article-state API -> `pt-2` still resolves `{ previous: 'pt-1', next: 'pt-3' }`,
+    //    `pt-1` skips `pt-2` (`next: 'pt-3'`), and never-saved `ps-1` returns `{ previous: null, next: null }`!
+    applyArticleState({ action: 'unsave', articleIds: ['pt-2'] });
+    expect(
+      resolveStreamNeighbors(db, { id: 'pt-2', feed_id: techFeed }, '/saved')
+        .neighbors,
+    ).toEqual({ previous: 'pt-1', next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(db, { id: 'pt-1', feed_id: techFeed }, '/saved')
+        .neighbors,
+    ).toEqual({ previous: null, next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(db, { id: 'ps-1', feed_id: sciFeed }, '/saved')
+        .neighbors,
+    ).toEqual({ previous: null, next: null });
 
-      // Unsafe `from` is still rejected even when `queued=1` short-circuits neighbor SQL
-      const unsafeQueuedLoad = (await load({
-        params: { id: 'q-2' },
-        locals: { sessionId: 'sess' },
-        isDataRequest: true,
-        url: new URL(
-          'http://localhost/articles/q-2?from=%2F%2Fevil.example&queued=1',
-        ),
-      } as never)) as { returnPath: string };
-      expect(neighborSpy).not.toHaveBeenCalled();
-      expect(unsafeQueuedLoad.returnPath).toBe('/');
+    // 2. Global `/?category=Tech`, `/inbox?category=Tech`, `/search?q=sqlite`, and `/digest?days=14&feedId=parity-tech`:
+    //    Explicitly hide `pt-2` -> `pt-2` acts strictly as an ordering anchor,
+    //    `pt-1` never sees `pt-2` (`next: 'pt-3'`), and opening `pt-2` under `/?category=Science` returns null neighbors!
+    applyArticleState({ action: 'hide', articleIds: ['pt-2'] });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-2', feed_id: techFeed },
+        '/?category=Tech&sort=newest',
+      ).neighbors,
+    ).toEqual({ previous: 'pt-1', next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-1', feed_id: techFeed },
+        '/?category=Tech',
+      ).neighbors,
+    ).toEqual({ previous: null, next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-3', feed_id: techFeed },
+        '/?category=Tech',
+      ).neighbors,
+    ).toEqual({ previous: 'pt-1', next: null });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-2', feed_id: techFeed },
+        '/?category=Science',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-2', feed_id: techFeed },
+        '/search?q=sqlite+is%3Aunread&sort=recent',
+      ).neighbors,
+    ).toEqual({ previous: 'pt-1', next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ps-1', feed_id: sciFeed },
+        '/search?q=sqlite',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'pt-2', feed_id: techFeed },
+        '/digest?days=14&feedId=parity-tech&q=sqlite',
+      ).neighbors,
+    ).toEqual({ previous: 'pt-1', next: 'pt-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ps-1', feed_id: sciFeed },
+        '/digest?days=14&feedId=parity-tech',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
 
-      // 2. Document SSR load (`isDataRequest: false`) with `queued=1` in URL still resolves neighbors
-      const ssrReload = (await load({
-        params: { id: 'q-2' },
-        locals: { sessionId: 'sess' },
-        isDataRequest: false,
-        url: new URL(
-          'http://localhost/articles/q-2?mode=app&from=%2F%3Fsort%3Dnewest&queued=1',
-        ),
-      } as never)) as {
-        neighbors: { previous: string | null; next: string | null };
-        returnPath: string;
-      };
-      expect(neighborSpy).toHaveBeenCalledTimes(1);
-      expect(ssrReload.returnPath).toBe('/?sort=newest');
-      expect(ssrReload.neighbors).toEqual({
-        previous: 'q-1',
-        next: 'q-3',
+    // 3. `/feeds/[id]?showHidden=1` and `/recovery` filter scopes (`actionable`, `reason`, `kind`, `feedId`, negation `q`)
+    const seedAutoHidden = (id: string, offsetMs: number, extraText = '') => {
+      const ts = now - offsetMs;
+      insertTestArticle(db, {
+        id,
+        feedId: techFeed,
+        title: `Auto Hidden ${id}`,
+        content: `filtered content ${extraText}`,
+        hidden: 1,
+        publishedAt: ts,
+        fetchedAt: ts,
+        now,
       });
+      db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(ts, id);
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `ui-${id}`,
+        id,
+        'hide',
+        ts,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+    };
+    seedAutoHidden('ah-1', 2_000, 'alpha');
+    seedAutoHidden('ah-2', 4_000, 'paywall');
+    seedAutoHidden('ah-3', 6_000, 'beta');
 
-      // 3. Unqueued data transition (`isDataRequest: true` without `queued=1`) resolves server fallback neighbors
-      const unqueuedBoundaryLoad = (await load({
-        params: { id: 'q-2' },
-        locals: { sessionId: 'sess' },
-        isDataRequest: true,
-        url: new URL(
-          'http://localhost/articles/q-2?mode=app&from=%2F%3Fsort%3Dnewest',
-        ),
-      } as never)) as {
-        neighbors: { previous: string | null; next: string | null };
-      };
-      expect(neighborSpy).toHaveBeenCalledTimes(2);
-      expect(unqueuedBoundaryLoad.neighbors).toEqual({
-        previous: 'q-1',
-        next: 'q-3',
-      });
-    } finally {
-      neighborSpy.mockRestore();
-    }
+    // `hide_on_open` item excluded from default `/recovery` (`actionable`) but included in `?reason=hide_on_open`
+    insertTestArticle(db, {
+      id: 'hoo-1',
+      feedId: techFeed,
+      title: 'Hide On Open Story',
+      read: 1,
+      hidden: 1,
+      publishedAt: now - 3_000,
+      fetchedAt: now - 3_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'hoo-1',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-hoo-1',
+      'hoo-1',
+      'hide',
+      now - 3_000,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'hoo-1', feed_id: techFeed },
+        '/recovery',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ah-2', feed_id: techFeed },
+        '/feeds/parity-tech?showHidden=1',
+      ).neighbors,
+    ).toEqual({ previous: 'ah-1', next: 'ah-3' });
+
+    // Standalone negation `?q=-paywall` excludes `ah-2`
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ah-2', feed_id: techFeed },
+        '/recovery?reason=preference_model&q=-paywall',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
+
+    // Restore `ah-2` -> still resolves ordering anchor in `/feeds/parity-tech?showHidden=1` and `/recovery?reason=preference_model`,
+    // while returning null in `/recovery?kind=rejected`!
+    applyArticleState({ action: 'restore', articleIds: ['ah-2'] });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ah-2', feed_id: techFeed },
+        '/feeds/parity-tech?showHidden=1',
+      ).neighbors,
+    ).toEqual({ previous: 'ah-1', next: 'ah-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ah-2', feed_id: techFeed },
+        '/recovery?reason=preference_model&feedId=parity-tech',
+      ).neighbors,
+    ).toEqual({ previous: 'ah-1', next: 'ah-3' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        { id: 'ah-2', feed_id: techFeed },
+        '/recovery?kind=rejected',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
+
+    // Verify keyset neighbor query plan avoids full-stream window materialization on `/saved`
+    const planRows = db
+      .prepare(
+        `
+        EXPLAIN QUERY PLAN
+        SELECT a.id
+        FROM articles a JOIN feeds f ON f.id = a.feed_id
+        WHERE (a.saved = 1) AND a.id != ?
+          AND (COALESCE(a.saved_at, a.updated_at, a.fetched_at) < ?
+               OR (COALESCE(a.saved_at, a.updated_at, a.fetched_at) = ? AND a.id < ?))
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        LIMIT 1
+      `,
+      )
+      .all('pt-1', now - 1_000, now - 1_000, 'pt-1') as Array<{
+      detail: string;
+    }>;
+    expect(
+      planRows.some((row) => row.detail.includes('idx_articles_saved_order')),
+    ).toBe(true);
+    expect(planRows.some((row) => row.detail.includes('USE TEMP B-TREE'))).toBe(
+      false,
+    );
   });
 
   it('returns null neighbors when the opened article falls outside active stream filters', async () => {
@@ -690,13 +1053,11 @@ describe('stream-aware reader server neighbors', () => {
       fetched_at: now - 10_000,
     };
 
-    // Wrong category on chronological global stream
     expect(
       resolveStreamNeighbors(db, sportsSeed, '/?category=Tech&sort=newest')
         .neighbors,
     ).toEqual({ previous: null, next: null });
 
-    // Disabled feed on global stream
     expect(
       resolveStreamNeighbors(
         db,
@@ -710,7 +1071,6 @@ describe('stream-aware reader server neighbors', () => {
       ).neighbors,
     ).toEqual({ previous: null, next: null });
 
-    // Wrong feed on /feeds/[id]
     expect(
       resolveStreamNeighbors(db, sportsSeed, `/feeds/${techFeed}?sort=newest`)
         .neighbors,
@@ -719,13 +1079,11 @@ describe('stream-aware reader server neighbors', () => {
       resolveStreamNeighbors(db, sportsSeed, `/feeds/${techFeed}`).neighbors,
     ).toEqual({ previous: null, next: null });
 
-    // Unsaved article on /saved
     expect(resolveStreamNeighbors(db, sportsSeed, '/saved').neighbors).toEqual({
       previous: null,
       next: null,
     });
 
-    // Non-hidden/non-rejected or wrong kind on /recovery
     expect(
       resolveStreamNeighbors(db, sportsSeed, '/recovery').neighbors,
     ).toEqual({ previous: null, next: null });
@@ -742,7 +1100,6 @@ describe('stream-aware reader server neighbors', () => {
       ).neighbors,
     ).toEqual({ previous: null, next: null });
 
-    // Non-matching filter on non-FTS /search
     expect(
       resolveStreamNeighbors(db, sportsSeed, '/search?q=is%3Asaved&sort=recent')
         .neighbors,
@@ -797,6 +1154,7 @@ describe('stream-aware reader server neighbors', () => {
         fetched_at: number;
       },
       from: string | null,
+      expectedIndex?: string,
     ) => {
       const captured: Array<{ sql: string; params: unknown[] }> = [];
       const origPrepare = db.prepare.bind(db);
@@ -820,7 +1178,7 @@ describe('stream-aware reader server neighbors', () => {
         prepareSpy.mockRestore();
       }
 
-      expect(captured.length).toBe(3); // 1 membership PK lookup + 2 LIMIT 1 neighbor seeks
+      expect(captured.length).toBe(3);
       for (const [idx, query] of captured.entries()) {
         if (idx > 0) {
           expect(query.sql).toMatch(/\bLIMIT\s+1\b/i);
@@ -832,6 +1190,9 @@ describe('stream-aware reader server neighbors', () => {
         expect(details).toContain('SEARCH');
         expect(details).not.toContain('CO-ROUTINE ordered');
         expect(details).not.toContain('USE TEMP B-TREE');
+        if (idx > 0 && expectedIndex) {
+          expect(details).toContain(expectedIndex);
+        }
       }
     };
 
@@ -848,16 +1209,36 @@ describe('stream-aware reader server neighbors', () => {
       fetched_at: now - 3_000,
     };
 
-    collectPlansFor(visSeed, null);
-    collectPlansFor(visSeed, '/?sort=newest');
-    collectPlansFor(visSeed, '/?sort=oldest');
-    collectPlansFor(visSeed, '/inbox?category=Systems&sort=newest');
-    collectPlansFor(visSeed, `/feeds/${feedId}?sort=newest`);
-    collectPlansFor(visSeed, `/feeds/${feedId}?unread=1&sort=oldest`);
-    collectPlansFor(visSeed, '/saved');
-    collectPlansFor(recSeed, '/recovery');
-    collectPlansFor(recSeed, '/recovery?kind=hidden');
-    collectPlansFor(recSeed, `/recovery?feedId=${feedId}`);
+    collectPlansFor(visSeed, null, 'idx_articles_feed_visible_order');
+    collectPlansFor(visSeed, '/?sort=newest', 'idx_articles_visible_order');
+    collectPlansFor(visSeed, '/?sort=oldest', 'idx_articles_visible_order');
+    collectPlansFor(
+      visSeed,
+      '/inbox?category=Systems&sort=newest',
+      'idx_articles_visible_order',
+    );
+    collectPlansFor(
+      visSeed,
+      `/feeds/${feedId}?sort=newest`,
+      'idx_articles_feed_visible_order',
+    );
+    collectPlansFor(
+      visSeed,
+      `/feeds/${feedId}?unread=1&sort=oldest`,
+      'idx_articles_feed_visible_order',
+    );
+    collectPlansFor(visSeed, '/saved', 'idx_articles_saved_order');
+    collectPlansFor(recSeed, '/recovery', 'idx_articles_recovery_order');
+    collectPlansFor(
+      recSeed,
+      '/recovery?kind=hidden',
+      'idx_articles_recovery_order',
+    );
+    collectPlansFor(
+      recSeed,
+      `/recovery?feedId=${feedId}`,
+      'idx_articles_feed_recovery_order',
+    );
     collectPlansFor(visSeed, '/search?q=is%3Aunread&sort=recent');
   });
 
@@ -885,7 +1266,6 @@ describe('stream-aware reader server neighbors', () => {
       now,
     });
 
-    // Top ranked stories around 5 days ago (outside 1-day and 3-day windows, inside 7-day window)
     for (let i = 1; i <= 3; i += 1) {
       const id = `story-${i}`;
       insertTestArticle(db, {
@@ -905,7 +1285,6 @@ describe('stream-aware reader server neighbors', () => {
       refreshCombinedScore(id);
     }
 
-    // Theme cluster of low-score unread articles sharing a phrase ("rust async runtime")
     for (let i = 1; i <= 3; i += 1) {
       insertTestArticle(db, {
         id: `theme-item-${i}`,
@@ -918,7 +1297,6 @@ describe('stream-aware reader server neighbors', () => {
       });
     }
 
-    // Many read+hidden articles (auto-hidden on open vs explicitly hidden) to verify single batched hide query
     for (let i = 1; i <= 30; i += 1) {
       const id = `hidden-read-${i}`;
       insertTestArticle(db, {
@@ -943,10 +1321,8 @@ describe('stream-aware reader server neighbors', () => {
       );
     }
 
-    // Explicitly hide `hidden-read-2` so `allArticles` skips it between `hidden-read-1` and `hidden-read-3`
     recordInteraction('hidden-read-2', 'hide');
 
-    // Recent article for 1-day cache
     insertTestArticle(db, {
       id: 'recent-1d',
       feedId: feedA,
@@ -957,14 +1333,19 @@ describe('stream-aware reader server neighbors', () => {
       now,
     });
 
-    // Populate multiple cached windows: primary 7d plus 1d and 3d caches (more recently updated so checked if unfiltered)
-    await getWeeklyDigestArticles({ now, windowDays: 7 });
-    await getWeeklyDigestArticles({ now: now + 1, windowDays: 1 });
-    await getWeeklyDigestArticles({ now: now + 2, windowDays: 3 });
-    // Also insert an older 7d cache window from 30 days ago that does NOT contain 5-day-old stories
-    await getWeeklyDigestArticles({ now: now - 30 * dayMs, windowDays: 7 });
-    // Restore primary 7d cache for `now`
-    await getWeeklyDigestArticles({ now, windowDays: 7, forceRefresh: true });
+    const digestNow = Date.now() + 10;
+    await getWeeklyDigestArticles({ now: digestNow, windowDays: 7 });
+    await getWeeklyDigestArticles({ now: digestNow + 1, windowDays: 1 });
+    await getWeeklyDigestArticles({ now: digestNow + 2, windowDays: 3 });
+    await getWeeklyDigestArticles({
+      now: digestNow - 30 * dayMs,
+      windowDays: 7,
+    });
+    await getWeeklyDigestArticles({
+      now: digestNow,
+      windowDays: 7,
+      forceRefresh: true,
+    });
 
     const countQueriesDuring = (fn: () => unknown) => {
       const sqlStatements: string[] = [];
@@ -981,7 +1362,6 @@ describe('stream-aware reader server neighbors', () => {
       }
     };
 
-    // 1. Out-of-window article (e.g. 20 days old when caches are 1d, 3d, 7d@now, 7d@now-30d) runs zero window article scans
     insertTestArticle(db, {
       id: 'outside-all-windows',
       feedId: feedA,
@@ -1005,7 +1385,6 @@ describe('stream-aware reader server neighbors', () => {
       ),
     ).toHaveLength(0);
 
-    // 2. Explicitly hidden article returns { previous: null, next: null } with at most 1 user_interactions query
     const explicitHiddenRun = countQueriesDuring(() =>
       getCachedDigestNeighbors('hidden-read-2', 7),
     );
@@ -1016,7 +1395,6 @@ describe('stream-aware reader server neighbors', () => {
       ).length,
     ).toBeLessThanOrEqual(1);
 
-    // 3. Matching 7d window skips 1d/3d/old-7d windows, runs 1 window scan + 1 batched user_interactions query, and resolves story, theme, and allArticles neighbors
     const storyRun = countQueriesDuring(() =>
       getCachedDigestNeighbors('story-2'),
     );
@@ -1039,54 +1417,7 @@ describe('stream-aware reader server neighbors', () => {
       next: 'theme-item-3',
     });
 
-    // `hidden-read-1` is eligible (auto-hidden on open + read) and skips explicitly hidden `hidden-read-2`
     const allIncludedNeighbors = getCachedDigestNeighbors('hidden-read-1', 7);
     expect(allIncludedNeighbors.next).toBe('hidden-read-3');
-  });
-
-  it('omits unread AI metadata columns and proxyBaseUrl while preserving ai_summary, returnPath, and 401 guard', async () => {
-    const { load } = await import('../../routes/articles/[id]/+page.server');
-    const db = testDb.db;
-    const now = Date.now();
-    const feedId = insertTestFeed(db, { id: 'meta-feed', now });
-    insertTestArticle(db, { id: 'meta-1', feedId, now });
-
-    db.prepare(
-      `INSERT OR REPLACE INTO article_ai_metadata (
-        id, article_id, summary, topics, content_type, explanation, analysis_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)`,
-    ).run(
-      'am-meta-1',
-      'meta-1',
-      'Concise AI summary',
-      '["sqlite","sveltekit"]',
-      'deep_dive',
-      'Detailed ranking explanation',
-      now,
-    );
-
-    await expect(
-      load({
-        params: { id: 'meta-1' },
-        locals: {},
-        url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
-      } as never),
-    ).rejects.toMatchObject({ status: 401 });
-
-    const loaded = (await load({
-      params: { id: 'meta-1' },
-      locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
-    } as never)) as Record<string, unknown> & {
-      article: Record<string, unknown>;
-      returnPath: string;
-    };
-
-    expect(loaded.returnPath).toBe('/saved');
-    expect(loaded).not.toHaveProperty('proxyBaseUrl');
-    expect(loaded.article.ai_summary).toBe('Concise AI summary');
-    expect(loaded.article).not.toHaveProperty('topics');
-    expect(loaded.article).not.toHaveProperty('content_type');
-    expect(loaded.article).not.toHaveProperty('explanation');
   });
 });

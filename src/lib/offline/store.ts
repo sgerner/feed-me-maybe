@@ -8,6 +8,11 @@ import {
   replaceRecords,
   scopedKey,
 } from './db';
+import {
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+  getProtectedOnlineSaveKeys,
+} from './online-saves';
 import { applyMutationToArticle, matchesOfflineVisibility } from './state';
 import {
   inferDigestSynthesisStatus,
@@ -68,6 +73,7 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
   // Account switches are a hard privacy boundary. A single-origin PWA must
   // not leave the previous account's articles available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
+    clearOnlineSaves();
     await clearOfflineStores();
   }
 
@@ -317,6 +323,8 @@ export async function cacheArticles(
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
+    const protectedSaveKeys = new Set([...pendingSaveKeys, ...onlineSaveKeys]);
     const merged = new Map(existing.map((article) => [article.key, article]));
     for (const article of articles) {
       if (article.id) {
@@ -327,6 +335,7 @@ export async function cacheArticles(
           {
             ...previous,
             ...article,
+            ...(onlineSaveKeys.has(key) ? { saved: true } : {}),
             content: preserveArticleContent(article.content, previous?.content),
           },
           pending,
@@ -340,7 +349,7 @@ export async function cacheArticles(
     const kept = trimArticles(
       [...merged.values()],
       normalizeLimits(limits),
-      pendingSaveKeys,
+      protectedSaveKeys,
     );
     await commitArticleChanges(existing, kept);
   });
@@ -349,7 +358,7 @@ export async function cacheArticles(
 export async function cacheSavedArticles(
   userScope: string,
   articles: OfflineArticle[],
-  limits: OfflineStorageLimits = {},
+  limits: OfflineStorageLimits & { snapshotAt?: number } = {},
 ): Promise<void> {
   return serialize(async () => {
     const timestamp = now();
@@ -358,6 +367,11 @@ export async function cacheSavedArticles(
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const incomingIds = new Set(articles.map((article) => article.id));
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+      snapshotAt: limits.snapshotAt,
+      incomingIds,
+    });
+    const protectedSaveKeys = new Set([...pendingSaveKeys, ...onlineSaveKeys]);
     const retained = existing
       .map((article) =>
         makeCachedArticle(
@@ -371,7 +385,7 @@ export async function cacheSavedArticles(
         (article) =>
           article.saved !== true ||
           incomingIds.has(article.id) ||
-          pendingSaveKeys.has(article.key),
+          protectedSaveKeys.has(article.key),
       );
     const merged = new Map(retained.map((article) => [article.key, article]));
     const incoming = articles.map((article) => {
@@ -393,7 +407,7 @@ export async function cacheSavedArticles(
     const kept = trimArticles(
       [...merged.values()],
       normalizeLimits(limits),
-      pendingSaveKeys,
+      protectedSaveKeys,
     );
     await commitArticleChanges(existing, kept);
   });
@@ -888,7 +902,17 @@ export async function cacheOfflineSnapshot(
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
+    const incomingSavedIds = new Set(
+      (snapshot.savedArticles ?? [])
+        .map((article) => article.id)
+        .filter((id): id is string => Boolean(id)),
+    );
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+      snapshotAt: snapshot.snapshotAt,
+      incomingIds: incomingSavedIds,
+    });
+    const protectedSaveKeys = new Set([...pendingSaveKeys, ...onlineSaveKeys]);
     const pendingArticleKeys = new Set(
       pending
         .filter(
@@ -926,6 +950,7 @@ export async function cacheOfflineSnapshot(
         {
           ...previous,
           ...article,
+          ...(onlineSaveKeys.has(key) ? { saved: true } : {}),
           content: preserveArticleContent(article.content, previous?.content),
         },
         pending,
@@ -944,14 +969,14 @@ export async function cacheOfflineSnapshot(
     for (const previous of existing) {
       if (reconciled.has(previous.key)) continue;
       if (
-        pendingSaveKeys.has(previous.key) ||
+        protectedSaveKeys.has(previous.key) ||
         pendingArticleKeys.has(previous.key)
       ) {
         const withLocalIntent = applyPendingIntent(
           scope,
           {
             ...previous,
-            saved: pendingSaveKeys.has(previous.key),
+            saved: protectedSaveKeys.has(previous.key),
           },
           pending,
         );
@@ -965,7 +990,7 @@ export async function cacheOfflineSnapshot(
     const kept = trimArticles(
       [...reconciled.values()],
       normalizeLimits(limits),
-      pendingSaveKeys,
+      protectedSaveKeys,
     );
     await commitArticleChanges(existing, kept);
   });
@@ -1066,6 +1091,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    snapshotAt?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -1077,6 +1103,10 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    ...(typeof snapshot.snapshotAt === 'number' &&
+    Number.isFinite(snapshot.snapshotAt)
+      ? { snapshotAt: snapshot.snapshotAt }
+      : {}),
   });
   return true;
 }
@@ -1088,6 +1118,9 @@ export async function applyMutationToCachedArticle(
 ): Promise<void> {
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
+    if (type === 'unsave') {
+      clearSettledOnlineSave(scope, articleId);
+    }
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
     if (!article) return;
@@ -1103,6 +1136,7 @@ export async function applyMutationToCachedArticle(
 
 export async function clearOfflinePrivateData(): Promise<void> {
   return serialize(async () => {
+    clearOnlineSaves();
     await clearOfflineStores();
 
     if (

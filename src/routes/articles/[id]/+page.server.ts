@@ -1,9 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import {
-  isArticleOpenMode,
-  type ArticleOpenMode,
-} from '#lib/constants/article-open-modes.ts';
+import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   crawlAndSaveArticleFullText,
@@ -17,23 +14,35 @@ import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
+
+type ReaderRenderMode = Exclude<ArticleOpenMode, 'tab'>;
+
+function isReaderRenderMode(value: unknown): value is ReaderRenderMode {
+  return (
+    value === 'app' ||
+    value === 'iframe' ||
+    value === 'proxy' ||
+    value === 'archive'
+  );
+}
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
   requestedMode: string | null,
   feedOpenMode: unknown,
-): ArticleOpenMode | 'archive' {
-  if (requestedMode === 'archive') return 'archive';
-  if (isArticleOpenMode(requestedMode)) return requestedMode;
-  if (isArticleOpenMode(feedOpenMode)) return feedOpenMode;
+): ReaderRenderMode {
+  if (isReaderRenderMode(requestedMode)) return requestedMode;
+  if (requestedMode === 'tab') return 'app';
+  if (isReaderRenderMode(feedOpenMode)) return feedOpenMode;
+  if (feedOpenMode === 'tab') return 'app';
   const globalRow = db
     .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
     .get() as { value: string | null } | undefined;
-  return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
+  return isReaderRenderMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
 function shouldExtractImmediatelyInAppMode(
@@ -179,7 +188,7 @@ export const load: PageServerLoad = async ({
   article.explicitly_hidden = hasExplicitHide(params.id);
 
   let archiveFailed = false;
-  if (url.searchParams.get('mode') === 'archive') {
+  if (effectiveMode === 'archive') {
     const archived = await fetchArchivedArticle(
       String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
@@ -226,6 +235,7 @@ export const load: PageServerLoad = async ({
 
   return {
     article,
+    effectiveMode,
     neighbors,
     returnPath,
     archiveFailed,

@@ -320,6 +320,147 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     ]);
   });
 
+  it('paginates /saved and GET /api/articles?saved=1 via nextCursor without skips after unsave and uses idx_articles_saved_order', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-saved',
+      'https://example.com/saved.xml',
+      'Saved Feed',
+      1,
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at,
+        hidden, thumbs_down, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (let i = 1; i <= 30; i += 1) {
+      const id = `cur-${String(i).padStart(2, '0')}`;
+      // Share timestamps on boundary items 5..7 to verify tie-breaking on id DESC
+      const savedAt =
+        i >= 5 && i <= 7 ? baseTime + 6_000 : baseTime + i * 1_000;
+      insertArticle.run(
+        id,
+        'feed-saved',
+        `https://example.com/cur/${id}`,
+        `Saved ${i}`,
+        `Summary ${i}`,
+        `<p>Content ${i}</p>`,
+        1,
+        savedAt,
+        0,
+        0,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const pageOne = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<Record<string, unknown>>;
+      initialHasMore: boolean;
+      nextCursor: string | null;
+      snapshotAt: number;
+    };
+
+    expect(pageOne.initialHasMore).toBe(true);
+    expect(typeof pageOne.nextCursor).toBe('string');
+    expect(pageOne.articles).toHaveLength(25);
+    expect(pageOne.articles[24]?.id).toBe('cur-06');
+    expect('_cursor_ts' in pageOne.articles[0]!).toBe(false);
+
+    // Unsave two items from Page 1 and bookmark a new item after snapshotAt
+    db.prepare(
+      'UPDATE articles SET saved = 0, saved_at = NULL WHERE id IN (?, ?)',
+    ).run('cur-30', 'cur-12');
+    insertArticle.run(
+      'cur-after-snapshot',
+      'feed-saved',
+      'https://example.com/cur/after',
+      'After Snapshot',
+      'Summary',
+      '<p>Content</p>',
+      1,
+      pageOne.snapshotAt + 5_000,
+      0,
+      0,
+      baseTime,
+      baseTime,
+      baseTime,
+      pageOne.snapshotAt + 5_000,
+    );
+
+    const page2Url = new URL('http://localhost/api/articles');
+    page2Url.searchParams.set('saved', '1');
+    page2Url.searchParams.set('limit', '25');
+    page2Url.searchParams.set('snapshotAt', String(pageOne.snapshotAt));
+    page2Url.searchParams.set('cursor', pageOne.nextCursor!);
+
+    const page2Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: page2Url,
+    } as never);
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      articles: Array<Record<string, unknown>>;
+      nextCursor: string | null;
+    };
+
+    expect(page2.articles.map((a) => a.id)).toEqual([
+      'cur-05',
+      'cur-04',
+      'cur-03',
+      'cur-02',
+      'cur-01',
+    ]);
+    expect(page2.nextCursor).toBeNull();
+    expect('_cursor_ts' in page2.articles[0]!).toBe(false);
+
+    // Reject mismatched sort or snapshotAt on saved cursor
+    const badSortUrl = new URL(page2Url);
+    badSortUrl.searchParams.set('sort', 'ranked');
+    const badSortRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: badSortUrl,
+    } as never);
+    expect(badSortRes.status).toBe(400);
+
+    const cursorPlanRows = db
+      .prepare(
+        `
+        EXPLAIN QUERY PLAN
+        SELECT a.id
+        FROM articles a JOIN feeds f ON f.id = a.feed_id
+        WHERE a.saved = 1
+          AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?
+          AND (COALESCE(a.saved_at, a.updated_at, a.fetched_at), a.id) < (?, ?)
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        LIMIT 26 OFFSET 0
+      `,
+      )
+      .all(pageOne.snapshotAt, baseTime + 6_000, 'cur-06') as Array<{
+      detail: string;
+    }>;
+    expect(
+      cursorPlanRows.some((row) =>
+        row.detail.includes('idx_articles_saved_order'),
+      ),
+    ).toBe(true);
+  });
+
   it('projects external_url and comments_url across /saved load and GET /api/articles?saved=1', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();

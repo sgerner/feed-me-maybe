@@ -1,5 +1,6 @@
 export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
+export const MAX_OVERLAPPING_QUEUE_PAGES = 3;
 
 const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
 const PROTECTED_ARTICLES_QUEUE_PARAMS = new Set([
@@ -9,17 +10,17 @@ const PROTECTED_ARTICLES_QUEUE_PARAMS = new Set([
   'excludeIds',
   'excludeId',
   'feedId',
+  'cursor',
 ]);
 
 export type ArticlesQueuePagination = {
   kind: 'articles';
-  hasMore: boolean;
-  page: number;
-  limit: number;
-  removedCount: number;
+  nextCursor: string | null;
+  limit?: number;
   initialPage?: number;
   feedId?: string | null;
   params?: Record<string, string>;
+  overlapPages?: number;
 };
 
 export type SearchQueuePagination = {
@@ -27,6 +28,7 @@ export type SearchQueuePagination = {
   nextCursor: string | null;
   query: string;
   sort?: 'relevance' | 'recent';
+  overlapPages?: number;
 };
 
 export type RecoveryQueuePagination = {
@@ -43,6 +45,7 @@ export type RecoveryQueuePagination = {
     | 'rejected'
     | 'hide_on_open';
   query?: string;
+  overlapPages?: number;
 };
 
 export type ReaderQueuePagination =
@@ -50,9 +53,24 @@ export type ReaderQueuePagination =
 
 export type ReaderQueue = {
   ids: string[];
+  dismissedIds?: string[];
   source: string;
+  scope?: string;
   pagination?: ReaderQueuePagination | null;
 };
+
+export type ReaderQueueMutationAction =
+  | 'read'
+  | 'unread'
+  | 'save'
+  | 'unsave'
+  | 'hide'
+  | 'unhide'
+  | 'restore'
+  | 'thumbs_up'
+  | 'unthumbs_up'
+  | 'thumbs_down'
+  | 'boost';
 
 export function isActiveArticleReaderPage(
   pageState:
@@ -224,38 +242,39 @@ function normalizeQueuePagination(
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
+  const overlapPages =
+    typeof record.overlapPages === 'number' &&
+    Number.isFinite(record.overlapPages) &&
+    record.overlapPages > 0
+      ? Math.floor(record.overlapPages)
+      : undefined;
 
   if (record.kind === 'articles') {
-    const page =
-      typeof record.page === 'number' && Number.isFinite(record.page)
-        ? Math.max(1, Math.floor(record.page))
-        : 1;
+    const nextCursor =
+      typeof record.nextCursor === 'string' && record.nextCursor.trim()
+        ? record.nextCursor.trim()
+        : null;
     const limit =
       typeof record.limit === 'number' && Number.isFinite(record.limit)
         ? Math.min(200, Math.max(1, Math.floor(record.limit)))
         : 25;
-    const removedCount =
-      typeof record.removedCount === 'number' &&
-      Number.isFinite(record.removedCount)
-        ? Math.max(0, Math.floor(record.removedCount))
-        : 0;
     const initialPage =
       typeof record.initialPage === 'number' &&
-      Number.isFinite(record.initialPage)
-        ? Math.max(1, Math.floor(record.initialPage))
-        : 1;
+      Number.isFinite(record.initialPage) &&
+      record.initialPage >= 1
+        ? Math.floor(record.initialPage)
+        : undefined;
     return {
       kind: 'articles',
-      hasMore: Boolean(record.hasMore),
-      page,
+      nextCursor,
       limit,
-      removedCount,
-      initialPage,
+      ...(initialPage && initialPage > 1 ? { initialPage } : {}),
       feedId:
         typeof record.feedId === 'string' && record.feedId.trim()
           ? record.feedId.trim()
           : null,
       params: sanitizeStringRecord(record.params),
+      ...(overlapPages ? { overlapPages } : {}),
     };
   }
 
@@ -273,6 +292,7 @@ function normalizeQueuePagination(
       nextCursor,
       query: typeof record.query === 'string' ? record.query : '',
       ...(sort ? { sort } : {}),
+      ...(overlapPages ? { overlapPages } : {}),
     };
   }
 
@@ -311,20 +331,33 @@ function normalizeQueuePagination(
       ...(kindFilter ? { kindFilter } : {}),
       ...(reason ? { reason } : {}),
       ...(typeof record.query === 'string' ? { query: record.query } : {}),
+      ...(overlapPages ? { overlapPages } : {}),
     };
   }
 
   return null;
 }
 
+function normalizeQueueScope(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed && trimmed.length <= 128 && !hasControlChars(trimmed)
+    ? trimmed
+    : undefined;
+}
+
 export function normalizeReaderQueue(queue: ReaderQueue): ReaderQueue | null {
   const validSource = validateStreamOrigin(queue.source);
   if (!validSource) return null;
   const ids = deduplicateArticleIds(queue.ids);
+  const dismissedIds = deduplicateArticleIds(queue.dismissedIds ?? []);
+  const scope = normalizeQueueScope(queue.scope);
   const pagination = normalizeQueuePagination(queue.pagination) ?? null;
   return {
     ids,
+    ...(dismissedIds.length > 0 ? { dismissedIds } : {}),
     source: validSource,
+    ...(scope ? { scope } : {}),
     pagination,
   };
 }
@@ -334,23 +367,90 @@ export function serializeReaderQueue(queue: ReaderQueue): string | null {
   if (!normalized) return null;
   return JSON.stringify({
     ids: normalized.ids,
+    ...(normalized.dismissedIds?.length
+      ? { dismissedIds: normalized.dismissedIds }
+      : {}),
     source: normalized.source,
+    ...(normalized.scope ? { scope: normalized.scope } : {}),
     pagination: normalized.pagination ?? null,
   });
 }
 
+export function extendReaderQueue(
+  queue: ReaderQueue,
+  articleId: string,
+  options: {
+    direction?: 'next' | 'previous' | null;
+    neighbors?: {
+      previous?: string | null;
+      next?: string | null;
+    } | null;
+  } = {},
+): ReaderQueue {
+  const normalized = deduplicateArticleIds([articleId])[0];
+  if (!normalized || queue.ids.includes(normalized)) {
+    return queue;
+  }
+
+  const prevNeighbor = options.neighbors?.previous ?? null;
+  const nextNeighbor = options.neighbors?.next ?? null;
+
+  let nextIds: string[];
+  if (prevNeighbor) {
+    const prevIdx = queue.ids.indexOf(prevNeighbor);
+    if (prevIdx >= 0) {
+      nextIds = [
+        ...queue.ids.slice(0, prevIdx + 1),
+        normalized,
+        ...queue.ids.slice(prevIdx + 1),
+      ];
+      return { ...queue, ids: nextIds };
+    }
+  }
+
+  if (nextNeighbor) {
+    const nextIdx = queue.ids.indexOf(nextNeighbor);
+    if (nextIdx >= 0) {
+      nextIds = [
+        ...queue.ids.slice(0, nextIdx),
+        normalized,
+        ...queue.ids.slice(nextIdx),
+      ];
+      return { ...queue, ids: nextIds };
+    }
+  }
+
+  if (options.direction === 'previous') {
+    nextIds = [normalized, ...queue.ids];
+  } else {
+    nextIds = [...queue.ids, normalized];
+  }
+
+  return {
+    ...queue,
+    ids: nextIds,
+  };
+}
+
 /**
  * Parses and validates `feed-me-maybe:reader-queue` from `sessionStorage`.
- * Rejects malformed queues, queues that do not contain `articleId`, and stale
- * queues whose `source` does not match the active `from` stream origin.
+ * Rejects malformed queues and stale queues whose `source` does not match the
+ * active `from` stream origin. Accepts queues when `articleId` is in `ids` or
+ * `dismissedIds`, and extends the queue when stepping onto a same-stream
+ * fallback neighbor so `Previous` history and pagination survive.
  */
 export function parseStoredReaderQueue(
   raw: string | null | undefined,
   context: {
     articleId: string;
     rawFrom: string | null | undefined;
+    scope?: string | null;
     referrer?: string | null;
     currentOrigin?: string | null;
+    neighbors?: {
+      previous?: string | null;
+      next?: string | null;
+    } | null;
   },
 ): ReaderQueue | null {
   if (!raw || !context.articleId) return null;
@@ -369,16 +469,27 @@ export function parseStoredReaderQueue(
   const record = parsed as Record<string, unknown>;
   if (!Array.isArray(record.ids)) return null;
   const ids = deduplicateArticleIds(record.ids);
-  if (!ids.includes(context.articleId)) return null;
+  const dismissedIds = Array.isArray(record.dismissedIds)
+    ? deduplicateArticleIds(record.dismissedIds)
+    : [];
+
+  const storedScope = normalizeQueueScope(record.scope);
+  const expectedScope = normalizeQueueScope(context.scope);
+  if (storedScope && expectedScope && storedScope !== expectedScope) {
+    return null;
+  }
+  const effectiveScope = expectedScope ?? storedScope;
 
   const source = validateStreamOrigin(record.source);
   if (!source) return null;
 
+  let matchedExplicitFrom = false;
   if (context.rawFrom !== null && context.rawFrom !== undefined) {
     const validFrom = validateStreamOrigin(context.rawFrom);
     if (!validFrom || validFrom !== source) {
       return null;
     }
+    matchedExplicitFrom = true;
   } else {
     const referrerOrigin = extractSameOriginReferrer(
       context.referrer,
@@ -389,11 +500,246 @@ export function parseStoredReaderQueue(
     }
   }
 
-  return {
+  const pagination = normalizeQueuePagination(record.pagination) ?? null;
+  const baseQueue: ReaderQueue = {
     ids,
+    ...(dismissedIds.length > 0 ? { dismissedIds } : {}),
     source,
-    pagination: normalizeQueuePagination(record.pagination),
+    ...(effectiveScope ? { scope: effectiveScope } : {}),
+    pagination,
   };
+
+  if (
+    !ids.includes(context.articleId) &&
+    !dismissedIds.includes(context.articleId)
+  ) {
+    const hasPriorPages =
+      pagination?.kind === 'articles' && (pagination.initialPage ?? 1) > 1;
+    const connectedViaNeighbors = Boolean(
+      (context.neighbors?.previous &&
+        ids.includes(context.neighbors.previous)) ||
+      (context.neighbors?.next && ids.includes(context.neighbors.next)),
+    );
+    const canExtendFallback =
+      matchedExplicitFrom &&
+      ids.length > 0 &&
+      (connectedViaNeighbors || queueCanLoadMore(baseQueue) || hasPriorPages);
+    if (!canExtendFallback) {
+      return null;
+    }
+    return extendReaderQueue(baseQueue, context.articleId, {
+      neighbors: context.neighbors,
+    });
+  }
+
+  return baseQueue;
+}
+
+export function readDismissedQueueIds(
+  raw: string | null | undefined,
+  expectedOrigin: string | null | undefined,
+  expectedScope?: string | null,
+): string[] {
+  const validExpected = validateStreamOrigin(expectedOrigin);
+  if (!raw || !validExpected) return [];
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return [];
+    }
+    const storedScope = normalizeQueueScope(parsed.scope);
+    const normalizedExpectedScope = normalizeQueueScope(expectedScope);
+    if (
+      storedScope &&
+      normalizedExpectedScope &&
+      storedScope !== normalizedExpectedScope
+    ) {
+      return [];
+    }
+    if (validateStreamOrigin(parsed.source) !== validExpected) {
+      return [];
+    }
+    return Array.isArray(parsed.dismissedIds)
+      ? deduplicateArticleIds(parsed.dismissedIds)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseSearchStateTokens(rawQuery: string): Set<string> {
+  const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  const states = new Set<string>();
+  for (const token of tokens) {
+    if (token.startsWith('"') && token.endsWith('"')) continue;
+    const match = token.match(/^is:([a-z_]+(?:,[a-z_]+)*)$/i);
+    if (!match) continue;
+    for (const part of match[1].toLowerCase().split(',')) {
+      if (part) states.add(part);
+    }
+  }
+  return states;
+}
+
+/**
+ * Determines whether a reader triage mutation dismisses (`true`), restores (`false`),
+ * or leaves unchanged (`null`) an article's membership in the active reading queue.
+ */
+export function getQueueDismissalChange(
+  streamOrigin: string | null | undefined,
+  action: ReaderQueueMutationAction,
+): boolean | null {
+  const validOrigin = validateStreamOrigin(streamOrigin) ?? '/';
+  const url = new URL(validOrigin, INTERNAL_ORIGIN);
+  const pathname = url.pathname;
+
+  if (pathname === '/saved') {
+    if (action === 'unsave') return true;
+    if (action === 'save') return false;
+    return null;
+  }
+
+  if (pathname === '/recovery') {
+    const reason = (url.searchParams.get('reason') || '').trim().toLowerCase();
+    const kind = (url.searchParams.get('kind') || '').trim().toLowerCase();
+    if (action === 'restore' || action === 'unhide' || action === 'boost') {
+      return true;
+    }
+    if (reason === 'preference_model' || reason === 'hide_on_open') {
+      if (action === 'hide' || action === 'thumbs_down') return true;
+      return null;
+    }
+    if (reason === 'rejected' || (!reason && kind === 'rejected')) {
+      if (action === 'thumbs_down') return false;
+      return null;
+    }
+    if (action === 'hide' || action === 'thumbs_down') {
+      return false;
+    }
+    return null;
+  }
+
+  if (
+    pathname.startsWith('/feeds/') &&
+    url.searchParams.get('showHidden') === '1'
+  ) {
+    if (
+      action === 'restore' ||
+      action === 'unhide' ||
+      action === 'boost' ||
+      action === 'hide' ||
+      action === 'thumbs_down'
+    ) {
+      return true;
+    }
+    return null;
+  }
+
+  if (pathname === '/search') {
+    const rawQuery =
+      url.searchParams.get('q') || url.searchParams.get('query') || '';
+    const states = parseSearchStateTokens(rawQuery);
+    if (states.has('saved') && (action === 'unsave' || action === 'save')) {
+      return action === 'unsave';
+    }
+    if (states.has('rejected')) {
+      if (action === 'restore' || action === 'unhide' || action === 'boost') {
+        return true;
+      }
+      if (action === 'thumbs_down') return false;
+      return null;
+    }
+    if (states.has('hidden')) {
+      if (action === 'restore' || action === 'unhide' || action === 'boost') {
+        return true;
+      }
+      if (action === 'hide' || action === 'thumbs_down') return false;
+      return null;
+    }
+    if (states.has('read') && !states.has('unread')) {
+      if (action === 'unread') return true;
+      if (action === 'read') return false;
+    }
+    if (states.has('saved')) {
+      return null;
+    }
+  }
+
+  if (action === 'hide' || action === 'thumbs_down') return true;
+  if (
+    action === 'restore' ||
+    action === 'unhide' ||
+    action === 'boost' ||
+    action === 'thumbs_up'
+  ) {
+    return false;
+  }
+  return null;
+}
+
+export function isArticleDismissedFromStream(
+  streamOrigin: string | null | undefined,
+  state: {
+    saved: boolean;
+    hidden: boolean;
+    explicitlyHidden?: boolean;
+    disliked: boolean;
+  },
+): boolean {
+  const validOrigin = validateStreamOrigin(streamOrigin);
+  const anyHiddenOrDisliked = Boolean(
+    state.hidden || state.explicitlyHidden || state.disliked,
+  );
+  const normalStreamDismissed =
+    state.explicitlyHidden !== undefined
+      ? Boolean(state.explicitlyHidden || state.disliked)
+      : anyHiddenOrDisliked;
+  if (!validOrigin) {
+    return normalStreamDismissed;
+  }
+
+  const parsed = new URL(validOrigin, INTERNAL_ORIGIN);
+  const { pathname, searchParams } = parsed;
+
+  if (pathname === '/saved') {
+    return !state.saved;
+  }
+
+  if (pathname === '/recovery') {
+    const reason = searchParams.get('reason')?.trim().toLowerCase();
+    const kind = searchParams.get('kind')?.trim().toLowerCase();
+    if (reason === 'rejected' || (!reason && kind === 'rejected')) {
+      return !state.disliked;
+    }
+    if (!reason && kind === 'hidden') {
+      return !(state.hidden || state.explicitlyHidden);
+    }
+    return !anyHiddenOrDisliked;
+  }
+
+  if (
+    /^\/feeds\/[^/]+$/.test(pathname) &&
+    searchParams.get('showHidden') === '1'
+  ) {
+    return !(state.hidden || state.explicitlyHidden);
+  }
+
+  if (pathname === '/search') {
+    const rawQuery = searchParams.get('q') || searchParams.get('query') || '';
+    const states = parseSearchStateTokens(rawQuery);
+    if (states.has('saved')) {
+      return !state.saved;
+    }
+    if (states.has('rejected')) {
+      return !state.disliked;
+    }
+    if (states.has('hidden')) {
+      return !(state.hidden || state.explicitlyHidden);
+    }
+    return normalStreamDismissed;
+  }
+
+  return normalStreamDismissed;
 }
 
 export function queueCanLoadMore(
@@ -401,9 +747,6 @@ export function queueCanLoadMore(
 ): boolean {
   const pagination = queue?.pagination;
   if (!pagination) return false;
-  if (pagination.kind === 'articles') {
-    return pagination.hasMore;
-  }
   return Boolean(pagination.nextCursor);
 }
 
@@ -416,7 +759,7 @@ export function canSkipServerNeighbors(
   const index = queue.ids.indexOf(targetArticleId);
   if (index < 0) return false;
 
-  const dismissed = new Set(dismissedIds);
+  const dismissed = new Set([...(queue.dismissedIds ?? []), ...dismissedIds]);
   if (dismissed.has(targetArticleId)) return false;
 
   let hasQueuedPrevious = false;
@@ -455,7 +798,7 @@ export function countRemainingQueueItems(
   if (!queue) return 0;
   const index = queue.ids.indexOf(currentArticleId);
   if (index < 0) return 0;
-  const dismissed = new Set(dismissedIds);
+  const dismissed = new Set([...(queue.dismissedIds ?? []), ...dismissedIds]);
   let remaining = 0;
   for (let i = index + 1; i < queue.ids.length; i += 1) {
     if (!dismissed.has(queue.ids[i])) {
@@ -480,41 +823,25 @@ export function shouldPrefetchReaderQueue(
 
 export function getPaginationAttemptKey(
   queue: ReaderQueue | null | undefined,
+  currentArticleId?: string | null,
 ): string | null {
   const pagination = queue?.pagination;
   if (!queue || !pagination || !queueCanLoadMore(queue)) return null;
-  if (pagination.kind === 'articles') {
-    return `${queue.source}|articles|${pagination.page}|${queue.ids.length}`;
-  }
-  return `${queue.source}|${pagination.kind}|${pagination.nextCursor ?? ''}`;
+  const articlePart = currentArticleId ? `|${currentArticleId}` : '';
+  return `${queue.source}|${pagination.kind}|${pagination.nextCursor ?? ''}${articlePart}`;
 }
 
 export function buildQueueNextPageRequest(
   queue: ReaderQueue,
-  dismissedIds: readonly string[] = [],
+  _dismissedIds: readonly string[] = [],
 ): string | null {
+  void _dismissedIds;
   const pagination = queue.pagination;
   if (!pagination || !queueCanLoadMore(queue)) return null;
 
   if (pagination.kind === 'articles') {
+    if (!pagination.nextCursor) return null;
     const params = new URLSearchParams();
-    const nextPage = pagination.page + 1;
-    const dismissed = new Set(dismissedIds);
-    const activeIds = queue.ids.filter((id) => !dismissed.has(id));
-    const excludeSlice = activeIds.slice(-200);
-    const initialOffset =
-      ((pagination.initialPage ?? 1) - 1) * pagination.limit;
-    const computedOffset =
-      activeIds.length <= 200
-        ? initialOffset + excludeSlice.length
-        : Math.max(
-            0,
-            initialOffset +
-              pagination.page * pagination.limit -
-              pagination.removedCount -
-              dismissed.size,
-          );
-
     if (pagination.params) {
       for (const [key, value] of Object.entries(pagination.params)) {
         if (PROTECTED_ARTICLES_QUEUE_PARAMS.has(key)) continue;
@@ -524,15 +851,11 @@ export function buildQueueNextPageRequest(
     if (isSavedStreamOrigin(queue.source)) {
       params.set('saved', '1');
     }
-    params.set('page', String(nextPage));
-    params.set('offset', String(computedOffset));
-    params.set('limit', String(pagination.limit));
+    params.set('limit', String(pagination.limit ?? 25));
     if (pagination.feedId) {
       params.set('feedId', pagination.feedId);
     }
-    if (excludeSlice.length > 0) {
-      params.set('excludeIds', excludeSlice.join(','));
-    }
+    params.set('cursor', pagination.nextCursor);
     return `/api/articles?${params.toString()}`;
   }
 
@@ -579,6 +902,10 @@ export function applyQueuePageResponse(
   const pagination = queue.pagination;
   if (!pagination) return queue;
 
+  const mergedDismissed = deduplicateArticleIds([
+    ...(queue.dismissedIds ?? []),
+    ...dismissedIds,
+  ]);
   const record =
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
@@ -591,41 +918,44 @@ export function applyQueuePageResponse(
   );
   const incomingIds = deduplicateArticleIds(rawIds);
 
-  const existingSet = new Set([...queue.ids, ...dismissedIds]);
+  const existingSet = new Set([...queue.ids, ...mergedDismissed]);
   const appendedIds = incomingIds.filter((id) => !existingSet.has(id));
   const mergedIds = [...queue.ids, ...appendedIds];
-
-  if (pagination.kind === 'articles') {
-    const hasMore =
-      rawArticles.length >= pagination.limit && appendedIds.length > 0;
-    return {
-      ...queue,
-      ids: mergedIds,
-      pagination: {
-        ...pagination,
-        page: rawArticles.length > 0 ? pagination.page + 1 : pagination.page,
-        hasMore,
-      },
-    };
-  }
 
   const rawNextCursor =
     typeof record.nextCursor === 'string' && record.nextCursor.trim()
       ? record.nextCursor.trim()
       : null;
-  const nextCursor =
+  const candidateCursor =
     rawNextCursor &&
     rawNextCursor !== pagination.nextCursor &&
     rawArticles.length > 0
       ? rawNextCursor
       : null;
 
+  let nextCursor = candidateCursor;
+  let overlapPages: number | undefined;
+  if (candidateCursor && appendedIds.length === 0) {
+    const nextOverlap = (pagination.overlapPages ?? 0) + 1;
+    if (nextOverlap > MAX_OVERLAPPING_QUEUE_PAGES) {
+      nextCursor = null;
+    } else {
+      overlapPages = nextOverlap;
+    }
+  }
+
+  const { overlapPages: _prevOverlap, ...basePagination } = pagination;
+  void _prevOverlap;
+
+  const { dismissedIds: _prevDismissed, ...restQueue } = queue;
   return {
-    ...queue,
+    ...restQueue,
     ids: mergedIds,
+    ...(mergedDismissed.length > 0 ? { dismissedIds: mergedDismissed } : {}),
     pagination: {
-      ...pagination,
+      ...basePagination,
       nextCursor,
+      ...(overlapPages ? { overlapPages } : {}),
     },
   };
 }

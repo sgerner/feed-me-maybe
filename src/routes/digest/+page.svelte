@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext, onDestroy, onMount } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -29,6 +29,7 @@
     EMPTY_DIGEST_INCLUSION_COUNTS,
     inferDigestSynthesisStatus,
     type DigestArticle,
+    type DigestCluster,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
@@ -52,9 +53,13 @@
   let activeFeedId = $state<string | null>(null);
   let activeFeedTitle = $state('');
   let activeClusterFilter = $state<{
+    representativeId: string;
     title: string;
     articleIds: string[];
   } | null>(null);
+  let pendingClusterId = $state('');
+  let lastAppliedUrlSearch = $state<string | null>(null);
+  let querySyncTimer: ReturnType<typeof setTimeout> | null = null;
   let includedPagination = $state({ key: '', pages: 1 });
   let requestId = 0;
   let abortController: AbortController | null = null;
@@ -67,17 +72,180 @@
     return String(pageStore.data.userId || 'admin');
   }
 
-  const digestSource = $derived(
-    validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/digest',
+  function parseWindowDays(raw: string | null): number {
+    if (!raw) return 7;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return 7;
+    const rounded = Math.round(parsed);
+    return rounded >= 1 && rounded <= 30 ? rounded : 7;
+  }
+
+  function buildDigestUrl(opts: {
+    days: number;
+    query: string;
+    clusterId: string | null;
+    feedId: string | null;
+    showAll: boolean;
+  }): string {
+    const params = new SvelteURLSearchParams();
+    if (opts.days !== 7) {
+      params.set('days', String(opts.days));
+    }
+    const trimmedQuery = opts.query.trim();
+    if (trimmedQuery) {
+      params.set('q', trimmedQuery);
+    }
+    if (opts.clusterId) {
+      params.set('cluster', opts.clusterId);
+    }
+    if (opts.feedId) {
+      params.set('feedId', opts.feedId);
+    }
+    if (opts.showAll && !trimmedQuery && !opts.clusterId && !opts.feedId) {
+      params.set('all', '1');
+    }
+    const qs = params.toString();
+    return `/digest${qs ? `?${qs}` : ''}`;
+  }
+
+  const canonicalDigestUrl = $derived(
+    buildDigestUrl({
+      days: selectedDays,
+      query: allQuery,
+      clusterId:
+        activeClusterFilter?.representativeId || pendingClusterId || null,
+      feedId: activeFeedId,
+      showAll,
+    }),
   );
+
+  const digestSource = $derived(
+    validateStreamOrigin(canonicalDigestUrl) ?? '/digest',
+  );
+
+  async function syncDigestUrl(target = canonicalDigestUrl): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (pageStore.url.pathname !== '/digest') return;
+    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    const nextSearch = target.startsWith('/digest')
+      ? target.slice('/digest'.length)
+      : '';
+    lastAppliedUrlSearch = nextSearch;
+    if (target !== current) {
+      try {
+        await goto(target, { replace: true, reset: false });
+      } catch {
+        // Ignore URL sync failures in non-navigation contexts.
+      }
+    }
+  }
+
+  function scheduleDigestUrlSync(): void {
+    if (querySyncTimer) {
+      clearTimeout(querySyncTimer);
+    }
+    querySyncTimer = setTimeout(() => {
+      querySyncTimer = null;
+      void syncDigestUrl();
+    }, 200);
+  }
+
+  function resolveClusterFilterFromDigest(
+    data: WeeklyDigest & { clusters?: DigestCluster[] },
+    clusterId: string,
+  ): { representativeId: string; title: string; articleIds: string[] } | null {
+    const trimmed = clusterId.trim();
+    if (!trimmed) return null;
+    const allStories = [
+      ...(data.briefing?.topSignal || []),
+      ...(data.briefing?.worthYourTime || []),
+      ...(data.briefing?.whatChanged || []),
+      ...(data.topStories || []),
+      ...(data.missedStories || []),
+    ];
+    const matchedStory = allStories.find(
+      (story) =>
+        story.article.id === trimmed ||
+        story.relatedArticleIds.includes(trimmed),
+    );
+    const matchedCluster = (data.clusters || []).find(
+      (cluster) =>
+        cluster.representativeId === trimmed ||
+        cluster.articleIds.includes(trimmed),
+    );
+    const matchedArticle = data.allArticles.find((item) => item.id === trimmed);
+    if (!matchedStory && !matchedCluster && !matchedArticle) return null;
+    const representativeId =
+      matchedCluster?.representativeId ||
+      matchedStory?.article.id ||
+      matchedArticle?.id ||
+      trimmed;
+    const articleIds =
+      matchedCluster && matchedCluster.articleIds.length > 0
+        ? matchedCluster.articleIds
+        : matchedStory && matchedStory.relatedArticleIds.length > 0
+          ? matchedStory.relatedArticleIds
+          : [representativeId];
+    const title =
+      matchedStory?.article.title ||
+      data.allArticles.find((item) => item.id === representativeId)?.title ||
+      matchedArticle?.title ||
+      'Selected cluster';
+    return {
+      representativeId,
+      title,
+      articleIds,
+    };
+  }
+
+  function applyDigestParamsFromUrl(
+    searchParams: Pick<URLSearchParams, 'get'>,
+  ): {
+    daysChanged: boolean;
+  } {
+    const nextDays = parseWindowDays(
+      searchParams.get('days') ?? searchParams.get('windowDays'),
+    );
+    const daysChanged = nextDays !== selectedDays;
+    selectedDays = nextDays;
+
+    const nextQuery = searchParams.get('q') ?? '';
+    allQuery = nextQuery;
+
+    const nextCluster = (searchParams.get('cluster') ?? '').trim();
+    pendingClusterId = nextCluster;
+    if (!nextCluster) {
+      activeClusterFilter = null;
+    } else if (hasLoaded) {
+      activeClusterFilter = resolveClusterFilterFromDigest(digest, nextCluster);
+    }
+
+    const nextFeedId = (searchParams.get('feedId') ?? '').trim();
+    activeFeedId = nextFeedId || null;
+    if (!nextFeedId) {
+      activeFeedTitle = '';
+    } else if (hasLoaded) {
+      activeFeedTitle =
+        digest.activeFeeds.find((feed) => feed.feedId === nextFeedId)?.title ||
+        '';
+    }
+
+    const rawAll = searchParams.get('all');
+    showAll =
+      rawAll === '1' ||
+      rawAll === 'true' ||
+      nextQuery.trim().length > 0 ||
+      nextCluster.length > 0 ||
+      nextFeedId.length > 0;
+
+    return { daysChanged };
+  }
 
   function digestArticleHref(
     articleId: string,
     options: { queued?: boolean } = {},
   ): string {
     return buildReaderArticleHref(articleId, {
-      mode: 'app',
       from: digestSource,
       queued: options.queued,
     });
@@ -90,6 +258,7 @@
       const queue = normalizeReaderQueue({
         ids: deduplicateArticleIds(sectionIds),
         source: digestSource,
+        scope: offlineScope(),
         pagination: null,
       });
       if (!queue) return null;
@@ -357,9 +526,11 @@
 
   function filterByCluster(story: DigestStory) {
     resetIncludedPagination();
+    pendingClusterId = story.article.id;
     activeFeedId = null;
     activeFeedTitle = '';
     activeClusterFilter = {
+      representativeId: story.article.id,
       title: story.article.title,
       articleIds:
         story.relatedArticleIds.length > 0
@@ -367,6 +538,7 @@
           : [story.article.id],
     };
     showAll = true;
+    void syncDigestUrl();
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -377,6 +549,7 @@
     feedTitle = 'Unknown feed',
   ) {
     resetIncludedPagination();
+    pendingClusterId = '';
     activeClusterFilter = null;
     if (typeof feedId === 'string' && feedId.trim().length > 0) {
       activeFeedId = feedId;
@@ -387,6 +560,7 @@
       allQuery = formatFeedTitle(feedTitle);
     }
     showAll = true;
+    void syncDigestUrl();
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -396,14 +570,17 @@
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
+    void syncDigestUrl();
   }
 
   function clearIncludedFilters() {
     resetIncludedPagination();
+    pendingClusterId = '';
     activeClusterFilter = null;
     activeFeedId = null;
     activeFeedTitle = '';
     allQuery = '';
+    void syncDigestUrl();
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
@@ -445,6 +622,15 @@
       resetIncludedPagination();
       digest = data;
       selectedDays = nextDays;
+      if (pendingClusterId) {
+        activeClusterFilter = resolveClusterFilterFromDigest(
+          data,
+          pendingClusterId,
+        );
+        if (!activeClusterFilter) {
+          pendingClusterId = '';
+        }
+      }
       hasLoaded = true;
       if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
         statusAnnouncement =
@@ -485,6 +671,15 @@
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
         selectedDays = digest.windowDays || selectedDays;
+        if (pendingClusterId) {
+          activeClusterFilter = resolveClusterFilterFromDigest(
+            digest,
+            pendingClusterId,
+          );
+          if (!activeClusterFilter) {
+            pendingClusterId = '';
+          }
+        }
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
@@ -503,16 +698,41 @@
   }
 
   onMount(() => {
+    lastAppliedUrlSearch = pageStore.url.search;
+    applyDigestParamsFromUrl(pageStore.url.searchParams);
     void loadDigest();
     return () => abortController?.abort();
   });
+
+  onDestroy(() => {
+    if (querySyncTimer) {
+      clearTimeout(querySyncTimer);
+      querySyncTimer = null;
+    }
+  });
+
+  $effect(() => {
+    const url = pageStore.url;
+    if (url.pathname !== '/digest') return;
+    if (lastAppliedUrlSearch === null || lastAppliedUrlSearch === url.search) {
+      return;
+    }
+    lastAppliedUrlSearch = url.search;
+    const { daysChanged } = applyDigestParamsFromUrl(url.searchParams);
+    if (daysChanged) {
+      void loadDigest();
+    }
+  });
+
   function handleRefresh() {
     void loadDigest({ force: true });
   }
   function handleWindowChange(event: Event) {
     resetIncludedPagination();
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
+    selectedDays = parseWindowDays(
+      (event.currentTarget as HTMLSelectElement).value,
+    );
+    void syncDigestUrl();
     void loadDigest();
   }
 </script>
@@ -593,13 +813,16 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          value={String(selectedDays)}
           onchange={handleWindowChange}
           ><option value="1">Past day</option><option value="3"
             >Past 3 days</option
           ><option value="7">Past 7 days</option><option value="14"
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value="30">Past 30 days</option
+          >{#if ![1, 3, 7, 14, 30].includes(selectedDays)}<option
+              value={String(selectedDays)}>Past {selectedDays} days</option
+            >{/if}</select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"
@@ -1072,6 +1295,7 @@
               oninput={() => {
                 resetIncludedPagination();
                 if (allQuery.trim().length > 0) showAll = true;
+                scheduleDigestUrlSync();
               }}
             /><button
               type="button"
@@ -1083,6 +1307,7 @@
                   clearIncludedFilters();
                 } else {
                   showAll = true;
+                  void syncDigestUrl();
                 }
               }}
               >{isAllListVisible
