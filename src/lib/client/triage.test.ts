@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   advanceServerStateWatermark: vi.fn(async () => undefined),
+  recordServerMutationWatermark: vi.fn(async () => false),
+  refreshOfflineArticleBodies: vi.fn(async () => true),
   clearSupersededOfflineMutations: vi.fn(async () => 0),
   enqueueOfflineMutation: vi.fn(),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
@@ -20,6 +22,8 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
   advanceServerStateWatermark: mocks.advanceServerStateWatermark,
+  recordServerMutationWatermark: mocks.recordServerMutationWatermark,
+  refreshOfflineArticleBodies: mocks.refreshOfflineArticleBodies,
   clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
@@ -254,10 +258,53 @@ describe('shared client triage helper', () => {
       'art-live-save',
       'save',
     );
-    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
+      {
+        ...snapshot,
+        saved_at: 9_876_543,
+        syncedServerStateAt: 9_876_543,
+      },
+    ]);
     expect(mocks.advanceServerStateWatermark).toHaveBeenCalledWith(
       'user-1',
       9_876_543,
     );
+  });
+
+  it('triggers offline snapshot reconciliation when a live triage write detects a server backup rollback', async () => {
+    mocks.recordServerMutationWatermark.mockResolvedValueOnce(true);
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-post-restore',
+        previousServerStateAt: 2_000,
+        serverStateAt: 8_000,
+        changes: [
+          {
+            changed: true,
+            createdAt: 8_000,
+            after: {
+              read: true,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    await executeArticleTriage({
+      articleId: 'art-read-after-restore',
+      action: 'read',
+      scope: 'user-1',
+    });
+
+    expect(mocks.recordServerMutationWatermark).toHaveBeenCalledWith(
+      'user-1',
+      2_000,
+      8_000,
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('user-1');
   });
 });

@@ -2,8 +2,8 @@ import {
   getAllRecords,
   getMetaValue,
   normalizeOfflineScope,
-  putRecords,
   putMetaValue,
+  putRecords,
   replaceRecords,
   settleOutboxReplay,
 } from './db';
@@ -23,6 +23,7 @@ import {
   activateOfflineUser,
   applyMutationToCachedArticle,
   applyMutationsToCachedArticles,
+  recordServerMutationWatermark,
   refreshOfflineArticleBodies,
 } from './store';
 
@@ -49,6 +50,10 @@ export interface ReplayBatchResult {
   retainedSaves: number;
   stopped: boolean;
   lastError: string | null;
+}
+
+export function isAuthBlockedMutation(mutation: OfflineMutation): boolean {
+  return mutation.state === 'blocked' && mutation.blockedStatus === 401;
 }
 
 function compareMutationOrder(a: OfflineMutation, b: OfflineMutation): number {
@@ -286,6 +291,7 @@ export async function replayMutationBatch(
 }
 
 export const OFFLINE_OUTBOX_CHANGE_EVENT = 'feed-me-maybe:outbox-change';
+export const OFFLINE_OUTBOX_CHANGED_EVENT = OFFLINE_OUTBOX_CHANGE_EVENT;
 
 export interface OfflineOutboxChangeDetail {
   scope: string;
@@ -309,10 +315,7 @@ function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
   const blocked = mutations.some(
     (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
   );
-  const needsSignIn = mutations.some(
-    (mutation) =>
-      mutation.state === 'blocked' && mutation.blockedStatus === 401,
-  );
+  const needsSignIn = mutations.some(isAuthBlockedMutation);
   globalThis.dispatchEvent(
     new CustomEvent<OfflineOutboxChangeDetail>(OFFLINE_OUTBOX_CHANGE_EVENT, {
       detail: {
@@ -323,6 +326,14 @@ function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
       },
     }),
   );
+}
+
+export async function notifyOfflineOutboxChanged(
+  userScope: string,
+): Promise<void> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
+  emitOutboxChange(scope, mutations);
 }
 
 function createId(prefix: string): string {
@@ -361,6 +372,25 @@ export function requeueBlockedMutations(
   );
 }
 
+export function requeueUnauthorizedMutations(
+  mutations: OfflineMutation[],
+  now = Date.now(),
+): OfflineMutation[] {
+  return mutations.map((mutation) =>
+    isAuthBlockedMutation(mutation)
+      ? {
+          ...mutation,
+          attempts: 0,
+          nextAttemptAt: now,
+          state: 'pending' as const,
+          processingAt: undefined,
+          lastError: undefined,
+          blockedStatus: undefined,
+        }
+      : mutation,
+  );
+}
+
 export function resetPendingMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
@@ -376,7 +406,11 @@ export function resetPendingMutations(
 }
 
 export function isOfflineQueueDrained(result: OfflineReplayResult): boolean {
-  return result.state !== 'retrying' && result.nextAttemptAt === null;
+  return (
+    result.state !== 'retrying' &&
+    result.nextAttemptAt === null &&
+    !result.needsSignIn
+  );
 }
 
 export async function retryUnauthorizedMutations(
@@ -385,27 +419,11 @@ export async function retryUnauthorizedMutations(
 ): Promise<OfflineMutation[]> {
   const scope = normalizeOfflineScope(userScope);
   const mutations = await getOfflineMutations(scope);
-  const unauthorized = mutations.filter(
-    (mutation) =>
-      mutation.state === 'blocked' && mutation.blockedStatus === 401,
-  );
-  if (unauthorized.length === 0) return [];
-  const nextMutations = mutations.map((mutation) =>
-    mutation.state === 'blocked' && mutation.blockedStatus === 401
-      ? {
-          ...mutation,
-          attempts: 0,
-          nextAttemptAt: now,
-          state: 'pending' as const,
-          processingAt: undefined,
-          lastError: undefined,
-          blockedStatus: undefined,
-        }
-      : mutation,
-  );
+  const nextMutations = requeueUnauthorizedMutations(mutations, now);
   const requeued = nextMutations.filter(
     (mutation, index) => mutation !== mutations[index],
   );
+  if (requeued.length === 0) return [];
   await putRecords('outbox', requeued);
   emitOutboxChange(scope, nextMutations);
   return requeued;
@@ -525,8 +543,10 @@ export async function enqueueOfflineMutations(
 
     const built = await withOutboxLock(scope, async () => {
       const existing = await getScopedMutations(scope);
+      const existingById = new Map(existing.map((item) => [item.id, item]));
       let nextSequence = Math.max(
         Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+        0,
         ...existing.map((mutation) => mutation.sequence),
       );
       const items: OfflineMutation[] = [];
@@ -548,8 +568,11 @@ export async function enqueueOfflineMutations(
       const removed = existing
         .filter((item) => !nextKeys.has(item.id))
         .map((item) => item.id);
+      const recordsToWrite = next.filter(
+        (item) => existingById.get(item.id) !== item,
+      );
 
-      await replaceRecords('outbox', next, removed);
+      await replaceRecords('outbox', recordsToWrite, removed);
       await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
       await applyMutationsToCachedArticles(
         scope,
@@ -689,7 +712,8 @@ async function replayScopedMutations(
   let retried = 0;
   let blocked = 0;
   let conflicts = 0;
-  let retainedSaves = 0;
+  let newlyRetainedSaves = 0;
+  let rollbackDetected = false;
   let lastError: string | null = null;
   let lastBatchTime = options.now ?? Date.now();
   const attempted404SaveIds = new Set<string>();
@@ -711,12 +735,44 @@ async function replayScopedMutations(
             ...requestInit,
             signal: AbortSignal.timeout(15_000),
           });
+          let parsedError: string | undefined;
+          const rawText = await response.text().catch(() => '');
+          if (rawText) {
+            try {
+              const parsed = JSON.parse(rawText) as {
+                error?: unknown;
+                previousServerStateAt?: unknown;
+                serverStateAt?: unknown;
+              };
+              const prevWatermark =
+                typeof parsed.previousServerStateAt === 'number'
+                  ? parsed.previousServerStateAt
+                  : undefined;
+              const nextWatermark =
+                typeof parsed.serverStateAt === 'number'
+                  ? parsed.serverStateAt
+                  : undefined;
+              if (prevWatermark !== undefined || nextWatermark !== undefined) {
+                const detected = await recordServerMutationWatermark(
+                  scope,
+                  prevWatermark,
+                  nextWatermark,
+                );
+                if (detected) rollbackDetected = true;
+              }
+              if (!response.ok && typeof parsed.error === 'string') {
+                parsedError = parsed.error;
+              }
+            } catch {
+              // Non-JSON response body (e.g. plain-text 404 or gateway error).
+            }
+          }
           return {
             ok: response.ok,
             status: response.status,
             error: response.ok
               ? undefined
-              : await response.text().catch(() => undefined),
+              : (parsedError ?? (rawText || undefined)),
           };
         } catch (error) {
           return {
@@ -734,13 +790,16 @@ async function replayScopedMutations(
       },
     );
 
+    const original = new Map(all.map((mutation) => [mutation.id, mutation]));
     for (const updated of result.updated) {
       if (updated.type === 'save' && updated.blockedStatus === 404) {
         attempted404SaveIds.add(updated.id);
+        if (original.get(updated.id)?.blockedStatus !== 404) {
+          newlyRetainedSaves += 1;
+        }
       }
     }
 
-    const original = new Map(all.map((mutation) => [mutation.id, mutation]));
     await settleOutboxReplay(
       result.updated.filter(
         (mutation) => original.get(mutation.id) !== mutation,
@@ -752,7 +811,6 @@ async function replayScopedMutations(
     retried += result.retried;
     blocked += result.blocked;
     conflicts += result.conflicts;
-    retainedSaves += result.retainedSaves;
     if (result.lastError) lastError = result.lastError;
 
     const attempted =
@@ -789,7 +847,8 @@ async function replayScopedMutations(
     }
   }
 
-  if (retainedSaves > 0) {
+  if (newlyRetainedSaves > 0) {
+    rollbackDetected = true;
     await putMetaValue(`save-404-rollback:${scope}`, 1);
   }
 
@@ -798,6 +857,7 @@ async function replayScopedMutations(
     await putMetaValue(`outbox-last-synced:${scope}`, lastBatchTime);
   }
   emitOutboxChange(scope, remaining);
+  const needsSignIn = remaining.some(isAuthBlockedMutation);
   const activePending = remaining.filter(
     (mutation) =>
       (mutation.state === 'pending' && mutation.blockedStatus !== 404) ||
@@ -811,11 +871,13 @@ async function replayScopedMutations(
 
   let state: OfflineSyncStatus['state'] = 'idle';
   if (retried > 0 || activePending.length > 0) state = 'retrying';
-  else if (blocked > 0 || conflicts > 0) state = 'blocked';
+  else if (blocked > 0 || conflicts > 0 || needsSignIn) state = 'blocked';
   else if (synced > 0) state = 'idle';
 
   return {
     state,
+    needsSignIn,
+    ...(rollbackDetected ? { rollbackDetected: true } : {}),
     synced,
     retried,
     blocked,
@@ -924,7 +986,7 @@ export async function retryBlockedOfflineMutations(
     emitOutboxChange(scope, nextMutations);
   }
   const result = await replayOfflineMutations(scope, { ...options, now });
-  if (result.synced > 0 || result.conflicts > 0) {
+  if (result.synced > 0 || result.conflicts > 0 || result.rollbackDetected) {
     await refreshCachedSnapshot(scope, {
       force: true,
       fetchImpl: options.fetchImpl,
@@ -984,10 +1046,7 @@ export async function getOfflineSyncStatus(
   );
   return {
     state: blocked ? 'blocked' : 'idle',
-    needsSignIn: mutations.some(
-      (mutation) =>
-        mutation.state === 'blocked' && mutation.blockedStatus === 401,
-    ),
+    needsSignIn: mutations.some(isAuthBlockedMutation),
     pendingCount: pending.length,
     lastSyncedAt: typeof lastSyncedAt === 'number' ? lastSyncedAt : null,
     nextAttemptAt:

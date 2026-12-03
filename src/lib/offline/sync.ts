@@ -1,3 +1,4 @@
+import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { normalizeOfflineScope } from './db';
 import {
   getOfflineSyncStatus,
@@ -21,6 +22,8 @@ export function installOfflineSync(
   if (typeof window === 'undefined') return () => undefined;
 
   const normalizedScope = normalizeOfflineScope(userScope);
+  const replayFetch: typeof fetch = (input, init) =>
+    fetchWithCsrf(input, init, options.fetchImpl);
   let replaying = false;
   let queuedReplay: {
     forceSnapshot: boolean;
@@ -91,10 +94,10 @@ export function installOfflineSync(
         const shouldRetryUnauthorized = retryExpiredSession;
         retryExpiredSession = false;
         const result = await replayOfflineMutations(normalizedScope, {
-          fetchImpl: options.fetchImpl,
+          fetchImpl: options.fetchImpl ? replayFetch : replayFetch,
           retryUnauthorized: shouldRetryUnauthorized,
         });
-        sawBlockedReplay = result.blocked > 0;
+        sawBlockedReplay = Boolean(result.blocked > 0 || result.needsSignIn);
         options.onReplay?.(result);
         scheduleRetry(result);
         const statusAfterReplay =
@@ -106,10 +109,18 @@ export function installOfflineSync(
           result.blocked > 0 &&
           !statusAfterReplay.needsSignIn,
         );
-        if (result.synced > 0 || result.conflicts > 0 || hasNonAuthBlocked) {
+        if (
+          result.synced > 0 ||
+          result.conflicts > 0 ||
+          result.rollbackDetected ||
+          hasNonAuthBlocked
+        ) {
           pendingSnapshotForce = true;
         }
-        if (isOfflineQueueDrained(result)) {
+        if (result.rollbackDetected && !result.needsSignIn) {
+          pendingSnapshotForce = false;
+          await refreshSnapshot(true);
+        } else if (isOfflineQueueDrained(result)) {
           if (pendingSnapshotForce) {
             pendingSnapshotForce = false;
             void refreshSnapshot(true);
@@ -175,10 +186,16 @@ export function installOfflineSync(
       message.scope === normalizedScope &&
       message.result
     ) {
-      sawBlockedReplay = message.result.blocked > 0;
+      sawBlockedReplay = Boolean(
+        message.result.blocked > 0 || message.result.needsSignIn,
+      );
       options.onReplay?.(message.result);
       scheduleRetry(message.result);
-      if (message.result.synced > 0 || message.result.conflicts > 0) {
+      if (
+        message.result.synced > 0 ||
+        message.result.conflicts > 0 ||
+        message.result.rollbackDetected
+      ) {
         void refreshSnapshot(true);
       }
       return;

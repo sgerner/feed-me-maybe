@@ -5,6 +5,7 @@ import {
 } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import * as offline from '#lib/offline/index.ts';
 import {
   advanceServerStateWatermark,
   applyMutationToCachedArticle,
@@ -14,6 +15,27 @@ import {
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+
+async function recordMutationWatermarkAndRefreshIfRolledBack(
+  scope: string,
+  previousServerStateAt?: number | null,
+  nextServerStateAt?: number | null,
+): Promise<void> {
+  const registry = offline as Record<string, unknown>;
+  const recordWatermark = registry['recordServerMutationWatermark'];
+  if (typeof recordWatermark !== 'function') {
+    return;
+  }
+  const rolledBack = await (
+    recordWatermark as typeof offline.recordServerMutationWatermark
+  )(scope, previousServerStateAt, nextServerStateAt).catch(() => false);
+  const refreshBodies = registry['refreshOfflineArticleBodies'];
+  if (rolledBack && typeof refreshBodies === 'function') {
+    void (refreshBodies as typeof offline.refreshOfflineArticleBodies)(
+      scope,
+    ).catch(() => false);
+  }
+}
 
 export type TriageAction =
   | 'read'
@@ -112,6 +134,16 @@ export async function executeArticleTriage(options: {
     throw new UnauthorizedError();
   }
   if (!res.ok) {
+    const errPayload = (await res.json().catch(() => null)) as {
+      serverStateAt?: number;
+    } | null;
+    if (typeof errPayload?.serverStateAt === 'number') {
+      await recordMutationWatermarkAndRefreshIfRolledBack(
+        scope,
+        undefined,
+        errPayload.serverStateAt,
+      );
+    }
     if (res.status === 404 && action === 'unsave') {
       await clearSupersededOfflineMutations(
         scope,
@@ -133,6 +165,8 @@ export async function executeArticleTriage(options: {
 
   const result = (await res.json()) as {
     operationId: string;
+    previousServerStateAt?: number;
+    serverStateAt?: number;
     changes: Array<{
       changed: boolean;
       createdAt?: number;
@@ -142,6 +176,14 @@ export async function executeArticleTriage(options: {
   const change = result.changes[0];
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
+  const effectiveWatermark =
+    typeof result.serverStateAt === 'number' &&
+    Number.isFinite(result.serverStateAt)
+      ? Math.floor(result.serverStateAt)
+      : typeof change?.createdAt === 'number' &&
+          Number.isFinite(change.createdAt)
+        ? Math.floor(change.createdAt)
+        : undefined;
 
   await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
     () => 0,
@@ -150,17 +192,32 @@ export async function executeArticleTriage(options: {
     cacheSnapshot &&
     (action === 'save' || action === 'thumbs_up' || action === 'boost')
   ) {
-    await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    const enrichedSnapshot = {
+      ...cacheSnapshot,
+      ...(action === 'save' && typeof change?.createdAt === 'number'
+        ? { saved_at: change.createdAt }
+        : {}),
+      ...(action === 'save' && effectiveWatermark !== undefined
+        ? { syncedServerStateAt: effectiveWatermark }
+        : {}),
+    } as OfflineArticle;
+    await cacheArticles(scope, [enrichedSnapshot]).catch(() => undefined);
   } else {
     await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
       () => undefined,
     );
   }
   if (
-    typeof change?.createdAt === 'number' &&
-    Number.isFinite(change.createdAt)
+    typeof result.previousServerStateAt === 'number' ||
+    typeof result.serverStateAt === 'number'
   ) {
-    await advanceServerStateWatermark(scope, change.createdAt).catch(
+    await recordMutationWatermarkAndRefreshIfRolledBack(
+      scope,
+      result.previousServerStateAt,
+      effectiveWatermark,
+    );
+  } else if (effectiveWatermark !== undefined) {
+    await advanceServerStateWatermark(scope, effectiveWatermark).catch(
       () => undefined,
     );
   }

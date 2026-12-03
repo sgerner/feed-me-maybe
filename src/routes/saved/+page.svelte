@@ -10,8 +10,11 @@
     cacheSavedArticles,
     getServerStateWatermark,
     hasSyntheticOfflineFallback,
+    OFFLINE_ARTICLES_CHANGED_EVENT,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
+    shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
@@ -38,13 +41,19 @@
   const isSyntheticFallback = $derived(
     hasSyntheticOfflineFallback(page.data, data),
   );
+  const hasLiveSnapshot = $derived(
+    savedSnapshotAt !== null && savedSnapshotAt > 0,
+  );
+  const ignoreStaleFallback = $derived(
+    shouldIgnoreStaleOfflineFallback(isSyntheticFallback, hasLiveSnapshot),
+  );
 
   const localOnlySavedCount = $derived(
     articles.filter((item) => item.local_only).length,
   );
 
   const savedCount = $derived(
-    isSyntheticFallback
+    isSyntheticFallback && !ignoreStaleFallback
       ? articles.length
       : Math.max(
           0,
@@ -60,8 +69,12 @@
     const params: Record<string, string> = {
       saved: '1',
     };
-    if (data.snapshotAt > 0) {
-      params.snapshotAt = String(data.snapshotAt);
+    const effectiveSnapshotAt =
+      ignoreStaleFallback && savedSnapshotAt
+        ? savedSnapshotAt
+        : data.snapshotAt;
+    if (effectiveSnapshotAt > 0) {
+      params.snapshotAt = String(effectiveSnapshotAt);
     }
     return params;
   });
@@ -72,6 +85,15 @@
 
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
+    if (
+      shouldIgnoreStaleOfflineFallback(
+        hasSyntheticOfflineFallback(page.data, data),
+        untrack(() => savedSnapshotAt !== null && savedSnapshotAt > 0),
+      )
+    ) {
+      lastLoadedArticles = loadedArticles;
+      return;
+    }
     lastLoadedArticles = loadedArticles;
     if (data.snapshotAt !== savedSnapshotAt) {
       savedSnapshotAt = data.snapshotAt;
@@ -156,6 +178,7 @@
           savedOnly: true,
           includeRetainedSaved: currentPage === 1,
           isFullSavedSnapshot: isFullSinglePage,
+          snapshotAt,
         },
       );
       if (cancelled) return;
@@ -202,9 +225,17 @@
       });
     };
 
+    const onPrivateDataCleared = () => {
+      articles = articles.filter((item) => !item.local_only);
+    };
+
     window.addEventListener(
-      'feed-me-maybe:offline-articles-changed',
+      OFFLINE_ARTICLES_CHANGED_EVENT,
       onOfflineArticlesChanged,
+    );
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      onPrivateDataCleared,
     );
 
     void (async () => {
@@ -243,8 +274,12 @@
     return () => {
       cancelled = true;
       window.removeEventListener(
-        'feed-me-maybe:offline-articles-changed',
+        OFFLINE_ARTICLES_CHANGED_EVENT,
         onOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        onPrivateDataCleared,
       );
     };
   });

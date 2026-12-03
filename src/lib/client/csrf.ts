@@ -7,7 +7,9 @@ const CSRF_HEADER_NAME = 'x-csrf-token';
  * and installed PWAs consistent when Origin is omitted.
  */
 export function getCsrfToken(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
+    return null;
+  }
 
   const prefix = `${CSRF_COOKIE_NAME}=`;
   const cookie = document.cookie
@@ -38,29 +40,49 @@ export type CsrfRequestInit = RequestInit & {
   timeoutMs?: number | null;
 };
 
-export function fetchWithCsrf(
-  input: RequestInfo | URL,
-  init: CsrfRequestInit = {},
-): Promise<Response> {
-  const { timeoutMs, ...requestInit } = init;
+function buildRequestSignal(
+  requestSignal: AbortSignal | null | undefined,
+  timeoutMs: number | null | undefined,
+): AbortSignal | undefined {
   const effectiveTimeoutMs =
     timeoutMs === null
       ? undefined
       : (timeoutMs ??
-        (requestInit.signal == null
-          ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
-          : undefined));
+        (requestSignal == null ? DEFAULT_CSRF_FETCH_TIMEOUT_MS : undefined));
   const timeoutSignal =
     effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
       ? AbortSignal.timeout(effectiveTimeoutMs)
       : undefined;
-  const signal =
-    requestInit.signal && timeoutSignal
-      ? AbortSignal.any([requestInit.signal, timeoutSignal])
-      : (requestInit.signal ?? timeoutSignal);
-  return fetch(input, {
+  return requestSignal && timeoutSignal
+    ? AbortSignal.any([requestSignal, timeoutSignal])
+    : (requestSignal ?? timeoutSignal);
+}
+
+export async function fetchWithCsrf(
+  input: RequestInfo | URL,
+  init: CsrfRequestInit = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+  const { timeoutMs, ...requestInit } = init;
+  const initialToken = getCsrfToken();
+  const initialSignal = buildRequestSignal(requestInit.signal, timeoutMs);
+  const response = await fetchImpl(input, {
     ...requestInit,
     headers: csrfHeaders(requestInit.headers),
-    ...(signal ? { signal } : {}),
+    ...(initialSignal ? { signal: initialSignal } : {}),
   });
+
+  if (response.status === 403 && !(input instanceof Request)) {
+    const rotatedToken = getCsrfToken();
+    if (rotatedToken && rotatedToken !== initialToken) {
+      const retrySignal = buildRequestSignal(requestInit.signal, timeoutMs);
+      return fetchImpl(input, {
+        ...requestInit,
+        headers: csrfHeaders(requestInit.headers),
+        ...(retrySignal ? { signal: retrySignal } : {}),
+      });
+    }
+  }
+
+  return response;
 }

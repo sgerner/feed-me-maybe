@@ -18,12 +18,14 @@ import {
   isOfflineQueueDrained,
   replayOfflineMutations,
 } from './lib/offline/outbox';
-import { refreshOfflineArticleBodies } from './lib/offline/store';
+import {
+  PRIVATE_CACHE_NAMES,
+  refreshOfflineArticleBodies,
+} from './lib/offline/store';
 
 declare let self: ServiceWorkerGlobalScope & typeof globalThis;
 
 const OFFLINE_SYNC_TAG = 'feed-me-maybe-outbox-v1';
-const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
 
 setCacheNameDetails({ prefix: 'feed-me-maybe' });
 // Activate updates after existing tabs close so their lazy chunks stay cached.
@@ -47,7 +49,9 @@ function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
         data: [
           {
             feeds: 1,
+            feedCategories: 1,
             pinnedSearches: 1,
+            savedSearches: 1,
             sessionId: 2,
             userId: 3,
             globalSettings: 4,
@@ -202,9 +206,25 @@ async function replayForClients(scope?: string): Promise<void> {
   await refreshOfflineArticleBodies(resolvedScope, fetchImpl).catch(
     () => false,
   );
-  const result = await replayOfflineMutations(resolvedScope, {
+  let result = await replayOfflineMutations(resolvedScope, {
     fetchImpl,
   });
+  if (result.rollbackDetected && !result.needsSignIn) {
+    await refreshOfflineArticleBodies(resolvedScope, fetchImpl).catch(
+      () => false,
+    );
+    const followUp = await replayOfflineMutations(resolvedScope, {
+      fetchImpl,
+    });
+    result = {
+      ...followUp,
+      synced: result.synced + followUp.synced,
+      retried: result.retried + followUp.retried,
+      blocked: result.blocked + followUp.blocked,
+      conflicts: result.conflicts + followUp.conflicts,
+      rollbackDetected: true,
+    };
+  }
   if (result.synced > 0 && isOfflineQueueDrained(result)) {
     await refreshOfflineArticleBodies(resolvedScope, fetchImpl).catch(
       () => false,

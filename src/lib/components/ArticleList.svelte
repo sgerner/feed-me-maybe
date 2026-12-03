@@ -1426,6 +1426,18 @@
       const rawSort = pageStore.url.searchParams.get('sort');
       const sort: OfflineArticleSort =
         rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+      const categoryFilter =
+        typeof loadMoreSearchParams.category === 'string'
+          ? loadMoreSearchParams.category.trim()
+          : '';
+      const feedCategoryById: Record<string, string> = Object.create(null);
+      if (categoryFilter && Array.isArray(pageStore.data.feeds)) {
+        for (const feed of pageStore.data.feeds) {
+          if (feed?.id && typeof feed.category === 'string') {
+            feedCategoryById[feed.id] = feed.category.trim();
+          }
+        }
+      }
       const cached = await getCachedArticles(offlineScope(), {
         limit: 150,
         savedOnly,
@@ -1433,6 +1445,7 @@
         visibleOnly: !savedOnly && feedbackMode !== 'boost',
         feedId,
         category: !savedOnly && categoryFilter ? categoryFilter : undefined,
+        feedCategoryById,
         sort,
       });
       const seen = new SvelteSet(
@@ -1440,7 +1453,20 @@
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        const effectiveArticle =
+          article.feed_category === undefined &&
+          article.feed_id &&
+          feedCategoryById[article.feed_id] !== undefined
+            ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+            : article;
+        if (
+          !savedOnly &&
+          !matchesOfflineVisibility(effectiveArticle, {
+            category: categoryFilter,
+          })
+        ) {
+          return false;
+        }
         if (feedId && article.feed_id !== feedId) return false;
         if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);

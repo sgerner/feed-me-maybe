@@ -32,7 +32,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     .prepare(
       `
     SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.rejected,
+           a.published_at, a.fetched_at, a.saved, a.saved_at, a.read, a.hidden, a.rejected,
            a.thumbs_up, a.thumbs_down, a.cleared_at,
            (${hideReasonExpr}) as hide_reason,
            (${stateChangedExpr}) as state_changed_at,

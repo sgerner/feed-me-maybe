@@ -7,14 +7,19 @@ import {
   computeActiveHeadingId,
   computeCollapsedOutlineScrollTop,
   computeReturnTargetScrollTop,
+  computeSpeechComfortBottomLimit,
   createReadingProgressCache,
   createScrollFrameCoalescer,
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
+  getReaderScrollBehavior,
   MAX_READING_PROGRESS_ENTRIES,
+  openClosedDetailsAncestors,
   READING_PROGRESS_DEBOUNCE_MS,
   READING_PROGRESS_STORAGE_KEY,
   resolveHeadingElements,
+  scrollElementIntoContainer,
+  scrollElementTo,
   type SavedReadingProgress,
 } from './reader-scroll';
 
@@ -649,5 +654,167 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
     );
     expect(readerSource).toContain('let outlineOpen = $state(false);');
     expect(readerSource).toContain('data-reader-return-pill');
+  });
+
+  it('opens nested closed <details> ancestors up to boundary without opening boundary or outer disclosures', () => {
+    const { document } = parseHTML(
+      '<!doctype html><html><body>' +
+        '<details id="outer-menu"><summary>Outer</summary>' +
+        '<article id="reader-boundary">' +
+        '<details id="section-a"><summary>Section A</summary>' +
+        '<details id="section-b"><summary>Section B</summary><p id="target">Nested prose</p></details>' +
+        '</details>' +
+        '<details id="sibling-closed"><summary>Sibling</summary><p>Untouched</p></details>' +
+        '</article>' +
+        '</details>' +
+        '</body></html>',
+    );
+    const outerMenu = document.getElementById('outer-menu')!;
+    const boundary = document.getElementById('reader-boundary')!;
+    const sectionA = document.getElementById('section-a')!;
+    const sectionB = document.getElementById('section-b')!;
+    const siblingClosed = document.getElementById('sibling-closed')!;
+    const target = document.getElementById('target')!;
+
+    openClosedDetailsAncestors(target, boundary);
+
+    expect(sectionA.hasAttribute('open')).toBe(true);
+    expect(sectionB.hasAttribute('open')).toBe(true);
+    expect(outerMenu.hasAttribute('open')).toBe(false);
+    expect(siblingClosed.hasAttribute('open')).toBe(false);
+  });
+
+  it('resolves reduced-motion scroll behavior, scrolls containers with clamping/comfort bands/fallbacks, and clears action bar + mobile status strip', () => {
+    expect(getReaderScrollBehavior(undefined)).toBe('smooth');
+    expect(
+      getReaderScrollBehavior({
+        matchMedia: vi.fn().mockReturnValue({ matches: false }),
+      }),
+    ).toBe('smooth');
+    expect(
+      getReaderScrollBehavior({
+        matchMedia: vi.fn().mockReturnValue({ matches: true }),
+      }),
+    ).toBe('auto');
+
+    // scrollElementTo: smooth preserves scrollTo delegation; auto guarantees synchronous scrollTop sync
+    const smoothEl = {
+      scrollTop: 10,
+      scrollTo: vi.fn(),
+    } as unknown as HTMLElement;
+    scrollElementTo(smoothEl, 240, 'smooth');
+    expect(smoothEl.scrollTo).toHaveBeenCalledWith({
+      top: 240,
+      behavior: 'smooth',
+    });
+    expect(smoothEl.scrollTop).toBe(10);
+
+    const autoEl = {
+      scrollTop: 10,
+      scrollTo: vi.fn(),
+    } as unknown as HTMLElement;
+    scrollElementTo(autoEl, 240, 'auto');
+    expect(autoEl.scrollTo).toHaveBeenCalledWith({
+      top: 240,
+      behavior: 'auto',
+    });
+    expect(autoEl.scrollTop).toBe(240);
+
+    const legacyEl = { scrollTop: 0 } as unknown as HTMLElement;
+    scrollElementTo(legacyEl, 180, 'smooth');
+    expect(legacyEl.scrollTop).toBe(180);
+
+    // scrollElementIntoContainer: comfortBand short-circuit, clamping modes, and scrollIntoView fallback
+    const makeRect = (top: number, bottom: number) =>
+      ({
+        top,
+        bottom,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: bottom - top,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const container = {
+      scrollTop: 200,
+      scrollHeight: 1000,
+      clientHeight: 500,
+      getBoundingClientRect: () => makeRect(0, 500),
+      scrollTo: vi.fn(),
+    } as unknown as HTMLElement;
+    const targetInComfort = {
+      getBoundingClientRect: () => makeRect(120, 260),
+      scrollIntoView: vi.fn(),
+    } as unknown as HTMLElement;
+
+    expect(
+      scrollElementIntoContainer(container, targetInComfort, {
+        behavior: 'smooth',
+        comfortBand: { topOffset: 72, getBottomLimit: (r) => r.bottom - 116 },
+      }),
+    ).toBe(false);
+    expect(container.scrollTo).not.toHaveBeenCalled();
+
+    const targetNearBottom = {
+      getBoundingClientRect: () => makeRect(460, 520),
+      scrollIntoView: vi.fn(),
+    } as unknown as HTMLElement;
+    const beforeScroll = vi.fn();
+
+    // rawTop = 200 + (460 - 0) - 60 = 600, maxScroll = 1000 - 500 = 500 -> clamped to 500
+    expect(
+      scrollElementIntoContainer(container, targetNearBottom, {
+        behavior: 'auto',
+        clampToMax: 'always',
+        getTopOffset: () => 60,
+        beforeContainerScroll: beforeScroll,
+      }),
+    ).toBe(true);
+    expect(beforeScroll).toHaveBeenCalledWith(container, 500, 500, 'auto');
+    expect(container.scrollTop).toBe(500);
+
+    // Fallback when container is null uses fallbackTarget and fallbackBlock
+    const fallbackTarget = {
+      scrollIntoView: vi.fn(),
+    } as unknown as HTMLElement;
+    const beforeFallback = vi.fn();
+    expect(
+      scrollElementIntoContainer(null, targetNearBottom, {
+        behavior: 'smooth',
+        fallbackBlock: 'center',
+        fallbackTarget,
+        beforeFallbackScroll: beforeFallback,
+      }),
+    ).toBe(true);
+    expect(beforeFallback).toHaveBeenCalledWith('smooth');
+    expect(fallbackTarget.scrollIntoView).toHaveBeenCalledWith({
+      behavior: 'smooth',
+      block: 'center',
+    });
+
+    // computeSpeechComfortBottomLimit: clears .reader-action-bar and visible .mobile-status-strip
+    const mainRect = { top: 0, bottom: 800 };
+    expect(computeSpeechComfortBottomLimit(mainRect, null)).toBe(684);
+
+    const barRect: DOMRect | null = makeRect(660, 772);
+    let stripRect: DOMRect | null = makeRect(0, 0); // height 0 on desktop (display: none)
+    const mockDoc = {
+      querySelector: (selector: string) => {
+        if (selector === '.reader-action-bar' && barRect) {
+          return { getBoundingClientRect: () => barRect! } as HTMLElement;
+        }
+        if (selector === '.mobile-status-strip' && stripRect) {
+          return { getBoundingClientRect: () => stripRect! } as HTMLElement;
+        }
+        return null;
+      },
+    };
+    expect(computeSpeechComfortBottomLimit(mainRect, mockDoc)).toBe(644);
+
+    stripRect = makeRect(628, 656); // visible 28px mobile status strip stacked above action bar
+    expect(computeSpeechComfortBottomLimit(mainRect, mockDoc)).toBe(612);
   });
 });

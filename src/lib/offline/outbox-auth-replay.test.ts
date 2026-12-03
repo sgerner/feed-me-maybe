@@ -62,6 +62,7 @@ import {
   retryUnauthorizedMutations,
 } from './outbox';
 import {
+  applyMutationToCachedArticle,
   cacheOfflineSnapshot,
   getCachedArticles,
   getCachedSavedArticles,
@@ -529,6 +530,244 @@ describe('offline outbox 401 re-authentication replay', () => {
     await vi.waitFor(() =>
       expect(serverSaved.has('post-backup-bm')).toBe(true),
     );
+    await vi.waitFor(async () =>
+      expect(await getOfflineMutations('admin')).toEqual([]),
+    );
+    stop();
+  });
+
+  it('reconciles replay-before-refresh rollback when queued offline bookmarks advance the restored server watermark before snapshot refresh', async () => {
+    // 1. Seed a stale post-backup client snapshot (snapshotAt = 5_000, serverStateAt = 4_800)
+    await cacheOfflineSnapshot('admin', {
+      snapshotAt: 5_000,
+      serverStateAt: 4_800,
+      savedArticles: [
+        {
+          id: 'bm-pre-kept',
+          url: 'https://example.com/bm-pre-kept',
+          title: 'Pre-Backup Kept',
+          content: '<p>Pre-backup kept HTML</p>',
+          saved: true,
+          saved_at: 1_200,
+        },
+        {
+          id: 'bm-post-online',
+          url: 'https://example.com/bm-post-online',
+          title: 'Post-Backup Online',
+          content: '<p>Post-backup online HTML</p>',
+          saved: true,
+          saved_at: 4_500,
+        },
+        {
+          id: 'bm-post-ingested',
+          url: 'https://example.com/bm-post-ingested',
+          title: 'Post-Backup Ingested',
+          content: '<p>Post-backup ingested HTML</p>',
+          saved: true,
+          saved_at: 4_800,
+        },
+      ],
+      articles: [
+        {
+          id: 'art-pre-queued',
+          url: 'https://example.com/art-pre-queued',
+          title: 'Pre-Backup Queued',
+          content: '<p>Pre-backup queued HTML</p>',
+          saved: false,
+          read: false,
+        },
+        {
+          id: 'art-post-queued',
+          url: 'https://example.com/art-post-queued',
+          title: 'Post-Backup Queued',
+          content: '<p>Post-backup queued HTML</p>',
+          saved: false,
+          read: false,
+        },
+      ],
+    });
+
+    // Also plant a pre-backup stale cached bookmark (saved at t=500, unsaved before t=1_500 backup)
+    memory.stores.get('articles')!.set('admin\u0000bm-pre-unsaved', {
+      cacheVersion: 'v2',
+      scope: 'admin',
+      key: 'admin\u0000bm-pre-unsaved',
+      id: 'bm-pre-unsaved',
+      url: 'https://example.com/bm-pre-unsaved',
+      title: 'Pre-Backup Already Unsaved',
+      content: '<p>Pre-backup unsaved HTML</p>',
+      saved: true,
+      saved_at: 500,
+      syncedServerStateAt: 800,
+      local_only: false,
+      cachedAt: 800,
+      updatedAt: 800,
+    });
+
+    const onlineState = { value: false };
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return onlineState.value;
+      },
+    });
+    const listeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: (event: Event) => {
+        for (const listener of listeners.get(event.type) ?? []) {
+          listener(event);
+        }
+        return true;
+      },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    // Install sync while offline so initial replay(true) is a no-op
+    const stop = installOfflineSync('admin');
+
+    // Queue offline bookmark mutations while offline
+    for (const input of [
+      { articleId: 'art-pre-queued', type: 'save' as const, queuedAt: 5_100 },
+      { articleId: 'art-post-queued', type: 'save' as const, queuedAt: 5_200 },
+      { articleId: 'bm-pre-kept', type: 'unsave' as const, queuedAt: 5_300 },
+    ]) {
+      await enqueueOfflineMutation('admin', input);
+      await applyMutationToCachedArticle('admin', input.articleId, input.type);
+    }
+
+    // Server was restored to backup at t = 1_500
+    const serverKnownArticles = new Set([
+      'bm-pre-kept',
+      'bm-pre-unsaved',
+      'bm-post-online',
+      'art-pre-queued',
+    ]);
+    const serverSaved = new Set<string>(['bm-pre-kept']);
+    let serverStateAt = 1_500;
+    let writeClock = 6_000;
+    const callOrder: string[] = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('/api/offline/articles')) {
+          callOrder.push(`snapshot:${serverStateAt}`);
+          return Response.json({
+            snapshotAt: writeClock,
+            serverStateAt,
+            articles: [...serverKnownArticles]
+              .filter((id) => !serverSaved.has(id))
+              .map((id) => ({
+                id,
+                url: `https://example.com/${id}`,
+                title: id,
+                saved: false,
+                read: false,
+              })),
+            savedArticles: [...serverSaved].map((id) => ({
+              id,
+              url: `https://example.com/${id}`,
+              title: id,
+              saved: true,
+              saved_at: id === 'bm-pre-kept' ? 1_200 : writeClock,
+            })),
+          });
+        }
+
+        const body = JSON.parse(String(init?.body)) as {
+          articleId: string;
+          type: string;
+        };
+        callOrder.push(`mut:${body.articleId}:${body.type}`);
+        if (!serverKnownArticles.has(body.articleId)) {
+          return Response.json(
+            { error: 'Article not found', serverStateAt },
+            { status: 404 },
+          );
+        }
+        const previousServerStateAt = serverStateAt;
+        writeClock += 10;
+        serverStateAt = writeClock;
+        if (body.type === 'save') serverSaved.add(body.articleId);
+        if (body.type === 'unsave') serverSaved.delete(body.articleId);
+        return Response.json({
+          success: true,
+          previousServerStateAt,
+          serverStateAt,
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Flip online and trigger replay-outbox BEFORE any 'online' forceSnapshot event!
+    onlineState.value = true;
+    window.dispatchEvent(new CustomEvent('feed-me-maybe:replay-outbox'));
+
+    // Both art-pre-queued (queued offline) AND bm-post-online (stale client snapshot!) must sync to serverSaved
+    await vi.waitFor(() => {
+      expect([...serverSaved].sort()).toEqual([
+        'art-pre-queued',
+        'bm-post-online',
+      ]);
+    });
+
+    // Verify replay ran BEFORE the first snapshot refresh and still detected the rollback via previousServerStateAt (1_500 < 4_800)
+    expect(callOrder[0]).toBe('mut:art-pre-queued:save');
+    expect(callOrder.some((entry) => entry.startsWith('snapshot:'))).toBe(true);
+
+    // Pre-backup unsaved item and offline-unsaved item were NOT resurrected
+    expect(serverSaved.has('bm-pre-unsaved')).toBe(false);
+    expect(serverSaved.has('bm-pre-kept')).toBe(false);
+
+    // Both missing post-backup bookmarks remain protected in IndexedDB as local_only with 404-deferred saves
+    const savedBeforeReingest = await getCachedSavedArticles('admin');
+    expect(savedBeforeReingest.map((item) => item.id).sort()).toEqual([
+      'art-post-queued',
+      'art-pre-queued',
+      'bm-post-ingested',
+      'bm-post-online',
+    ]);
+    expect(
+      savedBeforeReingest.find((item) => item.id === 'art-post-queued'),
+    ).toMatchObject({
+      local_only: true,
+      content: '<p>Post-backup queued HTML</p>',
+    });
+    expect(
+      savedBeforeReingest.find((item) => item.id === 'bm-post-ingested'),
+    ).toMatchObject({
+      local_only: true,
+      content: '<p>Post-backup ingested HTML</p>',
+    });
+
+    // Feed polling later re-ingests both missing post-backup articles
+    serverKnownArticles.add('art-post-queued');
+    serverKnownArticles.add('bm-post-ingested');
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['art-post-queued', 'bm-post-ingested'] },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect([...serverSaved].sort()).toEqual([
+        'art-post-queued',
+        'art-pre-queued',
+        'bm-post-ingested',
+        'bm-post-online',
+      ]);
+    });
     await vi.waitFor(async () =>
       expect(await getOfflineMutations('admin')).toEqual([]),
     );
