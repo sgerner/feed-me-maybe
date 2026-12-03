@@ -85,6 +85,46 @@ describe('offline article visibility', () => {
     );
   });
 
+  it('filters cached articles by feed_category when category options are provided', () => {
+    const techArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'Tech',
+    };
+    const newsArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'News',
+    };
+    const uncategorized = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: null,
+    };
+
+    expect(matchesOfflineVisibility(techArticle, { category: 'Tech' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(techArticle, { category: '\u3000tech\u00A0' }),
+    ).toBe(true);
+    expect(matchesOfflineVisibility(newsArticle, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: '' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, feed_category: 'Tech' },
+        { filter: 'hidden', category: 'Tech' },
+      ),
+    ).toBe(true);
+  });
+
   it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {
     const autoHidden = {
       id: 'pref-1',
