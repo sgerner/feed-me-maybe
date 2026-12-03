@@ -25,7 +25,6 @@ type ToastTimer = {
   pausedFor: Set<PauseReason>;
 };
 const toastTimers = new SvelteMap<number, ToastTimer>();
-let toastSuppressed = false;
 
 function startTimer(id: number, timer: ToastTimer) {
   if (timer.timeout || timer.pausedFor.size > 0) return;
@@ -43,13 +42,6 @@ export function removeToast(id: number) {
   const timer = toastTimers.get(id);
   if (timer?.timeout) clearTimeout(timer.timeout);
   toastTimers.delete(id);
-}
-
-export function setToastSuppressed(suppressed: boolean) {
-  toastSuppressed = suppressed;
-  if (suppressed) {
-    for (const toast of [...toasts]) removeToast(toast.id);
-  }
 }
 
 export function pauseToast(id: number, reason: PauseReason) {
@@ -79,7 +71,6 @@ export function addToast(
   duration = 3000,
   action?: ToastAction,
 ) {
-  if (toastSuppressed) return;
   const id = nextId++;
   toasts.push({ id, message, type, ...(action ? { action } : {}) });
   while (toasts.length > MAX_VISIBLE_TOASTS) {

@@ -14,6 +14,7 @@ export type FeedPreviewCandidate = {
   format: FeedPreviewFormat;
   type: FeedPreviewFormat;
   mimeType?: string;
+  hasStreamTitle?: boolean;
   alreadySubscribed: boolean;
   totalItems: number;
   latestPostAt: number | null;
