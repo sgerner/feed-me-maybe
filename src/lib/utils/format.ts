@@ -431,10 +431,10 @@ function hasAllowedScheme(
 
 export function isUsableImageSrc(value: string | undefined): boolean {
   if (!value) return false;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.startsWith('#')) return false;
+  const compact = stripControlAndSpace(value);
+  if (!compact || compact.startsWith('#')) return false;
   return (
-    !isPlaceholderSrc(trimmed) && hasAllowedScheme(trimmed, ['http', 'https'])
+    !isPlaceholderSrc(compact) && hasAllowedScheme(compact, ['http', 'https'])
   );
 }
 export type SrcsetCandidate = {
@@ -603,9 +603,10 @@ export function scanOpeningTagEnd(
   const restartOnLt = options?.restartOnUnquotedLt !== false;
 
   for (let i = startIndex; i < html.length; i++) {
-    const ch = html[i];
-    if (ch === '"' || ch === "'") {
-      const closeQuote = html.indexOf(ch, i + 1);
+    const code = html.charCodeAt(i);
+    if (code === 0x22 || code === 0x27) {
+      const quoteChar = code === 0x22 ? '"' : "'";
+      const closeQuote = html.indexOf(quoteChar, i + 1);
       if (closeQuote === -1) {
         if (recover) {
           const fallbackGt = html.indexOf('>', i + 1);
@@ -622,9 +623,9 @@ export function scanOpeningTagEnd(
         }
       }
       i = closeQuote;
-    } else if (ch === '<' && restartOnLt) {
+    } else if (code === 0x3c && restartOnLt) {
       return { tagEnd: -1, nextIndex: i };
-    } else if (ch === '>') {
+    } else if (code === 0x3e) {
       return { tagEnd: i, nextIndex: i + 1 };
     }
   }
@@ -1007,6 +1008,21 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   );
 }
 
+function applySanitizedSrcset(
+  attrs: Record<string, string>,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): void {
+  const rawSrcset = attrs.srcset || attrs['data-srcset'];
+  const srcset = rawSrcset
+    ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
+    : undefined;
+  if (srcset) {
+    attrs.srcset = srcset;
+  } else {
+    delete attrs.srcset;
+  }
+}
+
 export const MAX_OPEN_TAG_DEPTH = 256;
 
 export function resolveHtmlUrl(
@@ -1240,25 +1256,9 @@ export function sanitizeHtml(
         delete attrs.src;
       }
 
-      const rawSrcset = attrs.srcset || attrs['data-srcset'];
-      const srcset = rawSrcset
-        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
-        : undefined;
-      if (srcset) {
-        attrs.srcset = srcset;
-      } else {
-        delete attrs.srcset;
-      }
+      applySanitizedSrcset(attrs, resolveUrl);
     } else if (tagName === 'source') {
-      const rawSrcset = attrs.srcset || attrs['data-srcset'];
-      const srcset = rawSrcset
-        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
-        : undefined;
-      if (srcset) {
-        attrs.srcset = srcset;
-      } else {
-        delete attrs.srcset;
-      }
+      applySanitizedSrcset(attrs, resolveUrl);
     } else if (tagName === 'pre') {
       attrs.tabindex = attrs.tabindex?.trim() || '0';
     }

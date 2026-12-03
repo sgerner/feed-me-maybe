@@ -1093,6 +1093,7 @@ describe('shared HTML scanner and entity helpers', () => {
     expect(isUsableImageSrc('data:image/gif;base64,R0lGODlhAQABAAAAACw=')).toBe(
       false,
     );
+    expect(isUsableImageSrc('\u0001#frag')).toBe(false);
 
     expect(
       parseSrcsetCandidates(

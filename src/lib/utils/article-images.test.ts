@@ -341,6 +341,10 @@ describe('extractArticleImages', () => {
         'https://example.com/post',
       ),
     ).toBe('https://example.com/img.jpg?tag=&lt;b&gt;');
+    expect(
+      normalizeArticleImageUrl('\u0001#frag', 'https://example.com/post'),
+    ).toBeNull();
+    expect(normalizeArticleImageUrl('ht\u0001tp://[invalid', '')).toBeNull();
 
     const doctypeAndMalformedContent = [
       '<!DOCTYPE html [ <!ENTITY cmp "1 > 0"> <!ENTITY cmt "<!--"> <!ENTITY spoof \'<img src="https://example.com/doctype-spoof.jpg"> ![md](https://example.com/doctype-md.png)\'> ]>',
@@ -716,6 +720,7 @@ describe('extractArticleImages', () => {
     const linkedMarkdownLarge = `<p>${'[![a'.repeat(N_LARGE)}]</p>`;
     const unclosedBackticksLarge = `<p>${'`a'.repeat(N_LARGE)}\`${'![a'.repeat(1000)}</p>`;
     const escapedUnclosedQuoteRestartLarge = `<p>&lt;img a="${'&lt;img '.repeat(N_LARGE)}&gt;</p>`;
+    const escapedRepeatedUnclosedQuotesLarge = `<p>${'&lt;img a="'.repeat(N_LARGE)}&gt;</p>`;
 
     for (const adversarial of [
       rawImgLarge,
@@ -725,6 +730,7 @@ describe('extractArticleImages', () => {
       linkedMarkdownLarge,
       unclosedBackticksLarge,
       escapedUnclosedQuoteRestartLarge,
+      escapedRepeatedUnclosedQuotesLarge,
     ]) {
       const start = performance.now();
       expect(extractFirstContentImageSrc(adversarial)).toBeNull();

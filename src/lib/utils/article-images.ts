@@ -191,7 +191,10 @@ function normalizeDecodedImageUrl(
       ? parsed.href
       : null;
   } catch {
-    return /^[a-z\s][a-z0-9+.\s-]*:/i.test(resolved) ? null : resolved;
+    // eslint-disable-next-line no-control-regex
+    return /^[\x00-\x20]*[a-z][\x00-\x20a-z0-9+.-]*:/i.test(resolved)
+      ? null
+      : resolved;
   }
 }
 
@@ -610,15 +613,16 @@ function decodeEscapedTagSlice(rawSlice: string): string {
 }
 
 function decodeEscapedScannerTags(text: string): string {
-  if (!/&lt;/i.test(text)) return text;
   let firstAmp = text.indexOf('&');
-  if (firstAmp === -1) return text;
+  if (firstAmp === -1 || !/&lt;/i.test(text)) return text;
 
   const chunks: string[] = [];
   let lastEmit = 0;
   let cursor = firstAmp;
   let lineEnd = -1;
   let nextGtPos = -1;
+  let noDoubleQuoteFrom = -1;
+  let noSingleQuoteFrom = -1;
 
   while (cursor < text.length) {
     const amp = cursor === firstAmp ? firstAmp : text.indexOf('&', cursor);
@@ -633,6 +637,8 @@ function decodeEscapedScannerTags(text: string): string {
 
     if (amp >= lineEnd) {
       lineEnd = findLineEnd(text, amp);
+      noDoubleQuoteFrom = -1;
+      noSingleQuoteFrom = -1;
     }
 
     if (nextGtPos < afterPrefix) {
@@ -654,15 +660,27 @@ function decodeEscapedScannerTags(text: string): string {
     let restartAt = -1;
 
     while (scanPos < lineEnd) {
-      const ch = text[scanPos];
+      const code = text.charCodeAt(scanPos);
       if (quote === '"' || quote === "'") {
-        if (ch === quote) {
-          quote = null;
-          quoteOpenPos = -1;
+        const missingFrom =
+          quote === '"' ? noDoubleQuoteFrom : noSingleQuoteFrom;
+        if (missingFrom !== -1 && scanPos >= missingFrom) {
+          break;
         }
-        scanPos++;
+        const closePos = text.indexOf(quote, scanPos);
+        if (closePos === -1 || closePos >= lineEnd) {
+          if (quote === '"') {
+            noDoubleQuoteFrom = scanPos;
+          } else {
+            noSingleQuoteFrom = scanPos;
+          }
+          break;
+        }
+        quote = null;
+        quoteOpenPos = -1;
+        scanPos = closePos + 1;
       } else if (quote === 'dq' || quote === 'sq') {
-        if (ch === '&') {
+        if (code === 38) {
           const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
           if (tok && tok.kind === quote) {
             quote = null;
@@ -672,11 +690,11 @@ function decodeEscapedScannerTags(text: string): string {
           }
         }
         scanPos++;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
+      } else if (code === 34 || code === 39) {
+        quote = code === 34 ? '"' : "'";
         quoteOpenPos = scanPos;
         scanPos++;
-      } else if (ch === '&') {
+      } else if (code === 38) {
         const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
         if (tok) {
           if (tok.kind === 'gt') {
@@ -693,7 +711,7 @@ function decodeEscapedScannerTags(text: string): string {
           continue;
         }
         scanPos++;
-      } else if (ch === '<') {
+      } else if (code === 60) {
         restartAt = scanPos + 1;
         break;
       } else {
@@ -1516,6 +1534,19 @@ function scanMarkdownCandidatesFromCleanedText(
   let cursor = 0;
   let lastConsumedEnd = 0;
 
+  const emitPlainMarkdownImage = (
+    rawImgSrc: string,
+    rawAlt: string,
+  ): boolean => {
+    const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
+    if (!normalizedImg) return true;
+    return onCandidate({
+      src: normalizedImg,
+      alt: decodeHtmlEntities(rawAlt),
+      matchUrls: [normalizedImg],
+    });
+  };
+
   while (cursor < text.length) {
     const open = text.indexOf('![', cursor);
     if (open === -1) break;
@@ -1565,45 +1596,33 @@ function scanMarkdownCandidatesFromCleanedText(
         if (linkTarget.matched) {
           cursor = linkTarget.nextCursor;
           lastConsumedEnd = cursor;
-          if (isUsableImageSrc(rawImgSrc)) {
-            const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
-            if (normalizedImg) {
-              const linkUrl = normalizeLinkUrl(linkTarget.rawUrl, baseUrl);
-              const candidate: ExtractedCandidate =
-                linkUrl && isImageTargetUrl(linkUrl)
-                  ? {
-                      src: linkUrl,
-                      alt: decodeHtmlEntities(rawAlt),
-                      matchUrls: uniqueUrls([linkUrl, normalizedImg]),
-                      upgradedFromLink: true,
-                    }
-                  : {
-                      src: normalizedImg,
-                      alt: decodeHtmlEntities(rawAlt),
-                      ...(linkUrl ? { linkHref: linkUrl } : {}),
-                      matchUrls: [normalizedImg],
-                    };
-              if (!onCandidate(candidate)) {
-                return false;
-              }
+          const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
+          if (normalizedImg) {
+            const linkUrl = normalizeLinkUrl(linkTarget.rawUrl, baseUrl);
+            const candidate: ExtractedCandidate =
+              linkUrl && isImageTargetUrl(linkUrl)
+                ? {
+                    src: linkUrl,
+                    alt: decodeHtmlEntities(rawAlt),
+                    matchUrls: uniqueUrls([linkUrl, normalizedImg]),
+                    upgradedFromLink: true,
+                  }
+                : {
+                    src: normalizedImg,
+                    alt: decodeHtmlEntities(rawAlt),
+                    ...(linkUrl ? { linkHref: linkUrl } : {}),
+                    matchUrls: [normalizedImg],
+                  };
+            if (!onCandidate(candidate)) {
+              return false;
             }
           }
           continue;
         }
         cursor = linkTarget.nextCursor;
         lastConsumedEnd = cursor;
-        if (isUsableImageSrc(rawImgSrc)) {
-          const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
-          if (
-            normalizedImg &&
-            !onCandidate({
-              src: normalizedImg,
-              alt: decodeHtmlEntities(rawAlt),
-              matchUrls: [normalizedImg],
-            })
-          ) {
-            return false;
-          }
+        if (!emitPlainMarkdownImage(rawImgSrc, rawAlt)) {
+          return false;
         }
         continue;
       }
@@ -1611,18 +1630,8 @@ function scanMarkdownCandidatesFromCleanedText(
 
     cursor = imgTarget.nextCursor;
     lastConsumedEnd = cursor;
-    if (isUsableImageSrc(rawImgSrc)) {
-      const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
-      if (
-        normalizedImg &&
-        !onCandidate({
-          src: normalizedImg,
-          alt: decodeHtmlEntities(rawAlt),
-          matchUrls: [normalizedImg],
-        })
-      ) {
-        return false;
-      }
+    if (!emitPlainMarkdownImage(rawImgSrc, rawAlt)) {
+      return false;
     }
   }
 
