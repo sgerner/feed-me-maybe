@@ -489,6 +489,31 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
     ).toBe('user-content-implementation-details');
   });
 
+  it('keeps a leading h1 when its text differs from article.title', () => {
+    const { document } = parseHTML(
+      `<div id="prose">
+        <h1>Part I: Foundations</h1>
+        <h2>Background</h2>
+      </div>`,
+    );
+    const container = document.getElementById('prose')!;
+    const rawHeadings = extractArticleHeadings(container);
+    const filtered = filterReaderOutlineHeadings(
+      container,
+      rawHeadings,
+      'Systems Engineering Issue #12',
+    );
+
+    expect(filtered).toEqual([
+      {
+        id: 'user-content-part-i-foundations',
+        text: 'Part I: Foundations',
+        level: 1,
+      },
+      { id: 'user-content-background', text: 'Background', level: 2 },
+    ]);
+  });
+
   it('resolves heading elements once, locks smooth-scroll targets, marks bottom sections at maxScrollTop, and scans 0 selectors during scroll', () => {
     const { document } = parseHTML(
       `<div id="prose">

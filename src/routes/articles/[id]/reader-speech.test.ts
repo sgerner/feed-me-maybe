@@ -530,6 +530,7 @@ describe('Reader speech More menu controls and completed-article playback restar
               },
               () => ({
                 contents: `
+                  export const beforeNavigate = () => {};
                   export const goto = async () => {};
                   export const invalidate = async () => {};
                   export const refreshAll = async () => {};
