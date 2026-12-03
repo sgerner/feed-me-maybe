@@ -15,8 +15,14 @@ import { ProviderHttpError, retryAtFromHeader } from './provider-error';
 import { redactSecrets } from './redact';
 
 const ERROR_BODY_MAX_BYTES = 16 * 1024;
+const MAX_JSON_OBJECT_CANDIDATES = 32;
+const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
 
 export class AiTruncationError extends Error {
+  readonly permanent = true;
+}
+
+export class AiRefusalError extends Error {
   readonly permanent = true;
 }
 
@@ -34,26 +40,138 @@ export type ArticleAnalysisWithMeta = {
 };
 
 function escapeControlCharsInJsonStrings(text: string): string {
-  return text.replace(/"(?:[^"\\]|\\.)*"/g, (quoted) =>
+  return text.replace(/"(?:[^"\\]|\\[\s\S])*"/g, (quoted) =>
     quoted.replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t'),
   );
 }
 
 function stripTrailingCommas(text: string): string {
-  return text.replace(/"(?:[^"\\]|\\.)*"|,\s*(?=[}\]])/g, (match) =>
+  return text.replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/g, (match) =>
     match.startsWith(',') ? '' : match,
   );
 }
 
-export function parseLlmJsonObject(result: string): unknown {
-  const trimmed = result.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  const unfenced = (fenceMatch ? fenceMatch[1] : trimmed).trim();
-  const start = unfenced.indexOf('{');
-  const end = unfenced.lastIndexOf('}');
-  const candidate =
-    start >= 0 && end > start ? unfenced.slice(start, end + 1) : unfenced;
+function stripThinkingTraces(value: string): {
+  text: string;
+  hadThinking: boolean;
+  unclosedThinking: boolean;
+} {
+  const parts: string[] = [];
+  let hadThinking = false;
+  let unclosedThinking = false;
+  let jsonDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let retainedStart = 0;
+  let retainedEnd = value.length;
+  let sawJsonSyntax = false;
 
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (
+      char === '<' &&
+      value.slice(index, index + 6).toLowerCase() === '<think'
+    ) {
+      const boundary = value[index + 6];
+      if (!boundary || !/[a-z0-9_]/i.test(boundary)) {
+        const openingEnd = value.indexOf('>', index + 6);
+        if (openingEnd === -1) break;
+        let closingEnd = -1;
+        for (let cursor = openingEnd + 1; cursor < value.length; cursor += 1) {
+          if (
+            value[cursor] !== '<' ||
+            value.slice(cursor, cursor + 7).toLowerCase() !== '</think'
+          ) {
+            continue;
+          }
+          let closingCursor = cursor + 7;
+          while (/\s/.test(value[closingCursor] ?? '')) closingCursor += 1;
+          if (value[closingCursor] === '>') {
+            closingEnd = closingCursor;
+            break;
+          }
+        }
+
+        if (closingEnd >= 0) {
+          parts.push(value.slice(retainedStart, index));
+          retainedStart = closingEnd + 1;
+          hadThinking = true;
+          index = closingEnd;
+          continue;
+        }
+
+        const lineStart = value.lastIndexOf('\n', index - 1) + 1;
+        const linePrefix = value.slice(lineStart, index);
+        if (/^[ \t]*$/.test(linePrefix) && !sawJsonSyntax) {
+          hadThinking = true;
+          unclosedThinking = true;
+          retainedEnd = index;
+        }
+
+        break;
+      }
+    }
+
+    if (char === '"' || char === '{') sawJsonSyntax = true;
+    if (char === '"' && jsonDepth > 0) {
+      inString = true;
+    } else if (char === '{') {
+      jsonDepth += 1;
+    } else if (char === '}' && jsonDepth > 0) {
+      jsonDepth -= 1;
+    }
+  }
+
+  parts.push(value.slice(retainedStart, retainedEnd));
+  return { text: parts.join(''), hadThinking, unclosedThinking };
+}
+
+function findBalancedObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  const endLimit = Math.min(text.length, start + MAX_JSON_CANDIDATE_CHARS);
+  for (let index = start; index < endLimit; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      depth += 1;
+    } else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+
+  return -1;
+}
+
+function tryParseJsonObject(
+  candidate: string,
+): Record<string, unknown> | undefined {
   const attempts = [
     candidate,
     stripTrailingCommas(candidate),
@@ -61,12 +179,258 @@ export function parseLlmJsonObject(result: string): unknown {
   ];
   for (const attempt of attempts) {
     try {
-      return JSON.parse(attempt);
+      const parsed = JSON.parse(attempt);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
     } catch {
       // Try next safe repair pass.
     }
   }
+  return undefined;
+}
+
+export function parseLlmJsonObject(result: string): unknown {
+  const { text: cleaned } = stripThinkingTraces(result);
+  let firstValid: Record<string, unknown> | undefined;
+  let candidateCount = 0;
+  const scanLimit = Math.min(cleaned.length, MAX_JSON_RESPONSE_BYTES);
+
+  for (
+    let index = 0;
+    index < scanLimit && candidateCount < MAX_JSON_OBJECT_CANDIDATES;
+    index += 1
+  ) {
+    if (cleaned[index] !== '{') continue;
+    candidateCount += 1;
+    const end = findBalancedObjectEnd(cleaned, index);
+    if (end < 0) continue;
+
+    const parsed = tryParseJsonObject(cleaned.slice(index, end + 1));
+    if (!parsed) continue;
+
+    const isFenced = /```[a-z0-9_-]*\s*$/i.test(cleaned.slice(0, index));
+    if (isFenced) return parsed;
+    if (!firstValid) firstValid = parsed;
+    index = end;
+  }
+
+  if (firstValid) return firstValid;
   throw new Error('AI provider returned invalid JSON');
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function hasInlineError(value: unknown): boolean {
+  if (value === null || value === undefined || value === false) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'object') {
+    return Array.isArray(value)
+      ? value.length > 0
+      : Object.keys(value).length > 0;
+  }
+  return true;
+}
+
+function parseRetryValue(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    const resolved =
+      value >= 1_000_000_000_000
+        ? Math.round(value)
+        : value >= 1_000_000_000
+          ? Math.round(value * 1000)
+          : Date.now() + Math.round(value * 1000);
+    return Number.isSafeInteger(resolved) && resolved > 0
+      ? resolved
+      : undefined;
+  }
+
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return parseRetryValue(Number(trimmed));
+  }
+  const durationMatch = /^(\d+(?:\.\d+)?)\s*(ms|s|m)$/i.exec(trimmed);
+  if (durationMatch) {
+    const amount = Number(durationMatch[1]);
+    const unit = durationMatch[2].toLowerCase();
+    const multiplier = unit === 'ms' ? 1 : unit === 'm' ? 60_000 : 1000;
+    const resolved = Date.now() + Math.round(amount * multiplier);
+    return Number.isSafeInteger(resolved) && resolved > 0
+      ? resolved
+      : undefined;
+  }
+  return retryAtFromHeader(trimmed);
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, unknown>,
+  name: string,
+): unknown {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+function resolveInlineErrorRetryAt(
+  rawError: unknown,
+  responseHeaders: Headers,
+): number | undefined {
+  const record = isObjectRecord(rawError) ? rawError : undefined;
+  const metadata =
+    record && isObjectRecord(record.metadata) ? record.metadata : undefined;
+  const metaHeaders =
+    metadata && isObjectRecord(metadata.headers) ? metadata.headers : undefined;
+
+  const candidates: unknown[] = [
+    record?.retryAt,
+    record?.retry_at,
+    record?.retryAfter,
+    record?.retry_after,
+    record?.resetAt,
+    record?.reset_at,
+    metadata?.retryAt,
+    metadata?.retry_at,
+    metadata?.retryAfter,
+    metadata?.retry_after,
+    metadata?.resetAt,
+    metadata?.reset_at,
+    metaHeaders ? getHeaderCaseInsensitive(metaHeaders, 'retry-after') : null,
+    metaHeaders
+      ? getHeaderCaseInsensitive(metaHeaders, 'x-ratelimit-reset')
+      : null,
+    metaHeaders
+      ? getHeaderCaseInsensitive(metaHeaders, 'ratelimit-reset')
+      : null,
+    responseHeaders.get('retry-after'),
+    responseHeaders.get('x-ratelimit-reset'),
+  ];
+
+  for (const candidate of candidates) {
+    const parsed = parseRetryValue(candidate);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+function resolveInlineErrorStatus(rawError: unknown): number {
+  const record = isObjectRecord(rawError) ? rawError : undefined;
+  const metadata =
+    record && isObjectRecord(record.metadata) ? record.metadata : undefined;
+
+  for (const candidate of [
+    record?.code,
+    record?.status,
+    record?.statusCode,
+    record?.http_status,
+    metadata?.status,
+    metadata?.code,
+  ]) {
+    if (
+      typeof candidate === 'number' &&
+      Number.isInteger(candidate) &&
+      candidate >= 400 &&
+      candidate <= 599
+    ) {
+      return candidate;
+    }
+    if (typeof candidate === 'string' && /^\d{3}$/.test(candidate.trim())) {
+      const parsed = Number(candidate.trim());
+      if (parsed >= 400 && parsed <= 599) return parsed;
+    }
+  }
+
+  for (const token of [record?.code, record?.type, record?.status]) {
+    if (typeof token !== 'string') continue;
+    const normalized = token.trim().toLowerCase();
+    if (!normalized) continue;
+    if (
+      normalized.includes('rate_limit') ||
+      normalized.includes('too_many_requests')
+    ) {
+      return 429;
+    }
+    if (
+      normalized.includes('insufficient_quota') ||
+      normalized.includes('insufficient_credits') ||
+      normalized.includes('payment_required') ||
+      normalized.includes('credit') ||
+      normalized.includes('billing')
+    ) {
+      return 402;
+    }
+    if (
+      normalized.includes('invalid_api_key') ||
+      normalized.includes('authentication') ||
+      normalized.includes('unauthorized') ||
+      normalized.includes('unauthenticated')
+    ) {
+      return 401;
+    }
+    if (
+      normalized.includes('permission') ||
+      normalized.includes('forbidden') ||
+      normalized.includes('access_denied') ||
+      normalized.includes('moderation')
+    ) {
+      return 403;
+    }
+    if (normalized.includes('not_found')) {
+      return 404;
+    }
+    if (normalized.includes('timeout')) {
+      return 408;
+    }
+    if (
+      normalized.includes('invalid_request') ||
+      normalized.includes('bad_request') ||
+      normalized.includes('context_length')
+    ) {
+      return 400;
+    }
+  }
+
+  return 502;
+}
+
+function buildInlineProviderHttpError(
+  rawError: unknown,
+  responseHeaders: Headers,
+  apiKey: string,
+): ProviderHttpError {
+  const status = resolveInlineErrorStatus(rawError);
+  const retryAt = resolveInlineErrorRetryAt(rawError, responseHeaders);
+
+  let rawDetail = '';
+  if (typeof rawError === 'string') {
+    rawDetail = rawError;
+  } else if (isObjectRecord(rawError)) {
+    const messageText =
+      typeof rawError.message === 'string' ? rawError.message.trim() : '';
+    const metadata = isObjectRecord(rawError.metadata)
+      ? rawError.metadata
+      : undefined;
+    const rawMeta =
+      metadata && typeof metadata.raw === 'string' ? metadata.raw.trim() : '';
+    if (messageText && rawMeta && !messageText.includes(rawMeta)) {
+      rawDetail = `${messageText} - ${rawMeta}`;
+    } else {
+      rawDetail = messageText || rawMeta;
+    }
+  }
+
+  const detail = redactSecrets(
+    rawDetail.replace(/\s+/g, ' ').trim().slice(0, 300),
+    [apiKey],
+  );
+  const message = `AI provider returned HTTP ${status}${detail ? `: ${detail}` : ''}`;
+  return new ProviderHttpError(message, status, retryAt);
 }
 
 interface AiClientConfig {
@@ -270,33 +634,116 @@ export function createAiClient(config: AiClientConfig) {
       );
     }
 
-    const data = JSON.parse(
-      await readResponseText(res, MAX_JSON_RESPONSE_BYTES),
-    ) as {
+    const rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch {
+      const detail = redactSecrets(
+        rawBody.slice(0, 300).replace(/\s+/g, ' ').trim(),
+        [apiKey],
+      );
+      throw new Error(
+        `AI provider returned invalid JSON response${detail ? `: ${detail}` : ''}`,
+      );
+    }
+    if (!isObjectRecord(parsedBody)) {
+      throw new Error('AI provider returned invalid response envelope');
+    }
+
+    const data = parsedBody as {
       model?: unknown;
       usage?: unknown;
+      error?: unknown;
       choices?: Array<{
         finish_reason?: string | null;
-        message?: { content?: unknown; reasoning_content?: unknown };
+        error?: unknown;
+        message?: {
+          content?: unknown;
+          reasoning_content?: unknown;
+          reasoning?: unknown;
+          reasoning_details?: unknown;
+          refusal?: unknown;
+        };
       }>;
     };
-    const choice = data.choices?.[0];
+    const choice = Array.isArray(data.choices) ? data.choices[0] : undefined;
+    const inlineError = hasInlineError(data.error)
+      ? data.error
+      : hasInlineError(choice?.error)
+        ? choice?.error
+        : undefined;
+    if (inlineError !== undefined) {
+      throw buildInlineProviderHttpError(inlineError, res.headers, apiKey);
+    }
+
     const finishReason = choice?.finish_reason ?? null;
     const content = choice?.message?.content;
-    const text = Array.isArray(content)
-      ? content
-          .map((part) => {
-            if (!part || typeof part !== 'object') return coerceText(part);
-            const record = part as Record<string, unknown>;
-            return coerceText(record.text ?? record.content ?? record);
-          })
-          .filter(Boolean)
-          .join('\n')
-      : coerceText(content);
-    if (!text) {
-      const hasReasoning = Boolean(
-        coerceText(choice?.message?.reasoning_content),
+
+    let arrayRefusal = '';
+    let sawTypedReasoning = false;
+    let rawText: string;
+    if (Array.isArray(content)) {
+      const textParts: string[] = [];
+      for (const part of content) {
+        if (!part || typeof part !== 'object') {
+          const textPart = coerceText(part);
+          if (textPart) textParts.push(textPart);
+          continue;
+        }
+        const record = part as Record<string, unknown>;
+        const partType =
+          typeof record.type === 'string'
+            ? record.type.trim().toLowerCase()
+            : '';
+        if (partType === 'thinking' || partType === 'reasoning') {
+          sawTypedReasoning = true;
+          continue;
+        }
+        if (partType === 'refusal') {
+          const refusalPart = coerceText(
+            record.refusal ?? record.text ?? record.content,
+          );
+          if (refusalPart && !arrayRefusal) arrayRefusal = refusalPart;
+          continue;
+        }
+        const textPart = coerceText(record.text ?? record.content ?? record);
+        if (textPart) textParts.push(textPart);
+      }
+      rawText = textParts.join('\n');
+    } else {
+      rawText = coerceText(content);
+    }
+
+    const refusal = coerceText(choice?.message?.refusal) || arrayRefusal;
+    if (refusal || finishReason === 'content_filter') {
+      const redactedRefusal = refusal
+        ? redactSecrets(refusal.replace(/\s+/g, ' ').trim().slice(0, 300), [
+            apiKey,
+          ])
+        : '';
+      throw new AiRefusalError(
+        redactedRefusal
+          ? `AI provider refused request: ${redactedRefusal}`
+          : 'AI provider blocked response via content_filter',
       );
+    }
+
+    const stripped = stripThinkingTraces(rawText);
+    const text = stripped.text.trim();
+    const hasReasoning =
+      sawTypedReasoning ||
+      stripped.hadThinking ||
+      Boolean(coerceText(choice?.message?.reasoning_content)) ||
+      Boolean(coerceText(choice?.message?.reasoning)) ||
+      (Array.isArray(choice?.message?.reasoning_details) &&
+        choice.message.reasoning_details.length > 0);
+    if (stripped.unclosedThinking && finishReason === 'length') {
+      throw new AiTruncationError(
+        'AI provider returned no final message content; reasoning consumed the output limit',
+      );
+    }
+    if (!text) {
       if (finishReason === 'length') {
         throw new AiTruncationError(
           hasReasoning
