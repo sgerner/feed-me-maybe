@@ -646,11 +646,13 @@ export function sanitizeHtml(
           hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
         ) {
           attrs.href = resolvedHref;
+          attrs.target = '_blank';
+          attrs.rel = 'noopener noreferrer';
         } else {
           delete attrs.href;
+          delete attrs.target;
+          delete attrs.rel;
         }
-        attrs.target = '_blank';
-        attrs.rel = 'noopener noreferrer';
       }
     } else if (tagName === 'img') {
       const rawSrc = !isPlaceholderSrc(attrs.src)
@@ -875,6 +877,160 @@ export function extractArticleHeadings(
   }
 
   return headings;
+}
+
+function isEmptyLinklessAnchor(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  if (el.hasAttribute('href') && Boolean(el.getAttribute('href')?.trim())) {
+    return false;
+  }
+  if ((el.textContent ?? '').trim().length > 0) return false;
+  if (el.querySelector('img, picture')) return false;
+  return true;
+}
+
+function hasNativeFocus(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'a') {
+    return Boolean(el.getAttribute('href')?.trim());
+  }
+  if (tag === 'summary') {
+    return true;
+  }
+  if (
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    if (el.hasAttribute('disabled')) return false;
+    if (
+      tag === 'input' &&
+      el.getAttribute('type')?.toLowerCase() === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isVisibleFocusCandidate(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'br') return false;
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    isEmptyLinklessAnchor(el)
+  ) {
+    return false;
+  }
+
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.isConnected && typeof htmlEl.getClientRects === 'function') {
+    const rects = htmlEl.getClientRects();
+    if (rects.length === 0) return false;
+    if (typeof htmlEl.getBoundingClientRect === 'function') {
+      const rect = htmlEl.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    if (
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(htmlEl).visibility === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if ((el.textContent ?? '').trim().length > 0) return true;
+  if (
+    tag === 'img' ||
+    tag === 'hr' ||
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.querySelector('img, picture, hr, button, input, select, textarea'),
+  );
+}
+
+function findVisibleNextSibling(startEl: Element): HTMLElement | null {
+  let sibling = startEl.nextElementSibling;
+  while (sibling) {
+    if (isVisibleFocusCandidate(sibling)) {
+      return sibling as HTMLElement;
+    }
+    sibling = sibling.nextElementSibling;
+  }
+  return null;
+}
+
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement,
+  container?: ParentNode | null,
+): HTMLElement;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null {
+  if (!targetEl) return null;
+
+  const withinContainer = (
+    candidate: Element | null,
+  ): candidate is HTMLElement => {
+    if (!candidate) return false;
+    if (!container || typeof (container as Node).contains !== 'function') {
+      return true;
+    }
+    return (container as Node).contains(candidate);
+  };
+
+  let focusEl: HTMLElement = targetEl;
+
+  if (isEmptyLinklessAnchor(targetEl)) {
+    const headingOrSummary =
+      typeof targetEl.closest === 'function'
+        ? targetEl.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, summary')
+        : null;
+
+    if (headingOrSummary && withinContainer(headingOrSummary)) {
+      focusEl = headingOrSummary;
+    } else {
+      const visibleSibling = findVisibleNextSibling(targetEl);
+      if (visibleSibling && withinContainer(visibleSibling)) {
+        focusEl = visibleSibling;
+      } else {
+        const parent = targetEl.parentElement;
+        if (withinContainer(parent)) {
+          const parentNext =
+            parent !== container && !isVisibleFocusCandidate(parent)
+              ? findVisibleNextSibling(parent)
+              : null;
+          focusEl =
+            parentNext && withinContainer(parentNext) ? parentNext : parent;
+        }
+      }
+    }
+  }
+
+  if (
+    focusEl.tabIndex < 0 &&
+    !focusEl.hasAttribute('tabindex') &&
+    !hasNativeFocus(focusEl)
+  ) {
+    focusEl.setAttribute('tabindex', '-1');
+  }
+
+  return focusEl;
 }
 
 export type ReaderOutlineShortcutContext = {

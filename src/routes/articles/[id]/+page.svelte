@@ -40,6 +40,7 @@
     normalizeUserContentId,
     parseSrcsetCandidates,
     renderContent,
+    resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     stripHtmlToText,
     type ReaderHeading,
@@ -69,6 +70,7 @@
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -155,6 +157,8 @@
   let outlineHeadings = $state<ReaderHeading[]>([]);
   let outlineOpen = $state(true);
   let activeHeadingId = $state('');
+  let readerOutlineButton = $state<HTMLButtonElement | null>(null);
+  let readerOutlineList = $state<HTMLOListElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
@@ -229,6 +233,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const isSavedQueue = $derived(
+    isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -1268,13 +1275,6 @@
     };
   });
 
-  function escapeCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
   function syncActiveHeading(
     mainEl?: HTMLElement | null,
     headings: readonly ReaderHeading[] = outlineHeadings,
@@ -1289,7 +1289,7 @@
     let current = headings[0]?.id ?? '';
     for (const heading of headings) {
       const el = articleContentEl.querySelector<HTMLElement>(
-        `#${escapeCssIdent(heading.id)}`,
+        `#${CSS.escape(heading.id)}`,
       );
       if (!el) continue;
       if (el.getBoundingClientRect().top <= threshold) {
@@ -1301,22 +1301,30 @@
     activeHeadingId = current;
   }
 
+  function openClosedDetailsAncestors(startEl: Element | null): void {
+    let ancestor = startEl?.parentElement ?? null;
+    while (ancestor && ancestor !== readerArticleEl) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+
   function scrollToReaderAnchor(rawId: string): boolean {
     if (typeof document === 'undefined' || !readerArticleEl) return false;
     const normalizedId = normalizeUserContentId(rawId);
     if (!normalizedId) return false;
 
     const targetEl = readerArticleEl.querySelector<HTMLElement>(
-      `#${escapeCssIdent(normalizedId)}`,
+      `#${CSS.escape(normalizedId)}`,
     );
     if (!targetEl) return false;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== readerArticleEl) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
+    openClosedDetailsAncestors(targetEl);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, readerArticleEl);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl);
     }
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
@@ -1327,26 +1335,30 @@
 
     if (main) {
       const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
+      const focusRect = focusEl.getBoundingClientRect();
       const scrollMarginTop =
-        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
+        Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
+        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
+        40;
       const nextTop = Math.max(
         0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
+        main.scrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
       );
       main.scrollTo({ top: nextTop, behavior });
     } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
+      focusEl.scrollIntoView({ behavior, block: 'start' });
     }
 
     if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
       activeHeadingId = normalizedId;
+    } else if (
+      focusEl.id &&
+      outlineHeadings.some((heading) => heading.id === focusEl.id)
+    ) {
+      activeHeadingId = focusEl.id;
     }
 
-    if (!targetEl.hasAttribute('tabindex')) {
-      targetEl.setAttribute('tabindex', '-1');
-    }
-    targetEl.focus({ preventScroll: true });
+    focusEl.focus({ preventScroll: true });
     return true;
   }
 
@@ -1678,6 +1690,13 @@
       })
     ) {
       event.preventDefault();
+      if (
+        outlineOpen &&
+        document.activeElement &&
+        readerOutlineList?.contains(document.activeElement)
+      ) {
+        readerOutlineButton?.focus();
+      }
       outlineOpen = !outlineOpen;
       return true;
     }
@@ -1820,7 +1839,11 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
+    if (isSavedQueue) {
+      if (type === 'save') {
+        markQueueArticleDismissed(targetArticleId, !saved);
+      }
+    } else if (shouldHide) {
       markQueueArticleDismissed(targetArticleId, true);
     } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
       markQueueArticleDismissed(targetArticleId, false);
@@ -1856,7 +1879,7 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
           );
           void cacheArticles(offlineScope(), [
             {
@@ -1897,6 +1920,9 @@
           hidden = state.hidden;
           liked = state.thumbsUp;
           disliked = state.thumbsDown;
+          if (isSavedQueue) {
+            markQueueArticleDismissed(targetArticleId, !state.saved);
+          }
         }
         if (actualType === 'hide') explicitlyHidden = true;
         else if (
@@ -1950,7 +1976,10 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(
+        targetArticleId,
+        isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+      );
       if (!isUnauthorizedError(err)) {
         addToast('Action failed', 'error');
       }
@@ -2447,6 +2476,7 @@
             style="background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
+              bind:this={readerOutlineButton}
               type="button"
               class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-white/[0.03]"
               style="color: var(--color-surface-200);"
@@ -2485,6 +2515,7 @@
               </span>
               <span class="flex items-center gap-2">
                 <kbd
+                  aria-hidden="true"
                   class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
                   title="Press [ to toggle table of contents">[</kbd
                 >
@@ -2510,6 +2541,7 @@
 
             {#if outlineOpen}
               <ol
+                bind:this={readerOutlineList}
                 id="reader-outline-list"
                 class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
