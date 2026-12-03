@@ -445,7 +445,28 @@ describe('AI runtime configuration', () => {
       },
     ]);
 
-    // 3. Without an explicit custom_base_url, catalog baseUrls never receive allowLoopback.
+    // 3. Configured localhost AI endpoints reject empty, public, and mixed DNS answer sets before sending requests.
+    const lookupSpy = vi.spyOn(dns, 'lookup');
+    for (const rejectedAnswers of [
+      [],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(rejectedAnswers as never);
+      await expect(
+        keyedLoopbackClient!.completeChat('sys', 'hi'),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+    expect(seenCalls).toHaveLength(3);
+
+    // 4. Without an explicit custom_base_url, catalog baseUrls never receive allowLoopback.
     vi.mocked(getProvider).mockResolvedValue({
       id: 'openai',
       name: 'OpenAI',

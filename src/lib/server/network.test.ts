@@ -366,13 +366,17 @@ describe('safe server-side networking', () => {
     );
     expect(await directRes.response.json()).toEqual({ ok: true });
 
-    // Pure loopback DNS answers (single and dual-stack) succeed for localhost.
+    // Pure loopback DNS answers (single, dual-stack, and IPv4-mapped loopback) succeed for localhost.
     const lookupSpy = vi
       .spyOn(dns, 'lookup')
       .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never)
       .mockResolvedValueOnce([
         { address: '127.0.0.1', family: 4 },
         { address: '::1', family: 6 },
+      ] as never)
+      .mockResolvedValueOnce([
+        { address: '127.0.0.1', family: 4 },
+        { address: '::ffff:127.0.0.1', family: 6 },
       ] as never);
 
     const localhostSingle = await fetchSafe(
@@ -389,7 +393,14 @@ describe('safe server-side networking', () => {
     );
     expect(await localhostDual.response.json()).toEqual({ ok: true });
 
-    // Empty, public, mixed [loopback, public] (IPv4 & IPv6), and RFC1918 answers for localhost must all reject.
+    const localhostMapped = await fetchSafe(
+      `http://localhost:${server.port}/v1`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(await localhostMapped.response.json()).toEqual({ ok: true });
+
+    // Empty, public, mixed [loopback, public], mixed [public, loopback], mixed [loopback, RFC1918], and IPv4-mapped public answers for localhost must all reject.
     for (const badAnswers of [
       [],
       [{ address: '93.184.216.34', family: 4 }],
@@ -398,8 +409,20 @@ describe('safe server-side networking', () => {
         { address: '93.184.216.34', family: 4 },
       ],
       [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ],
+      [
         { address: '::1', family: 6 },
         { address: '2606:4700:4700::1111', family: 6 },
+      ],
+      [
+        { address: '::1', family: 6 },
+        { address: '::ffff:93.184.216.34', family: 6 },
       ],
       [{ address: '10.0.0.5', family: 4 }],
     ]) {
@@ -410,6 +433,30 @@ describe('safe server-side networking', () => {
           {},
           { allowLoopback: true },
         ),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    // Ordinary public endpoint policy remains unchanged: multi-A public answers succeed, while empty, loopback, and mixed [public, loopback] answers reject.
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '1.1.1.1', family: 4 },
+    ] as never);
+    await expect(
+      assertPublicNetworkUrl('https://public-api.example/v1'),
+    ).resolves.toMatchObject({
+      href: 'https://public-api.example/v1',
+    });
+    for (const badPublicAnswers of [
+      [],
+      [{ address: '127.0.0.1', family: 4 }],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badPublicAnswers as never);
+      await expect(
+        assertPublicNetworkUrl('https://public-api.example/v1'),
       ).rejects.toMatchObject({ code: 'private_network' });
     }
 
@@ -424,6 +471,23 @@ describe('safe server-side networking', () => {
         { allowLoopback: true },
       ),
     ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Public origins cannot redirect into loopback even when allowLoopback: true.
+    const redirectFetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: `http://localhost:${server.port}/v1` },
+      }),
+    );
+    vi.stubGlobal('fetch', redirectFetchMock);
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe('https://public-api.example/v1', {}, { allowLoopback: true }),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    expect(redirectFetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
 
     // Proxy base URL disables allowLoopback so loopback URLs are never forwarded to an external proxy.
     await expect(

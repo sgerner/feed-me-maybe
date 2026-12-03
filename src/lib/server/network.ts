@@ -488,7 +488,7 @@ export async function fetchSafe(
       }
       const nextTarget = await resolvePublicNetworkUrl(
         new URL(location, target.url),
-        { allowLoopback },
+        { allowLoopback: allowLoopback && isLoopbackUrl(target.url) },
       );
       if (target.url.origin !== nextTarget.url.origin) {
         const headers = new Headers(requestInit.headers);

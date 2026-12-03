@@ -14,6 +14,16 @@ function isIpv4LoopbackHost(hostname: string): boolean {
   );
 }
 
+function isIpv4MappedLoopbackHost(hostname: string): boolean {
+  if (!hostname.startsWith('::ffff:')) return false;
+  const suffix = hostname.slice('::ffff:'.length);
+  if (isIpv4LoopbackHost(suffix)) return true;
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(suffix);
+  if (!hexMatch) return false;
+  const high = Number.parseInt(hexMatch[1], 16);
+  return (high & 0xff00) === 0x7f00;
+}
+
 export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
   const trimmed = (value ?? '').trim();
   if (!trimmed) return false;
@@ -37,7 +47,7 @@ export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
   ) {
     return true;
   }
-  return isIpv4LoopbackHost(hostname);
+  return isIpv4LoopbackHost(hostname) || isIpv4MappedLoopbackHost(hostname);
 }
 
 export type SavedProviderSummary = {

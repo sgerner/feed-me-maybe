@@ -126,12 +126,17 @@ describe('AI settings provider transitions', () => {
     expect(isLoopbackBaseUrl('https://127.255.255.254:8000/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://[::1]:8443/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
 
     expect(isLoopbackBaseUrl('')).toBe(false);
     expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://user:pw@localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://192.168.1.10:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::ffff:93.184.216.34]:11434/v1')).toBe(
+      false,
+    );
+    expect(isLoopbackBaseUrl('http://[::ffff:10.0.0.1]:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://127.256.0.1:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
   });
