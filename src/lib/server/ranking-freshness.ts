@@ -619,13 +619,20 @@ export async function flushRankingRefreshQueue(
   ).run();
   const maxQueued = Math.max(1, Math.floor(limit));
   const scanLimit = Math.max(32, maxQueued * 4);
+  const inactiveRefreshArticleSql = `(
+    f.enabled = 0
+    OR a.cleared_at IS NOT NULL
+    OR COALESCE(a.hidden, 0) != 0
+    OR COALESCE(a.rejected, 0) != 0
+    OR COALESCE(a.thumbs_down, 0) != 0
+  )`;
   const rows = db
     .prepare(
       `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
        FROM (
          SELECT q.article_id, q.requested_revision, q.heuristic_revision,
                 q.not_before, q.created_at, a.feed_id,
-                CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
+                CASE WHEN ${inactiveRefreshArticleSql} THEN 0 ELSE 1 END AS disabled_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY a.feed_id
                   ORDER BY q.created_at ASC, q.article_id ASC
@@ -633,9 +640,9 @@ export async function flushRankingRefreshQueue(
          FROM ranking_refresh_queue q
          JOIN articles a ON a.id = q.article_id
          JOIN feeds f ON f.id = a.feed_id
-         WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
+         WHERE (? = 0 OR ${inactiveRefreshArticleSql} OR q.not_before <= ?)
            AND (
-             f.enabled = 0
+             ${inactiveRefreshArticleSql}
              OR (
                NOT EXISTS (
                  SELECT 1 FROM jobs crawl

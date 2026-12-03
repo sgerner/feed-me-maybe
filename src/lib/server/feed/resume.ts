@@ -548,6 +548,14 @@ export function reconcileResumedFeeds(
           aiJobsQueued += 1;
         }
       }
+    } else if (
+      aiConfigured &&
+      isUnreadOrSaved &&
+      row.has_permanent_ai_truncation === 0 &&
+      row.ai_analysis_status === 'skipped' &&
+      hasArticleAnalysisText(row.summary, row.content)
+    ) {
+      skippedAiArticleIds.push(row.id);
     }
 
     const effectiveJevScore = staleScoredIds.has(row.id) ? null : row.jev_score;
@@ -644,7 +652,13 @@ export function reconcileResumedFeeds(
                  CASE WHEN json_valid(payload) = 1
                       THEN json_extract(payload, '$.feedId') END AS feed_id,
                  CASE WHEN json_valid(payload) = 1
-                      THEN json_extract(payload, '$.force') END AS is_forced
+                      THEN json_extract(payload, '$.force') END AS is_forced,
+                 EXISTS (
+                   SELECT 1 FROM feed_fetch_logs l
+                   WHERE l.feed_id = CASE WHEN json_valid(payload) = 1
+                                          THEN json_extract(payload, '$.feedId') END
+                     AND l.status IN ('pending', 'fetching')
+                 ) AS has_active_fetch_log
           FROM jobs
           WHERE type = ?
             AND status IN ('queued', 'processing')
@@ -660,6 +674,7 @@ export function reconcileResumedFeeds(
       status: string;
       feed_id: string | null;
       is_forced: unknown;
+      has_active_fetch_log: number;
     }>;
 
     const queuedJobByFeedId = new Map<string, string>();
@@ -670,7 +685,8 @@ export function reconcileResumedFeeds(
         queuedJobByFeedId.set(row.feed_id, row.id);
       } else if (
         row.status === 'processing' &&
-        (row.is_forced === true || row.is_forced === 1)
+        (row.is_forced === true || row.is_forced === 1) &&
+        Boolean(row.has_active_fetch_log)
       ) {
         processingForcedFeedIds.add(row.feed_id);
       }
