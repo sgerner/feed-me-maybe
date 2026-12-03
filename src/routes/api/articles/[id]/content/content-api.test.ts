@@ -73,12 +73,22 @@ describe('POST /api/articles/[id]/content', () => {
       imageUrl: 'https://example.com/hero.jpg',
     });
 
+    const { getRankingFeedbackRevision } =
+      await import('#lib/server/ranking-freshness.ts');
+    const beforeRevision = getRankingFeedbackRevision();
+
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-upgrade' },
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      aiSummary: string | null;
+    };
+    expect(body.aiSummary).toBeNull();
+    expect(getRankingFeedbackRevision()).toBe(beforeRevision);
 
     const art = db
       .prepare(
@@ -332,5 +342,152 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('preserves ready AI metadata and cached jev_score when manually upgrading a hidden hide_on_open article', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-hidden-open', 'https://example.com/rss', 'Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 50, 0.88, 86, ?, ?, ?)`,
+    ).run(
+      'art-hidden-open',
+      'feed-hidden-open',
+      'https://example.com/hidden-open',
+      'Hidden on Open Story',
+      'Short stub',
+      '<p>Short stub</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES (?, ?, ?, '["compilers"]', '["LLVM"]', 0.91, 'ready', ?, ?)`,
+    ).run(
+      'meta-hidden-open',
+      'art-hidden-open',
+      'Preserved ready AI summary',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Hidden on Open Story',
+      content:
+        '<p>Expanded full article text fetched manually while reading an article hidden by hide_on_open.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hidden-open' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      aiSummary: string | null;
+    };
+    expect(body.content).toContain('Expanded full article text');
+    expect(body.aiSummary).toBe('Preserved ready AI summary');
+
+    const stored = db
+      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .get('art-hidden-open') as {
+      jev_score: number | null;
+      combined_score: number | null;
+    };
+    expect(stored.jev_score).toBe(0.88);
+    expect(stored.combined_score).not.toBeNull();
+
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hidden-open'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved ready AI summary',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('art-hidden-open'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hidden-open'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
+  });
+
+  it('preserves existing ready AI summary on visible manual upgrade when AI processing is disabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { isAiProcessingConfigured } =
+      await import('#lib/server/ai/runtime.ts');
+    vi.mocked(isAiProcessingConfigured).mockReturnValueOnce(false);
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-ai-off', 'https://example.com/rss', 'AI Off Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-ai-off',
+      'feed-ai-off',
+      'https://example.com/ai-off',
+      'AI Off Story',
+      'Short teaser',
+      '<p>Short teaser</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-ai-off', 'art-ai-off', 'Existing ready summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'AI Off Story',
+      content:
+        '<p>Complete publisher text loaded when AI processing is disabled so ready metadata is not stranded as pending.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-ai-off' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      aiSummary: string | null;
+    };
+    expect(body.aiSummary).toBe('Existing ready summary');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-ai-off'),
+    ).toEqual({ analysis_status: 'ready' });
   });
 });

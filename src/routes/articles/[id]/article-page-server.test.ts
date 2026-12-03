@@ -221,4 +221,86 @@ describe('articles/[id]/+page.server archive mode', () => {
     expect(loaded.archiveFailed).toBe(false);
     expect(loaded.article.content).toContain('Recovered valid archived body');
   });
+
+  it('forwards feed css_selector to fetchArchivedArticle and still fetches mirrors when >500-char content has summary provenance', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const longSummary =
+      'This RSS feed entry includes a lengthy multi-sentence teaser paragraph exceeding five hundred characters while still representing only a summary stub rather than the full publisher article body. '.repeat(
+        4,
+      );
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-arch-css',
+      'https://example.com/rss-css',
+      'Archive CSS Feed',
+      '.entry-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-long-summary-arch',
+      'feed-arch-css',
+      'https://example.com/long-summary-story',
+      'Long Summary Story',
+      longSummary,
+      `<p>${longSummary}</p>`,
+      now,
+      now,
+      now,
+    );
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl:
+          'https://archive.is/newest/https://example.com/long-summary-story',
+        title: 'Long Summary Story',
+        content: `<p>${longSummary}</p><p>${'Complete archived article continuation with deep technical analysis. '.repeat(10)}</p>`,
+      });
+
+    const firstVisit = (await load({
+      params: { id: 'art-long-summary-arch' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-long-summary-arch?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledWith(
+      'https://example.com/long-summary-story',
+      'Long Summary Story',
+      undefined,
+      '.entry-body',
+    );
+    expect(firstVisit.archiveFailed).toBe(false);
+    expect(firstVisit.article.content).toContain(
+      'Complete archived article continuation',
+    );
+
+    archiveSpy.mockClear();
+    const revisit = (await load({
+      params: { id: 'art-long-summary-arch' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-long-summary-arch?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveSpy).not.toHaveBeenCalled();
+    expect(revisit.archiveFailed).toBe(false);
+  });
 });

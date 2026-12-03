@@ -103,6 +103,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    const { AI_ELIGIBLE_VISIBILITY_SQL } =
+      await import('#lib/server/ai/eligibility.ts');
     const candidates = db
       .prepare(
         `SELECT article_id, feed_id FROM (
@@ -112,11 +114,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
            WHERE am.analysis_status IN ('failed', 'skipped')
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+             AND ${AI_ELIGIBLE_VISIBILITY_SQL}
            UNION
            SELECT a.id AS article_id, a.feed_id,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
@@ -126,12 +124,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              THEN json_extract(j.payload, '$.articleId')
            END
            JOIN feeds f ON f.id = a.feed_id
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE j.type = 'ai_process' AND j.status = 'failed'
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+             AND ${AI_ELIGIBLE_VISIBILITY_SQL}
          )
          GROUP BY article_id, feed_id
          ORDER BY MAX(failed_at) DESC

@@ -143,6 +143,7 @@
   let readerMoreSummaryEl = $state<HTMLElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
+  let upgradedAiSummary = $state<string | null | undefined>(undefined);
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
   let fullTextConfirmed = $state(false);
@@ -242,6 +243,9 @@
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
+  const visibleAiSummary = $derived(
+    upgradedAiSummary !== undefined ? upgradedAiSummary : article.ai_summary,
+  );
 
   const canToggleSummaryAndFullText = $derived.by(() => {
     const bodyText = stripHtmlToText(articleContent);
@@ -450,6 +454,7 @@
       loadFullTextController?.abort();
       loadFullTextController = null;
       fetchedContent = null;
+      upgradedAiSummary = undefined;
       fetchingContent = false;
       fetchContentError = '';
       fullTextConfirmed = false;
@@ -1815,6 +1820,7 @@
       );
       const result = (await response.json()) as {
         content?: string;
+        aiSummary?: string | null;
         error?: string;
         alreadyFullText?: boolean;
       };
@@ -1833,6 +1839,18 @@
         throw new Error(result.error);
       }
       if (result.content) {
+        if ('aiSummary' in result) {
+          upgradedAiSummary = result.aiSummary ?? null;
+        } else if (
+          !hidden &&
+          stripHtmlToText(result.content).length >
+            Math.max(
+              stripHtmlToText(article.content).length,
+              stripHtmlToText(article.summary).length,
+            )
+        ) {
+          upgradedAiSummary = null;
+        }
         fetchedContent = result.content;
         fullTextConfirmed = true;
         showSummaryInstead = false;
@@ -2293,7 +2311,7 @@
           </h1>
         </div>
 
-        {#if article.ai_summary}
+        {#if visibleAiSummary}
           <div
             class="mb-6 border p-5"
             style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 15%, transparent); border-radius: 2px;"
@@ -2325,7 +2343,7 @@
               ).toFixed(3)}rem;"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.ai_summary, article.url)}
+              {@html formatContent(visibleAiSummary, article.url)}
             </div>
           </div>
         {/if}

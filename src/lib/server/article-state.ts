@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import {
+  recoverIncompleteAiEnrichmentForArticles,
+  settlePendingAiMetadataIfIneligibleForArticles,
+} from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -1338,6 +1342,43 @@ export function applyArticleState(
     wakePoller();
   }
 
+  const changedChanges = changes.filter((change) => change.changed);
+  if (changedChanges.length > 0) {
+    const newlyIneligibleIds = changedChanges
+      .filter(
+        (change) =>
+          change.after.hidden ||
+          change.after.rejected ||
+          change.after.thumbsDown,
+      )
+      .map((change) => change.articleId);
+    if (newlyIneligibleIds.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(newlyIneligibleIds, now);
+    }
+
+    const newlyEligibleIds = changedChanges
+      .filter(
+        (change) =>
+          (!change.after.hidden &&
+            !change.after.rejected &&
+            !change.after.thumbsDown &&
+            (change.before.hidden ||
+              change.before.rejected ||
+              change.before.thumbsDown ||
+              input.action === 'thumbs_up' ||
+              input.action === 'save' ||
+              input.action === 'boost' ||
+              input.action === 'restore' ||
+              input.action === 'unhide' ||
+              input.action === 'unreject')) ||
+          (!change.before.saved && change.after.saved),
+      )
+      .map((change) => change.articleId);
+    if (newlyEligibleIds.length > 0) {
+      recoverIncompleteAiEnrichmentForArticles(newlyEligibleIds, now);
+    }
+  }
+
   const webhookEventType =
     input.action === 'read'
       ? 'article.read'
@@ -1697,6 +1738,10 @@ export function undoArticleState(
     wakePoller();
   }
 
+  if (restoredArticleIds.length > 0) {
+    settlePendingAiMetadataIfIneligibleForArticles(restoredArticleIds, now);
+    recoverIncompleteAiEnrichmentForArticles(restoredArticleIds, now);
+  }
   const restoredSet = new Set(restoredArticleIds);
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))

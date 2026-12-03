@@ -1,18 +1,11 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
-import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
+  applyArticleContentUpgrade,
   fetchArticlePublisherContent,
   getArticleCrawlRow,
-  updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
-import {
-  enqueueAiProcess,
-  settleArticleCrawlJob,
-} from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 export const POST: RequestHandler = async ({ locals, params }) => {
   if (!locals.sessionId)
@@ -31,21 +24,26 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const existingLength = Math.max(
-    stripHtmlToText(article.content).length,
-    stripHtmlToText(article.summary).length,
-  );
-  const nextLength = stripHtmlToText(result.content).length;
-  const restoresMissingIds = restoresUserContentIds(
-    result.content,
-    article.content,
-    existingLength,
-  );
-  if (
-    existingLength > 0 &&
-    nextLength <= existingLength &&
-    !restoresMissingIds
-  ) {
+  const outcome = applyArticleContentUpgrade(params.id, {
+    content: result.content,
+    imageUrl: result.imageUrl,
+    source: 'manual',
+    expectedCurrentContent: article.content,
+    allowFootnoteIdRepair: true,
+  });
+
+  if (outcome.status === 'conflict') {
+    return Response.json(
+      { error: 'The article changed while fetching text. Try again.' },
+      { status: 409 },
+    );
+  }
+
+  if (outcome.status === 'skipped' && outcome.reason === 'article_not_found') {
+    return Response.json({ error: 'Article not found' }, { status: 404 });
+  }
+
+  if (!outcome.upgraded) {
     return Response.json(
       {
         error:
@@ -56,34 +54,17 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const updated = db.transaction(() => {
-    const applied = updateArticleExtractedContent(
-      params.id,
-      {
-        content: result.content,
-        imageUrl: result.imageUrl,
-        expectedContent: article.content,
-        resetAiMetadata: true,
-      },
-      db,
-    );
-    if (!applied) return false;
-    settleArticleCrawlJob(params.id, 'completed', {
-      feedId: article.feed_id,
-      result: { upgraded: true, source: 'manual' },
-    });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
-    }
-    return true;
-  })();
-  if (!updated) {
-    return Response.json(
-      { error: 'The article changed while fetching text. Try again.' },
-      { status: 409 },
-    );
-  }
   wakePoller();
-  return Response.json({ content: result.content });
+
+  const aiRow = db
+    .prepare(
+      `SELECT summary FROM article_ai_metadata
+       WHERE article_id = ? AND analysis_status = 'ready'`,
+    )
+    .get(params.id) as { summary: string | null } | undefined;
+
+  return Response.json({
+    content: outcome.content,
+    aiSummary: aiRow?.summary ?? null,
+  });
 };

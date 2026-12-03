@@ -1,6 +1,10 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 import {
+  recoverIncompleteAiEnrichmentForArticles,
+  settlePendingAiMetadataIfIneligible,
+} from '#lib/server/ai/eligibility.ts';
+import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -363,7 +367,18 @@ export function recordInteraction(
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (outcome.skipped) return;
+  if (type === 'hide' || type === 'thumbs_down') {
+    settlePendingAiMetadataIfIneligible(articleId, now);
+  } else if (
+    type === 'unhide' ||
+    type === 'boost' ||
+    type === 'save' ||
+    type === 'thumbs_up'
+  ) {
+    recoverIncompleteAiEnrichmentForArticles([articleId], now);
+  }
+  if (!pendingWebhook) return;
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;

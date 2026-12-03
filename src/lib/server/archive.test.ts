@@ -1953,4 +1953,46 @@ describe('archive fetching safety and challenge detection', () => {
       expect(publisherElapsedMs).toBeLessThan(200);
     }
   });
+
+  it('forwards cssSelector to direct publisher fallback in fetchArchivedArticle when mirrors and Jina miss', async () => {
+    const publisherHtml = `<!doctype html>
+      <html>
+        <head><title>Selector Fallback Story</title></head>
+        <body>
+          <div class="paywall-banner"><p>${'Boilerplate promo noise '.repeat(30)}</p></div>
+          <div class="custom-story-body">
+            <p>Targeted CSS selector prose recovered via direct publisher fallback in fetchArchivedArticle.</p>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/selector-story') {
+          return new Response(publisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const archived = await fetchArchivedArticle(
+      'https://93.184.216.34/selector-story',
+      'Selector Fallback Story',
+      undefined,
+      '.custom-story-body',
+    );
+    expect(archived).not.toBeNull();
+    expect(archived?.content).toContain(
+      'Targeted CSS selector prose recovered',
+    );
+    expect(archived?.content).not.toContain('Boilerplate promo noise');
+  });
 });
