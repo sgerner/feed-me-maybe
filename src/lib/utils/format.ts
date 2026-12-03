@@ -879,6 +879,28 @@ function looksLikeRawHtml(text: string): boolean {
   return HTML_TAG_PATTERN.test(withoutCodeSpans);
 }
 
+const markdownRenderer = new marked.Renderer();
+
+markdownRenderer.link = function ({ href, title, tokens, text: linkText }) {
+  const renderedText = this.parser ? this.parser.parseInline(tokens) : linkText;
+  const isFragment = Boolean(href && /^\s*#/.test(href));
+  if (isFragment) {
+    const normalizedFragment = normalizeFragmentHref(href);
+    const hrefAttr = normalizedFragment
+      ? ` href="${escapeAttribute(normalizedFragment)}"`
+      : '';
+    return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
+  }
+  return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
+};
+
+const MARKDOWN_PARSE_OPTIONS = {
+  renderer: markdownRenderer,
+  gfm: true,
+  breaks: true,
+  async: false as const,
+};
+
 /**
  * Formats non-HTML content by:
  * 1. Converting Markdown to HTML
@@ -892,34 +914,7 @@ export function formatContent(
 ): string {
   if (!text) return '';
 
-  const renderer = new marked.Renderer();
-
-  renderer.link = function ({ href, title, tokens, text: linkText }) {
-    const renderedText = this.parser
-      ? this.parser.parseInline(tokens)
-      : linkText;
-    const isFragment =
-      extractSameDocumentFragment(href, baseUrl, alternateSameDocUrl) !== null;
-    if (isFragment) {
-      const normalizedFragment = normalizeFragmentHref(
-        href,
-        baseUrl,
-        alternateSameDocUrl,
-      );
-      const hrefAttr = normalizedFragment
-        ? ` href="${escapeAttribute(normalizedFragment)}"`
-        : '';
-      return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
-    }
-    return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
-  };
-
-  const html = marked.parse(text, {
-    renderer,
-    gfm: true,
-    breaks: true,
-    async: false,
-  }) as string;
+  const html = marked.parse(text, MARKDOWN_PARSE_OPTIONS) as string;
 
   return sanitizeHtml(html, baseUrl, alternateSameDocUrl);
 }

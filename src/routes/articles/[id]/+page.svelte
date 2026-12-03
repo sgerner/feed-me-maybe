@@ -66,6 +66,11 @@
     shouldShowArticleHero,
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePrimaryExternalUrl,
+    resolveRedditThreadPermalink,
+  } from '#lib/utils/article-links.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -111,6 +116,8 @@
   type ArticleData = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -633,31 +640,31 @@
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
   const canRestore = $derived(hidden || explicitlyHidden || disliked);
-  const isRedditPost = $derived(
-    Boolean(
-      article.url?.includes('reddit.com') &&
-      article.url?.includes('/comments/'),
-    ),
+  const primaryExternalHref = $derived(
+    resolveArticlePrimaryExternalUrl(article) || article.url,
   );
+  const discussionHref = $derived(resolveArticleDiscussionUrl(article));
+  const redditThreadPermalink = $derived(resolveRedditThreadPermalink(article));
+  const isRedditPost = $derived(Boolean(redditThreadPermalink));
   const renderedArticleContent = $derived(
     activeBodyContent
       ? renderContent(
           activeBodyContent,
-          article.url,
+          primaryExternalHref,
           article.archive_url ?? undefined,
         )
       : '',
   );
   const showHero = $derived(
     shouldShowArticleHero({
-      articleUrl: article.url,
+      articleUrl: primaryExternalHref,
       heroUrl: heroImageBroken ? null : article.image_url,
       content: activeBodyContent,
     }),
   );
   const articleImages = $derived(
     extractArticleImages({
-      articleUrl: article.url,
+      articleUrl: primaryExternalHref,
       heroUrl: showHero ? article.image_url : null,
       content: activeBodyContent,
     }),
@@ -674,8 +681,8 @@
   const sourceHref = $derived(
     mode === 'archive'
       ? article.archive_url ||
-          `https://archive.is/${encodeURIComponent(article.url)}`
-      : article.url,
+          `https://archive.is/${encodeURIComponent(primaryExternalHref)}`
+      : primaryExternalHref,
   );
 
   function offlineScope(): string {
@@ -722,6 +729,8 @@
           id: article.id,
           feed_id: article.feed_id,
           url: article.url,
+          external_url: article.external_url,
+          comments_url: article.comments_url,
           title: article.title,
           summary: article.summary ?? '',
           content: bestContent,
@@ -956,7 +965,10 @@
   }
 
   async function shareArticle() {
-    await shareArticleLink(article, 'Article link copied');
+    await shareArticleLink(
+      { title: article.title, url: primaryExternalHref },
+      'Article link copied',
+    );
   }
 
   function clearSpeechResumeTimer(): void {
@@ -1520,7 +1532,7 @@
     const lookupUrls: string[] = [];
     const pushCandidate = (raw: string | null | undefined) => {
       if (!raw) return;
-      const normalized = normalizeArticleImageUrl(raw, article.url);
+      const normalized = normalizeArticleImageUrl(raw, primaryExternalHref);
       if (normalized && !lookupUrls.includes(normalized)) {
         lookupUrls.push(normalized);
       }
@@ -1564,7 +1576,7 @@
     if (anchor) {
       const href = normalizeArticleImageUrl(
         anchor.getAttribute('href') ?? '',
-        article.url,
+        primaryExternalHref,
       );
       const slide = untrack(() => articleImages[index]);
       if (href && slide && slide.src === href && !slide.linkHref) {
@@ -1579,7 +1591,7 @@
           ),
         ]
           .map((raw) =>
-            raw ? normalizeArticleImageUrl(raw, article.url) : null,
+            raw ? normalizeArticleImageUrl(raw, primaryExternalHref) : null,
           )
           .filter((url): url is string => Boolean(url));
         if (!pictureUrls.includes(href)) {
@@ -1588,7 +1600,10 @@
       }
     }
 
-    const current = normalizeArticleImageUrl(image.currentSrc, article.url);
+    const current = normalizeArticleImageUrl(
+      image.currentSrc,
+      primaryExternalHref,
+    );
     const prev = untrack(() => mediaPictureSources);
     if (current && prev[index] !== current) {
       mediaPictureSources = { ...prev, [index]: current };
@@ -2508,7 +2523,13 @@
     }
     if (key === 'v') {
       event.preventDefault();
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(primaryExternalHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (key === 'c') {
+      if (!discussionHref) return false;
+      event.preventDefault();
+      window.open(discussionHref, '_blank', 'noopener,noreferrer');
       return true;
     }
     if (key === 'd') {
@@ -2552,6 +2573,8 @@
       id: article.id,
       feed_id: article.feed_id,
       url: article.url,
+      external_url: article.external_url,
+      comments_url: article.comments_url,
       title: article.title,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
@@ -2910,8 +2933,8 @@
 
   const iframeUrl = $derived(
     mode === 'proxy'
-      ? `/api/proxy?url=${encodeURIComponent(article.url)}`
-      : article.url,
+      ? `/api/proxy?url=${encodeURIComponent(primaryExternalHref)}`
+      : primaryExternalHref,
   );
 
   let touchStartX: number | null = null;
@@ -3222,6 +3245,30 @@
                 Visit Source
               </a>
             {/if}
+            {#if discussionHref}
+              <a
+                href={discussionHref}
+                class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open discussion (c)"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                  ><path
+                    d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                  /></svg
+                >
+                Discussion
+              </a>
+            {/if}
           </div>
           <h1
             bind:this={articleTitleEl}
@@ -3268,7 +3315,7 @@
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html formatContent(
                 article.ai_summary,
-                article.url,
+                primaryExternalHref,
                 article.archive_url ?? undefined,
               )}
             </div>
@@ -3399,7 +3446,7 @@
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html formatContent(
                 article.summary,
-                article.url,
+                primaryExternalHref,
                 article.archive_url ?? undefined,
               )}
             </div>
@@ -3417,7 +3464,7 @@
         {#if isRedditPost}
           {#key article.id}
             <RedditComments
-              permalink={article.url}
+              permalink={redditThreadPermalink}
               useProxy={Boolean(article.feed_use_proxy)}
             />
           {/key}
@@ -4597,6 +4644,35 @@
             >
             <span class="ml-1.5">Source</span>
           </a>
+
+          {#if discussionHref}
+            <a
+              href={discussionHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+              onclick={() => closeReaderMore()}
+              aria-label="Discussion thread"
+              title="Open Discussion Thread"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                ><path
+                  d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                /></svg
+              >
+              <span class="ml-1.5">Discussion</span>
+            </a>
+          {/if}
 
           <button
             type="button"
