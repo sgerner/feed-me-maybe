@@ -1,4 +1,4 @@
-import type { SearchSort } from '#lib/search-query.ts';
+import { resolveClientSearchSort, type SearchSort } from '#lib/search-query.ts';
 
 export type { SearchSort };
 
@@ -16,11 +16,12 @@ export type SavedSearchItem = {
 export function normalizeSavedSearchItem(
   raw: Partial<SavedSearchItem>,
 ): SavedSearchItem {
+  const query = String(raw.query || '');
   return {
     id: String(raw.id || ''),
     name: String(raw.name || ''),
-    query: String(raw.query || ''),
-    sort: raw.sort === 'recent' ? 'recent' : 'relevance',
+    query,
+    sort: resolveClientSearchSort(query, raw.sort),
     pinned: Boolean(raw.pinned),
     unreadCount: Number(raw.unreadCount ?? 0),
     totalCount: Number(raw.totalCount ?? 0),

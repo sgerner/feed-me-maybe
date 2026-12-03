@@ -414,8 +414,41 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(searchUrl.pathname).toBe('/api/search');
     expect(searchUrl.searchParams.get('q')).toBe('is:unread');
     expect(searchUrl.searchParams.get('cursor')).toBe('cursor-1');
-    // Relevance is omitted so filter-only queries let the server choose recent
-    expect(searchUrl.searchParams.get('sort')).toBeNull();
+    expect(searchUrl.searchParams.get('sort')).toBe('relevance');
+
+    const recentSearchQueue: ReaderQueue = {
+      ...searchQueue,
+      source: '/search?q=is%3Aunread&sort=recent',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-recent',
+        query: 'is:unread',
+        sort: 'recent',
+      },
+    };
+    const recentSearchUrl = new URL(
+      buildQueueNextPageRequest(recentSearchQueue)!,
+      'http://localhost',
+    );
+    expect(recentSearchUrl.searchParams.get('sort')).toBe('recent');
+
+    const historyQueue: ReaderQueue = {
+      ids: ['h-1', 'h-2'],
+      source: '/history',
+      pagination: {
+        kind: 'articles',
+        page: 1,
+        limit: 50,
+        hasMore: true,
+        removedCount: 0,
+      },
+    };
+    const historyUrl = new URL(
+      buildQueueNextPageRequest(historyQueue)!,
+      'http://localhost',
+    );
+    expect(historyUrl.pathname).toBe('/api/articles');
+    expect(historyUrl.searchParams.get('history')).toBe('1');
 
     const updatedSearch = applyQueuePageResponse(searchQueue, {
       articles: [{ id: 's-2' }, { id: 's-3' }, { id: 's-4' }],

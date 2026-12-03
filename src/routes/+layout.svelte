@@ -36,6 +36,8 @@
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
+    isReadOnlySearchQuery,
+    resolveClientSearchSort,
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
@@ -620,6 +622,7 @@
     a: '/',
     u: '/inbox',
     b: '/saved',
+    h: '/history',
     d: '/digest',
     f: '/feeds',
     s: '/settings',
@@ -693,6 +696,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
     { href: '/feeds', label: 'Feeds' },
   ];
@@ -709,8 +713,9 @@
     sort: 'relevance' | 'recent';
   }): string {
     const params = new SvelteURLSearchParams();
-    params.set('q', buildPinnedSearchQuery(search.query));
-    params.set('sort', search.sort);
+    const pinnedQuery = buildPinnedSearchQuery(search.query);
+    params.set('q', pinnedQuery);
+    params.set('sort', resolveClientSearchSort(pinnedQuery, search.sort));
     return `/search?${params.toString()}`;
   }
 
@@ -1009,6 +1014,21 @@
       stroke-linejoin="round"
       ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
     >
+  {:else if href === '/history'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      ><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path
+        d="M12 7v5l3 2"
+      /></svg
+    >
   {:else if href === '/digest'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -1175,6 +1195,10 @@
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
                   {@const isActive = activePinnedSearchId === savedSearch.id}
+                  {@const isReadOnly = isReadOnlySearchQuery(savedSearch.query)}
+                  {@const badgeCount = isReadOnly
+                    ? savedSearch.totalCount
+                    : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -1205,15 +1229,21 @@
                     <span class="min-w-0 flex-1 truncate"
                       >{savedSearch.name}</span
                     >
-                    <span
-                      data-pinned-search-unread={savedSearch.id}
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount}<span class="sr-only">
-                        unread</span
-                      ></span
-                    >
+                    {#if badgeCount > 0}
+                      <span
+                        data-pinned-search-unread={savedSearch.id}
+                        class={isReadOnly
+                          ? 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'
+                          : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
+                        >{badgeCount}<span class="sr-only">
+                          {isReadOnly
+                            ? badgeCount === 1
+                              ? 'match'
+                              : 'matches'
+                            : 'unread'}</span
+                        ></span
+                      >
+                    {/if}
                   </a>
                 {/each}
               </div>

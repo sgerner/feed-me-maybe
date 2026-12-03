@@ -13,7 +13,7 @@ function listTablesAndColumns(db: Database.Database): Record<string, string[]> {
       `SELECT name FROM sqlite_master
        WHERE type = 'table'
          AND name NOT LIKE 'sqlite_%'
-         AND name NOT LIKE 'article_search%'
+         AND (name NOT LIKE 'article_search%' OR name = 'article_search_map')
        ORDER BY name`,
     )
     .pluck()

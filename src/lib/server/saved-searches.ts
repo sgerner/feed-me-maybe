@@ -5,6 +5,7 @@ import {
   parseSearchQuery,
   resolveSearchSort,
   SearchQueryError,
+  type BatchCountOptions,
   type ParsedSearchQuery,
   type SearchMatchCounts,
   type SearchSort,
@@ -77,7 +78,7 @@ function parseSavedRowQuery(
   } catch {
     return {
       parsed: null,
-      sort: candidate ?? 'recent',
+      sort: 'recent',
     };
   }
 }
@@ -103,7 +104,7 @@ function toSavedSearch(
 
 function mapSavedSearchesBatch(
   rows: SavedSearchRow[],
-  options: { includeTotal: boolean },
+  options: BatchCountOptions,
 ): SavedSearch[] {
   if (rows.length === 0) return [];
 
@@ -212,12 +213,15 @@ function normalizeDescription(description: string | undefined): string {
 }
 
 function normalizeSort(
-  parsed: ParsedSearchQuery,
+  parsed: ParsedSearchQuery | null,
   sort: unknown,
   fallback?: SearchSort,
 ): SearchSort {
   if (sort !== undefined && sort !== 'recent' && sort !== 'relevance') {
     throw new SavedSearchError('sort must be recent or relevance', 400, 'sort');
+  }
+  if (!parsed) {
+    return 'recent';
   }
   const requested = (sort as SearchSort | undefined) ?? fallback;
   try {
@@ -255,7 +259,7 @@ export function listPinnedSavedSearches(): SavedSearch[] {
        ORDER BY lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return mapSavedSearchesBatch(rows, { includeTotal: false });
+  return mapSavedSearchesBatch(rows, { includeTotal: 'readOnly' });
 }
 
 export function createSavedSearch(input: SavedSearchInput): SavedSearch {
@@ -297,23 +301,28 @@ export function updateSavedSearch(
 
   const name =
     input.name === undefined ? existing.name : normalizeName(input.name);
-  const hasStoredQuery = Boolean(existing.query.trim());
-  const { query, parsed } =
-    input.query === undefined
-      ? hasStoredQuery
-        ? normalizeQuery(existing.query)
-        : {
-            query: existing.query,
-            parsed: parseSearchQuery(''),
-          }
-      : normalizeQuery(input.query);
+  let query: string;
+  let parsed: ParsedSearchQuery | null;
+  let fallbackSort: SearchSort | undefined;
+  if (input.query === undefined) {
+    query = existing.query;
+    const existingEvaluated = parseSavedRowQuery(existing.query, existing.sort);
+    parsed = existingEvaluated.parsed;
+    fallbackSort = existingEvaluated.sort;
+  } else {
+    const normalized = normalizeQuery(input.query);
+    query = normalized.query;
+    parsed = normalized.parsed;
+    fallbackSort =
+      existing.sort === 'recent' || existing.sort === 'relevance'
+        ? existing.sort
+        : undefined;
+  }
   const description =
     input.description === undefined
       ? existing.description || ''
       : normalizeDescription(input.description);
-  const existingSort: SearchSort =
-    existing.sort === 'recent' ? 'recent' : 'relevance';
-  const sort = normalizeSort(parsed, input.sort, existingSort);
+  const sort = normalizeSort(parsed, input.sort, fallbackSort);
   const pinned =
     input.pinned === undefined ? Boolean(existing.pinned) : input.pinned;
   const updatedAt = Date.now();
@@ -325,11 +334,7 @@ export function updateSavedSearch(
   const updatedRow = db
     .prepare(`SELECT ${SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE id = ?`)
     .get(id) as SavedSearchRow;
-  return mapSingleSavedSearchWithParsed(
-    updatedRow,
-    query.trim() ? parsed : null,
-    sort,
-  );
+  return mapSingleSavedSearchWithParsed(updatedRow, parsed, sort);
 }
 
 export function deleteSavedSearch(id: string): boolean {

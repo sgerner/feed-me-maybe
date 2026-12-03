@@ -692,14 +692,26 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
-    if (type === 'read') article.read = true;
-    else if (type === 'unread') article.read = false;
-    else if (type === 'save') article.saved = true;
+    if (type === 'read') {
+      article.read = true;
+      article.read_at = article.read_at || Date.now();
+    } else if (type === 'unread') {
+      article.read = false;
+      article.read_at = null;
+      if (article.hide_on_open && !article.thumbs_down && !article.rejected) {
+        article.hidden = false;
+        article.hide_on_open = false;
+      }
+    } else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
-    else if (type === 'hide') article.hidden = true;
-    else if (type === 'restore') {
+    else if (type === 'hide') {
+      article.hidden = true;
+      article.hide_on_open = false;
+    } else if (type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
+      article.rejected = false;
+      article.hide_on_open = false;
     }
     article.updatedAt = Date.now();
   }
@@ -856,6 +868,7 @@
   const titles = {
     '/inbox': 'Offline inbox',
     '/saved': 'Saved articles',
+    '/history': 'Reading history',
     '/digest': 'Offline digest',
     '/search': 'Search offline articles',
     '/recovery': 'Offline recovery',
@@ -893,7 +906,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1284,10 +1297,23 @@
             searchLabel.hidden = false;
           }
           const needle = query ? query.value.trim().toLowerCase() : '';
-          const filtered = visible.filter((article) =>
+          const searchable = ownArticles.filter(
+            (article) =>
+              (article.cleared_at == null || Boolean(article.saved)) &&
+              article.feed_enabled !== false &&
+              article.feed_enabled !== 0 &&
+              !article.thumbs_down &&
+              !article.rejected &&
+              (!article.hidden ||
+                (Boolean(article.read) && Boolean(article.hide_on_open))),
+          );
+          const filtered = searchable.filter((article) =>
             [
               article.title,
+              article.author,
               article.feed_title,
+              article.feed_category,
+              article.categories,
               readableText(article.content || article.summary),
             ].some((value) =>
               String(value || '')
@@ -1306,12 +1332,29 @@
             scope,
             renderCurrentRoute,
           );
+        } else if (path === '/history') {
+          const historyItems = ownArticles
+            .filter(
+              (article) =>
+                Boolean(article.read) &&
+                (article.cleared_at == null || Boolean(article.saved)) &&
+                !article.thumbs_down &&
+                !article.rejected &&
+                (!article.hidden || Boolean(article.hide_on_open)),
+            )
+            .sort(
+              (left, right) =>
+                (right.read_at || right.updatedAt || right.fetched_at || 0) -
+                  (left.read_at || left.updatedAt || left.fetched_at || 0) ||
+                String(right.id || '').localeCompare(String(left.id || '')),
+            );
+          renderArticles(historyItems, database, scope, renderCurrentRoute);
         } else if (path === '/recovery') {
           renderArticles(
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,

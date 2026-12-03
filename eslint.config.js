@@ -141,6 +141,7 @@ export default [
       'src/lib/utils/focus-trap.ts',
       'src/lib/utils/keyboard-shortcuts.ts',
       'src/lib/utils/reader-tts.ts',
+      'src/lib/utils/search-highlights.ts',
       'src/lib/offline/sync.ts',
       'src/lib/offline/index.ts',
       'src/routes/**/+page.ts',

@@ -1480,6 +1480,19 @@ main::-webkit-scrollbar-thumb,
 .prose-glass li {
   margin-bottom: 0.5rem;
 }
+.prose-glass mark,
+.prose-glass a mark,
+.reader-article mark,
+.article-card mark {
+  background-color: #fbbf24;
+  color: #09090b;
+  padding: 0.0625em 0.22em;
+  border-radius: 2px;
+  font-weight: 600;
+  text-shadow: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
 .reader-article [data-tts-active='true'],
 .prose-glass [data-tts-active='true'] {
   background: linear-gradient(
@@ -1555,8 +1568,13 @@ main::-webkit-scrollbar-thumb,
   background: var(--color-primary-400);
 }
 
+.feed-sort-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .feed-sort-tab:hover {
+  .feed-sort-tab:not(:disabled):hover {
     color: var(--color-surface-100);
   }
 }

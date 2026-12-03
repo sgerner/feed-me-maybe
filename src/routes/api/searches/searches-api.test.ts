@@ -105,7 +105,7 @@ describe('/api/searches endpoints', () => {
     expect(filterSearch).toMatchObject({
       name: 'Unread Tech',
       query: 'category:tech is:unread',
-      sort: 'recent',
+      sort: 'relevance',
       unreadCount: 1,
       totalCount: 1,
     });
@@ -240,6 +240,43 @@ describe('/api/searches endpoints', () => {
       sort: 'recent',
       pinned: false,
     });
+
+    // Updating to a filter-only query with sort=relevance preserves sort=relevance
+    const patchedFilterRes = await send(PATCH, 'PATCH', {
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
+    });
+    expect(patchedFilterRes.status).toBe(200);
+    expect((await patchedFilterRes.json()).search).toMatchObject({
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
+    });
+
+    // Legacy row with unparseable stored query can still be renamed/unpinned/deleted via API
+    testDb.db
+      .prepare(
+        `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+         VALUES ('legacy-broken', 'Broken Legacy', 'before:not-a-date', '', 'recent', 1, ?, ?)`,
+      )
+      .run(Date.now(), Date.now());
+    const patchedLegacyMeta = await send(PATCH, 'PATCH', {
+      id: 'legacy-broken',
+      name: 'Broken Legacy Renamed',
+      pinned: false,
+    });
+    expect(patchedLegacyMeta.status).toBe(200);
+    expect((await patchedLegacyMeta.json()).search).toMatchObject({
+      id: 'legacy-broken',
+      name: 'Broken Legacy Renamed',
+      pinned: false,
+      unreadCount: 0,
+      totalCount: 0,
+    });
+    expect((await send(DELETE, 'DELETE', { id: 'legacy-broken' })).status).toBe(
+      200,
+    );
 
     const deleted = await send(DELETE, 'DELETE', { id: search.id });
     expect(deleted.status).toBe(200);

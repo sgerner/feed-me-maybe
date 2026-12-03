@@ -110,6 +110,7 @@ export const articles = sqliteTable(
   (table) => {
     const visibleRankExpr = sql`CASE WHEN ${table.combinedScore} IS NOT NULL AND ${table.combinedScore} != 0 THEN ${table.combinedScore} WHEN ${table.heuristicScore} IS NOT NULL THEN ${table.heuristicScore} ELSE 0 END DESC`;
     const savedOrderExpr = sql`CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
+    const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
     return [
@@ -127,6 +128,9 @@ export const articles = sqliteTable(
       index('idx_articles_saved_order')
         .on(savedOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.saved} = 1`),
+      index('idx_articles_read_order')
+        .on(readOrderExpr, sql`${table.id} DESC`)
+        .where(sql`${table.read} = 1`),
       index('idx_articles_effective_publication').on(effectivePublicationExpr),
       index('idx_articles_search_counts').on(
         table.read,
@@ -135,8 +139,9 @@ export const articles = sqliteTable(
         table.thumbsDown,
         table.saved,
         table.feedId,
-        sql`COALESCE(${table.publishedAt}, ${table.fetchedAt})`,
+        effectivePublicationExpr,
         table.categories,
+        table.id,
       ),
       uniqueIndex('idx_articles_feed_url_noguid')
         .on(table.feedId, table.url)
@@ -212,6 +217,11 @@ export const articleStateHistory = sqliteTable(
     ),
   ],
 );
+
+export const articleSearchMap = sqliteTable('article_search_map', {
+  ftsRowid: integer('fts_rowid').primaryKey({ autoIncrement: true }),
+  articleId: text('article_id').notNull().unique(),
+});
 
 export const savedSearches = sqliteTable(
   'saved_searches',

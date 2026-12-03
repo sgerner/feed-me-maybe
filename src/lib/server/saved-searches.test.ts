@@ -16,6 +16,7 @@ import {
 import { applyArticleState } from '#lib/server/article-state.ts';
 import { initializeDatabase } from '#lib/server/db/migrate.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isReadOnlySearchQuery } from '#lib/search-query.ts';
 import {
   createSavedSearch,
   deleteSavedSearch,
@@ -148,7 +149,7 @@ describe('saved searches service, counts, and migration', () => {
     testDb.cleanup();
   });
 
-  it('persists sort modes and coerces filter-only or negation-only queries to recent', () => {
+  it('persists sort modes and preserves relevance on non-empty filter-only and negation-only queries', () => {
     const newestText = createSavedSearch({
       name: 'Quantum Newest',
       query: 'quantum',
@@ -170,7 +171,7 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: true,
     });
-    expect(filterOnly.sort).toBe('recent');
+    expect(filterOnly.sort).toBe('relevance');
 
     const negationOnly = createSavedSearch({
       name: 'No Clickbait',
@@ -178,13 +179,19 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: false,
     });
-    expect(negationOnly.sort).toBe('recent');
+    expect(negationOnly.sort).toBe('relevance');
 
-    // Updating a relevance search to a filter-only query without passing sort coerces to recent
+    // Updating a relevance search to a filter-only query without passing sort preserves relevance
     const updatedToFilter = updateSavedSearch(defaultRelevance.id, {
       query: 'is:unread category:science',
     });
-    expect(updatedToFilter.sort).toBe('recent');
+    expect(updatedToFilter.sort).toBe('relevance');
+
+    // Explicit sort=recent on filter-only search is also preserved
+    const updatedToRecent = updateSavedSearch(defaultRelevance.id, {
+      sort: 'recent',
+    });
+    expect(updatedToRecent.sort).toBe('recent');
 
     // Validation errors on invalid sort, name, query, description, or non-field IDs
     expect(() =>
@@ -277,14 +284,23 @@ describe('saved searches service, counts, and migration', () => {
     expect(standard.totalCount).toBe(3);
 
     // is:saved includes hidden/paused/rejected bookmarks in totalCount (4 saved items),
-    // but unread badge still excludes paused, hidden, and rejected items (only art-unread counts).
+    // and includes unread non-rejected bookmarks across active, hidden, and paused feeds (3 unread).
     const savedBookmarks = createSavedSearch({
       name: 'Saved Quantum',
       query: 'quantum is:saved',
       pinned: true,
     });
     expect(savedBookmarks.totalCount).toBe(4);
-    expect(savedBookmarks.unreadCount).toBe(1);
+    expect(savedBookmarks.unreadCount).toBe(3);
+
+    const readOnlyArchive = createSavedSearch({
+      name: 'Read Archive',
+      query: 'is:read',
+      sort: 'recent',
+      pinned: true,
+    });
+    expect(readOnlyArchive.totalCount).toBe(1);
+    expect(readOnlyArchive.unreadCount).toBe(0);
 
     // Explicitly targeting a paused feed includes its unread non-hidden non-rejected items.
     const explicitPausedFeed = createSavedSearch({
@@ -373,11 +389,12 @@ describe('saved searches service, counts, and migration', () => {
     const db = getDb();
     const now = Date.now();
 
-    // Simulate legacy rows prior to migration 12 with invalid/mismatched sort values
+    // Simulate legacy rows prior to migration 12 with filter-only, invalid, and empty sort values
     db.prepare(
       `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
        VALUES (?, ?, ?, '', 'relevance', 1, ?, ?),
-              (?, ?, ?, '', 'invalid_mode', 1, ?, ?)`,
+              (?, ?, ?, '', 'invalid_mode', 1, ?, ?),
+              (?, ?, ?, '', 'relevance', 0, ?, ?)`,
     ).run(
       'legacy-filter',
       'Legacy Filter',
@@ -387,6 +404,11 @@ describe('saved searches service, counts, and migration', () => {
       'legacy-text',
       'Legacy Text',
       'quantum',
+      now,
+      now,
+      'legacy-empty',
+      'Legacy Empty',
+      '   ',
       now,
       now,
     );
@@ -399,7 +421,8 @@ describe('saved searches service, counts, and migration', () => {
       .prepare('SELECT id, sort FROM saved_searches ORDER BY id ASC')
       .all() as Array<{ id: string; sort: string }>;
     expect(migrated).toEqual([
-      { id: 'legacy-filter', sort: 'recent' },
+      { id: 'legacy-empty', sort: 'recent' },
+      { id: 'legacy-filter', sort: 'relevance' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
   });
@@ -471,12 +494,14 @@ describe('saved searches service, counts, and migration', () => {
       });
     }
 
-    // Sidebar pinned searches skip unused totalCount and match exact unreadCount
+    // Sidebar pinned searches skip unused totalCount on non-read queries while populating totalCount for is:read badges
     expect(pinnedSaved).toHaveLength(queries.filter((q) => q.pinned).length);
     for (const entry of pinnedSaved) {
       const single = countSearchMatches(entry.query);
       expect(entry.unreadCount).toBe(single.unreadCount);
-      expect(entry.totalCount).toBe(0);
+      expect(entry.totalCount).toBe(
+        isReadOnlySearchQuery(entry.query) ? single.totalCount : 0,
+      );
     }
   });
 

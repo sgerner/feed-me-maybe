@@ -85,6 +85,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+           f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
@@ -150,6 +151,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('from'),
   );
 
+  const wasRead = Boolean(article.read);
+  const wasHidden = Boolean(article.hidden);
+
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
     recordInteraction(params.id, 'open');
   }
@@ -163,6 +167,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
+  const markedReadOnOpen =
+    (!wasRead && Boolean(article.read)) ||
+    (!wasHidden && Boolean(article.hidden));
 
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
@@ -215,6 +222,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     neighbors,
     returnPath,
     archiveFailed,
+    markedReadOnOpen,
   };
 };
 
