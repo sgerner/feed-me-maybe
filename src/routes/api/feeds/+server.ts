@@ -16,10 +16,166 @@ import {
   getCachedDiscoveryCandidate,
   isGenericFeedFormatLabel,
   normalizeFeedUrl,
+  type DiscoveredFeedCandidate,
 } from '#lib/server/feed-management.ts';
+import {
+  deleteCachedFeedPreview,
+  getCachedFeedPreview,
+  isFeedUrlAlreadySubscribed,
+  type CachedPreviewStream,
+} from '#lib/server/feed-preview.ts';
+import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
+
+const MAX_MULTI_SUBSCRIBE_URLS = 20;
+
+type ResolvedStreamToPersist = {
+  requestedUrl: string;
+  sourceType: 'reddit' | 'rss';
+  normalizedUrl: string;
+  sourceMetadata: string;
+  useProxy: boolean;
+  hasStreamTitle?: boolean;
+  fetchResult: FetchResult;
+  defaultTitle: string;
+};
+
+function toPersistableStream(
+  requestedUrl: string,
+  cached: CachedPreviewStream,
+): ResolvedStreamToPersist {
+  return {
+    requestedUrl,
+    sourceType: cached.sourceType,
+    normalizedUrl: cached.normalizedUrl,
+    sourceMetadata: cached.sourceMetadata,
+    useProxy: cached.useProxy,
+    hasStreamTitle: Boolean(cached.hasStreamTitle),
+    fetchResult: cached.fetchResult,
+    defaultTitle: cached.defaultTitle,
+  };
+}
+
+function toPersistableCandidate(
+  requestedUrl: string,
+  candidate: DiscoveredFeedCandidate,
+): ResolvedStreamToPersist {
+  const feedTitle = coerceText(candidate.fetchResult.title);
+  const defaultTitle = candidate.hasStreamTitle
+    ? coerceText(candidate.title)
+    : feedTitle ||
+      (candidate.title !== candidate.url ? coerceText(candidate.title) : '');
+  return {
+    requestedUrl,
+    sourceType: 'rss',
+    normalizedUrl: candidate.url,
+    sourceMetadata: '{}',
+    useProxy: candidate.useProxy,
+    hasStreamTitle: candidate.hasStreamTitle,
+    fetchResult: candidate.fetchResult,
+    defaultTitle,
+  };
+}
+
+function resolveFallbackStreamTitle(input: {
+  candidateTitle: string;
+  normalizedUrl: string;
+  fetchTitle: unknown;
+  discoveredDefaultTitle: string;
+  discoveredHasStreamTitle: boolean;
+}): { defaultTitle: string; hasStreamTitle: boolean } {
+  const coercedFetchTitle = coerceText(input.fetchTitle);
+  if (
+    input.candidateTitle &&
+    !isGenericFeedFormatLabel(input.candidateTitle) &&
+    input.candidateTitle !== input.normalizedUrl
+  ) {
+    return {
+      defaultTitle: input.candidateTitle,
+      hasStreamTitle:
+        input.candidateTitle !== coercedFetchTitle ||
+        input.discoveredHasStreamTitle,
+    };
+  }
+  return {
+    defaultTitle: input.discoveredHasStreamTitle
+      ? coerceText(input.discoveredDefaultTitle)
+      : coercedFetchTitle || coerceText(input.discoveredDefaultTitle),
+    hasStreamTitle: input.discoveredHasStreamTitle,
+  };
+}
+
+function persistFeedStream(input: {
+  db: ReturnType<typeof getDb>;
+  id: string;
+  stream: ResolvedStreamToPersist;
+  requestedTitle: string;
+  category: string;
+  fetchFullText: boolean;
+  cssSelector: string;
+  nowMs: number;
+}): void {
+  const {
+    db,
+    id,
+    stream,
+    requestedTitle,
+    category,
+    fetchFullText,
+    cssSelector,
+    nowMs,
+  } = input;
+  const hasStreamTitle = Boolean(stream.hasStreamTitle);
+  const resolvedTitle =
+    requestedTitle ||
+    (hasStreamTitle
+      ? coerceText(stream.defaultTitle) || coerceText(stream.fetchResult.title)
+      : coerceText(stream.fetchResult.title) ||
+        coerceText(stream.defaultTitle));
+  const isCustomTitle = Boolean(requestedTitle) || hasStreamTitle;
+  const feedDescription = coerceText(stream.fetchResult.description);
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, description, site_url, icon_url,
+        category, source_type, source_metadata, use_proxy,
+        fetch_full_text, css_selector,
+        etag, last_modified_header, last_fetch_status, last_fetch_at,
+        poll_interval_mins, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+    ).run(
+      id,
+      stream.normalizedUrl,
+      coerceText(resolvedTitle),
+      isCustomTitle ? 1 : 0,
+      feedDescription,
+      stream.fetchResult.link || '',
+      stream.fetchResult.imageUrl || '',
+      category || '',
+      stream.sourceType,
+      stream.sourceMetadata,
+      stream.useProxy ? 1 : 0,
+      fetchFullText ? 1 : 0,
+      cssSelector,
+      stream.fetchResult.etag || null,
+      stream.fetchResult.lastModified || null,
+      nowMs,
+      nowMs,
+      nowMs,
+    );
+  }).immediate();
+
+  commitFetchedFeedResult({
+    feedId: id,
+    fetchResult: stream.fetchResult,
+    startedAt: nowMs,
+    customTitle: isCustomTitle,
+    fetchCountSinceChange: 0,
+  });
+}
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) {
@@ -79,7 +235,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
-  const requestedUrl = body.url;
   const category =
     typeof body.category === 'string' ? body.category.trim() : '';
   const requestedTitle =
@@ -88,13 +243,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     typeof body.discoveryToken === 'string' ? body.discoveryToken.trim() : '';
   const candidateTitle =
     typeof body.candidateTitle === 'string' ? body.candidateTitle.trim() : '';
-  let title = requestedTitle;
-
-  if (!requestedUrl || typeof requestedUrl !== 'string') {
-    return Response.json(
-      { error: 'Feed URL is required', field: 'url' },
-      { status: 400 },
-    );
+  const candidateTitlesByUrl = new Map<string, string>();
+  if (
+    body.candidateTitles &&
+    typeof body.candidateTitles === 'object' &&
+    !Array.isArray(body.candidateTitles)
+  ) {
+    for (const [rawKey, rawVal] of Object.entries(
+      body.candidateTitles as Record<string, unknown>,
+    )) {
+      if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
+      try {
+        candidateTitlesByUrl.set(
+          normalizeFeedUrl(validatePublicUrl(rawKey.trim()).href),
+          rawVal.trim(),
+        );
+      } catch {
+        // Ignore invalid keys in optional title map
+      }
+    }
   }
 
   let fetchFullText = false;
@@ -129,6 +296,219 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     cssSelector = selectorValidation.normalized;
   }
 
+  const db = getDb();
+  const nowMs = Date.now();
+  const proxyBaseUrl = getConfiguredProxyBaseUrl();
+
+  if (body.urls !== undefined) {
+    if (!Array.isArray(body.urls) || body.urls.length === 0) {
+      return Response.json(
+        { error: 'At least one feed URL is required', field: 'url' },
+        { status: 400 },
+      );
+    }
+    if (body.urls.length > MAX_MULTI_SUBSCRIBE_URLS) {
+      return Response.json(
+        {
+          error: `Cannot subscribe to more than ${MAX_MULTI_SUBSCRIBE_URLS} feeds at once`,
+          field: 'url',
+        },
+        { status: 400 },
+      );
+    }
+
+    const dedupedUrls: string[] = [];
+    const seenRequestedKeys = new Set<string>();
+    for (const rawEntry of body.urls) {
+      if (typeof rawEntry !== 'string' || !rawEntry.trim()) {
+        return Response.json(
+          { error: 'Feed URL is required', field: 'url' },
+          { status: 400 },
+        );
+      }
+      let normalizedEntry: string;
+      try {
+        normalizedEntry = normalizeFeedUrl(
+          validatePublicUrl(rawEntry.trim()).href,
+        );
+      } catch {
+        return Response.json(
+          {
+            error: 'Only public http/https feed URLs are supported',
+            field: 'url',
+          },
+          { status: 400 },
+        );
+      }
+
+      const dedupeKey = isRedditUrl(normalizedEntry)
+        ? normalizeRedditUrl(normalizedEntry).normalizedUrl
+        : normalizedEntry;
+      if (!seenRequestedKeys.has(dedupeKey)) {
+        seenRequestedKeys.add(dedupeKey);
+        dedupedUrls.push(normalizedEntry);
+      }
+    }
+
+    for (const candidateUrl of dedupedUrls) {
+      if (isFeedUrlAlreadySubscribed(candidateUrl, db)) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+    }
+
+    const resolvedStreams: ResolvedStreamToPersist[] = [];
+    const seenCanonicalUrls = new Set<string>();
+    let usedDiscoveryCache = false;
+    for (const candidateUrl of dedupedUrls) {
+      const cachedCandidate = discoveryToken
+        ? getCachedDiscoveryCandidate({
+            token: discoveryToken,
+            sessionId: locals.sessionId,
+            url: candidateUrl,
+            now: nowMs,
+          })
+        : null;
+      const cachedPreview = !discoveryToken
+        ? getCachedFeedPreview(candidateUrl, proxyBaseUrl, nowMs)
+        : null;
+      let resolved: ResolvedStreamToPersist;
+
+      if (cachedCandidate) {
+        usedDiscoveryCache = true;
+        resolved = toPersistableCandidate(candidateUrl, cachedCandidate);
+      } else if (cachedPreview) {
+        resolved = toPersistableStream(candidateUrl, cachedPreview);
+      } else {
+        const discovered = await discoverAndValidateFeedSource({
+          url: candidateUrl,
+          proxyBaseUrl,
+          discover: !discoveryToken,
+        });
+        if (!discovered.ok) {
+          if (discovered.sourceType === 'reddit') {
+            recordAppError({
+              source: 'api.feeds.create',
+              error: new Error(discovered.error || 'Reddit validation failed'),
+              details: {
+                url: candidateUrl,
+                proxyConfigured: Boolean(proxyBaseUrl),
+                proxyUsed: discovered.useProxy,
+              },
+              path: '/api/feeds',
+              method: 'POST',
+            });
+          }
+          return Response.json(
+            { error: discovered.error, field: 'url' },
+            { status: 422 },
+          );
+        }
+        if (
+          !discoveryToken &&
+          discovered.sourceType === 'rss' &&
+          discovered.candidates.length > 1
+        ) {
+          return Response.json(
+            {
+              error:
+                'Multiple feeds were found at this website; select individual stream URLs',
+              field: 'url',
+            },
+            { status: 422 },
+          );
+        }
+        const fallbackTitle = resolveFallbackStreamTitle({
+          candidateTitle: discoveryToken
+            ? (candidateTitlesByUrl.get(candidateUrl) ?? '')
+            : '',
+          normalizedUrl: discovered.normalizedUrl,
+          fetchTitle: discovered.fetchResult.title,
+          discoveredDefaultTitle: discovered.defaultTitle,
+          discoveredHasStreamTitle: Boolean(
+            discovered.candidates[0]?.hasStreamTitle,
+          ),
+        });
+        resolved = {
+          requestedUrl: candidateUrl,
+          sourceType: discovered.sourceType,
+          normalizedUrl: discovered.normalizedUrl,
+          sourceMetadata: discovered.sourceMetadata,
+          useProxy: discovered.useProxy,
+          hasStreamTitle: fallbackTitle.hasStreamTitle,
+          fetchResult: discovered.fetchResult,
+          defaultTitle: fallbackTitle.defaultTitle,
+        };
+      }
+
+      if (isFeedUrlAlreadySubscribed(resolved.normalizedUrl, db)) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+
+      if (!seenCanonicalUrls.has(resolved.normalizedUrl)) {
+        seenCanonicalUrls.add(resolved.normalizedUrl);
+        resolvedStreams.push(resolved);
+      }
+    }
+
+    const createdIds: string[] = [];
+    const singleCustomTitle =
+      resolvedStreams.length === 1 ? requestedTitle : '';
+    try {
+      for (const stream of resolvedStreams) {
+        const id = crypto.randomUUID();
+        persistFeedStream({
+          db,
+          id,
+          stream,
+          requestedTitle: singleCustomTitle,
+          category,
+          fetchFullText,
+          cssSelector,
+          nowMs,
+        });
+        createdIds.push(id);
+        deleteCachedFeedPreview(stream.requestedUrl, proxyBaseUrl);
+        deleteCachedFeedPreview(stream.normalizedUrl, proxyBaseUrl);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      if (msg.includes('UNIQUE constraint')) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+      return Response.json({ error: 'Failed to create feed' }, { status: 500 });
+    }
+
+    if (usedDiscoveryCache && discoveryToken) {
+      deleteCachedDiscovery(discoveryToken, locals.sessionId);
+    }
+
+    wakePoller();
+    const createdFeeds = createdIds.map((createdId) =>
+      db.prepare('SELECT * FROM feeds WHERE id = ?').get(createdId),
+    );
+    return Response.json(
+      { feed: createdFeeds[0], feeds: createdFeeds },
+      { status: 201 },
+    );
+  }
+
+  const requestedUrl = body.url;
+  if (!requestedUrl || typeof requestedUrl !== 'string') {
+    return Response.json(
+      { error: 'Feed URL is required', field: 'url' },
+      { status: 400 },
+    );
+  }
+
   // Reject unsupported protocols, embedded credentials, and obvious private
   // network targets before storing a user-controlled feed URL.
   let url: string;
@@ -141,11 +521,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const db = getDb();
-  const now = new Date();
-  const nowMs = now.getTime();
   const id = crypto.randomUUID();
-  const proxyBaseUrl = getConfiguredProxyBaseUrl();
 
   const existing = isRedditUrl(url)
     ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
@@ -162,44 +538,33 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         token: discoveryToken,
         sessionId: locals.sessionId,
         url,
+        now: nowMs,
       })
     : null;
+  const cachedPreview = !discoveryToken
+    ? getCachedFeedPreview(url, proxyBaseUrl, nowMs)
+    : null;
 
-  let sourceType: 'reddit' | 'rss';
-  let normalizedUrl: string;
-  let sourceMetadata: string;
-  let useProxy: boolean;
-  let fetchResult: typeof cachedCandidate extends null
-    ? never
-    : NonNullable<typeof cachedCandidate>['fetchResult'];
-  let isCustomTitle = Boolean(requestedTitle);
-
+  let resolvedStream: ResolvedStreamToPersist;
   if (cachedCandidate) {
-    sourceType = 'rss';
-    normalizedUrl = cachedCandidate.url;
-    sourceMetadata = '{}';
-    useProxy = cachedCandidate.useProxy;
-    fetchResult = cachedCandidate.fetchResult;
-    if (normalizedUrl !== url) {
-      const existingNormalized = db
-        .prepare('SELECT id FROM feeds WHERE url = ?')
-        .get(normalizedUrl);
-      if (existingNormalized) {
-        return Response.json(
-          { error: 'Feed URL already exists', field: 'url' },
-          { status: 409 },
-        );
-      }
+    if (
+      cachedCandidate.url !== url &&
+      isFeedUrlAlreadySubscribed(cachedCandidate.url, db)
+    ) {
+      return Response.json(
+        { error: 'Feed URL already exists', field: 'url' },
+        { status: 409 },
+      );
     }
-    if (!title) {
-      title = cachedCandidate.hasStreamTitle
-        ? coerceText(cachedCandidate.title)
-        : coerceText(cachedCandidate.fetchResult.title) ||
-          (cachedCandidate.title !== cachedCandidate.url
-            ? coerceText(cachedCandidate.title)
-            : '');
-      isCustomTitle = cachedCandidate.hasStreamTitle;
+    resolvedStream = toPersistableCandidate(url, cachedCandidate);
+  } else if (cachedPreview) {
+    if (isFeedUrlAlreadySubscribed(cachedPreview.normalizedUrl, db)) {
+      return Response.json(
+        { error: 'Feed URL already exists', field: 'url' },
+        { status: 409 },
+      );
     }
+    resolvedStream = toPersistableStream(url, cachedPreview);
   } else {
     const discovered = await discoverAndValidateFeedSource({
       url,
@@ -247,6 +612,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         sessionId: locals.sessionId,
         sourceUrl: url,
         candidates: discovered.candidates,
+        now: nowMs,
       });
 
       return Response.json(
@@ -269,74 +635,51 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    sourceType = discovered.sourceType;
-    normalizedUrl = discovered.normalizedUrl;
-    sourceMetadata = discovered.sourceMetadata;
-    useProxy = discovered.useProxy;
-    fetchResult = discovered.fetchResult;
-
-    if (!title) {
-      const coercedFetchTitle = coerceText(fetchResult.title);
-      if (
-        discoveryToken &&
-        candidateTitle &&
-        !isGenericFeedFormatLabel(candidateTitle) &&
-        candidateTitle !== normalizedUrl
-      ) {
-        title = candidateTitle;
-        isCustomTitle =
-          candidateTitle !== coercedFetchTitle ||
-          Boolean(discovered.candidates[0]?.hasStreamTitle);
-      } else {
-        title = discovered.candidates[0]?.hasStreamTitle
-          ? coerceText(discovered.defaultTitle)
-          : coercedFetchTitle || coerceText(discovered.defaultTitle);
-        isCustomTitle = Boolean(discovered.candidates[0]?.hasStreamTitle);
-      }
+    if (
+      discovered.normalizedUrl !== url &&
+      isFeedUrlAlreadySubscribed(discovered.normalizedUrl, db)
+    ) {
+      return Response.json(
+        { error: 'Feed URL already exists', field: 'url' },
+        { status: 409 },
+      );
     }
+
+    const fallbackTitle = resolveFallbackStreamTitle({
+      candidateTitle: discoveryToken ? candidateTitle : '',
+      normalizedUrl: discovered.normalizedUrl,
+      fetchTitle: discovered.fetchResult.title,
+      discoveredDefaultTitle: discovered.defaultTitle,
+      discoveredHasStreamTitle: Boolean(
+        discovered.candidates[0]?.hasStreamTitle,
+      ),
+    });
+
+    resolvedStream = {
+      requestedUrl: url,
+      sourceType: discovered.sourceType,
+      normalizedUrl: discovered.normalizedUrl,
+      sourceMetadata: discovered.sourceMetadata,
+      useProxy: discovered.useProxy,
+      hasStreamTitle: fallbackTitle.hasStreamTitle,
+      fetchResult: discovered.fetchResult,
+      defaultTitle: fallbackTitle.defaultTitle,
+    };
   }
 
-  const feedDescription = coerceText(fetchResult.description);
-
   try {
-    db.transaction(() => {
-      db.prepare(
-        `INSERT INTO feeds (
-          id, url, title, custom_title, description, site_url, icon_url,
-          category, source_type, source_metadata, use_proxy,
-          fetch_full_text, css_selector,
-          etag, last_modified_header, last_fetch_status, last_fetch_at,
-          poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
-      ).run(
-        id,
-        normalizedUrl,
-        coerceText(title),
-        isCustomTitle ? 1 : 0,
-        feedDescription,
-        fetchResult.link || '',
-        fetchResult.imageUrl || '',
-        category || '',
-        sourceType,
-        sourceMetadata,
-        useProxy ? 1 : 0,
-        fetchFullText ? 1 : 0,
-        cssSelector,
-        fetchResult.etag || null,
-        fetchResult.lastModified || null,
-        nowMs,
-        nowMs,
-        nowMs,
-      );
-    }).immediate();
-
-    commitFetchedFeedResult({
-      feedId: id,
-      fetchResult,
-      startedAt: nowMs,
-      customTitle: isCustomTitle,
-      fetchCountSinceChange: 0,
+    persistFeedStream({
+      db,
+      id,
+      stream: resolvedStream,
+      requestedTitle,
+      category,
+      fetchFullText,
+      cssSelector,
+      nowMs,
     });
+    deleteCachedFeedPreview(url, proxyBaseUrl);
+    deleteCachedFeedPreview(resolvedStream.normalizedUrl, proxyBaseUrl);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     if (msg.includes('UNIQUE constraint')) {

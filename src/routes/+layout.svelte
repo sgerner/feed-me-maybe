@@ -16,13 +16,16 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
-    canTriggerSingleKeyShortcut,
-    createGChordTracker,
+    createShortcutDispatcher,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     buildPinnedSearchQuery,
@@ -123,19 +126,37 @@
     });
   });
 
+  function focusMainContent() {
+    mainContentEl?.focus({ preventScroll: true });
+  }
+
   afterNavigate(() => {
-    gChordTracker.reset();
+    shortcutDispatcher.reset();
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
       cachedReader.close();
     }
-    if (!sidebarOpen || !isMobileViewport) {
-      sidebarOpen = false;
+    const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
+    sidebarOpen = false;
+    if (shouldFocusFromMobileSidebar) {
+      void tick().then(() => focusMainContent());
       return;
     }
-    sidebarOpen = false;
-    void tick().then(() => mainContentEl?.focus());
+    if (isActiveArticleReaderPage(page)) {
+      void tick().then(() => {
+        if (!isActiveArticleReaderPage(page)) return;
+        const active = document.activeElement;
+        if (
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          !active.isConnected
+        ) {
+          focusMainContent();
+        }
+      });
+    }
   });
 
   setContext('openCachedArticle', async (article: OfflineArticle) => {
@@ -308,11 +329,30 @@
     };
   });
 
-  async function handleFeedSubscribed(createdFeed: Record<string, unknown>) {
-    if (!createdFeed || Object.keys(createdFeed).length === 0) return;
-    showAddFeedModal = false;
-    addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
+  async function handleFeedSubscribed(
+    createdFeed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
+    const validFeeds = Array.isArray(meta?.feeds)
+      ? meta.feeds.filter(
+          (entry) => Boolean(entry) && Object.keys(entry).length > 0,
+        )
+      : createdFeed && Object.keys(createdFeed).length > 0
+        ? [createdFeed]
+        : [];
+    if (validFeeds.length === 0) return;
+
+    const addedCount = validFeeds.length;
+    if (!meta?.addAnother) {
+      showAddFeedModal = false;
+    }
+    addToast(
+      addedCount > 1
+        ? `${addedCount} feeds added successfully`
+        : 'Feed added successfully',
+      'success',
+    );
+    // Refresh the page to show the new feed(s) in the sidebar
     await refreshAll();
   }
 
@@ -415,13 +455,11 @@
     s: '/settings',
   };
 
-  const gChordTracker = createGChordTracker(G_CHORD_ROUTES);
-
   async function focusSearchFromShortcut() {
     if (page.url.pathname !== '/search') {
       await goto('/search');
+      await tick();
     }
-    await tick();
     const searchInput = document.getElementById(
       'search-query',
     ) as HTMLInputElement | null;
@@ -434,58 +472,48 @@
     }
   }
 
+  const shortcutDispatcher = createShortcutDispatcher({
+    chordRoutes: G_CHORD_ROUTES,
+    onChordNavigate: (chordRoute) => {
+      const current = `${page.url.pathname}${page.url.search}`;
+      if (current !== chordRoute) {
+        void goto(chordRoute);
+      }
+    },
+    onGlobalShortcut: (action) => {
+      if (action === 'help') {
+        showShortcuts = true;
+      } else if (action === 'add-feed') {
+        openAddFeedModal();
+      } else if (action === 'sync') {
+        void handleManualSync();
+      } else if (action === 'search') {
+        void focusSearchFromShortcut();
+      }
+    },
+    isModalOpen: () =>
+      showAddFeedModal || showShortcuts || (isMobileViewport && sidebarOpen),
+  });
+
+  setContext<ShortcutShellContext>(SHORTCUT_SHELL_CONTEXT_KEY, {
+    registerViewHandler: (handler) =>
+      shortcutDispatcher.registerViewHandler(handler),
+    focusMainContent,
+  });
+
   $effect(() => {
     if (!sessionId) {
-      gChordTracker.reset();
+      shortcutDispatcher.reset();
       return;
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
-      if (showAddFeedModal || showShortcuts) {
-        gChordTracker.reset();
-        return;
-      }
-
-      const chordRoute = gChordTracker.handleKeydown(event);
-      if (chordRoute) {
-        const current = `${page.url.pathname}${page.url.search}`;
-        if (current !== chordRoute) {
-          void goto(chordRoute);
-        }
-        return;
-      }
-
-      if (!canTriggerSingleKeyShortcut(event)) {
-        return;
-      }
-
-      if (event.key === '?') {
-        event.preventDefault();
-        showShortcuts = true;
-        return;
-      }
-
-      if (event.key === '+') {
-        event.preventDefault();
-        openAddFeedModal();
-        return;
-      }
-
-      if (event.key === 'R') {
-        event.preventDefault();
-        void handleManualSync();
-        return;
-      }
-
-      if (event.key === '/') {
-        event.preventDefault();
-        void focusSearchFromShortcut();
-      }
+      shortcutDispatcher.handleKeydown(event);
     };
 
     document.addEventListener('keydown', handleGlobalShortcut);
     return () => {
-      gChordTracker.reset();
+      shortcutDispatcher.reset();
       document.removeEventListener('keydown', handleGlobalShortcut);
     };
   });
@@ -1414,7 +1442,7 @@
         id="main-content"
         bind:this={mainContentEl}
         tabindex="-1"
-        class="relative flex-1 overflow-auto md:p-8"
+        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
         aria-busy={Boolean(navigating.to)}
         inert={isMobileViewport && sidebarOpen}
       >
@@ -1653,7 +1681,7 @@
               const button = event.currentTarget;
               await toast.action?.run();
               if (document.activeElement === button) {
-                document.getElementById('main-content')?.focus();
+                focusMainContent();
               }
               removeToast(toast.id);
             }}>{toast.action.label}</button
@@ -1665,7 +1693,7 @@
           aria-label="Dismiss notification"
           onclick={(event) => {
             if (document.activeElement === event.currentTarget) {
-              document.getElementById('main-content')?.focus();
+              focusMainContent();
             }
             removeToast(toast.id);
           }}
@@ -1729,6 +1757,7 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
+            allowAddAnother={true}
             onCancel={() => (showAddFeedModal = false)}
             onSuccess={handleFeedSubscribed}
           />
