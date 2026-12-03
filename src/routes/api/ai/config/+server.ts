@@ -33,6 +33,19 @@ function isLoopbackHttpHost(url: URL): boolean {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
+function advanceAiConfigRevision(
+  db: ReturnType<typeof getDb>,
+  now = Date.now(),
+): void {
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES ('ai_config_revision', '1', ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
+       updated_at = excluded.updated_at`,
+  ).run(now);
+}
+
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
@@ -171,13 +184,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     modelId === undefined
   ) {
     const now = Date.now();
-    getDb()
-      .prepare(
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('ai_enabled', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .run(String(enabled), now);
+      ).run(String(enabled), now);
+      advanceAiConfigRevision(db, now);
+    })();
     if (enabled) {
       enqueueAiBackfill({ now, limit: 25 });
       wakePoller();
@@ -198,6 +213,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       db.prepare(
         "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
       ).run();
+      advanceAiConfigRevision(db);
     })();
     return Response.json({ success: true, cleared: true });
   }
@@ -417,6 +433,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     db.prepare(
       "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
     ).run();
+    advanceAiConfigRevision(db);
   })();
 
   enqueueAiBackfill({ limit: 25 });
