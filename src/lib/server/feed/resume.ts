@@ -222,7 +222,12 @@ export function reconcileResumedFeeds(
   );
 
   // Restore decayed preference_model auto-hides before selection and scoring.
-  reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
+  reconcileAutoHiddenArticles({
+    feedIds: uniqueFeedIds,
+    now,
+    db,
+    skipScoreUpdate: true,
+  });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
   const failedJevCooldownCutoff = now - MAX_RETRY_DELAY_MS;
