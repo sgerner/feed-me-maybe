@@ -31,15 +31,36 @@ export function csrfHeaders(headers?: HeadersInit): Headers {
   return next;
 }
 
-const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
+export const FEED_DISCOVERY_TIMEOUT_MS = 30_000;
+
+export type CsrfRequestInit = RequestInit & {
+  timeoutMs?: number | null;
+};
 
 export function fetchWithCsrf(
   input: RequestInfo | URL,
-  init: RequestInit = {},
+  init: CsrfRequestInit = {},
 ): Promise<Response> {
+  const { timeoutMs, ...requestInit } = init;
+  const effectiveTimeoutMs =
+    timeoutMs === null
+      ? undefined
+      : (timeoutMs ??
+        (requestInit.signal == null
+          ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
+          : undefined));
+  const timeoutSignal =
+    effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
+      ? AbortSignal.timeout(effectiveTimeoutMs)
+      : undefined;
+  const signal =
+    requestInit.signal && timeoutSignal
+      ? AbortSignal.any([requestInit.signal, timeoutSignal])
+      : (requestInit.signal ?? timeoutSignal);
   return fetch(input, {
-    ...init,
-    headers: csrfHeaders(init.headers),
-    signal: init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
+    ...requestInit,
+    headers: csrfHeaders(requestInit.headers),
+    ...(signal ? { signal } : {}),
   });
 }
