@@ -42,6 +42,8 @@
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
+    hasSyntheticOfflineFallback,
+    isOfflineQueueDrained,
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
@@ -262,6 +264,9 @@
     offlineState = 'syncing';
     try {
       await syncFeeds();
+      if (!isOffline() && hasSyntheticOfflineFallback(page.data, data)) {
+        await refreshAll();
+      }
     } finally {
       syncing = false;
       void refreshOfflineStatus(userId);
@@ -282,7 +287,7 @@
         result.remaining,
         result.blocked > 0 || result.conflicts > 0,
       );
-      if (result.synced > 0) {
+      if (result.synced > 0 && isOfflineQueueDrained(result)) {
         void refreshAll();
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -363,6 +368,7 @@
 
     const scope = userId;
     let disposed = false;
+    let pendingSyncedCount = 0;
     void activateOfflineUser(scope)
       .then(() => {
         if (disposed) return;
@@ -372,13 +378,23 @@
               result.remaining,
               result.blocked > 0 || result.conflicts > 0,
             );
-            if (result.synced > 0) {
-              void refreshOfflineStatus(scope);
-              void refreshAll();
-              addToast(
-                `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
-                'success',
-              );
+            pendingSyncedCount += result.synced;
+            if (isOfflineQueueDrained(result)) {
+              if (pendingSyncedCount > 0) {
+                const syncedTotal = pendingSyncedCount;
+                pendingSyncedCount = 0;
+                void refreshOfflineStatus(scope);
+                void refreshAll();
+                addToast(
+                  `${syncedTotal} offline action${syncedTotal === 1 ? '' : 's'} synced`,
+                  'success',
+                );
+              } else if (
+                !isOffline() &&
+                hasSyntheticOfflineFallback(page.data, data)
+              ) {
+                void refreshAll();
+              }
             }
             if (result.blocked > 0 || result.conflicts > 0) {
               void refreshOfflineStatus(scope);

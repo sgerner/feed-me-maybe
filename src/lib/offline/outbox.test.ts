@@ -21,6 +21,19 @@ vi.mock('./db', async (importOriginal) => {
       if (name === 'outbox') return [...dbMemory.outbox.values()];
       return [];
     },
+    async putRecords(name: string, values: OfflineMutation[]) {
+      if (name !== 'outbox') return;
+      for (const item of values) {
+        dbMemory.outbox.set(item.id, item);
+      }
+    },
+    async replaceRecords(name: string, values: OfflineMutation[]) {
+      if (name !== 'outbox') return;
+      dbMemory.outbox.clear();
+      for (const item of values) {
+        dbMemory.outbox.set(item.id, item);
+      }
+    },
     async getMetaValue(key: string) {
       return dbMemory.meta.get(key);
     },
@@ -39,10 +52,14 @@ vi.mock('./db', async (importOriginal) => {
 import {
   buildInteractionRequest,
   calculateRetryDelay,
+  clearSupersededOfflineMutations,
   coalesceMutations,
+  getOfflineMutations,
+  isOfflineQueueDrained,
   replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
+  resetPendingMutations,
 } from './outbox';
 import { mutationDedupeKey } from './state';
 import type { OfflineMutation, OfflineMutationType } from './types';
@@ -391,5 +408,76 @@ describe('offline mutation outbox', () => {
     );
     expect(resynced.synced).toBe(1);
     expect(resynced.updated).toEqual([]);
+  });
+
+  it('halts strict FIFO replay at backed-off transient failures while keeping 404-deferred saves non-blocking and drained', async () => {
+    const sent: string[] = [];
+    const halted = await replayMutationBatch(
+      [
+        mutation(1, 'first', 'read'),
+        mutation(2, 'backed-off', 'hide', {
+          attempts: 1,
+          nextAttemptAt: 5_000,
+        }),
+        mutation(3, 'after-backoff', 'save'),
+      ],
+      async (item) => {
+        sent.push(item.articleId);
+        return { ok: true, status: 200 };
+      },
+      { now: 1_000 },
+    );
+
+    expect(sent).toEqual(['first']);
+    expect(halted.stopped).toBe(true);
+    expect(halted.synced).toBe(1);
+    expect(halted.updated.map((item) => item.articleId)).toEqual([
+      'backed-off',
+      'after-backoff',
+    ]);
+
+    // resetPendingMutations wakes backed-off pending mutations immediately on reconnect
+    const woken = resetPendingMutations(halted.updated, 1_500);
+    expect(woken.every((item) => item.nextAttemptAt <= 1_500)).toBe(true);
+
+    // Cross-group coalescing: boost supersedes hide/thumbs_down; thumbs_down supersedes thumbs_up
+    const coalesced = coalesceMutations([
+      mutation(1, 'art-1', 'hide'),
+      mutation(2, 'art-1', 'boost'),
+      mutation(3, 'art-2', 'thumbs_up'),
+      mutation(4, 'art-2', 'thumbs_down'),
+    ]);
+    expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'art-1:boost',
+      'art-2:thumbs_down',
+    ]);
+
+    // Scoped replay with a 404 save + normal mutation marks queue drained once normal items complete
+    const postSave = mutation(10, 'post-restore-bm', 'save');
+    const normalRead = mutation(11, 'normal-bm', 'read');
+    dbMemory.outbox.set(postSave.id, postSave);
+    dbMemory.outbox.set(normalRead.id, normalRead);
+
+    const replayResult = await replayOfflineMutations('test-user', {
+      now: 2_000,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { articleId: string };
+        return body.articleId === 'post-restore-bm'
+          ? new Response('Not found', { status: 404 })
+          : Response.json({ success: true });
+      },
+    });
+    expect(replayResult.synced).toBe(1);
+    expect(replayResult.remaining).toBe(1);
+    expect(isOfflineQueueDrained(replayResult)).toBe(true);
+    expect(dbMemory.meta.get('save-404-rollback:test-user')).toBe(1);
+
+    // clearSupersededOfflineMutations removes superseded outbox items
+    await clearSupersededOfflineMutations(
+      'test-user',
+      'post-restore-bm',
+      'unsave',
+    );
+    expect(await getOfflineMutations('test-user')).toEqual([]);
   });
 });

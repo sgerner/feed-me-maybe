@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   invalidate: vi.fn(),
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
+  advanceServerStateWatermark: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => 0),
   enqueueOfflineMutation: vi.fn(),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
@@ -17,6 +19,8 @@ vi.mock('$app/navigation', () => ({
 vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
+  advanceServerStateWatermark: mocks.advanceServerStateWatermark,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
@@ -210,5 +214,50 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+
+  it('clears superseded offline mutations and advances serverStateAt watermark on live save', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-save',
+        changes: [
+          {
+            changed: true,
+            createdAt: 9_876_543,
+            after: {
+              read: false,
+              saved: true,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    const snapshot = {
+      id: 'art-live-save',
+      url: 'https://example.com/live-save',
+      title: 'Live Save',
+      saved: true,
+    };
+    await executeArticleTriage({
+      articleId: 'art-live-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
+
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'art-live-save',
+      'save',
+    );
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.advanceServerStateWatermark).toHaveBeenCalledWith(
+      'user-1',
+      9_876_543,
+    );
   });
 });

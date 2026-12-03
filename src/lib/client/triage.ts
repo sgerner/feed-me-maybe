@@ -6,8 +6,10 @@ import {
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import {
+  advanceServerStateWatermark,
   applyMutationToCachedArticle,
   cacheArticles,
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
@@ -111,6 +113,11 @@ export async function executeArticleTriage(options: {
   }
   if (!res.ok) {
     if (res.status === 404 && action === 'unsave') {
+      await clearSupersededOfflineMutations(
+        scope,
+        articleId,
+        offlineType,
+      ).catch(() => 0);
       await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
         () => undefined,
       );
@@ -128,6 +135,7 @@ export async function executeArticleTriage(options: {
     operationId: string;
     changes: Array<{
       changed: boolean;
+      createdAt?: number;
       after?: ArticleStatePayload;
     }>;
   };
@@ -135,13 +143,24 @@ export async function executeArticleTriage(options: {
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
 
+  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
+    () => 0,
+  );
   if (
     cacheSnapshot &&
     (action === 'save' || action === 'thumbs_up' || action === 'boost')
   ) {
-    void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
   } else {
-    void applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+      () => undefined,
+    );
+  }
+  if (
+    typeof change?.createdAt === 'number' &&
+    Number.isFinite(change.createdAt)
+  ) {
+    await advanceServerStateWatermark(scope, change.createdAt).catch(
       () => undefined,
     );
   }

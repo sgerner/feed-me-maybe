@@ -1,6 +1,6 @@
-export { getServerStateWatermark } from './db';
 export {
   activateOfflineUser,
+  advanceServerStateWatermark,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -10,20 +10,33 @@ export {
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
+  getServerStateWatermark,
+  reconcileArticlesWithOfflineState,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
 export {
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
+  isOfflineQueueDrained,
   removeOfflineMutationsForArticles,
+  resetPendingOfflineMutations,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
 export { installOfflineSync } from './sync';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  hasSyntheticOfflineFallback,
+  matchesOfflineVisibility,
+  supersedesMutationType,
+} from './state';
 export type {
+  CacheSavedArticlesOptions,
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

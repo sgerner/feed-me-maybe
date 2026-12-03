@@ -57,10 +57,17 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
+  isOfflineQueueDrained,
   replayOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+import {
+  cacheOfflineSnapshot,
+  getCachedArticles,
+  getCachedSavedArticles,
+} from './store';
 import { installOfflineSync } from './sync';
+import type { OfflineReplayResult } from './types';
 
 describe('offline outbox 401 re-authentication replay', () => {
   beforeEach(() => {
@@ -156,6 +163,374 @@ describe('offline outbox 401 re-authentication replay', () => {
       expect(onReplay).toHaveBeenCalledWith(
         expect.objectContaining({ synced: 1, blocked: 0, remaining: 0 }),
       ),
+    );
+    stop();
+  });
+
+  it('preserves saved items and pending local state across pre-replay snapshot refresh and FIFO reconnect sync', async () => {
+    await cacheOfflineSnapshot('admin', {
+      serverStateAt: 1_000,
+      savedArticles: [
+        {
+          id: 'saved-keep',
+          url: 'https://example.com/saved-keep',
+          title: 'Saved Keep',
+          content: '<p>Saved keep full body</p>',
+          saved: true,
+          read: false,
+          thumbs_up: false,
+        },
+        {
+          id: 'saved-drop',
+          url: 'https://example.com/saved-drop',
+          title: 'Saved Drop',
+          content: '<p>Saved drop body</p>',
+          saved: true,
+          read: false,
+        },
+      ],
+      articles: [
+        {
+          id: 'offline-saved-new',
+          url: 'https://example.com/offline-saved-new',
+          title: 'Offline Saved New',
+          content: '<p>Offline saved full body</p>',
+          saved: false,
+          read: false,
+        },
+        {
+          id: 'offline-read-pending',
+          url: 'https://example.com/offline-read-pending',
+          title: 'Offline Read Pending',
+          saved: false,
+          read: false,
+        },
+      ],
+    });
+
+    // Go offline and queue local mutations
+    const onlineState = { value: false };
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return onlineState.value;
+      },
+    });
+
+    await enqueueOfflineMutation('admin', {
+      articleId: 'offline-saved-new',
+      type: 'save',
+      queuedAt: 1_100,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'saved-drop',
+      type: 'unsave',
+      queuedAt: 1_101,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'offline-read-pending',
+      type: 'read',
+      queuedAt: 1_102,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'saved-keep',
+      type: 'thumbs_up',
+      queuedAt: 1_103,
+    });
+
+    const listeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: (event: Event) => {
+        for (const listener of listeners.get(event.type) ?? []) {
+          listener(event);
+        }
+        return true;
+      },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const serverSaved = new Set(['saved-keep', 'saved-drop']);
+    const serverRead = new Set<string>();
+    const serverLiked = new Set<string>();
+    let serverStateAt = 1_000;
+    const callOrder: string[] = [];
+    let midRefreshSavedIds: string[] = [];
+    let midRefreshPendingRead: boolean | null | undefined = null;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('/api/offline/articles')) {
+          callOrder.push('snapshot');
+          return Response.json({
+            serverStateAt,
+            articles: [
+              ...Array.from({ length: 150 }, (_, index) => ({
+                id: `server-unread-${index + 1}`,
+                url: `https://example.com/u-${index + 1}`,
+                title: `Unread ${index + 1}`,
+                saved: false,
+                read: false,
+              })),
+            ],
+            savedArticles: [...serverSaved].map((id) => ({
+              id,
+              url: `https://example.com/${id}`,
+              title: id,
+              content: null,
+              saved: true,
+              read: serverRead.has(id),
+              thumbs_up: serverLiked.has(id),
+            })),
+          });
+        }
+
+        const body = JSON.parse(String(init?.body)) as {
+          articleId: string;
+          type: string;
+        };
+        if (
+          callOrder.filter((entry) => entry.startsWith('mut:')).length === 0
+        ) {
+          // Verify pre-replay snapshot refresh preserved saved items & pending local state!
+          midRefreshSavedIds = (await getCachedSavedArticles('admin'))
+            .map((item) => item.id)
+            .sort();
+          midRefreshPendingRead = (await getCachedArticles('admin')).find(
+            (item) => item.id === 'offline-read-pending',
+          )?.read;
+        }
+        callOrder.push(`mut:${body.articleId}:${body.type}`);
+        serverStateAt += 100;
+        if (body.type === 'save') serverSaved.add(body.articleId);
+        if (body.type === 'unsave') serverSaved.delete(body.articleId);
+        if (body.type === 'read') serverRead.add(body.articleId);
+        if (body.type === 'thumbs_up') serverLiked.add(body.articleId);
+        return Response.json({ success: true });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onReplay = vi.fn();
+    const stop = installOfflineSync('admin', { onReplay });
+
+    // Reconnect!
+    onlineState.value = true;
+    window.dispatchEvent(new CustomEvent('online'));
+
+    await vi.waitFor(() =>
+      expect(onReplay).toHaveBeenCalledWith(
+        expect.objectContaining({ synced: 4, remaining: 0 }),
+      ),
+    );
+    // Wait for post-drain snapshot refresh to settle
+    await vi.waitFor(() =>
+      expect(callOrder.filter((item) => item === 'snapshot')).toHaveLength(2),
+    );
+
+    expect(callOrder).toEqual([
+      'snapshot',
+      'mut:offline-saved-new:save',
+      'mut:saved-drop:unsave',
+      'mut:offline-read-pending:read',
+      'mut:saved-keep:thumbs_up',
+      'snapshot',
+    ]);
+    expect(midRefreshSavedIds).toEqual(['offline-saved-new', 'saved-keep']);
+    expect(midRefreshPendingRead).toBe(true);
+
+    const finalSaved = await getCachedSavedArticles('admin');
+    expect(finalSaved.map((item) => item.id).sort()).toEqual([
+      'offline-saved-new',
+      'saved-keep',
+    ]);
+    expect(finalSaved.find((item) => item.id === 'saved-keep')).toMatchObject({
+      content: '<p>Saved keep full body</p>',
+      thumbs_up: true,
+      local_only: false,
+    });
+    expect(
+      finalSaved.find((item) => item.id === 'offline-saved-new'),
+    ).toMatchObject({
+      content: '<p>Offline saved full body</p>',
+      local_only: false,
+    });
+    stop();
+  });
+
+  it('recovers pre-backup and post-backup bookmarks on reconnect after a SQLite backup restore', async () => {
+    await cacheOfflineSnapshot('admin', {
+      serverStateAt: 5_000,
+      savedArticles: [
+        {
+          id: 'pre-backup-bm',
+          url: 'https://example.com/pre-backup-bm',
+          title: 'Pre Backup Bookmark',
+          content: '<p>Pre-backup full HTML</p>',
+          saved: true,
+        },
+        {
+          id: 'post-backup-bm',
+          url: 'https://example.com/post-backup-bm',
+          title: 'Post Backup Bookmark',
+          content: '<p>Post-backup full HTML</p>',
+          saved: true,
+        },
+      ],
+      articles: [
+        {
+          id: 'pre-backup-unread',
+          url: 'https://example.com/pre-backup-unread',
+          title: 'Pre Backup Unread',
+          saved: false,
+          read: false,
+        },
+      ],
+    });
+
+    const onlineState = { value: false };
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return onlineState.value;
+      },
+    });
+
+    // User marks an article read while offline before reconnecting to a restored DB
+    await enqueueOfflineMutation('admin', {
+      articleId: 'pre-backup-unread',
+      type: 'read',
+      queuedAt: 5_100,
+    });
+
+    const listeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: (event: Event) => {
+        for (const listener of listeners.get(event.type) ?? []) {
+          listener(event);
+        }
+        return true;
+      },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    // Server was restored to T=2_000 where pre-backup-bm had saved=0 and post-backup-bm did not exist yet!
+    const serverKnownArticles = new Set(['pre-backup-bm', 'pre-backup-unread']);
+    const serverSaved = new Set<string>();
+    let serverStateAt = 2_000;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('/api/offline/articles')) {
+          return Response.json({
+            serverStateAt,
+            articles: [
+              {
+                id: 'pre-backup-bm',
+                url: 'https://example.com/pre-backup-bm',
+                title: 'Pre Backup Bookmark',
+                saved: false,
+                read: false,
+              },
+              {
+                id: 'pre-backup-unread',
+                url: 'https://example.com/pre-backup-unread',
+                title: 'Pre Backup Unread',
+                saved: false,
+                read: false,
+              },
+            ],
+            savedArticles: [...serverSaved].map((id) => ({
+              id,
+              url: `https://example.com/${id}`,
+              title: id,
+              saved: true,
+            })),
+          });
+        }
+
+        const body = JSON.parse(String(init?.body)) as {
+          articleId: string;
+          type: string;
+        };
+        if (!serverKnownArticles.has(body.articleId)) {
+          return new Response(JSON.stringify({ error: 'Article not found' }), {
+            status: 404,
+          });
+        }
+        serverStateAt = 6_000;
+        if (body.type === 'save') serverSaved.add(body.articleId);
+        return Response.json({ success: true });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const replayResults: OfflineReplayResult[] = [];
+    const stop = installOfflineSync('admin', {
+      onReplay: (res) => replayResults.push(res),
+    });
+
+    onlineState.value = true;
+    window.dispatchEvent(new CustomEvent('online'));
+
+    await vi.waitFor(() => expect(serverSaved.has('pre-backup-bm')).toBe(true));
+    await vi.waitFor(() =>
+      expect(
+        replayResults.some(
+          (res) => res.synced >= 2 && isOfflineQueueDrained(res),
+        ),
+      ).toBe(true),
+    );
+
+    // Both bookmarks + HTML bodies remain intact locally; post-backup-bm is retained as local_only
+    const savedAfterRestore = await getCachedSavedArticles('admin');
+    expect(savedAfterRestore.map((item) => item.id).sort()).toEqual([
+      'post-backup-bm',
+      'pre-backup-bm',
+    ]);
+    expect(
+      savedAfterRestore.find((item) => item.id === 'post-backup-bm'),
+    ).toMatchObject({
+      content: '<p>Post-backup full HTML</p>',
+      local_only: true,
+    });
+
+    // Feed polling later re-ingests post-backup-bm with the same deterministic SHA-256 ID
+    serverKnownArticles.add('post-backup-bm');
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['post-backup-bm'] },
+      }),
+    );
+
+    await vi.waitFor(() =>
+      expect(serverSaved.has('post-backup-bm')).toBe(true),
+    );
+    await vi.waitFor(async () =>
+      expect(await getOfflineMutations('admin')).toEqual([]),
     );
     stop();
   });

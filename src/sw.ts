@@ -14,7 +14,11 @@ import {
 import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
-import { replayOfflineMutations } from './lib/offline/outbox';
+import {
+  isOfflineQueueDrained,
+  replayOfflineMutations,
+} from './lib/offline/outbox';
+import { refreshOfflineArticleBodies } from './lib/offline/store';
 
 declare let self: ServiceWorkerGlobalScope & typeof globalThis;
 
@@ -185,15 +189,27 @@ async function clearPrivateCaches(): Promise<void> {
 }
 
 async function replayForClients(scope?: string): Promise<void> {
+  if (self.navigator.onLine === false) {
+    return;
+  }
   const resolvedScope = scope ?? (await getMetaValue('active-scope'));
   if (typeof resolvedScope !== 'string' || !resolvedScope) {
     await notifyClients({ type: 'FEED_ME_MAYBE_REPLAY_OUTBOX' });
     return;
   }
 
+  const fetchImpl = fetch.bind(self);
+  await refreshOfflineArticleBodies(resolvedScope, fetchImpl).catch(
+    () => false,
+  );
   const result = await replayOfflineMutations(resolvedScope, {
-    fetchImpl: fetch.bind(self),
+    fetchImpl,
   });
+  if (result.synced > 0 && isOfflineQueueDrained(result)) {
+    await refreshOfflineArticleBodies(resolvedScope, fetchImpl).catch(
+      () => false,
+    );
+  }
   await notifyClients({
     type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
     scope: resolvedScope,

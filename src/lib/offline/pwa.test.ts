@@ -57,6 +57,8 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
+    expect(serviceWorker).toContain('self.navigator.onLine === false');
+    expect(serviceWorker).toContain('refreshOfflineArticleBodies');
   });
 
   it('isolates browser sync listeners from worker-imported offline modules', () => {

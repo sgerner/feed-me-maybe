@@ -1,13 +1,16 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { page } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    advanceServerStateWatermark,
     cacheArticles,
     cacheSavedArticles,
-    getCachedSavedArticles,
     getServerStateWatermark,
+    hasSyntheticOfflineFallback,
+    reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -22,19 +25,26 @@
       initialHasMore: boolean;
       snapshotAt: number;
       serverStateAt?: number | null;
+      offlineFallback?: boolean;
     };
   }>();
   let articles = $state<OfflineArticle[]>([]);
   let snapshotCountDelta = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
+  let initialReconcileDone = $state(false);
+  const reconciledRemovedIds = new SvelteSet<string>();
+
+  const isSyntheticFallback = $derived(
+    hasSyntheticOfflineFallback(page.data, data),
+  );
 
   const localOnlySavedCount = $derived(
     articles.filter((item) => item.local_only).length,
   );
 
   const savedCount = $derived(
-    data.snapshotAt === 0
+    isSyntheticFallback
       ? articles.length
       : Math.max(
           0,
@@ -66,6 +76,8 @@
     if (data.snapshotAt !== savedSnapshotAt) {
       savedSnapshotAt = data.snapshotAt;
       snapshotCountDelta = 0;
+      reconciledRemovedIds.clear();
+      initialReconcileDone = false;
     }
     baseSavedCount = data.totalArticles ?? loadedArticles.length;
     const serverIds = new Set(
@@ -86,9 +98,9 @@
   $effect(() => {
     if (
       !page.data.sessionId ||
-      page.data.sessionId === 'offline' ||
+      isSyntheticFallback ||
       navigator.onLine === false ||
-      data.snapshotAt === 0
+      !initialReconcileDone
     ) {
       return;
     }
@@ -97,9 +109,7 @@
     if (isFullSinglePage) return;
 
     const scope = String(page.data.userId || 'admin');
-    const source: OfflineArticle[] =
-      articles.length > 0 ? articles : data.articles;
-    const batch = source
+    const batch = articles
       .filter((item) => !item.local_only)
       .slice(0, DEFAULT_OFFLINE_LIMITS.savedArticles);
     if (batch.length > 0) {
@@ -108,51 +118,86 @@
   });
 
   $effect(() => {
-    if (
-      !page.data.sessionId ||
-      page.data.sessionId === 'offline' ||
-      data.snapshotAt === 0
-    ) {
+    if (!page.data.sessionId || isSyntheticFallback) {
       return;
     }
     const scope = String(page.data.userId || 'admin');
-    const serverArticles = data.articles;
+    const serverArticles: OfflineArticle[] = data.articles;
+    const snapshotAt = data.snapshotAt;
     const serverStateAt = data.serverStateAt;
     const currentPage = data.page;
     const isFullSinglePage =
       currentPage === 1 && !data.initialHasMore && data.totalPages <= 1;
     let cancelled = false;
 
-    async function mergeRetainedLocalBookmarks() {
-      if (currentPage !== 1) return;
-      const cachedSaved = await getCachedSavedArticles(scope);
-      if (cancelled) return;
-      const serverIds = new Set(
-        serverArticles.map((item: OfflineArticle) => item.id),
-      );
-      const retainedLocal = cachedSaved
-        .filter((item) =>
-          isFullSinglePage
-            ? !serverIds.has(item.id)
-            : item.local_only === true && !serverIds.has(item.id),
-        )
-        .map((item) => ({ ...item, local_only: true }));
-      const retainedIds = new Set(retainedLocal.map((item) => item.id));
+    async function reconcileSavedView() {
       const current = untrack(() => articles);
-      const base = current.filter(
-        (item) => !item.local_only || retainedIds.has(item.id),
+      const currentNonLocal =
+        current.length > 0
+          ? current.filter((item) => !item.local_only)
+          : serverArticles;
+      const currentNonLocalIds = new Set(
+        currentNonLocal.map((item) => item.id),
       );
-      const baseIds = new Set(base.map((item) => item.id));
-      const missingLocal = retainedLocal.filter(
-        (item) => !baseIds.has(item.id),
+      const candidateServerArticles = [...currentNonLocal];
+      for (const serverItem of serverArticles) {
+        if (
+          reconciledRemovedIds.has(serverItem.id) &&
+          !currentNonLocalIds.has(serverItem.id)
+        ) {
+          candidateServerArticles.push(serverItem);
+        }
+      }
+
+      const reconciled = await reconcileArticlesWithOfflineState(
+        scope,
+        candidateServerArticles,
+        {
+          savedOnly: true,
+          includeRetainedSaved: currentPage === 1,
+          isFullSavedSnapshot: isFullSinglePage,
+        },
       );
-      if (missingLocal.length > 0 || base.length !== current.length) {
-        articles = [...base, ...missingLocal];
+      if (cancelled) return;
+
+      const keptNonLocalIds = new Set(
+        reconciled.filter((item) => !item.local_only).map((item) => item.id),
+      );
+      let deltaAdjustment = 0;
+      for (const candidate of candidateServerArticles) {
+        if (!keptNonLocalIds.has(candidate.id)) {
+          if (!reconciledRemovedIds.has(candidate.id)) {
+            reconciledRemovedIds.add(candidate.id);
+            deltaAdjustment -= 1;
+          }
+        } else if (reconciledRemovedIds.has(candidate.id)) {
+          reconciledRemovedIds.delete(candidate.id);
+          deltaAdjustment += 1;
+        }
+      }
+      if (deltaAdjustment !== 0) {
+        snapshotCountDelta += deltaAdjustment;
+      }
+
+      const unchanged =
+        reconciled.length === current.length &&
+        reconciled.every(
+          (item, index) =>
+            current[index]?.id === item.id &&
+            Boolean(current[index]?.local_only) === Boolean(item.local_only) &&
+            Boolean(current[index]?.read) === Boolean(item.read) &&
+            Boolean(current[index]?.saved) === Boolean(item.saved) &&
+            Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
+            Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
+            Boolean(current[index]?.thumbs_down) === Boolean(item.thumbs_down),
+        );
+      if (!unchanged) {
+        articles = reconciled;
       }
     }
 
     const onOfflineArticlesChanged = () => {
-      void mergeRetainedLocalBookmarks().catch(() => {
+      void reconcileSavedView().catch(() => {
         // Ignore IndexedDB errors when offline storage is unavailable.
       });
     };
@@ -166,12 +211,10 @@
       try {
         if (navigator.onLine !== false) {
           if (isFullSinglePage) {
-            await cacheSavedArticles(
-              scope,
-              serverArticles,
-              {},
-              { serverStateAt },
-            );
+            await cacheSavedArticles(scope, serverArticles, {
+              snapshotAt,
+              serverStateAt,
+            });
           } else if (
             typeof serverStateAt === 'number' &&
             Number.isFinite(serverStateAt)
@@ -182,12 +225,18 @@
               Math.floor(serverStateAt) < prevWatermark
             ) {
               await refreshOfflineArticleBodies(scope);
+            } else {
+              await advanceServerStateWatermark(scope, serverStateAt);
             }
           }
         }
-        await mergeRetainedLocalBookmarks();
+        await reconcileSavedView();
       } catch {
         // Ignore IndexedDB errors when offline storage is unavailable.
+      } finally {
+        if (!cancelled) {
+          initialReconcileDone = true;
+        }
       }
     })();
 

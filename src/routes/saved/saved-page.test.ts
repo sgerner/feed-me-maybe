@@ -54,11 +54,12 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     const baseTime = Date.now() - 60_000;
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO feeds (id, url, title, category, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
       'feed-active',
       'https://example.com/active.xml',
       'Active Feed',
+      'Systems',
       1,
       'app',
       baseTime,
@@ -150,6 +151,7 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       'saved-28',
     ]);
     expect(pageOne.articles[24]?.id).toBe('saved-06');
+    expect(pageOne.articles[1]?.feed_category).toBe('Systems');
     expect('content' in pageOne.articles[0]).toBe(false);
 
     const pageTwo = (await load({

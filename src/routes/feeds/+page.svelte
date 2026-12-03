@@ -336,6 +336,16 @@
             deletedArticleIds,
           ).catch(() => undefined);
         }
+      } else if (action === 'set_category') {
+        const nextCategory = batchCategory.trim() || null;
+        await Promise.all(
+          targetFeedIds.map((feedId) =>
+            reconcileCachedFeed(scope, feedId, {
+              type: 'update',
+              category: nextCategory,
+            }).catch(() => undefined),
+          ),
+        );
       } else if (action === 'disable' || action === 'enable') {
         const enabled = action === 'enable';
         await Promise.all(
@@ -442,6 +452,15 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      const nextCategory = editingCategoryValue.trim() || null;
+      await reconcileCachedFeed(
+        String(pageStore.data.userId || 'admin'),
+        feedId,
+        {
+          type: 'update',
+          category: nextCategory,
+        },
+      ).catch(() => undefined);
       addToast('Category updated', 'success');
       editingCategoryFeedId = null;
       editingCategoryValue = '';

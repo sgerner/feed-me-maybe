@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  advanceServerStateWatermark,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -58,6 +59,8 @@ import {
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
+  getServerStateWatermark,
+  reconcileArticlesWithOfflineState,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
@@ -930,5 +933,499 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('preserves saved items and pending local state across snapshot refresh even under full 150-unread snapshots and synthetic fallbacks', async () => {
+    const outbox = memory.stores.get('outbox')!;
+
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 1_000,
+      savedArticles: [
+        {
+          id: 'saved-synced',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          url: 'https://example.com/saved-synced',
+          title: 'Saved Synced',
+          content: '<p>Full synced saved HTML</p>',
+          saved: true,
+          read: false,
+        },
+        {
+          id: 'saved-unsaving',
+          feed_id: 'feed-1',
+          url: 'https://example.com/saved-unsaving',
+          title: 'Saved Unsaving',
+          content: '<p>Unsaving HTML</p>',
+          saved: true,
+          read: false,
+        },
+      ],
+      articles: [
+        {
+          id: 'saved-pending',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          url: 'https://example.com/saved-pending',
+          title: 'Saved Pending',
+          content: '<p>Full pending saved HTML</p>',
+          saved: false,
+          read: false,
+        },
+        {
+          id: 'unread-in-snap',
+          feed_id: 'feed-1',
+          url: 'https://example.com/unread-in-snap',
+          title: 'Unread In Snap',
+          saved: false,
+          read: false,
+        },
+        {
+          id: 'non-saved-pending-hide',
+          feed_id: 'feed-1',
+          url: 'https://example.com/non-saved-pending-hide',
+          title: 'Pending Hide Outside Next Snapshot',
+          saved: false,
+          read: false,
+        },
+        {
+          id: 'non-saved-pending-read',
+          feed_id: 'feed-1',
+          url: 'https://example.com/non-saved-pending-read',
+          title: 'Pending Read Outside Next Snapshot',
+          saved: false,
+          read: false,
+        },
+      ],
+    });
+
+    // Synthetic offline fallback on /saved must never evict cached bookmarks or clobber server-state-at
+    await cacheSavedArticles('reader', [], {
+      offlineFallback: true,
+      snapshotAt: 0,
+      serverStateAt: 0,
+    });
+    expect(await getCachedSavedArticles('reader')).toHaveLength(2);
+    expect(await getServerStateWatermark('reader')).toBe(1_000);
+    await advanceServerStateWatermark('reader', 1_500);
+    await advanceServerStateWatermark('reader', 1_200);
+    expect(await getServerStateWatermark('reader')).toBe(1_500);
+
+    // Queue pending local mutations across saved and non-saved articles
+    const pendingMutations: OfflineMutation[] = [
+      {
+        id: 'mut-1',
+        idempotencyKey: 'idem-1',
+        scope: 'reader',
+        articleId: 'saved-pending',
+        type: 'save',
+        dedupeKey: 'saved-pending:save',
+        sequence: 1,
+        queuedAt: 1_100,
+        attempts: 0,
+        nextAttemptAt: 1_100,
+        state: 'pending',
+      },
+      {
+        id: 'mut-2',
+        idempotencyKey: 'idem-2',
+        scope: 'reader',
+        articleId: 'saved-pending',
+        type: 'thumbs_up',
+        dedupeKey: 'saved-pending:thumbs_up',
+        sequence: 2,
+        queuedAt: 1_101,
+        attempts: 0,
+        nextAttemptAt: 1_101,
+        state: 'pending',
+      },
+      {
+        id: 'mut-3',
+        idempotencyKey: 'idem-3',
+        scope: 'reader',
+        articleId: 'saved-unsaving',
+        type: 'unsave',
+        dedupeKey: 'saved-unsaving:save',
+        sequence: 3,
+        queuedAt: 1_102,
+        attempts: 0,
+        nextAttemptAt: 1_102,
+        state: 'pending',
+      },
+      {
+        id: 'mut-4',
+        idempotencyKey: 'idem-4',
+        scope: 'reader',
+        articleId: 'unread-in-snap',
+        type: 'read',
+        dedupeKey: 'unread-in-snap:read',
+        sequence: 4,
+        queuedAt: 1_103,
+        attempts: 0,
+        nextAttemptAt: 1_103,
+        state: 'pending',
+      },
+      {
+        id: 'mut-5',
+        idempotencyKey: 'idem-5',
+        scope: 'reader',
+        articleId: 'unread-in-snap',
+        type: 'thumbs_up',
+        dedupeKey: 'unread-in-snap:thumbs_up',
+        sequence: 5,
+        queuedAt: 1_104,
+        attempts: 0,
+        nextAttemptAt: 1_104,
+        state: 'pending',
+      },
+      {
+        id: 'mut-6',
+        idempotencyKey: 'idem-6',
+        scope: 'reader',
+        articleId: 'non-saved-pending-hide',
+        type: 'hide',
+        dedupeKey: 'non-saved-pending-hide:hide',
+        sequence: 6,
+        queuedAt: 1_105,
+        attempts: 0,
+        nextAttemptAt: 1_105,
+        state: 'pending',
+      },
+      {
+        id: 'mut-7',
+        idempotencyKey: 'idem-7',
+        scope: 'reader',
+        articleId: 'non-saved-pending-read',
+        type: 'read',
+        dedupeKey: 'non-saved-pending-read:read',
+        sequence: 7,
+        queuedAt: 1_106,
+        attempts: 0,
+        nextAttemptAt: 1_106,
+        state: 'pending',
+      },
+    ];
+    for (const item of pendingMutations) {
+      outbox.set(item.id, item);
+      await applyMutationToCachedArticle('reader', item.articleId, item.type);
+    }
+
+    // Refresh snapshot with 150 fresh unread articles (plus unread-in-snap still unread on server)
+    const freshUnread = [
+      {
+        id: 'unread-in-snap',
+        feed_id: 'feed-1',
+        url: 'https://example.com/unread-in-snap',
+        title: 'Unread In Snap',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        offline_rank_score: 500,
+      },
+      ...Array.from({ length: 149 }, (_, index) => ({
+        id: `fresh-unread-${index + 1}`,
+        feed_id: 'feed-1',
+        url: `https://example.com/fresh-${index + 1}`,
+        title: `Fresh Unread ${index + 1}`,
+        saved: false,
+        read: false,
+        offline_rank_score: 400 - index,
+      })),
+    ];
+
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 2_000,
+      articles: freshUnread,
+      savedArticles: [
+        {
+          id: 'saved-synced',
+          feed_id: 'feed-1',
+          url: 'https://example.com/saved-synced',
+          title: 'Saved Synced',
+          content: null,
+          saved: true,
+          read: false,
+        },
+        {
+          id: 'saved-unsaving',
+          feed_id: 'feed-1',
+          url: 'https://example.com/saved-unsaving',
+          title: 'Saved Unsaving',
+          content: null,
+          saved: true,
+          read: false,
+        },
+      ],
+    });
+
+    const savedAfter = await getCachedSavedArticles('reader');
+    expect(savedAfter.map((item) => item.id).sort()).toEqual([
+      'saved-pending',
+      'saved-synced',
+    ]);
+    expect(savedAfter.find((item) => item.id === 'saved-synced')).toMatchObject(
+      {
+        content: '<p>Full synced saved HTML</p>',
+        feed_category: 'Systems',
+        local_only: false,
+      },
+    );
+    expect(
+      savedAfter.find((item) => item.id === 'saved-pending'),
+    ).toMatchObject({
+      content: '<p>Full pending saved HTML</p>',
+      thumbs_up: true,
+      local_only: true,
+    });
+
+    const allAfter = await getCachedArticles('reader');
+    const nonSavedAfter = allAfter.filter((item) => !item.saved);
+    expect(nonSavedAfter).toHaveLength(DEFAULT_OFFLINE_LIMITS.articles);
+
+    const unsavingAfter = allAfter.find((item) => item.id === 'saved-unsaving');
+    expect(unsavingAfter).toMatchObject({
+      saved: false,
+      local_only: false,
+    });
+    expect(allAfter.find((item) => item.id === 'unread-in-snap')).toMatchObject(
+      {
+        read: true,
+        thumbs_up: true,
+        local_only: false,
+      },
+    );
+    expect(
+      allAfter.find((item) => item.id === 'non-saved-pending-hide'),
+    ).toMatchObject({
+      hidden: true,
+      saved: false,
+      local_only: false,
+    });
+    expect(
+      allAfter.find((item) => item.id === 'non-saved-pending-read'),
+    ).toMatchObject({
+      read: true,
+      saved: false,
+      local_only: false,
+    });
+  });
+
+  it('reconciles paginated /saved pages with pending local state, local-only saves, and partial payloads without duplicating page-2 bookmarks', async () => {
+    const outbox = memory.stores.get('outbox')!;
+
+    // Seed 30 server saved articles in IndexedDB (bm-30 newest .. bm-01 oldest) plus a rollback local_only bookmark
+    const fullSavedSnapshot = Array.from({ length: 30 }, (_, index) => {
+      const num = 30 - index;
+      const id = `bm-${String(num).padStart(2, '0')}`;
+      return {
+        id,
+        feed_id: 'feed-sys',
+        feed_category: 'Systems',
+        url: `https://example.com/${id}`,
+        title: `Bookmark ${num}`,
+        author: 'Alice',
+        content: `<p>Full cached body ${num}</p>`,
+        saved: true,
+        read: false,
+        published_at: 1_000 + num,
+        offline_rank_score: num,
+      };
+    });
+
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 5_000,
+      savedArticles: fullSavedSnapshot,
+      articles: [
+        {
+          id: 'bm-offline-save',
+          feed_id: 'feed-sys',
+          feed_category: 'Systems',
+          url: 'https://example.com/bm-offline-save',
+          title: 'Saved Offline On Paginated Shelf',
+          content: '<p>Offline saved full body</p>',
+          saved: false,
+          read: false,
+          published_at: 2_000,
+        },
+      ],
+    });
+
+    // Simulate a retained post-backup local_only bookmark already in IndexedDB
+    const localRollback: CachedArticle = {
+      id: 'bm-local-rollback',
+      feed_id: 'feed-sys',
+      feed_category: 'Systems',
+      url: 'https://example.com/bm-local-rollback',
+      title: 'Retained Post-Backup Bookmark',
+      content: '<p>Retained post-backup HTML</p>',
+      saved: true,
+      read: false,
+      local_only: true,
+      cacheVersion: 'v1',
+      scope: 'reader',
+      key: 'reader\u0000bm-local-rollback',
+      cachedAt: 5_100,
+      updatedAt: 5_100,
+    };
+    memory.stores.get('articles')!.set(localRollback.key, localRollback);
+
+    // Queue offline save on bm-offline-save, unsave on bm-29 (page 1) and bm-04 (page 2), and read+thumbs_up on bm-28
+    const mutations: OfflineMutation[] = [
+      {
+        id: 'p-save',
+        idempotencyKey: 'ik-save',
+        scope: 'reader',
+        articleId: 'bm-offline-save',
+        type: 'save',
+        dedupeKey: 'bm-offline-save:save',
+        sequence: 1,
+        queuedAt: 5_200,
+        attempts: 0,
+        nextAttemptAt: 5_200,
+        state: 'pending',
+      },
+      {
+        id: 'p-unsave-1',
+        idempotencyKey: 'ik-unsave-1',
+        scope: 'reader',
+        articleId: 'bm-29',
+        type: 'unsave',
+        dedupeKey: 'bm-29:save',
+        sequence: 2,
+        queuedAt: 5_201,
+        attempts: 0,
+        nextAttemptAt: 5_201,
+        state: 'pending',
+      },
+      {
+        id: 'p-read',
+        idempotencyKey: 'ik-read',
+        scope: 'reader',
+        articleId: 'bm-28',
+        type: 'read',
+        dedupeKey: 'bm-28:read',
+        sequence: 3,
+        queuedAt: 5_202,
+        attempts: 0,
+        nextAttemptAt: 5_202,
+        state: 'pending',
+      },
+      {
+        id: 'p-like',
+        idempotencyKey: 'ik-like',
+        scope: 'reader',
+        articleId: 'bm-28',
+        type: 'thumbs_up',
+        dedupeKey: 'bm-28:thumbs_up',
+        sequence: 4,
+        queuedAt: 5_203,
+        attempts: 0,
+        nextAttemptAt: 5_203,
+        state: 'pending',
+      },
+      {
+        id: 'p-unsave-2',
+        idempotencyKey: 'ik-unsave-2',
+        scope: 'reader',
+        articleId: 'bm-04',
+        type: 'unsave',
+        dedupeKey: 'bm-04:save',
+        sequence: 5,
+        queuedAt: 5_204,
+        attempts: 0,
+        nextAttemptAt: 5_204,
+        state: 'pending',
+      },
+    ];
+    for (const item of mutations) {
+      outbox.set(item.id, item);
+      await applyMutationToCachedArticle('reader', item.articleId, item.type);
+    }
+
+    // Partial /saved SSR page-1 payload (25 items bm-30..bm-06, omitting content/author/offline_rank_score)
+    const partialPage1 = fullSavedSnapshot.slice(0, 25).map((item) => ({
+      id: item.id,
+      feed_id: item.feed_id,
+      title: item.title,
+      url: item.url,
+      summary: 'Short summary',
+      saved: true,
+      read: false,
+      thumbs_up: false,
+    }));
+
+    // Caching partial paginated items must preserve cached full HTML, author, feed_category, and offline_rank_score
+    await cacheArticles('reader', partialPage1);
+    const cachedBm30 = (await getCachedSavedArticles('reader')).find(
+      (item) => item.id === 'bm-30',
+    );
+    expect(cachedBm30).toMatchObject({
+      content: '<p>Full cached body 30</p>',
+      author: 'Alice',
+      feed_category: 'Systems',
+      offline_rank_score: 30,
+    });
+
+    // Reconcile paginated page 1 (isFullSavedSnapshot: false)
+    const reconciledPage1 = await reconcileArticlesWithOfflineState(
+      'reader',
+      partialPage1,
+      {
+        savedOnly: true,
+        includeRetainedSaved: true,
+        isFullSavedSnapshot: false,
+      },
+    );
+    const page1Ids = reconciledPage1.map((item) => item.id);
+    // bm-29 (pending unsave) is removed
+    expect(page1Ids).not.toContain('bm-29');
+    // Both local_only rollback AND pending offline save are retained on page 1
+    expect(page1Ids).toContain('bm-local-rollback');
+    expect(page1Ids).toContain('bm-offline-save');
+    // Page-2 server bookmarks (bm-05..bm-01) are NOT duplicated onto page 1
+    for (const page2Id of ['bm-05', 'bm-04', 'bm-03', 'bm-02', 'bm-01']) {
+      expect(page1Ids).not.toContain(page2Id);
+    }
+    // Pending read + thumbs_up + cached full HTML are preserved on bm-28
+    expect(reconciledPage1.find((item) => item.id === 'bm-28')).toMatchObject({
+      read: true,
+      thumbs_up: true,
+      content: '<p>Full cached body 28</p>',
+      local_only: false,
+    });
+
+    // Reconcile paginated page 2 loadMore response (bm-05..bm-01)
+    const partialPage2 = fullSavedSnapshot.slice(25).map((item) => ({
+      id: item.id,
+      feed_id: item.feed_id,
+      title: item.title,
+      url: item.url,
+      saved: true,
+      read: false,
+    }));
+    const reconciledPage2 = await reconcileArticlesWithOfflineState(
+      'reader',
+      partialPage2,
+      { savedOnly: true },
+    );
+    expect(reconciledPage2.map((item) => item.id)).toEqual([
+      'bm-05',
+      'bm-03',
+      'bm-02',
+      'bm-01',
+    ]);
+
+    // Category update via reconcileCachedFeed updates feed_category and supports category + sort queries
+    await reconcileCachedFeed('reader', 'feed-sys', {
+      type: 'update',
+      category: 'Databases',
+    });
+    const oldestInCategory = await getCachedArticles('reader', {
+      savedOnly: true,
+      category: 'Databases',
+      sort: 'oldest',
+      limit: 2,
+    });
+    expect(oldestInCategory.map((item) => item.id)).toEqual(['bm-01', 'bm-02']);
   });
 });

@@ -94,8 +94,11 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    hasSyntheticOfflineFallback,
     matchesOfflineVisibility,
+    reconcileArticlesWithOfflineState,
     type OfflineArticle,
+    type OfflineArticleSort,
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
@@ -1054,7 +1057,9 @@
   function writeReaderQueue(): void {
     try {
       const serialized = serializeReaderQueue({
-        ids: articles.map((item: Article) => item.id),
+        ids: articles
+          .filter((item: Article) => !item.local_only)
+          .map((item: Article) => item.id),
         source: currentStreamOrigin(),
         pagination: currentQueuePagination(),
       });
@@ -1379,9 +1384,17 @@
 
   async function appendCachedFallbackArticles(): Promise<boolean> {
     try {
+      const rawSort = pageStore.url.searchParams.get('sort');
+      const sort: OfflineArticleSort =
+        rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
       const cached = await getCachedArticles(offlineScope(), {
         limit: 150,
         savedOnly,
+        unreadOnly: isUnreadOnlyView,
+        visibleOnly: !savedOnly && feedbackMode !== 'boost',
+        feedId,
+        category: !savedOnly && categoryFilter ? categoryFilter : undefined,
+        sort,
       });
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
@@ -1411,7 +1424,9 @@
     loadMoreError = false;
     let advanced = false;
     try {
-      const existingIds = articles.map((article: Article) => article.id);
+      const existingIds = articles
+        .filter((article: Article) => !article.local_only)
+        .map((article: Article) => article.id);
       const url = buildArticlesUrl({
         page: page + 1,
         offset: Math.max(0, page * 25 - removedFromPage),
@@ -1423,24 +1438,39 @@
       });
       if (res.ok) {
         const data = await res.json();
-        if (data.articles.length === 0) {
+        const rawArticles = (data.articles ?? []) as Article[];
+        if (rawArticles.length === 0) {
           hasMore = false;
           writeReaderQueue();
         } else {
+          const reconciledArticles = await reconcileArticlesWithOfflineState(
+            offlineScope(),
+            rawArticles,
+            {
+              savedOnly,
+              unreadOnly: isUnreadOnlyView,
+              visibleOnly: !savedOnly && feedbackMode !== 'boost',
+            },
+          ).catch(() => rawArticles);
+          const filteredOutCount = Math.max(
+            0,
+            rawArticles.length - reconciledArticles.length,
+          );
+          if (savedOnly && filteredOutCount > 0) {
+            onSnapshotCountDelta?.(-filteredOutCount);
+          }
           const seen = new SvelteSet(
             articles.map((article: Article) => article.id),
           );
-          const nextArticles = (data.articles as Article[]).filter(
-            (article) => {
-              if (seen.has(article.id)) return false;
-              seen.add(article.id);
-              return true;
-            },
-          );
+          const nextArticles = reconciledArticles.filter((article) => {
+            if (seen.has(article.id)) return false;
+            seen.add(article.id);
+            return true;
+          });
           articles = [...articles, ...nextArticles];
           page += 1;
           advanced = true;
-          if (data.articles.length < 25) hasMore = false;
+          if (rawArticles.length < 25) hasMore = false;
           writeReaderQueue();
         }
       } else {
@@ -1647,6 +1677,7 @@
                 read: updated.read,
                 saved: updated.saved,
                 hidden: updated.hidden,
+                thumbs_up: updated.thumbs_up,
                 thumbs_down: updated.thumbs_down,
               }
             : item,
@@ -1697,9 +1728,7 @@
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
-      navigator.onLine === false ||
-      pageStore.data.sessionId === 'offline' ||
-      pageStore.data.snapshotAt === 0;
+      navigator.onLine === false || hasSyntheticOfflineFallback(pageStore.data);
     if (isOfflineFallback && !hasMore && articles.length === 0) {
       void appendCachedFallbackArticles().then((loadedFromCache) => {
         if (loadedFromCache && isOfflineFallback) {

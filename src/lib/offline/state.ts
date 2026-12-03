@@ -2,6 +2,25 @@ import type { OfflineArticle, OfflineMutationType } from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
+export interface OfflineFallbackDataCandidate {
+  offlineFallback?: unknown;
+  sessionId?: unknown;
+  snapshotAt?: unknown;
+  [key: string]: unknown;
+}
+
+export function hasSyntheticOfflineFallback(
+  ...sources: Array<OfflineFallbackDataCandidate | null | undefined>
+): boolean {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    if (source.offlineFallback === true) return true;
+    if (source.sessionId === 'offline') return true;
+    if (source.snapshotAt === 0) return true;
+  }
+  return false;
+}
+
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,
@@ -40,6 +59,32 @@ export function mutationDedupeKey(
   type: OfflineMutationType,
 ): string {
   return `${articleId}:${offlineMutationGroup(type)}`;
+}
+
+export function supersedesMutationType(
+  incoming: OfflineMutationType,
+  prior: OfflineMutationType,
+): boolean {
+  if (offlineMutationGroup(incoming) === offlineMutationGroup(prior)) {
+    return true;
+  }
+  if (incoming === 'boost') {
+    return (
+      prior === 'hide' ||
+      prior === 'unhide' ||
+      prior === 'restore' ||
+      prior === 'thumbs_down'
+    );
+  }
+  if (incoming === 'thumbs_down') {
+    return (
+      prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+    );
+  }
+  if (incoming === 'thumbs_up') {
+    return prior === 'thumbs_down';
+  }
+  return false;
 }
 
 export function applyMutationToArticle(
