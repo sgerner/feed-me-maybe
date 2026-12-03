@@ -20,6 +20,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   );
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
+  const savedOnly = url.searchParams.get('saved') === '1';
   const sort = parseArticleSort(url.searchParams.get('sort'));
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
@@ -53,6 +54,70 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     rawSnapshotAt && /^\d{1,13}$/.test(rawSnapshotAt)
       ? Number(rawSnapshotAt)
       : undefined;
+
+  if (savedOnly) {
+    let savedWhere = 'a.saved = 1';
+    const savedParams: unknown[] = [];
+
+    if (feedId) {
+      savedWhere += ' AND a.feed_id = ?';
+      savedParams.push(feedId);
+    }
+
+    if (isArticleIdRequest) {
+      const articleIds = Array.from(
+        new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
+      ).slice(0, 100);
+      if (articleIds.length === 0) {
+        return Response.json({ articles: [] });
+      }
+      const placeholders = articleIds.map(() => '?').join(', ');
+      const articles = db
+        .prepare(
+          `
+          SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+                 a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
+                 a.thumbs_up, a.thumbs_down, a.rejected,
+                 f.title as feed_title, f.open_mode as feed_open_mode
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE ${savedWhere} AND a.id IN (${placeholders})
+          ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        `,
+        )
+        .all(...savedParams, ...articleIds);
+      return Response.json({ articles });
+    }
+
+    if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
+      savedWhere +=
+        ' AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+      savedParams.push(snapshotAt);
+    }
+
+    if (excludeIds.length > 0) {
+      savedWhere += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
+      savedParams.push(...excludeIds);
+    }
+
+    const articles = db
+      .prepare(
+        `
+        SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+               a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
+               a.thumbs_up, a.thumbs_down, a.rejected,
+               f.title as feed_title, f.open_mode as feed_open_mode
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${savedWhere}
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        LIMIT ? OFFSET ?
+      `,
+      )
+      .all(...savedParams, limit, effectiveOffset);
+
+    return Response.json({ articles });
+  }
 
   if (feedId && !isArticleIdRequest) {
     return Response.json({
