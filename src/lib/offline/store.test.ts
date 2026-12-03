@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const memory = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
@@ -49,13 +49,16 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  activateOfflineUser,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
+  IMMUTABLE_CHUNKS_CACHE_NAME,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
@@ -77,6 +80,10 @@ function cachedArticle(id: string, updatedAt: number): CachedArticle {
 
 describe('offline article cache', () => {
   beforeEach(() => memory.reset());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it('normalizes SQLite flags and preserves full cached bodies during snapshot refresh', async () => {
     const existing = cachedArticle('saved-body', 10);
@@ -632,5 +639,156 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('deletes private image caches directly on logout and cross-account switches even without a SW controller', async () => {
+    const cacheNames = new Set([
+      'feed-me-maybe-precache-v2',
+      IMMUTABLE_CHUNKS_CACHE_NAME,
+      'feed-me-maybe-article-images-v1',
+    ]);
+    vi.stubGlobal('caches', {
+      async keys() {
+        return [...cacheNames];
+      },
+      async delete(name: string) {
+        return cacheNames.delete(name);
+      },
+    });
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: {
+        controller: null,
+      },
+    });
+
+    await cacheArticles('alice', [
+      { id: 'alice-1', url: 'https://example.com/a1', title: 'Alice Private' },
+    ]);
+    expect(await getCachedArticles('alice')).toHaveLength(1);
+
+    await clearOfflinePrivateData();
+
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(memory.meta.size).toBe(0);
+    expect([...cacheNames]).toEqual([
+      'feed-me-maybe-precache-v2',
+      IMMUTABLE_CHUNKS_CACHE_NAME,
+    ]);
+
+    // Re-populate private image cache under Alice and switch directly to Bob
+    cacheNames.add('feed-me-maybe-article-images-v1');
+    const postMessage = vi.fn();
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: {
+        controller: { postMessage },
+      },
+    });
+
+    await cacheArticles('alice', [
+      { id: 'alice-2', url: 'https://example.com/a2', title: 'Alice Second' },
+    ]);
+    await activateOfflineUser('bob');
+
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(memory.meta.get('active-scope')).toBe('bob');
+    expect(cacheNames.has('feed-me-maybe-article-images-v1')).toBe(false);
+    expect(cacheNames.has('feed-me-maybe-precache-v2')).toBe(true);
+    expect(cacheNames.has(IMMUTABLE_CHUNKS_CACHE_NAME)).toBe(true);
+
+    await clearOfflinePrivateData();
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
+    });
+  });
+
+  it('prevents in-flight article body refresh or snapshot writes from repopulating stores after logout', async () => {
+    let resolveFetch!: (response: Response) => void;
+    const delayedFetch = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    await activateOfflineUser('alice');
+    const refreshPromise = refreshOfflineArticleBodies(
+      'alice',
+      delayedFetch as unknown as typeof fetch,
+    );
+
+    // Logout clears private data while /api/offline/articles is still in flight
+    await clearOfflinePrivateData();
+    expect(memory.meta.size).toBe(0);
+
+    resolveFetch(
+      Response.json({
+        articles: [
+          {
+            id: 'leaked-1',
+            url: 'https://example.com/leaked-1',
+            title: 'Should Never Repopulate After Logout',
+            content: '<p>Private body</p>',
+          },
+        ],
+        savedArticles: [
+          {
+            id: 'leaked-saved-1',
+            url: 'https://example.com/leaked-saved-1',
+            title: 'Saved Secret Story',
+            saved: true,
+          },
+        ],
+      }),
+    );
+
+    const refreshed = await refreshPromise;
+    expect(refreshed).toBe(false);
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(await getCachedSavedArticles('alice')).toEqual([]);
+    expect(memory.meta.size).toBe(0);
+
+    // Also verify a stale-generation cacheOfflineSnapshot with digests is ignored
+    const snapshotPromise = cacheOfflineSnapshot(
+      'alice',
+      {
+        articles: [
+          {
+            id: 'snap-1',
+            url: 'https://example.com/snap-1',
+            title: 'Stale Snapshot Article',
+          },
+        ],
+        digests: [
+          {
+            id: 'digest-1',
+            generatedAt: 5_000,
+            payload: {
+              days: 7,
+              synthesisStatus: 'ai',
+              executiveSummary: 'Private briefing',
+              topStories: [
+                {
+                  headline: 'Secret Story',
+                  takeaway: 'Takeaway',
+                  article: {
+                    id: 'snap-1',
+                    url: 'https://example.com/snap-1',
+                    title: 'Stale Snapshot Article',
+                  },
+                },
+              ],
+            } as unknown as OfflineJsonValue,
+          },
+        ],
+      },
+      {},
+      0,
+    );
+    await snapshotPromise;
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(await getCachedDigests('alice')).toEqual([]);
+    expect(memory.meta.size).toBe(0);
   });
 });

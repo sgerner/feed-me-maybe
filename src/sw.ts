@@ -16,11 +16,20 @@ import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
 import { replayOfflineMutations } from './lib/offline/outbox';
+import {
+  pruneImmutableChunkCache,
+  shouldSkipWaitingForUpgradedClients,
+} from './lib/offline/store';
 
-declare let self: ServiceWorkerGlobalScope & typeof globalThis;
+declare let self: ServiceWorkerGlobalScope &
+  typeof globalThis & {
+    __FMM_BUILD_IMMUTABLE_URLS__?: readonly string[];
+  };
 
 const OFFLINE_SYNC_TAG = 'feed-me-maybe-outbox-v1';
 const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
+const verifiedBuildClientIds = new Set<string>();
+const pingedBuildClientIds = new Set<string>();
 
 setCacheNameDetails({ prefix: 'feed-me-maybe' });
 // Activate updates after existing tabs close so their lazy chunks stay cached.
@@ -223,12 +232,67 @@ async function replayForClients(scope?: string): Promise<void> {
   });
 }
 
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    pruneImmutableChunkCache({
+      isPrecachedUrl: (url) => Boolean(getCacheKeyForURL(url)),
+      currentBuildUrls: self.__FMM_BUILD_IMMUTABLE_URLS__ ?? null,
+    }),
+  );
+});
+
 self.addEventListener('message', (event) => {
-  const message = event.data as { type?: string; scope?: string } | null;
+  const message = event.data as {
+    type?: string;
+    scope?: string;
+    assetPaths?: unknown;
+  } | null;
   if (!message?.type) return;
 
   if (message.type === 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA') {
-    event.waitUntil(clearPrivateCaches());
+    const replyPort = event.ports?.[0];
+    event.waitUntil(
+      clearPrivateCaches().finally(() => {
+        replyPort?.postMessage({ ok: true });
+      }),
+    );
+    return;
+  }
+
+  if (message.type === 'FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH') {
+    const sourceClientId =
+      event.source && 'id' in event.source ? event.source.id : null;
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: 'window', includeUncontrolled: true })
+        .then(async (clients) => {
+          if (
+            shouldSkipWaitingForUpgradedClients({
+              sourceClientId,
+              reportedAssetPaths: message.assetPaths,
+              currentBuildUrls: self.__FMM_BUILD_IMMUTABLE_URLS__ ?? null,
+              verifiedClientIds: verifiedBuildClientIds,
+              openWindowClientIds: clients.map((client) => client.id),
+            })
+          ) {
+            await self.skipWaiting();
+            return;
+          }
+          if (sourceClientId && verifiedBuildClientIds.has(sourceClientId)) {
+            for (const client of clients) {
+              if (
+                !verifiedBuildClientIds.has(client.id) &&
+                !pingedBuildClientIds.has(client.id)
+              ) {
+                pingedBuildClientIds.add(client.id);
+                client.postMessage({
+                  type: 'FEED_ME_MAYBE_REPORT_BUILD_ASSETS',
+                });
+              }
+            }
+          }
+        }),
+    );
     return;
   }
 

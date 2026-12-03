@@ -28,8 +28,105 @@ import {
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
+const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
+export const IMMUTABLE_CHUNKS_CACHE_NAME = 'feed-me-maybe-immutable-chunks-v1';
 
 let operationQueue: Promise<void> = Promise.resolve();
+let clearGeneration = 0;
+
+async function deletePrivateCaches(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  try {
+    const cacheNames = await caches.keys();
+    await Promise.all(
+      cacheNames
+        .filter((name) => PRIVATE_CACHE_NAMES.includes(name))
+        .map((name) => caches.delete(name)),
+    );
+  } catch {
+    // Ignore Cache Storage access errors in restricted contexts.
+  }
+}
+
+export function shouldSkipWaitingForUpgradedClients(options: {
+  sourceClientId: string | null | undefined;
+  reportedAssetPaths: unknown;
+  currentBuildUrls: readonly string[] | null | undefined;
+  verifiedClientIds: Set<string>;
+  openWindowClientIds: readonly string[];
+}): boolean {
+  if (
+    !options.sourceClientId ||
+    !Array.isArray(options.currentBuildUrls) ||
+    options.currentBuildUrls.length === 0 ||
+    !Array.isArray(options.reportedAssetPaths) ||
+    options.reportedAssetPaths.length === 0
+  ) {
+    return false;
+  }
+
+  const allowedBuildUrls = new Set(options.currentBuildUrls);
+  const allAssetsMatchCurrentBuild = options.reportedAssetPaths.every(
+    (assetPath) =>
+      typeof assetPath === 'string' &&
+      assetPath.startsWith('/_app/immutable/') &&
+      allowedBuildUrls.has(assetPath),
+  );
+  if (!allAssetsMatchCurrentBuild) {
+    options.verifiedClientIds.delete(options.sourceClientId);
+    return false;
+  }
+
+  options.verifiedClientIds.add(options.sourceClientId);
+  return (
+    options.openWindowClientIds.length > 0 &&
+    options.openWindowClientIds.every((clientId) =>
+      options.verifiedClientIds.has(clientId),
+    )
+  );
+}
+
+export async function pruneImmutableChunkCache(options: {
+  cacheStorage?: CacheStorage;
+  isPrecachedUrl: (url: string) => boolean;
+  currentBuildUrls?: readonly string[] | null;
+}): Promise<number> {
+  const storage =
+    options.cacheStorage ?? (typeof caches !== 'undefined' ? caches : null);
+  if (!storage) return 0;
+
+  const cacheNames = await storage.keys();
+  if (!cacheNames.includes(IMMUTABLE_CHUNKS_CACHE_NAME)) return 0;
+
+  const allowedBuildUrls = Array.isArray(options.currentBuildUrls)
+    ? new Set(options.currentBuildUrls)
+    : null;
+  const cache = await storage.open(IMMUTABLE_CHUNKS_CACHE_NAME);
+  const requests = await cache.keys();
+  let deleted = 0;
+  let remaining = requests.length;
+
+  await Promise.all(
+    requests.map(async (request) => {
+      const pathname = new URL(request.url).pathname;
+      const isPrecached = options.isPrecachedUrl(request.url);
+      const isStaleBuildChunk =
+        allowedBuildUrls !== null && !allowedBuildUrls.has(pathname);
+      if (isPrecached || isStaleBuildChunk) {
+        if (await cache.delete(request)) {
+          deleted += 1;
+          remaining -= 1;
+        }
+      }
+    }),
+  );
+
+  if (remaining <= 0) {
+    await storage.delete(IMMUTABLE_CHUNKS_CACHE_NAME);
+  }
+
+  return deleted;
+}
 
 function serialize<T>(operation: () => Promise<T>): Promise<T> {
   const result = operationQueue.then(operation, operation);
@@ -68,7 +165,9 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
   // Account switches are a hard privacy boundary. A single-origin PWA must
   // not leave the previous account's articles available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
+    clearGeneration += 1;
     await clearOfflineStores();
+    await deletePrivateCaches();
   }
 
   if (previousScope !== scope) {
@@ -301,8 +400,10 @@ export async function cacheArticles(
   userScope: string,
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
+  expectedGeneration = clearGeneration,
 ): Promise<void> {
   return serialize(async () => {
+    if (expectedGeneration !== clearGeneration) return;
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -337,8 +438,10 @@ export async function cacheSavedArticles(
   userScope: string,
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
+  expectedGeneration = clearGeneration,
 ): Promise<void> {
   return serialize(async () => {
+    if (expectedGeneration !== clearGeneration) return;
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -756,8 +859,12 @@ export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
   limits: OfflineStorageLimits = {},
+  expectedGeneration = clearGeneration,
 ): Promise<void> {
   return serialize(async () => {
+    if (expectedGeneration !== clearGeneration) {
+      return;
+    }
     const scope = await activateOfflineUserInternal(userScope);
     if (isDigestPayloadEmpty(digest.payload)) {
       return;
@@ -867,8 +974,14 @@ export async function cacheOfflineSnapshot(
   userScope: string,
   snapshot: OfflineLibrarySnapshot,
   limits: OfflineStorageLimits = {},
+  expectedGeneration = clearGeneration,
 ): Promise<void> {
+  let aborted = false;
   await serialize(async () => {
+    if (expectedGeneration !== clearGeneration) {
+      aborted = true;
+      return;
+    }
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -939,8 +1052,11 @@ export async function cacheOfflineSnapshot(
     await commitArticleChanges(existing, kept);
   });
 
+  if (aborted || expectedGeneration !== clearGeneration) return;
+
   for (const digest of snapshot.digests ?? []) {
-    await cacheDigest(userScope, digest, limits);
+    if (expectedGeneration !== clearGeneration) return;
+    await cacheDigest(userScope, digest, limits, expectedGeneration);
   }
 }
 
@@ -1019,15 +1135,21 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
+  const generation = clearGeneration;
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) return false;
+  if (!response.ok || generation !== clearGeneration) return false;
 
   const payload: unknown = await response.json();
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (
+    generation !== clearGeneration ||
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
     return false;
   }
   const snapshot = payload as {
@@ -1041,11 +1163,16 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
-  await cacheOfflineSnapshot(userScope, {
-    articles: snapshot.articles.filter(isOfflineArticle),
-    savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
-  });
-  return true;
+  await cacheOfflineSnapshot(
+    userScope,
+    {
+      articles: snapshot.articles.filter(isOfflineArticle),
+      savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    },
+    {},
+    generation,
+  );
+  return generation === clearGeneration;
 }
 
 export async function applyMutationToCachedArticle(
@@ -1069,8 +1196,11 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  clearGeneration += 1;
   return serialize(async () => {
+    clearGeneration += 1;
     await clearOfflineStores();
+    await deletePrivateCaches();
 
     if (
       typeof navigator !== 'undefined' &&

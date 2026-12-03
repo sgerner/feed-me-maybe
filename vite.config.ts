@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import adapter from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
-import { defineConfig } from 'vite';
+import { defineConfig, type PluginOption } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { withPwa } from '@vite-pwa/sveltekit';
 import { createBundledPackagesPlugins } from './scripts/bundled-packages.ts';
@@ -256,6 +256,55 @@ export function transformOfflinePrecacheManifest<
   return filtered;
 }
 
+export function collectBuildImmutableUrls(
+  viteManifest: Record<string, ViteManifestChunk>,
+  base = '/',
+): string[] {
+  const normalizedBase = base === '/' ? '' : base.replace(/\/+$/, '');
+  const urls = new Set<string>();
+
+  const recordAsset = (rawAsset: string | undefined) => {
+    if (!rawAsset) return;
+    const rel = rawAsset.replace(/^\/+/, '');
+    if (!rel.startsWith('_app/immutable/')) return;
+    urls.add(`${normalizedBase}/${rel}`);
+  };
+
+  for (const chunk of Object.values(viteManifest)) {
+    recordAsset(chunk.file);
+    for (const css of chunk.css ?? []) recordAsset(css);
+    for (const asset of chunk.assets ?? []) recordAsset(asset);
+  }
+
+  return [...urls].sort();
+}
+
+function immutableAssetsSwPlugin(rootDir = process.cwd()): PluginOption {
+  const swEntryPath = path.resolve(rootDir, 'src/sw.ts').replaceAll('\\', '/');
+  const clientManifestPath = path.resolve(
+    rootDir,
+    '.svelte-kit/output/client/.vite/manifest.json',
+  );
+
+  return {
+    name: 'feed-me-maybe:sw-immutable-assets',
+    apply: 'build',
+    transform(code, id) {
+      const cleanedId = id.split('?')[0].split('#')[0].replaceAll('\\', '/');
+      if (cleanedId !== swEntryPath) return null;
+
+      const viteManifest = JSON.parse(
+        readFileSync(clientManifestPath, 'utf8'),
+      ) as Record<string, ViteManifestChunk>;
+      const immutableUrls = collectBuildImmutableUrls(viteManifest, '/');
+      return {
+        code: `self.__FMM_BUILD_IMMUTABLE_URLS__ = ${JSON.stringify(immutableUrls)};\n${code}`,
+        map: null,
+      };
+    },
+  };
+}
+
 export default defineConfig({
   server: {
     port: 5373,
@@ -415,7 +464,10 @@ export default defineConfig({
               };
             },
           ],
-          plugins: () => [bundledPackages.serviceWorkerPlugin()],
+          plugins: () => [
+            immutableAssetsSwPlugin(),
+            bundledPackages.serviceWorkerPlugin(),
+          ],
         },
         // SSR/auth navigations are intentionally not given a generic fallback.
         // The custom worker owns only precaching and offline coordination.

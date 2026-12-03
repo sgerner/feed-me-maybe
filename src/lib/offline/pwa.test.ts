@@ -1,16 +1,31 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  collectBuildImmutableUrls,
   collectOfflinePrecacheAllowlist,
   normalizeSvelteKitPrecacheUrl,
   transformOfflinePrecacheManifest,
   type ViteManifestChunk,
 } from '../../../vite.config.ts';
+import {
+  collectCurrentDocumentImmutablePaths,
+  isServiceWorkerRegistrationAllowed,
+  registerAuthenticatedServiceWorker,
+} from '../client/pwa.ts';
+import {
+  IMMUTABLE_CHUNKS_CACHE_NAME,
+  pruneImmutableChunkCache,
+  shouldSkipWaitingForUpgradedClients,
+} from './store.ts';
 
 const root = process.cwd();
 
 describe('offline PWA contract', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
   it('publishes safe icons and authenticated entry-point shortcuts', () => {
     const manifest = JSON.parse(
       readFileSync(resolve(root, 'static/manifest.json'), 'utf8'),
@@ -48,10 +63,15 @@ describe('offline PWA contract', () => {
   it('keeps the custom worker authenticated-navigation safe', () => {
     const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
     const serviceWorker = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+    const clientPwa = readFileSync(
+      resolve(root, 'src/lib/client/pwa.ts'),
+      'utf8',
+    );
     const layoutSvelte = readFileSync(
       resolve(root, 'src/routes/+layout.svelte'),
       'utf8',
     );
+    const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
     expect(viteConfig).toContain("strategies: 'buildSW'");
     expect(viteConfig).toContain("swSrc: 'src/sw.ts'");
@@ -60,6 +80,8 @@ describe('offline PWA contract', () => {
     expect(viteConfig).toContain("scope: '/'");
     expect(viteConfig).toContain('injectRegister: null');
     expect(viteConfig).toContain('manifestTransforms:');
+    expect(viteConfig).toContain('self.__FMM_BUILD_IMMUTABLE_URLS__');
+    expect(appHtml).not.toContain('registerSW.js');
     expect(serviceWorker).toContain('precacheAndRoute(self.__WB_MANIFEST)');
     expect(serviceWorker).toContain(
       "url.pathname.startsWith('/_app/immutable/')",
@@ -68,6 +90,9 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain(
       "cacheName: 'feed-me-maybe-immutable-chunks-v1'",
     );
+    expect(serviceWorker).toContain('pruneImmutableChunkCache');
+    expect(serviceWorker).toContain('shouldSkipWaitingForUpgradedClients');
+    expect(serviceWorker).toContain('FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH');
     expect(serviceWorker).toContain("request.destination === 'image'");
     expect(serviceWorker).toContain('FEED_ME_MAYBE_CLEAR_PRIVATE_DATA');
     expect(serviceWorker).toContain("'sync'");
@@ -83,11 +108,14 @@ describe('offline PWA contract', () => {
       "routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved'",
     );
 
+    expect(layoutSvelte).toContain('registerAuthenticatedServiceWorker({');
     expect(layoutSvelte).toContain(
       "if (typeof window === 'undefined' || !sessionId) return;",
     );
-    expect(layoutSvelte).toContain(".register('/service-worker.js'");
-    expect(layoutSvelte).toContain("scope: '/'");
+    expect(clientPwa).toContain(".register('/service-worker.js'");
+    expect(clientPwa).toContain("scope: '/'");
+    expect(clientPwa).toContain("updateViaCache: 'none'");
+    expect(clientPwa).toContain('requestIdleCallback');
   });
 
   it('filters precache entries to the offline shell, /offline fallback, and header icons', () => {
@@ -1282,6 +1310,414 @@ export const dictionary = {
           /^offline-idempotency-\d+-[a-z0-9]+$/,
         );
       }
+    });
+  });
+
+  describe('build upgrade chunk pruning and activation coordination', () => {
+    it('collects current-build immutable URLs and prunes stale or duplicate runtime chunks', async () => {
+      const buildBManifest: Record<string, ViteManifestChunk> = {
+        entryStart: {
+          file: '_app/immutable/entry/start.buildB.js',
+          css: ['_app/immutable/assets/0.buildB.css'],
+        },
+        nodeSearch: {
+          file: '_app/immutable/nodes/13.buildB.js',
+          assets: ['_app/immutable/assets/search.buildB.woff2'],
+        },
+      };
+
+      const buildBUrls = collectBuildImmutableUrls(buildBManifest, '/');
+      expect(buildBUrls).toEqual([
+        '/_app/immutable/assets/0.buildB.css',
+        '/_app/immutable/assets/search.buildB.woff2',
+        '/_app/immutable/entry/start.buildB.js',
+        '/_app/immutable/nodes/13.buildB.js',
+      ]);
+
+      const storedEntries = new Map<string, Request>([
+        [
+          'https://reader.example/_app/immutable/nodes/13.buildA.js',
+          new Request(
+            'https://reader.example/_app/immutable/nodes/13.buildA.js',
+          ),
+        ],
+        [
+          'https://reader.example/_app/immutable/entry/start.buildB.js',
+          new Request(
+            'https://reader.example/_app/immutable/entry/start.buildB.js',
+          ),
+        ],
+        [
+          'https://reader.example/_app/immutable/nodes/13.buildB.js',
+          new Request(
+            'https://reader.example/_app/immutable/nodes/13.buildB.js',
+          ),
+        ],
+      ]);
+
+      const deletedCaches: string[] = [];
+      const fakeCache = {
+        async keys() {
+          return [...storedEntries.values()];
+        },
+        async delete(request: Request | string) {
+          const url = typeof request === 'string' ? request : request.url;
+          return storedEntries.delete(url);
+        },
+      } as unknown as Cache;
+
+      const fakeStorage = {
+        async keys() {
+          return storedEntries.size > 0 ? [IMMUTABLE_CHUNKS_CACHE_NAME] : [];
+        },
+        async open(name: string) {
+          expect(name).toBe(IMMUTABLE_CHUNKS_CACHE_NAME);
+          return fakeCache;
+        },
+        async delete(name: string) {
+          deletedCaches.push(name);
+          storedEntries.clear();
+          return true;
+        },
+      } as unknown as CacheStorage;
+
+      const deletedCount = await pruneImmutableChunkCache({
+        cacheStorage: fakeStorage,
+        isPrecachedUrl: (url) =>
+          url.endsWith('/_app/immutable/entry/start.buildB.js'),
+        currentBuildUrls: buildBUrls,
+      });
+
+      expect(deletedCount).toBe(2);
+      expect([...storedEntries.keys()]).toEqual([
+        'https://reader.example/_app/immutable/nodes/13.buildB.js',
+      ]);
+      expect(deletedCaches).toEqual([]);
+
+      // When only stale/precached entries remain, the empty runtime chunk cache is removed cleanly.
+      storedEntries.set(
+        'https://reader.example/_app/immutable/nodes/13.buildA.js',
+        new Request('https://reader.example/_app/immutable/nodes/13.buildA.js'),
+      );
+      storedEntries.delete(
+        'https://reader.example/_app/immutable/nodes/13.buildB.js',
+      );
+      const secondDeleted = await pruneImmutableChunkCache({
+        cacheStorage: fakeStorage,
+        isPrecachedUrl: () => false,
+        currentBuildUrls: buildBUrls,
+      });
+      expect(secondDeleted).toBe(1);
+      expect(deletedCaches).toEqual([IMMUTABLE_CHUNKS_CACHE_NAME]);
+    });
+
+    it('skips waiting only when every open window client matches the new build', () => {
+      const currentBuildUrls = [
+        '/_app/immutable/entry/start.buildB.js',
+        '/_app/immutable/entry/app.buildB.js',
+        '/_app/immutable/assets/0.buildB.css',
+      ];
+      const verifiedClientIds = new Set<string>();
+
+      // Single reloaded tab running Build B -> safe to activate immediately
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-1',
+          reportedAssetPaths: [
+            '/_app/immutable/entry/start.buildB.js',
+            '/_app/immutable/assets/0.buildB.css',
+          ],
+          currentBuildUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1'],
+        }),
+      ).toBe(true);
+
+      // Second tab still open on Build A -> keep waiting so Build A lazy chunks remain available
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-1',
+          reportedAssetPaths: ['/_app/immutable/entry/start.buildB.js'],
+          currentBuildUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1', 'client-2'],
+        }),
+      ).toBe(false);
+
+      // Un-reloaded Build A tab reporting Build A assets -> rejected and stays waiting
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-2',
+          reportedAssetPaths: ['/_app/immutable/entry/start.buildA.js'],
+          currentBuildUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1', 'client-2'],
+        }),
+      ).toBe(false);
+
+      // Once Tab 2 reloads onto Build B as well -> all open clients verified -> activate!
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-2',
+          reportedAssetPaths: ['/_app/immutable/entry/app.buildB.js'],
+          currentBuildUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1', 'client-2'],
+        }),
+      ).toBe(true);
+    });
+  });
+
+  describe('late authenticated service worker registration', () => {
+    it('suppresses registration on /login, unauthenticated, and synthetic offline sessions', () => {
+      expect(isServiceWorkerRegistrationAllowed(null, '/')).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed(undefined, '/saved')).toBe(
+        false,
+      );
+      expect(isServiceWorkerRegistrationAllowed('offline', '/saved')).toBe(
+        false,
+      );
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/login')).toBe(
+        false,
+      );
+      expect(
+        isServiceWorkerRegistrationAllowed('sess-1', '/login/callback'),
+      ).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/')).toBe(true);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/saved')).toBe(true);
+    });
+
+    it('collects same-origin /_app/immutable/ paths from the document and module URL', () => {
+      const fakeDoc = {
+        querySelectorAll() {
+          return [
+            {
+              getAttribute: (attr: string) =>
+                attr === 'href' ? '/_app/immutable/assets/0.hash1.css' : null,
+            },
+            {
+              getAttribute: (attr: string) =>
+                attr === 'src'
+                  ? 'https://reader.example/_app/immutable/entry/start.hash1.js'
+                  : null,
+            },
+            {
+              getAttribute: (attr: string) =>
+                attr === 'src'
+                  ? 'https://cdn.other.example/_app/immutable/foreign.js'
+                  : null,
+            },
+          ] as unknown as NodeListOf<Element>;
+        },
+      };
+
+      expect(
+        collectCurrentDocumentImmutablePaths(
+          fakeDoc,
+          'https://reader.example',
+          'https://reader.example/_app/immutable/chunks/pwa.hash1.js',
+        ),
+      ).toEqual([
+        '/_app/immutable/assets/0.hash1.css',
+        '/_app/immutable/chunks/pwa.hash1.js',
+        '/_app/immutable/entry/start.hash1.js',
+      ]);
+    });
+
+    it('defers registration until after load + idle, cancels on early disposal, and notifies waiting workers', async () => {
+      let loadListener: (() => void) | null = null;
+      let focusListener: (() => void) | null = null;
+      let swMessageListener: ((event: MessageEvent) => void) | null = null;
+      let visibilityListener: (() => void) | null = null;
+      const idleCallbacks = new Map<number, () => void>();
+      let nextIdleId = 1;
+      let docReadyState = 'loading';
+      let docVisibility = 'visible';
+
+      const waitingMessages: unknown[] = [];
+      const waitingWorker = {
+        state: 'installed',
+        postMessage: vi.fn((msg: unknown) => {
+          waitingMessages.push(msg);
+        }),
+      } as unknown as ServiceWorker;
+
+      let updateFoundHandler: (() => void) | null = null;
+      let installingStateChangeHandler: (() => void) | null = null;
+      const installingWorker = {
+        state: 'installing',
+        postMessage: vi.fn((msg: unknown) => {
+          waitingMessages.push(msg);
+        }),
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'statechange') installingStateChangeHandler = cb;
+        }),
+        removeEventListener: vi.fn(),
+      } as unknown as ServiceWorker;
+
+      const updateSpy = vi.fn(async () => undefined);
+      const fakeRegistration = {
+        waiting: waitingWorker,
+        installing: null as ServiceWorker | null,
+        update: updateSpy,
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'updatefound') updateFoundHandler = cb;
+        }),
+        removeEventListener: vi.fn(),
+      } as unknown as ServiceWorkerRegistration;
+
+      const registerSpy = vi.fn(async () => fakeRegistration);
+
+      vi.stubGlobal('window', {
+        location: { origin: 'https://reader.example' },
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'load') loadListener = cb;
+          if (type === 'focus') focusListener = cb;
+        }),
+        removeEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'load' && loadListener === cb) loadListener = null;
+          if (type === 'focus' && focusListener === cb) focusListener = null;
+        }),
+        requestIdleCallback: vi.fn((cb: () => void) => {
+          const id = nextIdleId++;
+          idleCallbacks.set(id, cb);
+          return id;
+        }),
+        cancelIdleCallback: vi.fn((id: number) => {
+          idleCallbacks.delete(id);
+        }),
+      });
+
+      vi.stubGlobal('document', {
+        get readyState() {
+          return docReadyState;
+        },
+        get visibilityState() {
+          return docVisibility;
+        },
+        querySelectorAll() {
+          return [
+            {
+              getAttribute: (attr: string) =>
+                attr === 'href' ? '/_app/immutable/entry/start.hashB.js' : null,
+            },
+          ];
+        },
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'visibilitychange') visibilityListener = cb;
+        }),
+        removeEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'visibilitychange' && visibilityListener === cb) {
+            visibilityListener = null;
+          }
+        }),
+      });
+
+      vi.stubGlobal('navigator', {
+        onLine: true,
+        serviceWorker: {
+          register: registerSpy,
+          addEventListener: vi.fn(
+            (type: string, cb: (event: MessageEvent) => void) => {
+              if (type === 'message') swMessageListener = cb;
+            },
+          ),
+          removeEventListener: vi.fn(
+            (type: string, cb: (event: MessageEvent) => void) => {
+              if (type === 'message' && swMessageListener === cb) {
+                swMessageListener = null;
+              }
+            },
+          ),
+        },
+      });
+
+      // 1. Disposal before idle callback cancels registration completely (e.g., quick logout)
+      const cancelEarly = registerAuthenticatedServiceWorker({
+        enabled: true,
+        sessionId: 'sess-1',
+        pathname: '/',
+      });
+      expect(registerSpy).not.toHaveBeenCalled();
+      expect(loadListener).toBeTypeOf('function');
+      loadListener!();
+      expect(idleCallbacks.size).toBe(1);
+      cancelEarly();
+      expect(idleCallbacks.size).toBe(0);
+      expect(registerSpy).not.toHaveBeenCalled();
+
+      // 2. Normal authenticated load + idle registers with updateViaCache: 'none' and notifies waiting worker
+      docReadyState = 'complete';
+      let nowMs = 1_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const cleanup = registerAuthenticatedServiceWorker({
+        enabled: true,
+        sessionId: 'sess-1',
+        pathname: '/saved',
+        updateIntervalMs: 60_000,
+      });
+      expect(registerSpy).not.toHaveBeenCalled();
+      expect(idleCallbacks.size).toBe(1);
+
+      const [, runIdle] = [...idleCallbacks.entries()][0]!;
+      runIdle();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(registerSpy).toHaveBeenCalledWith('/service-worker.js', {
+        scope: '/',
+        type: 'classic',
+        updateViaCache: 'none',
+      });
+      expect(waitingMessages).toEqual([
+        {
+          type: 'FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH',
+          assetPaths: ['/_app/immutable/entry/start.hashB.js'],
+        },
+      ]);
+
+      // 3. Throttled visibilitychange update checks + immediate waiting-worker notification on focus/visibility/SW query
+      expect(visibilityListener).toBeTypeOf('function');
+      expect(focusListener).toBeTypeOf('function');
+      expect(swMessageListener).toBeTypeOf('function');
+
+      nowMs = 10_000;
+      visibilityListener!();
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(waitingMessages).toHaveLength(2);
+
+      focusListener!();
+      expect(waitingMessages).toHaveLength(3);
+
+      swMessageListener!({
+        data: { type: 'FEED_ME_MAYBE_REPORT_BUILD_ASSETS' },
+      } as MessageEvent);
+      expect(waitingMessages).toHaveLength(4);
+
+      (fakeRegistration as { waiting: ServiceWorker | null }).waiting = null;
+      nowMs = 70_000;
+      docVisibility = 'hidden';
+      visibilityListener!();
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      docVisibility = 'visible';
+      visibilityListener!();
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+
+      // 4. updatefound -> installed notifies newly waiting worker
+      (fakeRegistration as { installing: ServiceWorker | null }).installing =
+        installingWorker;
+      expect(updateFoundHandler).toBeTypeOf('function');
+      updateFoundHandler!();
+      expect(installingStateChangeHandler).toBeTypeOf('function');
+      (installingWorker as { state: string }).state = 'installed';
+      (fakeRegistration as { waiting: ServiceWorker | null }).waiting =
+        installingWorker;
+      installingStateChangeHandler!();
+      expect(waitingMessages).toHaveLength(5);
+
+      cleanup();
     });
   });
 });
