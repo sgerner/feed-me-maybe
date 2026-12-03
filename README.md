@@ -288,7 +288,7 @@ feed-me-maybe/
 | `npm run preview`        | Preview the production build locally                                                             |
 | `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
 | `npm run check:python`   | Run mypy checks for Python scripts                                                               |
-| `npm run check:watch`    | SvelteKit type checking in watch mode                                                            |
+| `npm run check:watch`    | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker in watch mode       |
 | `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
 | `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
 | `npm run format`         | Auto-format code with Prettier and Ruff                                                          |

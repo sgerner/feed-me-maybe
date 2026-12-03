@@ -894,4 +894,173 @@ describe('outbox mid-session 401 FIFO pause and auth resume', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('verifies sign-in navigation returnTo continuity and fences stale outbox writes/replays across an alice -> bob user switch', async () => {
+    const previousPassword = process.env.APP_PASSWORD;
+    process.env.APP_PASSWORD = 'user-switch-e2e-pass';
+    try {
+      const { buildSignInHref, sanitizeClientReturnTo } =
+        await import('#lib/client/auth.ts');
+      const { handle } = await import('../../hooks.server');
+      const { POST: apiLogin } = await import('../../routes/api/login/+server');
+      const { createSession } = await import('#lib/server/auth/session.ts');
+      const { activateOfflineUser, cacheArticles, getCachedArticles } =
+        await import('./store');
+      const { dismissBlockedOfflineMutations, retryBlockedOfflineMutations } =
+        await import('./outbox');
+
+      // 1. Alice has an active reading view at /saved?sort=newest when her session expires mid-triage
+      await activateOfflineUser('alice');
+      await cacheArticles('alice', [
+        {
+          id: 'article-1',
+          url: 'https://example.com/article-1',
+          title: 'Article 1',
+          saved: false,
+          read: false,
+        },
+      ]);
+      const blockedSave = await enqueueOfflineMutation('alice', {
+        articleId: 'article-1',
+        type: 'save',
+        queuedAt: 1_000,
+        blockedStatus: 401,
+      });
+      const pendingRead = await enqueueOfflineMutation('alice', {
+        articleId: 'article-1',
+        type: 'read',
+        queuedAt: 1_100,
+      });
+      expect(blockedSave.state).toBe('blocked');
+      expect(pendingRead.state).toBe('pending');
+
+      const signInHref = buildSignInHref('/saved', '?sort=newest');
+      expect(signInHref).toBe('/login?returnTo=%2Fsaved%3Fsort%3Dnewest');
+
+      // Sign-in via POST /api/login?returnTo=... returns sanitized /saved?sort=newest and allows FIFO replay
+      const loginUrl = new URL(
+        `http://localhost/api/login?${signInHref.split('?')[1]}`,
+      );
+      const loginCookies = {
+        get: () => undefined,
+        set: () => undefined,
+        delete: () => undefined,
+        serialize: (name: string, value: string) => `${name}=${value}`,
+      };
+      const loginEvent = {
+        cookies: loginCookies,
+        locals: {},
+        request: new Request(loginUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: 'user-switch-e2e-pass' }),
+        }),
+        url: loginUrl,
+        getClientAddress: () => '127.0.0.1',
+      };
+      const loginRes = await handle({
+        event: loginEvent as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          apiLogin(loginEvent as unknown as Parameters<typeof apiLogin>[0]),
+      });
+      const loginPayload = (await loginRes.json()) as {
+        success: boolean;
+        returnTo: string;
+      };
+      expect(loginPayload).toEqual({
+        success: true,
+        returnTo: '/saved?sort=newest',
+      });
+      expect(sanitizeClientReturnTo(loginPayload.returnTo)).toBe(
+        '/saved?sort=newest',
+      );
+
+      const aliceSession = createSession(Date.now(), 'alice');
+      const replayedOrder: string[] = [];
+      const aliceReplay = await replayOfflineMutations('alice', {
+        resumeUnauthorized: true,
+        fetchImpl: async (_input, init) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            type: string;
+          };
+          replayedOrder.push(parsed.type);
+          const req = new Request('http://localhost/api/interactions', init);
+          return postInteraction({
+            request: req,
+            locals: { sessionId: aliceSession.id, userId: 'alice' },
+          } as unknown as Parameters<typeof postInteraction>[0]);
+        },
+      });
+      expect(aliceReplay.synced).toBe(2);
+      expect(replayedOrder).toEqual(['save', 'read']);
+      expect(await getOfflineMutations('alice')).toEqual([]);
+
+      // 2. Seed another pending item for alice, then switch active offline user to bob
+      await enqueueOfflineMutation('alice', {
+        articleId: 'article-2',
+        type: 'hide',
+        queuedAt: 2_000,
+      });
+      await activateOfflineUser('bob');
+      await cacheArticles('bob', [
+        {
+          id: 'article-2',
+          url: 'https://example.com/article-2',
+          title: 'Bob Article 2',
+          hidden: false,
+          saved: false,
+        },
+      ]);
+      const bobQueued = await enqueueOfflineMutation('bob', {
+        articleId: 'article-2',
+        type: 'save',
+        queuedAt: 2_500,
+      });
+
+      // Stale async outbox operations for alice are fenced and never wipe bob or send network traffic
+      let staleNetworkCalls = 0;
+      await enqueueOfflineMutation('alice', {
+        articleId: 'article-2',
+        type: 'thumbs_down',
+        queuedAt: 2_600,
+      });
+      const staleReplay = await replayOfflineMutations('alice', {
+        fetchImpl: async () => {
+          staleNetworkCalls += 1;
+          return Response.json({ ok: true });
+        },
+      });
+      const staleRetry = await retryBlockedOfflineMutations('alice', {
+        fetchImpl: async () => {
+          staleNetworkCalls += 1;
+          return Response.json({ ok: true });
+        },
+      });
+      const staleDismiss = await dismissBlockedOfflineMutations('alice', {
+        fetchImpl: async () => {
+          staleNetworkCalls += 1;
+          return Response.json({ articles: [], savedArticles: [] });
+        },
+      });
+
+      expect(staleNetworkCalls).toBe(0);
+      expect(staleReplay).toMatchObject({ state: 'idle', synced: 0 });
+      expect(staleRetry).toMatchObject({ state: 'idle', synced: 0 });
+      expect(staleDismiss).toEqual({
+        dismissed: 0,
+        remaining: 0,
+        refreshed: false,
+      });
+      expect(await getOfflineMutations('alice')).toEqual([]);
+      expect((await getOfflineMutations('bob')).map((m) => m.id)).toEqual([
+        bobQueued.id,
+      ]);
+      expect(await getCachedArticles('bob')).toMatchObject([
+        { id: 'article-2', saved: true, hidden: false },
+      ]);
+    } finally {
+      if (previousPassword === undefined) delete process.env.APP_PASSWORD;
+      else process.env.APP_PASSWORD = previousPassword;
+    }
+  });
 });

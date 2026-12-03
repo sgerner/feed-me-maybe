@@ -75,9 +75,9 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
     sessionId: locals.sessionId,
-    // This app currently has one local account. Keep the offline scope stable
-    // across session expiry so cached private data remains correctly owned.
-    userId: 'admin',
+    // This app currently has one local account by default; honour session-bound
+    // user IDs on user switches while keeping the offline scope stable on expiry.
+    userId: locals.userId || 'admin',
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',

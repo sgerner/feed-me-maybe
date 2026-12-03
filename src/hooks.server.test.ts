@@ -370,4 +370,238 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       else process.env.APP_PASSWORD = previousPassword;
     }
   });
+
+  it('preserves the existing cookie contract on steady-state authenticated API calls and sliding renewals', async () => {
+    const { handle } = await import('./hooks.server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { SESSION_RENEWAL_INTERVAL_MS, createSession, getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+
+    getDb()
+      .prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('setup_complete', 'true', ?)",
+      )
+      .run(Date.now());
+
+    const createdAt = Date.now();
+    const session = createSession(createdAt, 'alice');
+
+    // 1. Steady-state authenticated GET and POST /api/* with existing session + CSRF cookies emit zero Set-Cookie headers
+    for (const [pathname, init] of [
+      ['/api/articles', { method: 'GET' }],
+      [
+        '/api/article-state',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-csrf-token': 'steady-csrf-token',
+          },
+          body: JSON.stringify({ articleId: 'a-1', action: 'save' }),
+        },
+      ],
+    ] as const) {
+      const cookies = createMockCookies({
+        [getSessionCookieName()]: session.id,
+        'feed-me-maybe-csrf': 'steady-csrf-token',
+      });
+      const setSpy = vi.spyOn(cookies, 'set');
+      const deleteSpy = vi.spyOn(cookies, 'delete');
+      const locals: App.Locals = {};
+      const url = new URL(`http://localhost${pathname}`);
+      const response = await handle({
+        event: {
+          cookies,
+          locals,
+          request: new Request(url, init),
+          url,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () => Response.json({ ok: true }),
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.headers.getSetCookie()).toEqual([]);
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(locals).toEqual({
+        sessionId: session.id,
+        userId: 'alice',
+      });
+    }
+
+    // 2. Authenticated mutations with same-origin Origin or X-Offline-Protocol: v1 succeed even when CSRF cookie was not yet cached
+    for (const [pathname, headers] of [
+      [
+        '/api/article-state',
+        {
+          'content-type': 'application/json',
+          origin: 'http://localhost',
+        },
+      ],
+      [
+        '/api/interactions',
+        {
+          'content-type': 'application/json',
+          'x-offline-protocol': 'v1',
+        },
+      ],
+    ] as const) {
+      const cookies = createMockCookies({
+        [getSessionCookieName()]: session.id,
+      });
+      const setSpy = vi.spyOn(cookies, 'set');
+      const url = new URL(`http://localhost${pathname}`);
+      const response = await handle({
+        event: {
+          cookies,
+          locals: {},
+          request: new Request(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ articleId: 'a-1', type: 'save' }),
+          }),
+          url,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () => Response.json({ ok: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(setSpy.mock.calls[0]?.[0]).toBe('feed-me-maybe-csrf');
+    }
+
+    // 3. Sliding renewal window renews feed-me-maybe-session once without mutating feed-me-maybe-csrf
+    const agedSession = createSession(
+      Date.now() - SESSION_RENEWAL_INTERVAL_MS - 5_000,
+      'bob',
+    );
+    const renewalCookies = createMockCookies({
+      [getSessionCookieName()]: agedSession.id,
+      'feed-me-maybe-csrf': 'existing-bob-csrf',
+    });
+    const renewalSetSpy = vi.spyOn(renewalCookies, 'set');
+    const renewalLocals: App.Locals = {};
+    const renewalUrl = new URL('http://localhost/api/offline/articles');
+    const renewalRes = await handle({
+      event: {
+        cookies: renewalCookies,
+        locals: renewalLocals,
+        request: new Request(renewalUrl),
+        url: renewalUrl,
+      } as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: async () => Response.json({ articles: [], savedArticles: [] }),
+    });
+    expect(renewalRes.status).toBe(200);
+    expect(renewalSetSpy).toHaveBeenCalledTimes(1);
+    expect(renewalSetSpy.mock.calls[0]?.[0]).toBe(getSessionCookieName());
+    expect(renewalSetSpy.mock.calls[0]?.[1]).toBe(agedSession.id);
+    expect(renewalLocals).toEqual({
+      sessionId: agedSession.id,
+      userId: 'bob',
+    });
+  });
+
+  it('avoids duplicate or clearing session cookies on /api/login and /login when replacing expired or renewable sessions', async () => {
+    const previousPassword = process.env.APP_PASSWORD;
+    process.env.APP_PASSWORD = 'switch-user-password';
+    try {
+      const { handle } = await import('./hooks.server');
+      const { POST: apiLogin } = await import('./routes/api/login/+server');
+      const {
+        SESSION_RENEWAL_INTERVAL_MS,
+        createSession,
+        getSessionCookieName,
+        validateSession,
+      } = await import('#lib/server/auth/session.ts');
+
+      // 1. POST /api/login carrying an expired session cookie never emits a clearing Max-Age=0 header alongside the new session
+      const expiredLoginCookies = createMockCookies({
+        [getSessionCookieName()]: 'expired-prior-session',
+        'feed-me-maybe-csrf': 'stale-csrf',
+      });
+      const expiredDeleteSpy = vi.spyOn(expiredLoginCookies, 'delete');
+      const apiLoginUrl = new URL(
+        'http://localhost/api/login?returnTo=%2Fsaved%3Fsort%3Dnewest',
+      );
+      const expiredLoginEvent = {
+        cookies: expiredLoginCookies,
+        locals: {},
+        request: new Request(apiLoginUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: 'switch-user-password' }),
+        }),
+        url: apiLoginUrl,
+        getClientAddress: () => '127.0.0.1',
+      };
+      const expiredLoginRes = await handle({
+        event: expiredLoginEvent as unknown as Parameters<
+          typeof handle
+        >[0]['event'],
+        resolve: async () =>
+          apiLogin(
+            expiredLoginEvent as unknown as Parameters<typeof apiLogin>[0],
+          ),
+      });
+      expect(expiredLoginRes.status).toBe(200);
+      expect(await expiredLoginRes.json()).toEqual({
+        success: true,
+        returnTo: '/saved?sort=newest',
+      });
+      expect(expiredDeleteSpy).not.toHaveBeenCalled();
+      const expiredLoginSessionHeaders = expiredLoginRes.headers
+        .getSetCookie()
+        .filter((h) => h.startsWith('feed-me-maybe-session='));
+      expect(expiredLoginSessionHeaders).toHaveLength(1);
+      expect(expiredLoginSessionHeaders[0]).not.toContain('Max-Age=0');
+
+      // 2. POST /api/login carrying a valid renewable session destroys the superseded session row and skips hook renewal
+      const priorAliceSession = createSession(
+        Date.now() - SESSION_RENEWAL_INTERVAL_MS - 5_000,
+        'alice',
+      );
+      const switchLoginCookies = createMockCookies({
+        [getSessionCookieName()]: priorAliceSession.id,
+        'feed-me-maybe-csrf': 'alice-csrf',
+      });
+      const switchSetSpy = vi.spyOn(switchLoginCookies, 'set');
+      const switchLoginEvent = {
+        cookies: switchLoginCookies,
+        locals: {},
+        request: new Request(new URL('http://localhost/api/login'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            password: 'switch-user-password',
+            returnTo: 'https://evil.example/phish',
+          }),
+        }),
+        url: new URL('http://localhost/api/login'),
+        getClientAddress: () => '127.0.0.1',
+      };
+      const switchLoginRes = await handle({
+        event: switchLoginEvent as unknown as Parameters<
+          typeof handle
+        >[0]['event'],
+        resolve: async () =>
+          apiLogin(
+            switchLoginEvent as unknown as Parameters<typeof apiLogin>[0],
+          ),
+      });
+      expect(switchLoginRes.status).toBe(200);
+      expect(await switchLoginRes.json()).toEqual({
+        success: true,
+        returnTo: '/',
+      });
+      expect(switchSetSpy).not.toHaveBeenCalled();
+      expect(validateSession(priorAliceSession.id)).toBeNull();
+      const switchSessionHeaders = switchLoginRes.headers
+        .getSetCookie()
+        .filter((h) => h.startsWith('feed-me-maybe-session='));
+      expect(switchSessionHeaders).toHaveLength(1);
+      expect(switchSessionHeaders[0]).not.toContain(priorAliceSession.id);
+    } finally {
+      if (previousPassword === undefined) delete process.env.APP_PASSWORD;
+      else process.env.APP_PASSWORD = previousPassword;
+    }
+  });
 });

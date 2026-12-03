@@ -19,7 +19,7 @@ export function buildSignInHref(
 
 export function isSignedInShellActive(
   sessionId: string | null | undefined,
-  pathname: string,
+  pathname = '',
 ): boolean {
   return (
     Boolean(sessionId) &&
@@ -88,6 +88,7 @@ export interface PerformLogoutOptions {
   onServerLoggedOut?: () => void;
   onAborted?: () => void;
   exitShell?: () => void | Promise<void>;
+  fetchImpl?: typeof fetch;
 }
 
 function isBrowserOffline(): boolean {
@@ -211,9 +212,13 @@ export async function performLogout(
     )
   ) {
     if (typeof offline.replayOfflineMutations === 'function') {
-      await offline
-        .replayOfflineMutations(options.scope)
-        .catch(() => undefined);
+      const replayPromise = options.fetchImpl
+        ? offline.replayOfflineMutations(options.scope, {
+            fetchImpl: (input, init) =>
+              fetchWithCsrf(input, init, options.fetchImpl),
+          })
+        : offline.replayOfflineMutations(options.scope);
+      await replayPromise.catch(() => undefined);
     }
     try {
       if (typeof offline.getOfflineMutations !== 'function') {
@@ -253,7 +258,13 @@ export async function performLogout(
 
   let response: Response;
   try {
-    response = await fetchWithCsrf('/api/logout', { method: 'POST' });
+    response = options.fetchImpl
+      ? await fetchWithCsrf(
+          '/api/logout',
+          { method: 'POST', credentials: 'include' },
+          options.fetchImpl,
+        )
+      : await fetchWithCsrf('/api/logout', { method: 'POST' });
   } catch {
     addToast(
       'Could not log out. Check your connection and try again.',

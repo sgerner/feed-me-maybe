@@ -1,7 +1,12 @@
 import type { RequestHandler } from './$types';
 import { verifyPassword } from '#lib/server/auth/password.ts';
 import { createCsrfToken, setCsrfCookie } from '#lib/server/auth/csrf.ts';
-import { createSession, setSessionCookie } from '#lib/server/auth/session.ts';
+import {
+  createSession,
+  destroySession,
+  getSessionCookieName,
+  setSessionCookie,
+} from '#lib/server/auth/session.ts';
 import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 import {
   consumeLoginAttempt,
@@ -11,6 +16,7 @@ import {
 
 export const POST: RequestHandler = async ({
   request,
+  cookies,
   getClientAddress,
   url,
 }) => {
@@ -45,7 +51,11 @@ export const POST: RequestHandler = async ({
     return Response.json({ error: 'Invalid password' }, { status: 401 });
   }
 
+  const previousSessionId = cookies?.get?.(getSessionCookieName());
   const session = createSession();
+  if (previousSessionId && previousSessionId !== session.id) {
+    destroySession(previousSessionId);
+  }
   resetLoginAttempts(getSafeClientAddress(getClientAddress));
   const sessionCookieHeader = setSessionCookie(session.id, { url, request });
   const csrfCookieHeader = setCsrfCookie(createCsrfToken(), { url, request });

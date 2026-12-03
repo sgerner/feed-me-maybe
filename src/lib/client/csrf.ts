@@ -7,7 +7,9 @@ const CSRF_HEADER_NAME = 'x-csrf-token';
  * and installed PWAs consistent when Origin is omitted.
  */
 export function getCsrfToken(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
+    return null;
+  }
 
   const prefix = `${CSRF_COOKIE_NAME}=`;
   const cookie = document.cookie
@@ -41,10 +43,17 @@ export type CsrfRequestInit = RequestInit & {
 export async function fetchWithCsrf(
   input: RequestInfo | URL,
   init: CsrfRequestInit = {},
+  fetchImpl?: typeof fetch,
 ): Promise<Response> {
+  const effectiveFetch = fetchImpl ?? fetch;
   const { timeoutMs, ...requestInit } = init;
   const initialToken = getCsrfToken();
+  const canRetryBody = !(
+    typeof ReadableStream !== 'undefined' &&
+    requestInit.body instanceof ReadableStream
+  );
   const retryInput =
+    canRetryBody &&
     typeof Request !== 'undefined' &&
     input instanceof Request &&
     !requestInit.body
@@ -78,8 +87,8 @@ export async function fetchWithCsrf(
     };
   };
 
-  const response = await fetch(input, createAttemptInit());
-  if (response.status !== 403 || requestInit.signal?.aborted) {
+  const response = await effectiveFetch(input, createAttemptInit());
+  if (response.status !== 403 || !canRetryBody || requestInit.signal?.aborted) {
     return response;
   }
 
@@ -88,5 +97,5 @@ export async function fetchWithCsrf(
     return response;
   }
 
-  return fetch(retryInput, createAttemptInit());
+  return effectiveFetch(retryInput, createAttemptInit());
 }

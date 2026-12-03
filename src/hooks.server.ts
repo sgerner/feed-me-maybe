@@ -104,13 +104,18 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   };
 
+  const isApiAuthEndpoint =
+    event.url.pathname === '/api/login' || event.url.pathname === '/api/logout';
+  const isLoginMutation =
+    event.request.method === 'POST' &&
+    (event.url.pathname === '/api/login' || event.url.pathname === '/login');
+
   const csrfCookieOptions = getCsrfCookieOptions(event);
   const existingCsrfCookie = event.cookies.get(CSRF_COOKIE_NAME);
   let csrfToken = existingCsrfCookie || createCsrfToken();
   const issueCsrfCookie = (
     token: string,
-    persistOnEvent = event.url.pathname !== '/api/login' &&
-      event.url.pathname !== '/api/logout',
+    persistOnEvent = !isApiAuthEndpoint,
   ) => {
     if (persistOnEvent) {
       event.cookies.set(CSRF_COOKIE_NAME, token, csrfCookieOptions);
@@ -130,7 +135,12 @@ export const handle: Handle = async ({ event, resolve }) => {
     const session = validateSession(sessionId);
     if (session) {
       event.locals.sessionId = session.id;
-      if (session.renewed && event.url.pathname !== '/api/logout') {
+      event.locals.userId = session.userId || 'admin';
+      if (
+        session.renewed &&
+        !isLoginMutation &&
+        event.url.pathname !== '/api/logout'
+      ) {
         const sessionCookieOptions = getSessionCookieOptions(event);
         event.cookies.set(sessionCookieName, session.id, sessionCookieOptions);
         stageCookieHeader(sessionCookieName, session.id, sessionCookieOptions);
@@ -142,11 +152,15 @@ export const handle: Handle = async ({ event, resolve }) => {
         sameSite: 'lax' as const,
         secure: secureCookie,
       };
-      event.cookies.delete(sessionCookieName, clearSessionOptions);
-      stageCookieHeader(sessionCookieName, '', {
-        ...clearSessionOptions,
-        maxAge: 0,
-      });
+      if (!isApiAuthEndpoint) {
+        event.cookies.delete(sessionCookieName, clearSessionOptions);
+      }
+      if (event.url.pathname !== '/api/login') {
+        stageCookieHeader(sessionCookieName, '', {
+          ...clearSessionOptions,
+          maxAge: 0,
+        });
+      }
       if (existingCsrfCookie) {
         csrfToken = createCsrfToken();
         issueCsrfCookie(csrfToken);

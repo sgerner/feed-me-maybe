@@ -145,45 +145,48 @@ function ipv4FromMappedIpv6(address) {
   return `${hextets[6] >> 8}.${hextets[6] & 255}.${hextets[7] >> 8}.${hextets[7] & 255}`;
 }
 
-/** @param {string} value */
-export function isSafeTargetUrl(value) {
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return false;
-  }
-  if (
-    !['http:', 'https:'].includes(parsed.protocol) ||
-    parsed.username ||
-    parsed.password
-  )
-    return false;
-  const hostname = parsed.hostname
-    .replace(/^\[|\]$/g, '')
-    .toLowerCase()
-    .replace(/\.$/, '');
-  if (
-    !hostname ||
-    hostname === 'localhost' ||
-    /\.(localhost|local|internal|test)$/.test(hostname)
-  )
-    return false;
-  if (/^\d+(?:\.\d+){3}$/.test(hostname) && isPrivateIpv4(hostname))
-    return false;
-  if (hostname.includes(':')) {
-    const mappedIpv4 = ipv4FromMappedIpv6(hostname);
-    if (mappedIpv4 !== null) return !isPrivateIpv4(mappedIpv4);
-    if (!parseIpv6Hextets(hostname)) return false;
-  }
-  if (
-    hostname === '::1' ||
-    hostname === '::' ||
-    /^(?:fc|fd|fe8|fe9|fea|feb|ff)/.test(hostname)
-  )
-    return false;
-  return true;
-}
+export const isSafeTargetUrl =
+  /** @satisfies {typeof import('./index.d.ts').isSafeTargetUrl} */ (
+    /** @param {string} value */
+    function isSafeTargetUrl(value) {
+      let parsed;
+      try {
+        parsed = new URL(value);
+      } catch {
+        return false;
+      }
+      if (
+        !['http:', 'https:'].includes(parsed.protocol) ||
+        parsed.username ||
+        parsed.password
+      )
+        return false;
+      const hostname = parsed.hostname
+        .replace(/^\[|\]$/g, '')
+        .toLowerCase()
+        .replace(/\.$/, '');
+      if (
+        !hostname ||
+        hostname === 'localhost' ||
+        /\.(localhost|local|internal|test)$/.test(hostname)
+      )
+        return false;
+      if (/^\d+(?:\.\d+){3}$/.test(hostname) && isPrivateIpv4(hostname))
+        return false;
+      if (hostname.includes(':')) {
+        const mappedIpv4 = ipv4FromMappedIpv6(hostname);
+        if (mappedIpv4 !== null) return !isPrivateIpv4(mappedIpv4);
+        if (!parseIpv6Hextets(hostname)) return false;
+      }
+      if (
+        hostname === '::1' ||
+        hostname === '::' ||
+        /^(?:fc|fd|fe8|fe9|fea|feb|ff)/.test(hostname)
+      )
+        return false;
+      return true;
+    }
+  );
 
 /** @param {Response} response */
 function contentTypeIsAllowed(response) {
@@ -317,7 +320,7 @@ function buildResponseHeaders(upstreamHeaders) {
   return headers;
 }
 
-export default {
+export default /** @satisfies {typeof import('./index.d.ts').default} */ ({
   async fetch(/** @type {Request} */ request) {
     if (request.method === 'OPTIONS') {
       return new Response(null, {
@@ -361,4 +364,4 @@ export default {
       });
     }
   },
-};
+});
