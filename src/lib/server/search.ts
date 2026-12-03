@@ -311,9 +311,7 @@ export function appendSearchFilterClauses(
     );
     params.push(standaloneNegation);
   }
-
   appendStructuredFilterPredicates(whereParts, params, filters);
-
   if (filters.unread) {
     if (includeUnreadArticleId && !filters.read) {
       whereParts.push('(a.read = 0 OR a.id = ?)');
@@ -336,19 +334,17 @@ export function appendSearchFilterClauses(
     ) {
       whereParts.push('f.enabled = 1');
     }
-    // Hidden articles are discoverable through an explicit state filter,
+    // Hidden/rejected articles are discoverable through an explicit state filter,
     // saved bookmarks remain findable under is:saved even if previously hidden,
     // and read stories hidden solely via automatic hide_on_open remain searchable
     // in default keyword and is:read queries.
-    if (
-      !filters.excludeHidden &&
-      !filters.hidden &&
-      !filters.rejected &&
-      !filters.saved
-    ) {
-      whereParts.push(
-        `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
-      );
+    if (!filters.hidden && !filters.rejected && !filters.saved) {
+      whereParts.push('a.rejected = 0', 'a.thumbs_down = 0');
+      if (!filters.excludeHidden) {
+        whereParts.push(
+          `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+        );
+      }
     }
   }
   if (filters.hidden) whereParts.push('a.hidden = 1');

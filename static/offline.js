@@ -698,20 +698,28 @@
     } else if (type === 'unread') {
       article.read = false;
       article.read_at = null;
-      if (article.hide_on_open && !article.thumbs_down && !article.rejected) {
+      if (
+        (article.hide_on_open || article.hide_reason === 'hide_on_open') &&
+        !article.thumbs_down &&
+        !article.rejected
+      ) {
         article.hidden = false;
         article.hide_on_open = false;
+        article.hide_reason = null;
       }
     } else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
     else if (type === 'hide') {
       article.hidden = true;
       article.hide_on_open = false;
+      article.hide_reason =
+        article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
     } else if (type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
       article.rejected = false;
       article.hide_on_open = false;
+      article.hide_reason = null;
     }
     article.updatedAt = Date.now();
   }

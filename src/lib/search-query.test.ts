@@ -11,7 +11,9 @@ import {
   extractSearchStateFilters,
   extractStandaloneNegation,
   findActiveSavedSearchId,
+  findActiveTokenBounds,
   formatCategorySearchToken,
+  getSearchOperatorSuggestions,
   hasPositiveSearchTerms,
   hasSearchCriteria,
   isReadOnlySearchQuery,
@@ -25,6 +27,7 @@ import {
   resolveSearchSort,
   searchCachedArticles,
   SearchQueryError,
+  setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
@@ -819,6 +822,9 @@ describe('is: state token composition and primary filter extraction', () => {
       primaryFilter: 'all',
     });
 
+    expect(canonicalizeSearchQuery('is:UNREAD quantum is:saved')).toBe(
+      'quantum is:saved',
+    );
     expect(buildSearchQuery('quantum is:saved is:read', 'unread')).toBe(
       'quantum is:unread',
     );
@@ -827,6 +833,12 @@ describe('is: state token composition and primary filter extraction', () => {
     );
     expect(buildSearchQuery('quantum is:unread,saved', null)).toBe(
       'quantum is:unread,saved',
+    );
+    expect(buildSearchQuery('quantum is:unread is:read', 'all')).toBe(
+      'quantum',
+    );
+    expect(setQueryStateFilter('quantum is:unread is:read', 'all')).toBe(
+      'quantum',
     );
     expect(buildSearchQuery('quantum "is:saved"', 'unread')).toBe(
       'quantum "is:saved" is:unread',
@@ -1031,5 +1043,317 @@ describe('category unread search scoping and match count deltas', () => {
 
     expect(applyMatchCountDelta(0, -1)).toBe(0);
     expect(applyMatchCountDelta(1, -5)).toBe(0);
+  });
+});
+
+describe('offline search evaluator and parser edge cases', () => {
+  it('rejects empty comma state lists and resolves sort consistently', () => {
+    expect(() => parseSearchQuery('is:,,,')).toThrow(SearchQueryError);
+
+    const emptyParsed = parseSearchQuery('');
+    expect(resolveSearchSort(emptyParsed)).toBe('recent');
+    expect(resolveSearchSort(emptyParsed, 'relevance')).toBe('recent');
+
+    const filterOnly = parseSearchQuery('is:unread');
+    expect(resolveSearchSort(filterOnly)).toBe('relevance');
+    expect(resolveSearchSort(filterOnly, 'recent')).toBe('recent');
+
+    const withTerms = parseSearchQuery('quantum is:unread');
+    expect(resolveSearchSort(withTerms)).toBe('relevance');
+    expect(resolveSearchSort(withTerms, 'recent')).toBe('recent');
+  });
+
+  it('evaluates searchCachedArticles with field weights, visibility rules, and feed metadata fallback', () => {
+    const articles: CachedSearchableArticle[] = [
+      {
+        id: 'title-hit',
+        url: 'https://example.com/1',
+        title: 'Quantum compiler design',
+        summary: '<p>Overview</p>',
+        feed_id: 'f1',
+        published_at: 1_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'content-hit',
+        url: 'https://example.com/2',
+        title: 'Weekly digest',
+        content: '<p>Includes quantum notes &mdash; brief mention.</p>',
+        feed_id: 'f1',
+        published_at: 5_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'hidden-hit',
+        url: 'https://example.com/3',
+        title: 'Quantum hidden item',
+        feed_id: 'f1',
+        published_at: 9_000,
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+    ];
+    const feeds = [
+      { id: 'f1', title: 'Systems Lab', category: 'Research', enabled: true },
+    ];
+
+    const relevanceResult = searchCachedArticles(articles, {
+      query: 'quantum category:Research',
+      sort: 'relevance',
+      feeds,
+    });
+    expect(relevanceResult.sort).toBe('relevance');
+    expect(relevanceResult.articles.map((a) => a.id)).toEqual([
+      'title-hit',
+      'content-hit',
+    ]);
+
+    const hiddenResult = searchCachedArticles(articles, {
+      query: 'quantum is:hidden',
+      feeds,
+    });
+    expect(hiddenResult.articles.map((a) => a.id)).toEqual(['hidden-hit']);
+  });
+
+  it('enforces #211 parity for null-timestamp date filters, constrainToVisibleStream, standalone/combined negations, OR groups, HTML entities, and paused feeds', () => {
+    const articles: CachedSearchableArticle[] = [
+      {
+        id: 'null-dates-hidden',
+        url: 'https://example.com/null-dates',
+        title: 'Café &amp; compiler telemetry',
+        author: '<b>Grace</b> Hopper',
+        summary: '<script>evil("secret")</script><p>Zero-copy pipeline</p>',
+        categories: '["Compilers","Telemetry"]',
+        feed_id: 'feed-paused',
+        published_at: null,
+        fetched_at: null,
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+      {
+        id: 'dated-rejected',
+        url: 'https://example.com/dated-rejected',
+        title: 'Distributed consensus notes',
+        summary: '<style>.x{content:"secret"}</style><p>Raft &mdash; Paxos</p>',
+        feed_id: 'feed-active',
+        published_at: Date.parse('2026-05-15T00:00:00Z'),
+        fetched_at: Date.parse('2026-05-15T01:00:00Z'),
+        read: true,
+        saved: false,
+        hidden: false,
+        rejected: true,
+        thumbs_down: false,
+      },
+      {
+        id: 'dated-saved-hidden',
+        url: 'https://example.com/dated-saved',
+        title: 'Saved kernel trace',
+        feed_id: 'feed-paused',
+        published_at: null,
+        fetched_at: Date.parse('2026-04-10T00:00:00Z'),
+        read: false,
+        saved: true,
+        hidden: true,
+      },
+    ];
+    const feeds = [
+      {
+        id: 'feed-active',
+        title: 'Consensus Weekly',
+        category: 'Distributed Systems',
+        url: 'https://consensus.example/rss.xml',
+        site_url: 'https://consensus.example',
+        enabled: true,
+      },
+      {
+        id: 'feed-paused',
+        title: 'Paused Kernel Lab',
+        category: 'Kernel',
+        url: 'https://kernel.example/rss.xml',
+        site_url: 'https://kernel.example',
+        enabled: false,
+      },
+    ];
+
+    // Null published_at + fetched_at NEVER falsely matches before: or after:
+    expect(
+      searchCachedArticles(articles, {
+        query: 'before:2026-06-01',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected', 'dated-saved-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'after:2026-05-01',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected']);
+
+    // Visible stream (/search default) hides paused/hidden/rejected items unless scoped, whereas recovery (constrainToVisibleStream: false) includes them
+    expect(
+      searchCachedArticles(articles, {
+        query: 'cafe OR raft',
+        feeds,
+      }).articles,
+    ).toEqual([]);
+    expect(
+      searchCachedArticles(articles, {
+        query: '(cafe OR "raft paxos") -secret',
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected', 'null-dates-hidden']);
+
+    // Standalone negation and last-state-wins is: operators (#163 parser parity)
+    expect(
+      searchCachedArticles(articles, {
+        query: 'NOT consensus is:unread,saved',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-saved-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'NOT consensus is:unread',
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-saved-hidden', 'null-dates-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'is:rejected',
+        feeds,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected']);
+  });
+
+  it('keeps search-query.ts runtime-neutral and supports #163 structured operators, domain boundaries, relative dates, and strict state validation', () => {
+    const source = fs.readFileSync(
+      new URL('./search-query.ts', import.meta.url),
+      'utf8',
+    );
+    for (const forbidden of [
+      'node:',
+      '$app/',
+      '$env/',
+      'process.',
+      'window.',
+      'document.',
+      'navigator.',
+      'indexedDB',
+      'caches',
+      'self.',
+    ]) {
+      expect(source).not.toContain(forbidden);
+    }
+
+    const fixedNow = Date.UTC(2026, 5, 15, 12, 0, 0);
+    const parsed = parseSearchQuery(
+      'title:"Zero Copy" author:Hopper content:pipeline -feed:Consensus -category:Marketing domain:sub.example.com -domain:ads.example.com url:/articles/ -url:utm_ date:7d -is:read',
+      { now: fixedNow },
+    );
+    expect(parsed.filters).toMatchObject({
+      excludeFeeds: ['Consensus'],
+      excludeCategories: ['Marketing'],
+      domain: ['sub.example.com'],
+      excludeDomain: ['ads.example.com'],
+      url: ['/articles/'],
+      excludeUrl: ['utm_'],
+      unread: true,
+    });
+    expect(parsed.text).toContain('title : "Zero Copy"');
+    expect(parsed.text).toContain('author : "Hopper"');
+    expect(parsed.text).toContain('{summary content} : "pipeline"');
+
+    // Last-state-wins and negated state validation
+    expect(parseSearchQuery('is:hidden -is:hidden').filters).toEqual({
+      excludeHidden: true,
+    });
+    for (const invalid of [
+      'is:',
+      'is:starred',
+      '-is:saved',
+      '-is:rejected',
+      'domain:"not a domain"',
+      'date:fortnight',
+    ]) {
+      expect(() => parseSearchQuery(invalid), invalid).toThrow(
+        SearchQueryError,
+      );
+    }
+    expect(splitSearchStateFilters('quantum is:starred')).toEqual({
+      textQuery: 'quantum is:starred',
+      activeFilter: null,
+      stateFilters: [],
+      valid: false,
+    });
+
+    // Autocomplete active token bounds and suggestions
+    const activeBounds = findActiveTokenBounds('quantum cat', 11);
+    expect(activeBounds).toEqual({ start: 8, end: 11, token: 'cat' });
+    const suggestions = getSearchOperatorSuggestions(
+      'quantum category:Te',
+      19,
+      [],
+      ['Tech', 'Science'],
+    );
+    expect(suggestions[0]?.insertText).toBe('category:Tech');
+
+    // Domain boundary + field-scoped evaluation in searchCachedArticles
+    const domainCorpus: CachedSearchableArticle[] = [
+      {
+        id: 'exact-host',
+        url: 'https://example.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 2 * 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'subdomain-host',
+        url: 'https://blog.sub.example.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'lookalike-host',
+        url: 'https://badexample.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+    expect(
+      searchCachedArticles(domainCorpus, {
+        query:
+          'title:"Zero Copy" author:Hopper content:pipeline domain:example.com -domain:sub.example.com url:/articles/ date:7d -is:read',
+        now: fixedNow,
+      }).articles.map((a) => a.id),
+    ).toEqual(['exact-host']);
   });
 });

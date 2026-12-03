@@ -23,12 +23,13 @@ export function isValidOfflineHideReason(
   );
 }
 
-export function resolveOfflineHideReason(
-  article: Pick<
-    OfflineArticle,
-    'hide_reason' | 'hide_on_open' | 'thumbs_down' | 'rejected' | 'hidden'
-  >,
-): OfflineHideReason | null {
+export function resolveOfflineHideReason(article: {
+  hide_reason?: OfflineHideReason | string | null;
+  hide_on_open?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hidden?: boolean | number | null;
+}): OfflineHideReason | null {
   if (!article.hidden && !article.thumbs_down && !article.rejected) {
     return null;
   }
@@ -38,26 +39,25 @@ export function resolveOfflineHideReason(
   if (isValidOfflineHideReason(article.hide_reason)) {
     return article.hide_reason;
   }
-  if (article.hide_on_open === true) {
+  if (article.hide_on_open) {
     return 'hide_on_open';
   }
   return 'manual_hide';
 }
 
 export function matchesOfflineVisibility(
-  article: Pick<
-    OfflineArticle,
-    | 'hidden'
-    | 'thumbs_down'
-    | 'rejected'
-    | 'feed_enabled'
-    | 'feed_category'
-    | 'cleared_at'
-    | 'saved'
-    | 'read'
-    | 'hide_on_open'
-    | 'hide_reason'
-  >,
+  article: {
+    hidden?: boolean | number | null;
+    rejected?: boolean | number | null;
+    thumbs_down?: boolean | number | null;
+    feed_enabled?: boolean | number | null;
+    feed_category?: string | null;
+    cleared_at?: number | null;
+    saved?: boolean | number | null;
+    read?: boolean | number | null;
+    hide_on_open?: boolean | number | null;
+    hide_reason?: OfflineHideReason | string | null;
+  },
   filterOrOptions:
     OfflineVisibilityFilter | OfflineVisibilityOptions = 'visible',
 ): boolean {
@@ -69,8 +69,10 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? ''
       : (filterOrOptions.category?.trim().toLowerCase() ?? '');
-
-  if (article.cleared_at != null && article.saved !== true) return false;
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  const isRead = Boolean(article.read);
+  if (article.cleared_at != null && !article.saved) return false;
   if (
     category &&
     article.feed_category !== undefined &&
@@ -78,34 +80,22 @@ export function matchesOfflineVisibility(
   ) {
     return false;
   }
-  if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') {
-    return article.rejected === true || article.thumbs_down === true;
-  }
+  if (filter === 'hidden') return isHidden;
+  if (filter === 'rejected') return isRejected;
   const isPureHideOnOpen =
-    article.hide_on_open === true || article.hide_reason === 'hide_on_open';
+    (Boolean(article.hide_on_open) || article.hide_reason === 'hide_on_open') &&
+    article.hide_reason !== 'manual_hide' &&
+    article.hide_reason !== 'preference_model' &&
+    article.hide_reason !== 'rejected';
   if (filter === 'history') {
-    return (
-      article.read === true &&
-      article.thumbs_down !== true &&
-      article.rejected !== true &&
-      (article.hidden !== true || isPureHideOnOpen)
-    );
+    return isRead && !isRejected && (!isHidden || isPureHideOnOpen);
   }
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
   if (filter === 'searchable') {
-    return (
-      article.thumbs_down !== true &&
-      article.rejected !== true &&
-      (article.hidden !== true || (article.read === true && isPureHideOnOpen))
-    );
+    return !isRejected && (!isHidden || (isRead && isPureHideOnOpen));
   }
-  return (
-    article.hidden !== true &&
-    article.thumbs_down !== true &&
-    article.rejected !== true
-  );
+  return !isHidden && !isRejected;
 }
 
 export function mutationDedupeKey(

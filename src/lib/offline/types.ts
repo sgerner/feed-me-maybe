@@ -68,6 +68,7 @@ export interface OfflineArticle {
   read?: boolean | null;
   read_at?: number | null;
   saved?: boolean | null;
+  saved_at?: number | null;
   hidden?: boolean | null;
   hide_on_open?: boolean | null;
   history_cached?: boolean | null;

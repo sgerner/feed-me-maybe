@@ -656,6 +656,7 @@ export function normalizeFtsSearchQuery(
       `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
     );
   }
+
   const tokens = tokenizeSearchInput(query);
   const ftsEntries: FtsTokenEntry[] = [];
 
@@ -1175,6 +1176,7 @@ export const resolveClientSearchSort = resolveEffectiveSearchSort;
 /* =====================================================================
    STATE FILTER CANONICALIZATION & PINNED SEARCH HELPERS
    ===================================================================== */
+
 export function operatorForStateFilter(value: string): string {
   return (
     SEARCH_STATE_FILTERS.find((filter) => filter.value === value)?.operator ||
@@ -1402,6 +1404,9 @@ export function canonicalizeSearchQuery(rawQuery: string): string {
   const trimmed = rawQuery.trim();
   if (!trimmed) return '';
   const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return trimmed;
+  }
   const stateToken =
     analyzed.effectiveState === 'excludeHidden'
       ? '-is:hidden'
@@ -2917,10 +2922,17 @@ function evaluateSingleArticleMatch(
     feedCategoryById?: Readonly<Record<string, string>>;
     sort: SearchSort;
     nowMs: number;
+    constrainToVisibleStream: boolean;
   },
 ): { matched: boolean; score: number; sortTimestamp: number } {
   const { filters } = parsed;
-  const { fallbackFeed, feedCategoryById, sort, nowMs } = options;
+  const {
+    fallbackFeed,
+    feedCategoryById,
+    sort,
+    nowMs,
+    constrainToVisibleStream,
+  } = options;
 
   const isRead = Boolean(article.read);
   const isSaved = Boolean(article.saved);
@@ -2936,27 +2948,35 @@ function evaluateSingleArticleMatch(
     article.hide_reason !== 'rejected' &&
     !isRejected;
 
-  const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
-  const isFeedEnabled = rawEnabled !== false && rawEnabled !== 0;
-
-  if (
-    !filters.feed &&
-    !filters.saved &&
-    !filters.hidden &&
-    !filters.rejected &&
-    !isFeedEnabled
-  ) {
+  if (article.cleared_at != null && !isSaved) {
     return { matched: false, score: 0, sortTimestamp: 0 };
   }
 
-  if (filters.excludeHidden) {
-    if (isHidden) {
+  const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
+  const isFeedEnabled = rawEnabled !== false && rawEnabled !== 0;
+
+  if (constrainToVisibleStream) {
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !filters.hidden &&
+      !filters.rejected &&
+      !isFeedEnabled
+    ) {
       return { matched: false, score: 0, sortTimestamp: 0 };
     }
-  } else if (!filters.hidden && !filters.rejected && !filters.saved) {
-    if (isHidden && !isPureHideOnOpenRead) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+
+    if (filters.excludeHidden) {
+      if (isHidden || (!filters.rejected && !filters.saved && isRejected)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    } else if (!filters.hidden && !filters.rejected && !filters.saved) {
+      if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
     }
+  } else if (filters.excludeHidden && isHidden) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
   }
 
   if (filters.unread && isRead) {
@@ -3059,13 +3079,13 @@ function evaluateSingleArticleMatch(
 
   if (entries.length > 0) {
     const fields: TokenizedArticleFields = {
-      title: tokenizeNormalizedWords(article.title || ''),
-      author: tokenizeNormalizedWords(article.author || ''),
+      title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
+      author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
       summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
       content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
-      feedTitle: tokenizeNormalizedWords(resolvedFeedTitle),
+      feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
       category: tokenizeNormalizedWords(
-        `${resolvedFeedCategory} ${article.categories ?? ''}`.trim(),
+        stripSearchHtml(`${resolvedFeedCategory} ${article.categories ?? ''}`),
       ),
     };
     const evaluated = evaluateOfflineFtsClauses(entries, fields);
@@ -3104,6 +3124,7 @@ export function matchesOfflineSearchArticle(
     feedCategoryById,
     sort: 'recent',
     nowMs: Date.now(),
+    constrainToVisibleStream: true,
   }).matched;
 }
 
@@ -3112,6 +3133,7 @@ export type SearchCachedArticlesOptions = {
   sort?: SearchSort;
   feeds?: readonly SearchFeedMetadata[];
   now?: number;
+  constrainToVisibleStream?: boolean;
 };
 
 export type CachedSearchResult<T = CachedSearchableArticle> = {
@@ -3127,6 +3149,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
 ): CachedSearchResult<T> {
   const nowMs = options.now ?? Date.now();
   const rawQuery = options.query ?? '';
+  const constrainToVisibleStream = options.constrainToVisibleStream !== false;
   const parsed = parseSearchQuery(rawQuery, { now: nowMs });
   const sort = resolveSearchSort(parsed, options.sort);
 
@@ -3147,6 +3170,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
       fallbackFeed,
       sort,
       nowMs,
+      constrainToVisibleStream,
     });
     if (!evaluation.matched) continue;
     matched.push({

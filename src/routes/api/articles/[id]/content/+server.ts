@@ -1,5 +1,11 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   fetchArticlePublisherContent,
@@ -10,7 +16,9 @@ import {
   enqueueAiProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
+import { updateHeuristicScore } from '#lib/server/preferences.ts';
+import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
@@ -56,34 +64,106 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const updated = db.transaction(() => {
+  const now = Date.now();
+  const queueAi = isAiProcessingConfigured();
+  const txOutcome = db.transaction(() => {
+    const fresh = getArticleCrawlRow(params.id, db);
+    if (!fresh) return { applied: false, shouldWake: false };
+
+    const isRead = Boolean(fresh.read);
+    const isVisible =
+      Boolean(fresh.feed_enabled) &&
+      fresh.cleared_at == null &&
+      !fresh.hidden &&
+      !fresh.rejected &&
+      !fresh.thumbs_down;
+    const aiEligible = isArticleEligibleForInteractiveAi(params.id, db);
+    const promptChanged = !areArticlePromptInputsEquivalent(
+      {
+        title: fresh.title,
+        author: fresh.author,
+        categories: fresh.categories,
+        summary: fresh.summary,
+        content: fresh.content,
+      },
+      {
+        title: fresh.title,
+        author: fresh.author,
+        categories: fresh.categories,
+        summary: fresh.summary,
+        content: result.content,
+      },
+    );
+    const rankingExcerptChanged = !areRankingExcerptsEquivalent(
+      fresh.content,
+      result.content,
+    );
+    const keepReadyAi = fresh.ai_analysis_status === 'ready' && !promptChanged;
+    const hasAnalysisText = hasArticleAnalysisText(
+      fresh.summary,
+      result.content,
+    );
+    const shouldQueueAi =
+      aiEligible && queueAi && hasAnalysisText && !keepReadyAi;
+    const shouldRefreshRanking =
+      !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
+
     const applied = updateArticleExtractedContent(
       params.id,
       {
         content: result.content,
         imageUrl: result.imageUrl,
+        now,
         expectedContent: article.content,
-        resetAiMetadata: true,
+        clearJev: shouldRefreshRanking,
+        deleteQueuedJevJobs: Boolean(fresh.hidden),
+        markReadyAiStale:
+          promptChanged && (!fresh.hidden || Boolean(fresh.saved)),
       },
       db,
     );
-    if (!applied) return false;
+    if (!applied) return { applied: false, shouldWake: false };
+
     settleArticleCrawlJob(params.id, 'completed', {
-      feedId: article.feed_id,
-      result: { upgraded: true, source: 'manual' },
+      feedId: fresh.feed_id,
+      now,
+      recordIfMissing: true,
+      result: { upgraded: true, status: 'upgraded', source: 'manual' },
     });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
+    updateHeuristicScore(params.id);
+    refreshCombinedScore(params.id);
+
+    if (shouldRefreshRanking) {
+      markArticleForRankingRefresh(params.id, undefined, now);
     }
-    return true;
+    if (shouldQueueAi) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending',
+             analysis_error = '',
+             processed_at = NULL
+         WHERE article_id = ?
+           AND analysis_status IN ('failed', 'skipped')`,
+      ).run(params.id);
+      enqueueAiProcess(params.id, {
+        feedId: fresh.feed_id,
+        now,
+        interactive: true,
+      });
+    }
+    return {
+      applied: true,
+      shouldWake: shouldRefreshRanking || shouldQueueAi,
+    };
   })();
-  if (!updated) {
+  if (!txOutcome.applied) {
     return Response.json(
       { error: 'The article changed while fetching text. Try again.' },
       { status: 409 },
     );
   }
-  wakePoller();
+  if (txOutcome.shouldWake) {
+    wakePoller();
+  }
   return Response.json({ content: result.content });
 };
