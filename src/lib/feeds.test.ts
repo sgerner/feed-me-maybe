@@ -293,6 +293,194 @@ describe('shared OPML import client helpers', () => {
     expect(onNetworkError).toHaveBeenCalledTimes(2);
     expect(mocks.addToast).not.toHaveBeenCalled();
   });
+
+  it('restores focus to trigger after setBusy(false) and tick() across success, HTTP error, and network failure, or falls back when trigger unmounts', async () => {
+    const inputs: MockFileInput[] = [];
+    const body = { tagName: 'BODY', isConnected: true, focus: vi.fn() };
+    const docState: {
+      activeElement: unknown;
+      body: typeof body;
+      documentElement: { tagName: string; isConnected: boolean };
+      createElement: ReturnType<typeof vi.fn>;
+    } = {
+      activeElement: body,
+      body,
+      documentElement: { tagName: 'HTML', isConnected: true },
+      createElement: vi.fn((tagName: string) => {
+        expect(tagName).toBe('input');
+        const input: MockFileInput = {
+          type: '',
+          accept: '',
+          files: null,
+          onchange: null,
+          click: vi.fn(),
+        };
+        inputs.push(input);
+        return input;
+      }),
+    };
+    vi.stubGlobal('document', docState);
+    vi.stubGlobal('window', {
+      location: { pathname: '/feeds', search: '', hash: '' },
+    });
+
+    const makeFocusable = (label: string) => {
+      const el = {
+        label,
+        tagName: 'BUTTON',
+        isConnected: true,
+        disabled: false,
+        focus: vi.fn(() => {
+          if (el.isConnected && !el.disabled) {
+            docState.activeElement = el;
+          }
+        }),
+      };
+      return el;
+    };
+
+    // 1. Success restores trigger only after setBusy(false) has re-enabled it
+    const importButton = makeFocusable('import-opml');
+    const fallbackInput = makeFocusable('search-feeds');
+    let busy = false;
+    const busyAtFocus: boolean[] = [];
+    importButton.focus.mockImplementation(() => {
+      busyAtFocus.push(busy);
+      if (importButton.isConnected && !importButton.disabled) {
+        docState.activeElement = importButton;
+      }
+    });
+
+    importButton.focus();
+    busyAtFocus.length = 0;
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ imported: 2, errors: [] }),
+    );
+    importOpmlWithToasts({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+        importButton.disabled = next;
+        if (next && docState.activeElement === importButton) {
+          docState.activeElement = body;
+        }
+      },
+      trigger: () => importButton,
+      fallbackFocus: [() => fallbackInput],
+      onImported: async () => undefined,
+    });
+
+    const firstInput = inputs.at(-1)!;
+    firstInput.files = [{ text: async () => '<opml/>' }];
+    await firstInput.onchange?.();
+
+    expect(busy).toBe(false);
+    expect(busyAtFocus).toEqual([false]);
+    expect(docState.activeElement).toBe(importButton);
+
+    // 2. HTTP 500 error restores trigger after picker dropped focus to BODY
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Import failed' }, { status: 500 }),
+    );
+    importOpmlWithToasts({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+      },
+      trigger: importButton,
+      fallbackFocus: fallbackInput,
+    });
+    docState.activeElement = body;
+    const secondInput = inputs.at(-1)!;
+    secondInput.files = [{ text: async () => '<opml/>' }];
+    await secondInput.onchange?.();
+    expect(docState.activeElement).toBe(importButton);
+
+    // 3. Network error restores implicit activeElement when trigger is omitted
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    openOpmlImportPicker({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+        if (next) docState.activeElement = body;
+      },
+    });
+    const thirdInput = inputs.at(-1)!;
+    thirdInput.files = [{ text: async () => '<opml/>' }];
+    await thirdInput.onchange?.();
+    expect(docState.activeElement).toBe(importButton);
+
+    // 4. Disconnected trigger falls back to fallbackFocus
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ imported: 1, errors: [] }),
+    );
+    importOpmlWithToasts({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+      },
+      trigger: () => importButton,
+      fallbackFocus: [() => fallbackInput],
+      onImported: async () => {
+        importButton.isConnected = false;
+        docState.activeElement = body;
+      },
+    });
+    const fourthInput = inputs.at(-1)!;
+    fourthInput.files = [{ text: async () => '<opml/>' }];
+    await fourthInput.onchange?.();
+    expect(docState.activeElement).toBe(fallbackInput);
+
+    // 5. Does not steal focus when user moves focus to another control during upload
+    const unrelatedLink = makeFocusable('unrelated-link');
+    importButton.isConnected = true;
+    importButton.focus();
+
+    let resolveSlowImport!: (res: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSlowImport = resolve;
+        }),
+    );
+    importOpmlWithToasts({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+      },
+      trigger: importButton,
+      fallbackFocus: fallbackInput,
+    });
+    const fifthInput = inputs.at(-1)!;
+    fifthInput.files = [{ text: async () => '<opml/>' }];
+    const slowPromise = fifthInput.onchange?.();
+    await vi.waitFor(() => expect(busy).toBe(true));
+
+    unrelatedLink.focus();
+    resolveSlowImport(Response.json({ imported: 0, errors: [] }));
+    await slowPromise;
+    expect(docState.activeElement).toBe(unrelatedLink);
+
+    // 6. Skips focus restoration on 401 redirect
+    importButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    importOpmlWithToasts({
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+        if (next) docState.activeElement = body;
+      },
+      trigger: importButton,
+      fallbackFocus: fallbackInput,
+    });
+    const sixthInput = inputs.at(-1)!;
+    sixthInput.files = [{ text: async () => '<opml/>' }];
+    await sixthInput.onchange?.();
+    expect(docState.activeElement).toBe(body);
+  });
 });
 
 describe('syncFeed status reporting', () => {

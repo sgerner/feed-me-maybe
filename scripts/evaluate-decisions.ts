@@ -10,8 +10,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   buildDecisionInputVariants,
   buildSafeDecisionInput,
@@ -19,17 +20,42 @@ import {
   type DecisionState,
 } from '../src/lib/server/ai/decision-input.ts';
 import { buildRankingPreferenceInput } from '../src/lib/server/ai/preference-input.ts';
-import { redactSecrets } from '../src/lib/server/ai/redact.ts';
+import {
+  appendJsonl,
+  type BackoffCliFlags,
+  type BackoffOptions,
+  completedCallKeys,
+  computeRateLimitDelayMs,
+  consumeBackoffFlag,
+  createFailureTracker,
+  type EvaluationErrorRecord,
+  FORMAT_VERSION,
+  formatCliError,
+  formatEvaluationError,
+  isObject,
+  JEV_ENDPOINT,
+  JEV_MODEL,
+  jsonBytes,
+  type JsonRecord,
+  type Label,
+  type ParsedCohortRow,
+  parseRetryAfterMs,
+  postSystemOne,
+  type Provider,
+  readCohortFile,
+  readJsonl,
+  readProviderKeys,
+  resolveBackoffSettings,
+  responseUsageTokens,
+  type RetryMeta,
+  sha256,
+  SUBQ_ENDPOINT,
+  SUBQ_MODEL,
+  toBackoffOptions,
+} from './evaluation-common.ts';
 
-const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
-const JEV_MODEL = 'jev-latest';
-const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
-const SUBQ_MODEL = 'subq-snap-preview';
-const FORMAT_VERSION = 1;
-const REQUEST_TIMEOUT_MS = 30_000;
+export { type BackoffOptions, computeRateLimitDelayMs, parseRetryAfterMs };
 
-type Label = 0 | 1 | null;
-type Provider = 'jev' | 'subq';
 type VariantName = 'full' | 'compact' | 'minimal';
 type QuestionSet = 'would_open' | 'narrow_multiquestion';
 type Baseline = {
@@ -38,12 +64,7 @@ type Baseline = {
   aiComposite: number | null;
   storedCombinedScore: number | null;
 };
-type CohortRow = {
-  id: string;
-  label: Label;
-  state: DecisionState;
-  baseline: Baseline;
-};
+type CohortRow = ParsedCohortRow<Baseline, DecisionState>;
 type Cohort = { provenance: unknown; rows: CohortRow[] };
 type Config = {
   provider: Provider;
@@ -75,9 +96,8 @@ type CallRecord = {
   variantJsonBytes: Record<VariantName, number>;
   usageTokens: Record<string, number> | null;
   scores: Record<string, number | null>;
-  error?: { name: string; message: string };
+  error?: EvaluationErrorRecord;
 };
-type JsonRecord = Record<string, unknown>;
 
 const QUESTION_SETS = {
   would_open: {
@@ -142,10 +162,6 @@ const CONFIGS: Config[] = [
   },
 ];
 
-function isObject(value: unknown): value is JsonRecord {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
 function numericOrNull(value: unknown, field: string): number | null {
   if (value == null) return null;
   const number = Number(value);
@@ -156,100 +172,41 @@ function numericOrNull(value: unknown, field: string): number | null {
 }
 
 function readCohort(path: string): { cohort: Cohort; hash: string } {
-  const source = readFileSync(path, 'utf8');
-  let value: unknown;
-  try {
-    value = JSON.parse(source);
-  } catch (error) {
-    throw new Error(`Input is not valid JSON: ${errorMessage(error)}`, {
-      cause: error,
-    });
-  }
-  if (!isObject(value) || !Array.isArray(value.rows)) {
-    throw new Error('Input must be an object with provenance and a rows array');
-  }
-
-  const ids = new Set<string>();
-  const rows = value.rows.map((raw, index): CohortRow => {
-    if (!isObject(raw)) throw new Error(`rows[${index}] must be an object`);
-    const id = String(raw.id ?? '').trim();
-    if (!id) throw new Error(`rows[${index}].id must be non-empty`);
-    if (ids.has(id)) throw new Error(`Duplicate row id: ${id}`);
-    ids.add(id);
-    if (raw.label !== null && raw.label !== 0 && raw.label !== 1) {
-      throw new Error(`rows[${index}].label must be 0, 1, or null`);
-    }
-    if (
-      !isObject(raw.state) ||
-      !isObject(raw.state.reader_profile) ||
-      !isObject(raw.state.candidate)
-    ) {
-      throw new Error(
-        `rows[${index}].state must contain reader_profile and candidate objects`,
-      );
-    }
-    if (!isObject(raw.baseline)) {
-      throw new Error(`rows[${index}].baseline must be an object`);
-    }
-    return {
-      id,
-      label: raw.label,
-      state: raw.state as DecisionState,
-      baseline: {
-        jevScore: numericOrNull(
-          raw.baseline.jevScore,
-          `rows[${index}].baseline.jevScore`,
-        ),
-        heuristic: numericOrNull(
-          raw.baseline.heuristic,
-          `rows[${index}].baseline.heuristic`,
-        ),
-        aiComposite: numericOrNull(
-          raw.baseline.aiComposite,
-          `rows[${index}].baseline.aiComposite`,
-        ),
-        storedCombinedScore: numericOrNull(
-          raw.baseline.storedCombinedScore,
-          `rows[${index}].baseline.storedCombinedScore`,
-        ),
+  const { provenance, rows, hash } = readCohortFile<Baseline, DecisionState>(
+    path,
+    {
+      missingRowsMessage:
+        'Input must be an object with provenance and a rows array',
+      parseState: (rawState) => rawState as DecisionState,
+      parseBaseline: (rawBaseline, index) => {
+        if (!isObject(rawBaseline)) {
+          throw new Error(`rows[${index}].baseline must be an object`);
+        }
+        return {
+          jevScore: numericOrNull(
+            rawBaseline.jevScore,
+            `rows[${index}].baseline.jevScore`,
+          ),
+          heuristic: numericOrNull(
+            rawBaseline.heuristic,
+            `rows[${index}].baseline.heuristic`,
+          ),
+          aiComposite: numericOrNull(
+            rawBaseline.aiComposite,
+            `rows[${index}].baseline.aiComposite`,
+          ),
+          storedCombinedScore: numericOrNull(
+            rawBaseline.storedCombinedScore,
+            `rows[${index}].baseline.storedCombinedScore`,
+          ),
+        };
       },
-    };
-  });
-
-  return {
-    cohort: { provenance: value.provenance ?? null, rows },
-    hash: createHash('sha256').update(source).digest('hex'),
-  };
+    },
+  );
+  return { cohort: { provenance, rows }, hash };
 }
 
-function errorMessage(
-  error: unknown,
-  secrets: Array<string | undefined> = [],
-): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return redactSecrets(raw, secrets);
-}
-
-function readKeyFromFile(
-  envName: 'JEV_API_KEY_FILE' | 'SUBQ_API_KEY_FILE',
-): string {
-  const path = process.env[envName]?.trim();
-  if (!path)
-    throw new Error(`${envName} must point to a file containing the API key`);
-  const key = readFileSync(path, 'utf8').trim();
-  if (!key) throw new Error(`${envName} points to an empty API key file`);
-  return key;
-}
-
-function sha256(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), 'utf8');
-}
-
-function makeCallKey(
+export function makeCallKey(
   cohortHash: string,
   rowId: string,
   config: Config,
@@ -296,31 +253,7 @@ const EXPERIMENT_METADATA = {
       '0..100 in frozen cohort; divided by 100 for probability metrics',
   },
 } as const;
-const EXPERIMENT_HASH = sha256(JSON.stringify(EXPERIMENT_METADATA));
-
-function readJsonl(path: string): JsonRecord[] {
-  if (!existsSync(path)) return [];
-  const lines = readFileSync(path, 'utf8').split(/\r?\n/);
-  const records: JsonRecord[] = [];
-  lines.forEach((line, index) => {
-    if (!line.trim()) return;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (isObject(parsed)) records.push(parsed);
-    } catch (error) {
-      throw new Error(
-        `Invalid JSONL at ${path}:${index + 1}: ${errorMessage(error)}`,
-        { cause: error },
-      );
-    }
-  });
-  return records;
-}
-
-function appendJsonl(path: string, record: JsonRecord): void {
-  mkdirSync(dirname(resolve(path)), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(record)}\n`, 'utf8');
-}
+export const EXPERIMENT_HASH = sha256(JSON.stringify(EXPERIMENT_METADATA));
 
 function questionNames(questionSet: QuestionSet): string[] {
   return Object.keys(QUESTION_SETS[questionSet]);
@@ -352,30 +285,17 @@ function responseScores(
   return scores;
 }
 
-function responseUsageTokens(data: unknown): Record<string, number> | null {
-  if (!isObject(data) || !isObject(data.usage)) return null;
-  const tokens: Record<string, number> = {};
-  for (const [key, value] of Object.entries(data.usage)) {
-    if (!/token/i.test(key)) continue;
-    if (
-      typeof value !== 'number' &&
-      (typeof value !== 'string' || !value.trim())
-    )
-      continue;
-    const number = Number(value);
-    if (Number.isFinite(number)) tokens[key] = number;
-  }
-  return Object.keys(tokens).length ? tokens : null;
-}
-
-async function callApi(
+export async function callApi(
   row: CohortRow,
   state: DecisionState,
   cohortHash: string,
   variants: Record<VariantName, DecisionState>,
   config: Config,
   apiKey: string,
+  options: BackoffOptions = {},
+  retryMeta?: RetryMeta,
 ): Promise<CallRecord> {
+  const settings = resolveBackoffSettings({}, options);
   const names = questionNames(config.questionSet);
   const body = JSON.stringify({
     state,
@@ -411,31 +331,13 @@ async function callApi(
   let resolvedModel: string | null = null;
 
   try {
-    const response = await fetch(config.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+    const { data } = await postSystemOne({
+      endpoint: config.endpoint,
+      apiKey,
       body,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      settings,
+      retryMeta,
     });
-    const responseText = await response.text();
-    if (!response.ok) {
-      const detail = redactSecrets(
-        responseText.replace(/\s+/g, ' ').trim().slice(0, 400),
-        [apiKey],
-      );
-      throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
-    }
-    let data: unknown;
-    try {
-      data = JSON.parse(responseText);
-    } catch {
-      throw new Error(
-        'API returned a successful response that was not valid JSON',
-      );
-    }
     usageTokens = responseUsageTokens(data);
     resolvedModel =
       isObject(data) && typeof data.model === 'string' ? data.model : null;
@@ -455,32 +357,9 @@ async function callApi(
       latencyMs: Date.now() - startedAt,
       usageTokens,
       scores: Object.fromEntries(names.map((name) => [name, null])),
-      error: {
-        name: error instanceof Error ? error.name : 'Error',
-        message: errorMessage(error, [apiKey])
-          .replace(/\s+/g, ' ')
-          .slice(0, 500),
-      },
+      error: formatEvaluationError(error, [apiKey]),
     };
   }
-}
-
-function countExistingSuccesses(
-  records: JsonRecord[],
-  cohortHash: string,
-): Set<string> {
-  return new Set(
-    records
-      .filter(
-        (record) =>
-          record.recordType === 'call' &&
-          record.cohortHash === cohortHash &&
-          record.experimentHash === EXPERIMENT_HASH &&
-          record.status === 'ok' &&
-          typeof record.callKey === 'string',
-      )
-      .map((record) => String(record.callKey)),
-  );
 }
 
 function finiteScore(value: unknown): number | null {
@@ -869,9 +748,16 @@ function parseArgs(args: string[]) {
   const positionals: string[] = [];
   let limit: number | null = null;
   let selectedVariants: VariantName[] | null = null;
+  const backoffFlags: BackoffCliFlags = {
+    backoffBaseMs: null,
+    maxBackoffMs: null,
+  };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === '--limit') {
+    const nextIndex = consumeBackoffFlag(args, index, backoffFlags);
+    if (nextIndex !== null) {
+      index = nextIndex;
+    } else if (arg === '--limit') {
       const value = Number(args[++index]);
       if (!Number.isInteger(value) || value < 1)
         throw new Error('--limit must be a positive integer');
@@ -900,6 +786,8 @@ function parseArgs(args: string[]) {
     outputPath: positionals[1],
     limit,
     selectedVariants,
+    backoffBaseMs: backoffFlags.backoffBaseMs,
+    maxBackoffMs: backoffFlags.maxBackoffMs,
   };
 }
 
@@ -907,7 +795,7 @@ function printHelp(): void {
   process.stdout.write(
     [
       'Usage:',
-      '  node --experimental-strip-types scripts/evaluate-decisions.ts INPUT.json OUTPUT.jsonl [--limit N] [--variants full,compact,minimal]',
+      '  node --experimental-strip-types scripts/evaluate-decisions.ts INPUT.json OUTPUT.jsonl [--limit N] [--variants full,compact,minimal] [--backoff-base-ms MS] [--max-backoff-ms MS]',
       '  node --experimental-strip-types scripts/evaluate-decisions.ts --summarize OUTPUT.jsonl',
       '  node --experimental-strip-types scripts/evaluate-decisions.ts --prepare INPUT.json',
       '',
@@ -923,7 +811,10 @@ function buildProductionVariants(state: DecisionState) {
   );
 }
 
-async function run(args: string[]): Promise<void> {
+export async function run(
+  args: string[],
+  options: BackoffOptions = {},
+): Promise<void> {
   const parsed = parseArgs(args);
   if (parsed.help) {
     printHelp();
@@ -952,16 +843,20 @@ async function run(args: string[]): Promise<void> {
     return;
   }
 
+  const settings = resolveBackoffSettings(parsed, options);
+  const effectiveOptions = toBackoffOptions(settings);
   const inputPath = resolve(parsed.inputPath);
   const outputPath = resolve(parsed.outputPath);
   const { cohort, hash: cohortHash } = readCohort(inputPath);
   const rows = parsed.limit ? cohort.rows.slice(0, parsed.limit) : cohort.rows;
-  const keys = {
-    jev: readKeyFromFile('JEV_API_KEY_FILE'),
-    subq: readKeyFromFile('SUBQ_API_KEY_FILE'),
-  };
+  const keys = readProviderKeys();
   const existing = readJsonl(outputPath);
-  const completed = countExistingSuccesses(existing, cohortHash);
+  const completed = completedCallKeys(
+    existing,
+    'call',
+    cohortHash,
+    EXPERIMENT_HASH,
+  );
   const variants = new Map(
     rows.map((row) => [row.id, buildProductionVariants(row.state)]),
   );
@@ -980,8 +875,7 @@ async function run(args: string[]): Promise<void> {
     provenance: cohort.provenance,
   });
 
-  let failedThisRun = 0;
-  let consecutiveFailures = 0;
+  const failureTracker = createFailureTracker(settings, 'API');
   let fatalApiError: string | null = null;
   rowsLoop: for (const row of rows) {
     const built = variants.get(row.id)!;
@@ -993,6 +887,8 @@ async function run(args: string[]): Promise<void> {
         continue;
       const callKey = makeCallKey(cohortHash, row.id, config);
       if (completed.has(callKey)) continue;
+      await failureTracker.waitForCooldown(config.provider);
+      const retryMeta: RetryMeta = {};
       const record = await callApi(
         row,
         built[config.variant],
@@ -1000,35 +896,24 @@ async function run(args: string[]): Promise<void> {
         built,
         config,
         keys[config.provider],
+        effectiveOptions,
+        retryMeta,
       );
       appendJsonl(outputPath, record as unknown as JsonRecord);
-      if (record.status === 'ok') {
-        completed.add(callKey);
-        consecutiveFailures = 0;
-      } else {
-        failedThisRun += 1;
-        consecutiveFailures += 1;
-      }
       process.stdout.write(
         `${record.status.toUpperCase()} ${record.provider}/${record.variant}/${record.questionSet} row=${record.rowId} ${record.latencyMs}ms ${record.serializedBytes} bytes${record.error ? `: ${record.error.message}` : ''}\n`,
       );
-      const statusMatch = record.error?.message.match(/^HTTP (\d{3})\b/);
-      const httpStatus = statusMatch ? Number(statusMatch[1]) : null;
-      if (
-        httpStatus !== null &&
-        httpStatus >= 400 &&
-        httpStatus < 500 &&
-        httpStatus !== 408 &&
-        httpStatus !== 429
-      ) {
-        fatalApiError = `${record.provider} returned HTTP ${httpStatus}; stopped before making further calls`;
-        break rowsLoop;
+      if (record.status === 'ok') {
+        completed.add(callKey);
+        failureTracker.recordSuccess(config.provider);
+        continue;
       }
-      if (consecutiveFailures >= 3) {
-        fatalApiError =
-          'Three consecutive API calls failed; stopped before making further calls';
-        break rowsLoop;
-      }
+      fatalApiError = failureTracker.recordFailure(
+        config.provider,
+        record.error?.status,
+        retryMeta,
+      );
+      if (fatalApiError) break rowsLoop;
     }
   }
 
@@ -1037,14 +922,20 @@ async function run(args: string[]): Promise<void> {
     `${JSON.stringify(summarize(allRecords, cohortHash, cohort.provenance), null, 2)}\n`,
   );
   if (fatalApiError) throw new Error(fatalApiError);
-  if (failedThisRun > 0) {
+  if (failureTracker.failures > 0) {
     throw new Error(
-      `${failedThisRun} API call(s) failed and were recorded; fix the cause and rerun to resume`,
+      `${failureTracker.failures} API call(s) failed and were recorded; fix the cause and rerun to resume`,
     );
   }
 }
 
-run(process.argv.slice(2)).catch((error) => {
-  process.stderr.write(`evaluate-decisions: ${errorMessage(error)}\n`);
-  process.exitCode = 1;
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  run(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(`evaluate-decisions: ${formatCliError(error)}\n`);
+    process.exitCode = 1;
+  });
+}

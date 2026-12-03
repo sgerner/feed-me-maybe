@@ -83,6 +83,42 @@ const GLOBAL_ATTRIBUTES = new Set<string>(['dir', 'id', 'lang', 'title']);
 
 export const USER_CONTENT_ID_PREFIX = 'user-content-';
 
+const USER_CONTENT_ID_ATTR_RE = new RegExp(
+  `\\bid="${USER_CONTENT_ID_PREFIX}`,
+  'gi',
+);
+
+export function stripHtmlToText(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  return value
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function countUserContentIds(html: unknown): number {
+  if (typeof html !== 'string' || !html) return 0;
+  return (html.match(USER_CONTENT_ID_ATTR_RE) ?? []).length;
+}
+
+export function restoresUserContentIds(
+  nextHtml: unknown,
+  previousHtml: unknown,
+  expectedTextLength?: number,
+): boolean {
+  const nextText = stripHtmlToText(nextHtml);
+  if (
+    expectedTextLength !== undefined &&
+    nextText.length !== expectedTextLength
+  ) {
+    return false;
+  }
+  return (
+    nextText === stripHtmlToText(previousHtml) &&
+    countUserContentIds(nextHtml) > countUserContentIds(previousHtml)
+  );
+}
+
 const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 const MAX_ANCHOR_TOKEN_LENGTH = 200;
 const MAX_RAW_ANCHOR_LENGTH = 2048;
@@ -394,7 +430,7 @@ export function sanitizeHtml(
   // Strip comments, declarations, and processing instructions first.
   const stripped = html
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*>/gi, '')
+    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
@@ -548,11 +584,13 @@ export function sanitizeHtml(
           hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
         ) {
           attrs.href = resolvedHref;
+          attrs.target = '_blank';
+          attrs.rel = 'noopener noreferrer';
         } else {
           delete attrs.href;
+          delete attrs.target;
+          delete attrs.rel;
         }
-        attrs.target = '_blank';
-        attrs.rel = 'noopener noreferrer';
       }
     } else if (tagName === 'img') {
       const rawSrc = !isPlaceholderSrc(attrs.src)
@@ -777,6 +815,160 @@ export function extractArticleHeadings(
   }
 
   return headings;
+}
+
+function isEmptyLinklessAnchor(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  if (el.hasAttribute('href') && Boolean(el.getAttribute('href')?.trim())) {
+    return false;
+  }
+  if ((el.textContent ?? '').trim().length > 0) return false;
+  if (el.querySelector('img, picture')) return false;
+  return true;
+}
+
+function hasNativeFocus(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'a') {
+    return Boolean(el.getAttribute('href')?.trim());
+  }
+  if (tag === 'summary') {
+    return true;
+  }
+  if (
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    if (el.hasAttribute('disabled')) return false;
+    if (
+      tag === 'input' &&
+      el.getAttribute('type')?.toLowerCase() === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isVisibleFocusCandidate(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'br') return false;
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    isEmptyLinklessAnchor(el)
+  ) {
+    return false;
+  }
+
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.isConnected && typeof htmlEl.getClientRects === 'function') {
+    const rects = htmlEl.getClientRects();
+    if (rects.length === 0) return false;
+    if (typeof htmlEl.getBoundingClientRect === 'function') {
+      const rect = htmlEl.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    if (
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(htmlEl).visibility === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if ((el.textContent ?? '').trim().length > 0) return true;
+  if (
+    tag === 'img' ||
+    tag === 'hr' ||
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.querySelector('img, picture, hr, button, input, select, textarea'),
+  );
+}
+
+function findVisibleNextSibling(startEl: Element): HTMLElement | null {
+  let sibling = startEl.nextElementSibling;
+  while (sibling) {
+    if (isVisibleFocusCandidate(sibling)) {
+      return sibling as HTMLElement;
+    }
+    sibling = sibling.nextElementSibling;
+  }
+  return null;
+}
+
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement,
+  container?: ParentNode | null,
+): HTMLElement;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null {
+  if (!targetEl) return null;
+
+  const withinContainer = (
+    candidate: Element | null,
+  ): candidate is HTMLElement => {
+    if (!candidate) return false;
+    if (!container || typeof (container as Node).contains !== 'function') {
+      return true;
+    }
+    return (container as Node).contains(candidate);
+  };
+
+  let focusEl: HTMLElement = targetEl;
+
+  if (isEmptyLinklessAnchor(targetEl)) {
+    const headingOrSummary =
+      typeof targetEl.closest === 'function'
+        ? targetEl.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, summary')
+        : null;
+
+    if (headingOrSummary && withinContainer(headingOrSummary)) {
+      focusEl = headingOrSummary;
+    } else {
+      const visibleSibling = findVisibleNextSibling(targetEl);
+      if (visibleSibling && withinContainer(visibleSibling)) {
+        focusEl = visibleSibling;
+      } else {
+        const parent = targetEl.parentElement;
+        if (withinContainer(parent)) {
+          const parentNext =
+            parent !== container && !isVisibleFocusCandidate(parent)
+              ? findVisibleNextSibling(parent)
+              : null;
+          focusEl =
+            parentNext && withinContainer(parentNext) ? parentNext : parent;
+        }
+      }
+    }
+  }
+
+  if (
+    focusEl.tabIndex < 0 &&
+    !focusEl.hasAttribute('tabindex') &&
+    !hasNativeFocus(focusEl)
+  ) {
+    focusEl.setAttribute('tabindex', '-1');
+  }
+
+  return focusEl;
 }
 
 export type ReaderOutlineShortcutContext = {
