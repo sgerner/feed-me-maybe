@@ -110,6 +110,7 @@
     preset: PresetOption['value'];
     url: string;
     secret: string;
+    clearSecret: boolean;
     authToken: string;
     customHeaders: HeaderRow[];
     clearHeaders: boolean;
@@ -121,6 +122,7 @@
   let editPreset = $state<PresetOption['value']>('json');
   let editUrl = $state('');
   let editSecret = $state('');
+  let editClearSecret = $state(false);
   let editAuthToken = $state('');
   let editCustomHeaders = $state<HeaderRow[]>([]);
   let editClearHeaders = $state(false);
@@ -333,6 +335,7 @@
         preset: editPreset,
         url: editUrl,
         secret: editSecret,
+        clearSecret: editClearSecret,
         authToken: editAuthToken,
         customHeaders: editCustomHeaders.map((row) => ({ ...row })),
         clearHeaders: editClearHeaders,
@@ -365,6 +368,7 @@
       editPreset = draft.preset;
       editUrl = draft.url;
       editSecret = draft.secret;
+      editClearSecret = draft.clearSecret;
       editAuthToken = draft.authToken;
       editCustomHeaders = draft.customHeaders.map((row) => ({ ...row }));
       editClearHeaders = draft.clearHeaders;
@@ -376,6 +380,7 @@
         : 'json';
       editUrl = hook.url || '';
       editSecret = '';
+      editClearSecret = false;
       editAuthToken = '';
       editCustomHeaders = [];
       editClearHeaders = false;
@@ -399,6 +404,7 @@
     editingHookId = null;
     editError = '';
     editSecret = '';
+    editClearSecret = false;
     editAuthToken = '';
     editCustomHeaders = [];
     editClearHeaders = false;
@@ -460,14 +466,21 @@
 
     editSaving = true;
     try {
+      const currentHookPreset = PRESET_OPTIONS.some(
+        (item) => item.value === hook.preset,
+      )
+        ? hook.preset
+        : 'json';
       const payload: Record<string, unknown> = {
         name: editName.trim(),
         url: editUrl.trim(),
-        preset: editPreset,
+        ...(editPreset !== currentHookPreset ? { preset: editPreset } : {}),
         events: editEvents,
       };
       if (editSecret.trim()) {
         payload.secret = editSecret.trim();
+      } else if (editClearSecret) {
+        payload.secret = null;
       }
       if (editClearHeaders) {
         payload.headers = null;
@@ -484,6 +497,7 @@
         clearDraft(hook.id);
         editingHookId = null;
         editSecret = '';
+        editClearSecret = false;
         editAuthToken = '';
         editCustomHeaders = [];
         editClearHeaders = false;
@@ -678,6 +692,7 @@
           editingHookId = null;
           editError = '';
           editSecret = '';
+          editClearSecret = false;
           editAuthToken = '';
           editCustomHeaders = [];
           editClearHeaders = false;
@@ -1059,7 +1074,12 @@
                       >Encrypted headers</span
                     >
                   {/if}
-                  {#if hook.has_secret}
+                  {#if hook.secret_unreadable}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >Secret unreadable</span
+                    >
+                  {:else if hook.has_secret}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
                       >Signed (HMAC-SHA256)</span
@@ -1070,7 +1090,7 @@
                       >Unsigned</span
                     >
                   {/if}
-                  {#if hook.last_error}
+                  {#if hook.last_error && (!hook.secret_unreadable || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
                       >Delivery failed</span
@@ -1335,23 +1355,48 @@
                     />
                   </label>
                 </div>
-
                 <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <label class="label">
-                    <span
-                      class="mb-1 block text-xs font-medium text-surface-200"
-                    >
-                      Rotate Signing Secret (Optional)
-                    </span>
-                    <input
-                      type="password"
-                      bind:value={editSecret}
-                      placeholder={hook.has_secret
-                        ? 'Leave blank to keep existing signing secret'
-                        : 'Enter a secret to enable HMAC-SHA256 signing'}
-                      class="input glass-input text-sm"
-                    />
-                  </label>
+                  <div class="space-y-2">
+                    <label class="label">
+                      <span
+                        class="mb-1 block text-xs font-medium text-surface-200"
+                      >
+                        Rotate Signing Secret (Optional)
+                      </span>
+                      <input
+                        type="password"
+                        bind:value={editSecret}
+                        oninput={() => {
+                          if (editSecret.trim()) {
+                            editClearSecret = false;
+                          }
+                        }}
+                        placeholder={hook.secret_unreadable
+                          ? 'Enter a new secret to replace the unreadable secret'
+                          : hook.has_secret
+                            ? 'Leave blank to keep existing signing secret'
+                            : 'Enter a secret to enable HMAC-SHA256 signing'}
+                        class="input glass-input text-sm"
+                      />
+                    </label>
+                    {#if hook.has_secret || hook.secret_unreadable}
+                      <label class="flex min-h-7 items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          bind:checked={editClearSecret}
+                          onchange={() => {
+                            if (editClearSecret) {
+                              editSecret = '';
+                            }
+                          }}
+                          class="checkbox"
+                        />
+                        <span class="text-surface-200">
+                          Clear stored signing secret (send unsigned webhooks)
+                        </span>
+                      </label>
+                    {/if}
+                  </div>
                   <label class="label">
                     <span
                       class="mb-1 block text-xs font-medium text-surface-200"
@@ -1435,7 +1480,6 @@
                     </label>
                   {/if}
                 </div>
-
                 <fieldset class="space-y-1.5">
                   <legend class="text-xs font-medium text-surface-200"
                     >Events</legend
@@ -1605,15 +1649,6 @@
 </div>
 
 <style>
-  .glass-input {
-    background: rgba(255, 255, 255, 0.03);
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-  .glass-input:focus {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: var(--color-primary-500);
-    box-shadow: 0 0 0 2px rgba(var(--color-primary-500) / 0.1);
-  }
   code {
     font-family:
       ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',

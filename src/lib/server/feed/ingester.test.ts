@@ -1244,4 +1244,58 @@ describe('feed ingester identity and duplicate handling', () => {
       dnsSpy.mockRestore();
     }
   });
+
+  it('recovers stale pending and fetching logs with null started_at via created_at fallback instead of wedging on already_running', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleCreatedAt = now - 10 * 60 * 1000 - 1;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('feed-null-log-lease', 'https://example.com/null-log.xml', now, now);
+
+    // Fresh null-started_at pending row within the 10-minute lease still protects the lock
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('fresh-null-log', 'feed-null-log-lease', 'pending', NULL, ?)`,
+    ).run(now - 5_000);
+
+    const active = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(active).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'already_running',
+    });
+
+    // Once created_at exceeds the 10-minute lease window, COALESCE(started_at, created_at) expires both pending and fetching null-started_at rows
+    db.prepare(
+      `UPDATE feed_fetch_logs SET created_at = ? WHERE id = 'fresh-null-log'`,
+    ).run(staleCreatedAt);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('stale-fetching-null-log', 'feed-null-log-lease', 'fetching', NULL, ?)`,
+    ).run(staleCreatedAt);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({ success: true, items: [] });
+    const recovered = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(recovered).toMatchObject({
+      success: true,
+      status: 'completed',
+    });
+
+    const expiredStatuses = db
+      .prepare(
+        `SELECT id, status FROM feed_fetch_logs
+         WHERE id IN ('fresh-null-log', 'stale-fetching-null-log')
+         ORDER BY id`,
+      )
+      .all();
+    expect(expiredStatuses).toEqual([
+      { id: 'fresh-null-log', status: 'error' },
+      { id: 'stale-fetching-null-log', status: 'error' },
+    ]);
+  });
 });

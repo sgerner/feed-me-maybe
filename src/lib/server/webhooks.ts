@@ -30,6 +30,8 @@ export {
 };
 
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
+const UNREADABLE_SECRET_ERROR =
+  'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.';
 const REBIND_WILDCARD_REGEX =
   /(?:^|\.)(\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3})\.(?:nip\.io|sslip\.io|xip\.io)$/i;
 const HEADER_NAME_REGEX = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -120,6 +122,10 @@ function revealSecret(stored: string | null | undefined): string {
     stored.slice(separator + 1),
     stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
   );
+}
+
+function isSecretUnreadable(stored: string | null | undefined): boolean {
+  return Boolean(stored && !revealSecret(stored));
 }
 
 export function normalizeWebhookHeaders(
@@ -213,6 +219,10 @@ function revealHeaders(
   } catch {
     return null;
   }
+}
+
+function isHeadersUnreadable(stored: string | null | undefined): boolean {
+  return Boolean(stored && revealHeaders(stored) === null);
 }
 
 export async function validatePublicUrlWithDns(
@@ -463,7 +473,39 @@ function parseRetryAfterHeader(
   return undefined;
 }
 
-function deleteWebhookErrorLogs(webhookId: string): void {
+function clearLegacyWebhookTargetErrors(
+  webhookUrls: Array<string | null | undefined>,
+): void {
+  try {
+    const targets = new Set<string>();
+    for (const url of webhookUrls) {
+      if (typeof url === 'string' && url.trim()) {
+        targets.add(logSafeWebhookTarget(url));
+        targets.add(url.trim());
+      }
+    }
+    if (targets.size === 0) return;
+
+    const db = getDb();
+    const deleteLegacyTarget = db.prepare(
+      `DELETE FROM app_error_logs
+       WHERE source IN ('webhooks', 'webhook.dispatch')
+         AND json_valid(details) = 1
+         AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
+         AND json_extract(details, '$.target') = ?`,
+    );
+    for (const target of targets) {
+      deleteLegacyTarget.run(target);
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+function clearWebhookErrors(
+  webhookId: string,
+  webhookUrls: Array<string | null | undefined> = [],
+): void {
   try {
     const db = getDb();
     db.prepare(
@@ -472,8 +514,9 @@ function deleteWebhookErrorLogs(webhookId: string): void {
          AND json_valid(details) = 1
          AND json_extract(details, '$.webhookId') = ?`,
     ).run(webhookId);
+    clearLegacyWebhookTargetErrors(webhookUrls);
   } catch {
-    // Best-effort cleanup on webhook deletion
+    // Best-effort cleanup
   }
 }
 
@@ -629,6 +672,25 @@ async function sendWebhook(
   deliveryId?: string,
 ): Promise<{ status: number; durationMs: number }> {
   const startedAt = Date.now();
+  const secret = revealSecret(hook.secret);
+  if (hook.secret && !secret) {
+    throw new WebhookDeliveryError(UNREADABLE_SECRET_ERROR, {
+      permanent: true,
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
+  }
+
+  const customHeaders = revealHeaders(hook.headers);
+  if (hook.headers && customHeaders === null) {
+    throw new WebhookDeliveryError(
+      'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
+      {
+        permanent: true,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      },
+    );
+  }
+
   let safeUrl: string;
   try {
     safeUrl = (await validatePublicUrlWithDns(hook.url)).href;
@@ -647,28 +709,6 @@ async function sendWebhook(
     timestamp: event.timestamp || startedAt,
     payload: event.payload,
   };
-
-  const secret = revealSecret(hook.secret);
-  if (hook.secret && !secret) {
-    throw new WebhookDeliveryError(
-      'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
-      {
-        permanent: true,
-        durationMs: Math.max(0, Date.now() - startedAt),
-      },
-    );
-  }
-
-  const customHeaders = revealHeaders(hook.headers);
-  if (hook.headers && customHeaders === null) {
-    throw new WebhookDeliveryError(
-      'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
-      {
-        permanent: true,
-        durationMs: Math.max(0, Date.now() - startedAt),
-      },
-    );
-  }
 
   const body = buildWebhookRequestBody(hook.preset, payloadEvent);
   const headers: Record<string, string> = {
@@ -796,6 +836,7 @@ export async function executeWebhookDeliveryJob(
       completedAt,
       deliveryId,
     );
+    clearLegacyWebhookTargetErrors([hook.url]);
     return {
       deliveryId,
       webhookId: hook.id,
@@ -913,6 +954,7 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
       startedAt,
       completedAt,
     );
+    clearLegacyWebhookTargetErrors([hook.url]);
     return {
       ok: true,
       status,
@@ -973,6 +1015,7 @@ export type PublicWebhookRow = {
   created_at: number;
   updated_at: number;
   has_secret: number;
+  secret_unreadable: boolean;
   has_headers: number;
   deliveries: WebhookDeliverySummary[];
   failed_deliveries_count: number;
@@ -985,8 +1028,7 @@ export function getWebhooks(): PublicWebhookRow[] {
   const db = getDb();
   const hooks = db
     .prepare(
-      `SELECT id, name, url, preset, events, enabled, created_at, updated_at,
-        CASE WHEN secret IS NOT NULL AND secret != '' THEN 1 ELSE 0 END AS has_secret,
+      `SELECT id, name, url, preset, events, secret, enabled, created_at, updated_at,
         CASE WHEN headers IS NOT NULL AND headers != '' THEN 1 ELSE 0 END AS has_headers
        FROM webhooks ORDER BY created_at DESC`,
     )
@@ -996,10 +1038,10 @@ export function getWebhooks(): PublicWebhookRow[] {
     url: string;
     preset: string | null;
     events: string;
+    secret: string | null;
     enabled: number;
     created_at: number;
     updated_at: number;
-    has_secret: number;
     has_headers: number;
   }>;
 
@@ -1048,14 +1090,13 @@ export function getWebhooks(): PublicWebhookRow[] {
         failedAt: row.created_at,
         ...(typeof parsed.event === 'string' ? { event: parsed.event } : {}),
       };
-      if (
-        typeof parsed.webhookId === 'string' &&
-        parsed.webhookId &&
-        !latestErrorLogByHookId.has(parsed.webhookId)
-      ) {
-        latestErrorLogByHookId.set(parsed.webhookId, entry);
-      }
-      if (
+      const hasWebhookId =
+        typeof parsed.webhookId === 'string' && parsed.webhookId.length > 0;
+      if (hasWebhookId) {
+        if (!latestErrorLogByHookId.has(parsed.webhookId!)) {
+          latestErrorLogByHookId.set(parsed.webhookId!, entry);
+        }
+      } else if (
         typeof parsed.target === 'string' &&
         parsed.target &&
         !latestErrorLogByTarget.has(parsed.target)
@@ -1067,29 +1108,56 @@ export function getWebhooks(): PublicWebhookRow[] {
     }
   }
 
-  return hooks.map((hook) => {
+  return hooks.map(({ secret: rawSecret, ...hook }) => {
+    const hasStoredSecret =
+      typeof rawSecret === 'string' && rawSecret.length > 0;
+    const revealedSecret = hasStoredSecret ? revealSecret(rawSecret) : '';
+    const secretUnreadable = hasStoredSecret && !revealedSecret;
     const deliveries = deliveriesByHookId.get(hook.id) || [];
     const latestDelivery = deliveries[0] || null;
-
-    let failure: { message: string; failedAt: number; event?: string } | null =
+    const loggedFailure =
+      latestErrorLogByHookId.get(hook.id) ||
+      latestErrorLogByTarget.get(logSafeWebhookTarget(hook.url)) ||
       null;
+
+    let activeFailure: {
+      message: string;
+      failedAt: number;
+      event?: string;
+    } | null = null;
     if (latestDelivery) {
-      if (
-        latestDelivery.status === 'failed' ||
-        latestDelivery.status === 'retrying'
-      ) {
-        failure = {
-          message: latestDelivery.error_message || 'Delivery failed',
+      if (latestDelivery.status === 'retrying') {
+        activeFailure = {
+          message: latestDelivery.error_message || 'Delivery retrying',
+          failedAt: latestDelivery.updated_at,
+          event: latestDelivery.event_type,
+        };
+      } else if (latestDelivery.status === 'failed' && loggedFailure) {
+        activeFailure = {
+          message:
+            latestDelivery.error_message ||
+            loggedFailure.message ||
+            'Delivery failed',
           failedAt: latestDelivery.updated_at,
           event: latestDelivery.event_type,
         };
       }
     } else {
-      failure =
-        latestErrorLogByHookId.get(hook.id) ||
-        latestErrorLogByTarget.get(logSafeWebhookTarget(hook.url)) ||
-        null;
+      activeFailure = loggedFailure;
     }
+
+    const failure = secretUnreadable
+      ? {
+          message: UNREADABLE_SECRET_ERROR,
+          failedAt:
+            activeFailure?.failedAt ??
+            loggedFailure?.failedAt ??
+            hook.updated_at,
+          ...((activeFailure?.event ?? loggedFailure?.event)
+            ? { event: activeFailure?.event ?? loggedFailure?.event }
+            : {}),
+        }
+      : activeFailure;
 
     const failedDeliveriesCount = deliveries.filter(
       (item) => item.status === 'failed' || item.status === 'retrying',
@@ -1098,10 +1166,14 @@ export function getWebhooks(): PublicWebhookRow[] {
     return {
       ...hook,
       preset: hook.preset || 'json',
+      has_secret: hasStoredSecret && Boolean(revealedSecret) ? 1 : 0,
+      secret_unreadable: secretUnreadable,
       deliveries,
       failed_deliveries_count: failedDeliveriesCount,
-      last_error: failure?.message ?? null,
-      last_error_at: failure?.failedAt ?? null,
+      last_error: secretUnreadable
+        ? UNREADABLE_SECRET_ERROR
+        : (activeFailure?.message ?? null),
+      last_error_at: activeFailure?.failedAt ?? null,
       last_failure: failure,
     };
   });
@@ -1155,50 +1227,75 @@ export async function updateWebhook(
 ) {
   const db = getDb();
   const existing = db
-    .prepare('SELECT id FROM webhooks WHERE id = ?')
-    .get(id) as { id: string } | undefined;
+    .prepare('SELECT id, url, secret, headers FROM webhooks WHERE id = ?')
+    .get(id) as
+    | {
+        id: string;
+        url: string;
+        secret: string | null;
+        headers: string | null;
+      }
+    | undefined;
   if (!existing) {
     throw new WebhookNotFoundError(id);
   }
 
   const sets: string[] = [];
   const params: any[] = [];
+  let nextUrl = existing.url;
+  let nextSecret = existing.secret;
+  let nextHeaders = existing.headers;
+  let hasConfigUpdate = false;
 
   if (updates.name !== undefined) {
     sets.push('name = ?');
     params.push(updates.name);
+    hasConfigUpdate = true;
   }
   if (updates.url !== undefined) {
+    nextUrl = (await validatePublicUrlWithDns(updates.url)).href;
     sets.push('url = ?');
-    params.push((await validatePublicUrlWithDns(updates.url)).href);
+    params.push(nextUrl);
+    hasConfigUpdate = true;
   }
   if (updates.preset !== undefined) {
     sets.push('preset = ?');
     params.push(normalizeWebhookPreset(updates.preset));
+    hasConfigUpdate = true;
   }
   if (updates.events !== undefined) {
     sets.push('events = ?');
     params.push(JSON.stringify(updates.events));
+    hasConfigUpdate = true;
   }
   if (updates.secret === null) {
+    nextSecret = null;
     sets.push('secret = NULL');
+    hasConfigUpdate = true;
   } else if (
     typeof updates.secret === 'string' &&
     updates.secret.trim().length > 0
   ) {
+    nextSecret = protectSecret(updates.secret.trim());
     sets.push('secret = ?');
-    params.push(protectSecret(updates.secret.trim()));
+    params.push(nextSecret);
+    hasConfigUpdate = true;
   }
   if (updates.headers === null) {
+    nextHeaders = null;
     sets.push('headers = NULL');
+    hasConfigUpdate = true;
   } else if (updates.headers !== undefined) {
     const normalizedHeaders = normalizeWebhookHeaders(updates.headers);
     if (normalizedHeaders === null) {
+      nextHeaders = null;
       sets.push('headers = NULL');
     } else {
+      nextHeaders = protectHeaders(normalizedHeaders);
       sets.push('headers = ?');
-      params.push(protectHeaders(normalizedHeaders));
+      params.push(nextHeaders);
     }
+    hasConfigUpdate = true;
   }
   if (updates.enabled !== undefined) {
     sets.push('enabled = ?');
@@ -1214,10 +1311,20 @@ export async function updateWebhook(
   db.prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(
     ...params,
   );
+  if (
+    hasConfigUpdate &&
+    !isSecretUnreadable(nextSecret) &&
+    !isHeadersUnreadable(nextHeaders)
+  ) {
+    clearWebhookErrors(id, [existing.url, nextUrl]);
+  }
 }
 
 export function deleteWebhook(id: string) {
   const db = getDb();
+  const existing = db
+    .prepare('SELECT url FROM webhooks WHERE id = ?')
+    .get(id) as { url: string } | undefined;
   db.transaction(() => {
     db.prepare(
       `DELETE FROM jobs
@@ -1228,5 +1335,5 @@ export function deleteWebhook(id: string) {
     ).run(WEBHOOK_DELIVER_JOB_TYPE, id);
     db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
   }).immediate();
-  deleteWebhookErrorLogs(id);
+  clearWebhookErrors(id, existing ? [existing.url] : []);
 }

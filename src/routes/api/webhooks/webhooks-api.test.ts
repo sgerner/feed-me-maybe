@@ -358,6 +358,113 @@ describe('webhooks API request bodies', () => {
     }
   });
 
+  it('clears stored and unreadable signing secrets with secret: null on PATCH /api/webhooks/[id]', async () => {
+    const fetchMock = vi.fn(
+      async (_input: string | URL, _init?: RequestInit) =>
+        new Response('OK', { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'c'.repeat(32);
+
+    let id = '';
+    try {
+      const created = await send(
+        POST,
+        'POST',
+        JSON.stringify({
+          ...validWebhook,
+          url: 'https://1.1.1.1/clear-secret-hook',
+          secret: 'initial-signing-secret',
+        }),
+      );
+      expect(created.status).toBe(200);
+      id = (await created.json()).id;
+
+      const { getWebhooks } = await import('#lib/server/webhooks.ts');
+      const { getDb } = await import('#lib/server/db/index.ts');
+
+      // Simulate APP_SECRET mismatch after database restore
+      process.env.APP_SECRET = 'd'.repeat(32);
+
+      expect(getWebhooks().find((hook) => hook.id === id)).toMatchObject({
+        has_secret: 0,
+        secret_unreadable: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+
+      const failedTest = await TEST_BY_ID({
+        params: { id },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof TEST_BY_ID>[0]);
+      expect(await failedTest.json()).toMatchObject({
+        ok: false,
+        error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+
+      // Toggling enabled preserves the failure state
+      const disabledRes = await PATCH_BY_ID({
+        params: { id },
+        request: new Request(`http://localhost/api/webhooks/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+      expect(disabledRes.status).toBe(200);
+      expect(
+        getWebhooks().find((hook) => hook.id === id)?.last_error,
+      ).toContain('Webhook signing secret is unreadable');
+
+      // Clearing the secret via PATCH { secret: null } removes the secret and clears the error
+      const clearSecretRes = await PATCH_BY_ID({
+        params: { id },
+        request: new Request(`http://localhost/api/webhooks/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Unsigned Reader Hook',
+            url: 'https://1.1.1.1/clear-secret-hook',
+            events: ['article.saved'],
+            secret: null,
+          }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+      expect(clearSecretRes.status).toBe(200);
+
+      expect(
+        getDb().prepare('SELECT secret FROM webhooks WHERE id = ?').get(id),
+      ).toEqual({ secret: null });
+      expect(getWebhooks().find((hook) => hook.id === id)).toMatchObject({
+        has_secret: 0,
+        secret_unreadable: false,
+        last_error: null,
+      });
+
+      const okTest = await TEST_BY_ID({
+        params: { id },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof TEST_BY_ID>[0]);
+      expect(await okTest.json()).toMatchObject({ ok: true, status: 200 });
+      const lastInit = fetchMock.mock.calls.at(-1)?.[1];
+      const lastHeaders = new Headers(lastInit?.headers);
+      expect(lastHeaders.get('x-feed-me-maybe-signature')).toBeNull();
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+      if (id) {
+        await DELETE_BY_ID({
+          params: { id },
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof DELETE_BY_ID>[0]);
+      }
+    }
+  });
+
   describe('collection and [id] route parity', () => {
     function sendPatchById(
       id: string,
