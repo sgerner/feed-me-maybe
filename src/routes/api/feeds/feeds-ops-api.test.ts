@@ -1675,4 +1675,60 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('cancels active fetch logs and reconciles feed status on PATCH disable/URL edit and batch disable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-patch-pause', 'https://pause.example/rss', 'Pause Me', 1, 'fetching', ?, ?, ?),
+              ('feed-batch-pause', 'https://batch.example/rss', 'Batch Pause', 1, 'fetching', NULL, ?, ?)`,
+    ).run(now - 60_000, now, now, now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('pause-prior-ok', 'feed-patch-pause', 'success', ?, ?, ?),
+              ('pause-inflight', 'feed-patch-pause', 'fetching', ?, NULL, ?),
+              ('batch-inflight', 'feed-batch-pause', 'fetching', ?, NULL, ?)`,
+    ).run(now - 60_000, now - 60_000, now - 60_000, now, now, now, now);
+
+    const patchRes = await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-patch-pause' }),
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json();
+    expect(patchBody.feed).toMatchObject({
+      enabled: 0,
+      last_fetch_status: 'success',
+    });
+    expect(patchBody.health.status).toBe('disabled');
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('pause-inflight'),
+    ).toBe('canceled');
+
+    const batchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['feed-batch-pause'],
+        action: 'disable',
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT enabled, last_fetch_status FROM feeds WHERE id = ?')
+        .get('feed-batch-pause'),
+    ).toEqual({ enabled: 0, last_fetch_status: 'never' });
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('batch-inflight'),
+    ).toBe('canceled');
+  });
 });

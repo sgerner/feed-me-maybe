@@ -1,7 +1,17 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
-import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
+import {
+  decodeHtmlEntities,
+  escapeHtmlAttribute,
+  isHtmlWhitespace,
+  isUsableImageSrc,
+  parseOpeningTagAttributes,
+  sanitizeHtml,
+  scanNamedOpeningTags,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
+} from '#lib/utils/format.ts';
 import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
@@ -476,94 +486,6 @@ export function areEquivalentRedditTargetUrls(
 const MAX_ATOM_FOOTER_SCAN_CHARS = 16_384;
 const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_[a-z0-9_-]+$/i;
 
-function findHtmlTagEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = startIndex; i < html.length; i += 1) {
-    const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function extractAnchorHrefFromOpenTag(
-  html: string,
-  openTagStart: number,
-  openTagEnd: number,
-): string {
-  const lower = toAsciiLowerCase(html.slice(openTagStart, openTagEnd));
-  let i = openTagStart + 2;
-
-  while (i < openTagEnd) {
-    const rel = i - openTagStart;
-    const code = lower.charCodeAt(rel);
-    if (code === 0x2f /* / */ || isXmlWhitespace(html, i)) {
-      i += 1;
-      continue;
-    }
-    if (code === 0x3c /* < */ || code === 0x3e /* > */) break;
-    if (code === 0x3d /* = */) {
-      i += 1;
-      continue;
-    }
-
-    const nameStart = rel;
-    while (i < openTagEnd) {
-      const c = lower.charCodeAt(i - openTagStart);
-      if (
-        c === 0x3d ||
-        c === 0x3e ||
-        c === 0x3c ||
-        c === 0x2f ||
-        isXmlWhitespace(html, i)
-      ) {
-        break;
-      }
-      i += 1;
-    }
-
-    const isHref =
-      i - openTagStart - nameStart === 4 &&
-      lower.slice(nameStart, i - openTagStart) === 'href';
-
-    while (i < openTagEnd && isXmlWhitespace(html, i)) i += 1;
-    if (i >= openTagEnd || lower.charCodeAt(i - openTagStart) !== 0x3d) {
-      continue;
-    }
-    i += 1;
-    while (i < openTagEnd && isXmlWhitespace(html, i)) i += 1;
-    if (i >= openTagEnd) break;
-
-    const valQuote = lower.charCodeAt(i - openTagStart);
-    if (valQuote === 0x22 /* " */ || valQuote === 0x27 /* ' */) {
-      const quoteChar = valQuote === 0x22 ? '"' : "'";
-      const closeQuote = html.indexOf(quoteChar, i + 1);
-      if (closeQuote === -1 || closeQuote >= openTagEnd) return '';
-      if (isHref) {
-        return decodeHtmlEntities(html.slice(i + 1, closeQuote)).trim();
-      }
-      i = closeQuote + 1;
-    } else {
-      const valStart = i;
-      while (i < openTagEnd) {
-        const c = lower.charCodeAt(i - openTagStart);
-        if (c === 0x3e || c === 0x3c || isXmlWhitespace(html, i)) break;
-        i += 1;
-      }
-      if (isHref) {
-        return decodeHtmlEntities(html.slice(valStart, i)).trim();
-      }
-    }
-  }
-
-  return '';
-}
-
 function findAnchorCloseTagEnd(html: string, closeStart: number): number {
   if (
     closeStart + 3 >= html.length ||
@@ -574,7 +496,7 @@ function findAnchorCloseTagEnd(html: string, closeStart: number): number {
     return -1;
   }
   let i = closeStart + 3;
-  while (i < html.length && isXmlWhitespace(html, i)) {
+  while (i < html.length && isHtmlWhitespace(html[i])) {
     i += 1;
   }
   return i < html.length && html.charCodeAt(i) === 0x3e /* > */ ? i : -1;
@@ -619,30 +541,15 @@ export function extractRedditAtomFooterLinks(options: {
     }
 
     if (footer) {
-      const lowerFooter = toAsciiLowerCase(footer);
-      let cursor = 0;
-      while (cursor < footer.length) {
-        const tagStart = lowerFooter.indexOf('<a', cursor);
-        if (tagStart === -1) break;
-        const afterTag = tagStart + 2;
-        if (afterTag >= footer.length) break;
-        const boundaryCode = lowerFooter.charCodeAt(afterTag);
-        if (boundaryCode !== 0x3e && !isXmlWhitespace(footer, afterTag)) {
-          cursor = afterTag;
-          continue;
-        }
-        const openTagEnd = findHtmlTagEnd(footer, afterTag);
-        if (openTagEnd === -1) break;
-        if (footer.charCodeAt(openTagEnd - 1) === 0x2f /* / */) {
-          cursor = openTagEnd + 1;
-          continue;
+      scanNamedOpeningTags(footer, 'a', (attrSource, _tagStart, openTagEnd) => {
+        if (!attrSource || footer.charCodeAt(openTagEnd - 1) === 0x2f /* / */) {
+          return;
         }
         const closeTagStart = footer.indexOf('<', openTagEnd + 1);
-        if (closeTagStart === -1) break;
+        if (closeTagStart === -1) return false;
         const closeTagEnd = findAnchorCloseTagEnd(footer, closeTagStart);
         if (closeTagEnd === -1) {
-          cursor = closeTagStart;
-          continue;
+          return;
         }
 
         const label = decodeHtmlEntities(
@@ -651,19 +558,22 @@ export function extractRedditAtomFooterLinks(options: {
           .trim()
           .toLowerCase();
         if (!isCommentEntry && !linkHref && label === '[link]') {
-          linkHref = extractAnchorHrefFromOpenTag(footer, tagStart, openTagEnd);
+          const attrs = parseOpeningTagAttributes(attrSource, {
+            acceptValue: (name, value) =>
+              name !== 'href' || Boolean(value.trim()),
+          });
+          linkHref = attrs.href?.trim() ?? '';
         } else if (!commentsHref && label === '[comments]') {
-          commentsHref = extractAnchorHrefFromOpenTag(
-            footer,
-            tagStart,
-            openTagEnd,
-          );
+          const attrs = parseOpeningTagAttributes(attrSource, {
+            acceptValue: (name, value) =>
+              name !== 'href' || Boolean(value.trim()),
+          });
+          commentsHref = attrs.href?.trim() ?? '';
         }
         if ((isCommentEntry || linkHref) && commentsHref) {
-          break;
+          return false;
         }
-        cursor = closeTagEnd + 1;
-      }
+      });
     }
   }
 
@@ -1061,139 +971,30 @@ function hasClosedRootElement(
   return false;
 }
 
-function toAsciiLowerCase(value: string): string {
-  const lower = value.toLowerCase();
-  if (lower.length === value.length) {
-    return lower;
-  }
-  return value.replace(/[A-Z]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) + 32),
-  );
-}
+export function extractFirstImgSrc(html: string, baseUrl?: string): string {
+  if (html.length < 10 || html.indexOf('<') === -1) return '';
 
-function decodeImgSrcEntities(url: string): string {
-  if (!url.includes('&')) return url;
-  return url.replace(/&(?:amp|#038);/gi, '&');
-}
+  const cleaned =
+    html.indexOf('<!') === -1
+      ? html
+      : stripHtmlComments(stripDoctypeDeclarations(html));
 
-export function extractFirstImgSrc(html: string): string {
-  const len = html.length;
-  if (len < 10 || html.indexOf('<') === -1) return '';
-
-  const lower = toAsciiLowerCase(html);
-  let cursor = 0;
-
-  while (cursor < len) {
-    const tagStart = lower.indexOf('<img', cursor);
-    if (tagStart === -1) return '';
-
-    const afterTag = tagStart + 4;
-    if (afterTag >= len) return '';
-
-    const boundaryCode = lower.charCodeAt(afterTag);
-    if (boundaryCode !== 0x2f /* / */ && !isXmlWhitespace(html, afterTag)) {
-      cursor = boundaryCode === 0x3e /* > */ ? afterTag + 1 : afterTag;
-      continue;
+  let foundSrc = '';
+  scanNamedOpeningTags(cleaned, 'img', (attrSource) => {
+    if (!attrSource) return;
+    const attrs = parseOpeningTagAttributes(attrSource, {
+      acceptValue: (name, value) =>
+        name !== 'src' ||
+        (isUsableImageSrc(value) &&
+          (!baseUrl || Boolean(safeHttpUrl(value, baseUrl)))),
+    });
+    if (attrs.src) {
+      foundSrc = attrs.src.trim();
+      return false;
     }
+  });
 
-    let i = afterTag;
-    let candidateSrc: string | undefined;
-    let closed = false;
-
-    while (i < len) {
-      const code = lower.charCodeAt(i);
-      if (code === 0x2f /* / */ || isXmlWhitespace(html, i)) {
-        i += 1;
-        continue;
-      }
-      if (code === 0x3e /* > */) {
-        closed = true;
-        i += 1;
-        break;
-      }
-      if (code === 0x3c /* < */) {
-        break;
-      }
-      if (code === 0x3d /* = */) {
-        i += 1;
-        continue;
-      }
-
-      const nameStart = i;
-      while (i < len) {
-        const nameCode = lower.charCodeAt(i);
-        if (
-          nameCode === 0x3d /* = */ ||
-          nameCode === 0x3e /* > */ ||
-          nameCode === 0x3c /* < */ ||
-          nameCode === 0x2f /* / */ ||
-          isXmlWhitespace(html, i)
-        ) {
-          break;
-        }
-        i += 1;
-      }
-
-      const isSrcAttr =
-        i - nameStart === 3 &&
-        lower.charCodeAt(nameStart) === 0x73 /* s */ &&
-        lower.charCodeAt(nameStart + 1) === 0x72 /* r */ &&
-        lower.charCodeAt(nameStart + 2) === 0x63; /* c */
-
-      while (i < len && isXmlWhitespace(html, i)) {
-        i += 1;
-      }
-      if (i >= len) return '';
-      if (lower.charCodeAt(i) !== 0x3d /* = */) {
-        continue;
-      }
-      i += 1;
-
-      while (i < len && isXmlWhitespace(html, i)) {
-        i += 1;
-      }
-      if (i >= len) return '';
-
-      const valCode = lower.charCodeAt(i);
-      if (valCode === 0x22 /* " */ || valCode === 0x27 /* ' */) {
-        const closeQuote = html.indexOf(valCode === 0x22 ? '"' : "'", i + 1);
-        if (closeQuote === -1) return '';
-        if (isSrcAttr && candidateSrc === undefined) {
-          const rawValue = html.slice(i + 1, closeQuote);
-          if (rawValue.trim().length > 0) {
-            candidateSrc = rawValue;
-          }
-        }
-        i = closeQuote + 1;
-      } else {
-        while (i < len) {
-          const unquotedCode = lower.charCodeAt(i);
-          if (
-            unquotedCode === 0x3e /* > */ ||
-            unquotedCode === 0x3c /* < */ ||
-            isXmlWhitespace(html, i)
-          ) {
-            break;
-          }
-          i += 1;
-        }
-      }
-    }
-
-    if (!closed) {
-      if (i >= len) return '';
-      cursor = i;
-      continue;
-    }
-
-    if (candidateSrc !== undefined) {
-      return decodeImgSrcEntities(candidateSrc);
-    }
-
-    cursor = i;
-  }
-
-  return '';
+  return foundSrc;
 }
 
 function parseAtom(
@@ -1287,8 +1088,6 @@ function parseAtom(
   };
   const escapeTextForHtml = (value: string) =>
     value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const escapeAttrForHtml = (value: string) =>
-    escapeTextForHtml(value).replace(/"/g, '&quot;');
   const htmlVoidTags = new Set([
     'area',
     'base',
@@ -1343,7 +1142,7 @@ function parseAtom(
       for (const attr of Array.from(childEl.attributes)) {
         const lowerName = attr.name.toLowerCase();
         if (lowerName === 'xmlns' || lowerName.startsWith('xmlns:')) continue;
-        attrs.push(`${attr.name}="${escapeAttrForHtml(attr.value)}"`);
+        attrs.push(`${attr.name}="${escapeHtmlAttribute(attr.value)}"`);
       }
       const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
       if (htmlVoidTags.has(tag)) {
@@ -1961,11 +1760,6 @@ export async function fetchFeed(
               ? 'full'
               : 'summary';
 
-        // Fallback: extract first img src from HTML content
-        if (!imageUrl) {
-          imageUrl = extractFirstImgSrc(content);
-        }
-
         const identifier = coerceText(item.guid) || coerceText(item.id);
         const enclosure = item.enclosure as { url?: unknown } | undefined;
         const safeUrl =
@@ -1987,6 +1781,12 @@ export async function fetchFeed(
           (typeof item.contentBase === 'string' && item.contentBase) ||
           itemBase;
         const mediaBase = pickedMedia.baseUrl || itemBase;
+
+        // Fallback: extract first valid img src from HTML content
+        if (!imageUrl) {
+          imageUrl = extractFirstImgSrc(content, mediaBase);
+        }
+
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const commentsUrl = safeCommentsHttpUrl(
