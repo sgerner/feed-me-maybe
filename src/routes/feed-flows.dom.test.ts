@@ -65,6 +65,8 @@ vi.mock('#lib/offline/index.ts', () => ({
   })),
   getCachedArticles: vi.fn(async () => []),
   installOfflineSync: vi.fn(() => () => undefined),
+  isOfflineQueueDrained: vi.fn(async () => true),
+  persistOfflineGlobalSettings: vi.fn(async () => undefined),
   retryBlockedOfflineMutations: vi.fn(async () => ({
     remaining: 0,
     blocked: 0,

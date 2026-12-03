@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMutationToArticle,
+  buildOfflineDataEnvelope,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  parseStoredHideOnOpen,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
@@ -83,5 +86,80 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-1', 'read')).toBe(
       mutationDedupeKey('article-1', 'unread'),
     );
+  });
+
+  it('applies open mutations according to hideOnOpen and saved flags while keeping an independent dedupe key', () => {
+    const unsaved = {
+      id: 'article-open-1',
+      url: 'https://example.com/open-1',
+      title: 'Open 1',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const saved = { ...unsaved, id: 'article-open-2', saved: true };
+
+    expect(
+      applyMutationToArticle(unsaved, 'open', { hideOnOpen: true }),
+    ).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      applyMutationToArticle(unsaved, 'open', { hideOnOpen: false }),
+    ).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+    expect(
+      applyMutationToArticle(saved, 'open', { hideOnOpen: true }),
+    ).toMatchObject({
+      read: true,
+      saved: true,
+      hidden: false,
+    });
+
+    expect(mutationDedupeKey('article-open-1', 'open')).toBe(
+      'article-open-1:open',
+    );
+    expect(mutationDedupeKey('article-open-1', 'open')).not.toBe(
+      mutationDedupeKey('article-open-1', 'unread'),
+    );
+    expect(mutationDedupeKey('article-open-1', 'open')).not.toBe(
+      mutationDedupeKey('article-open-1', 'restore'),
+    );
+
+    expect(supersedesMutationType('open', 'read')).toBe(true);
+    expect(supersedesMutationType('open', 'unread')).toBe(true);
+    expect(supersedesMutationType('unread', 'open')).toBe(false);
+    expect(supersedesMutationType('restore', 'open')).toBe(false);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
+  });
+
+  it('serializes dynamic global settings in the offline SvelteKit data envelope', () => {
+    expect(parseStoredHideOnOpen(undefined)).toBe(true);
+    expect(parseStoredHideOnOpen('true')).toBe(true);
+    expect(parseStoredHideOnOpen('false')).toBe(false);
+
+    const dataUrl = new URL(
+      'https://reader.example/__data.json?x-sveltekit-invalidated=11',
+    );
+    const hideEnabledEnvelope = JSON.stringify(
+      buildOfflineDataEnvelope(dataUrl, {
+        articleOpenMode: 'tab',
+        hideOnOpen: true,
+      }),
+    );
+    const hideDisabledEnvelope = JSON.stringify(
+      buildOfflineDataEnvelope(dataUrl, {
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+      }),
+    );
+
+    expect(hideEnabledEnvelope).toContain('"tab",true');
+    expect(hideDisabledEnvelope).toContain('"app",false');
   });
 });

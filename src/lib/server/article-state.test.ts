@@ -1184,6 +1184,245 @@ describe('article state foundation', () => {
     );
   });
 
+  it('replays offline and failed-tab open actions idempotently with hide_on_open metadata, +0.03 positive preference delta, saved protection, and later overrides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'UPDATE articles SET author = ?, categories = ? WHERE id = ?',
+    ).run('Open Replay Author', '["systems"]', 'state-a');
+    db.prepare(
+      'UPDATE articles SET saved = 1, saved_at = ?, author = ? WHERE id = ?',
+    ).run(now - 5_000, 'Saved Author', 'state-b');
+
+    const queuedAt = now - 2_000;
+    const replayHeaders = {
+      'Content-Type': 'application/json',
+      'x-offline-idempotency-key': 'tab-open-state-a',
+      [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+    };
+
+    // First replay through POST /api/interactions persists read = 1 and hidden = 1
+    const firstRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: replayHeaders,
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'open',
+          queuedAt,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(firstRes.status).toBe(200);
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+      saved: false,
+    });
+
+    // Duplicate replay with same idempotency key is a no-op and does not double-count deltas
+    const duplicateRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: replayHeaders,
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'open',
+          queuedAt,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(duplicateRes.status).toBe(200);
+    const duplicateJson = (await duplicateRes.json()) as {
+      idempotent: boolean;
+    };
+    expect(duplicateJson.idempotent).toBe(true);
+
+    // Records exact '{"auto":true,"reason":"hide_on_open"}' metadata and classifies as hide_on_open
+    const hideInteractions = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'hide'",
+      )
+      .all() as Array<{ metadata: string }>;
+    expect(hideInteractions).toEqual([
+      { metadata: '{"auto":true,"reason":"hide_on_open"}' },
+    ]);
+    expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toMatchObject({
+      actionable: 0,
+      manual_hide: 0,
+      hide_on_open: 1,
+    });
+
+    // Applies +0.03 positive open delta (0.03 * 1.1 = 0.033 for topic) on first open and zero negative hide deltas
+    const prefRows = db
+      .prepare(
+        "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'topic:systems'",
+      )
+      .all() as Array<{
+      label: string;
+      polarity: string;
+      strength: number;
+      evidence_count: number;
+    }>;
+    expect(prefRows).toHaveLength(1);
+    expect(prefRows[0]).toMatchObject({
+      polarity: 'positive',
+      evidence_count: 1,
+    });
+    expect(prefRows[0].strength).toBeCloseTo(0.03 * 1.1, 5);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    // Saved items (saved = 1) are protected from auto-hiding even when hide_on_open = 'true'
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'open',
+      idempotencyKey: 'offline:open-saved-b',
+      queuedAt: now - 1_500,
+    });
+    expect(getArticleState('state-b')).toMatchObject({
+      read: true,
+      saved: true,
+      hidden: false,
+    });
+
+    // Later queued restore and unread actions override earlier queued open cleanly
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'restore',
+      idempotencyKey: 'offline:restore-after-open-a',
+      queuedAt: now - 1_000,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unread',
+      idempotencyKey: 'offline:unread-after-open-b',
+      queuedAt: now - 900,
+    });
+    expect(getArticleState('state-b')).toMatchObject({
+      read: false,
+      saved: true,
+      hidden: false,
+    });
+
+    // With hide_on_open = 'false', open marks read = 1 and keeps hidden = 0
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'state-open-visible',
+      'feed-state',
+      'https://example.com/open-visible',
+      'Open Visible',
+      now,
+      now,
+      now,
+    );
+    applyArticleState({
+      articleIds: ['state-open-visible'],
+      action: 'open',
+      idempotencyKey: 'offline:open-unhidden',
+      queuedAt: now - 500,
+    });
+    expect(getArticleState('state-open-visible')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'state-open-visible' AND interaction_type = 'hide'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    // Online open via POST /api/interactions with Idempotency-Key deduplicates and skips +0.03 on already-hidden items
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, categories, hidden, hidden_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'state-hidden-inspect',
+      'feed-state',
+      'https://example.com/hidden-inspect',
+      'Hidden Inspect',
+      'Filtered Noise Author',
+      '["filtered-noise"]',
+      now - 400,
+      now,
+      now,
+      now,
+    );
+    const onlineOpenRes1 = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'online-open-hidden-1',
+        },
+        body: JSON.stringify({
+          articleId: 'state-hidden-inspect',
+          type: 'open',
+          idempotencyKey: 'online-open-hidden-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(onlineOpenRes1.status).toBe(200);
+    const onlineOpenRes2 = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'online-open-hidden-1',
+        },
+        body: JSON.stringify({
+          articleId: 'state-hidden-inspect',
+          type: 'open',
+          idempotencyKey: 'online-open-hidden-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(
+      ((await onlineOpenRes2.json()) as { idempotent: boolean }).idempotent,
+    ).toBe(true);
+    expect(getArticleState('state-hidden-inspect')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:filtered-noise'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+  });
+
   it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState, undoArticleState } =
@@ -1715,6 +1954,7 @@ describe('article state foundation', () => {
       hasExplicitHide,
       updatePreferenceMemoryFromInteraction,
     } = await import('./preferences');
+    const { clearFeedArticles } = await import('./feed-management');
     const { recordInteraction } = await import('./interactions');
     const { POST: postInteraction } =
       await import('../../routes/api/interactions/+server');
@@ -1929,7 +2169,7 @@ describe('article state foundation', () => {
       expect(res.status).toBe(200);
     }
 
-    // 4. Same-domain explicit server mutations still reject stale offline replays with HTTP 409
+    // 4. Same-domain explicit server mutations and feed clears reject stale offline replays (including open) with HTTP 409
     const conflictCases: Array<{
       id: string;
       serverAction: () => void;
@@ -1993,5 +2233,514 @@ describe('article state foundation', () => {
       );
       expect(res.status).toBe(409);
     }
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-domain',
+      'https://example.com/clear-domain.xml',
+      'Clear Domain',
+      seedNow,
+      seedNow,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'cleared-domain-item',
+      'feed-clear-domain',
+      'https://example.com/cleared-domain-item',
+      'Cleared Domain Item',
+      seedNow - 5_000,
+      seedNow - 5_000,
+      seedNow - 5_000,
+    );
+    clearFeedArticles('feed-clear-domain');
+    expect(
+      (
+        await replayOffline(
+          'cleared-domain-item',
+          'open',
+          seedNow - 5_000,
+          'cleared-open',
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await replayOffline(
+          'cleared-domain-item',
+          'thumbs_up',
+          seedNow - 5_000,
+          'cleared-like',
+        )
+      ).status,
+    ).toBe(200);
   }, 15_000);
+
+  it('reconciles a reconnect with a conflicting bookmark and changed hide-on-open settings across replay, retry, and discard', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const {
+      buildInteractionRequest,
+      coalesceMutations,
+      requeueBlockedMutations,
+      replayMutationBatch,
+    } = await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    type OfflineMutation = import('#lib/offline/types.ts').OfflineMutation;
+
+    const db = getDb();
+    const baseTime = Date.now();
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, ?, '["systems"]', ?, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'bm-server-saved',
+      'https://example.com/bm-server-saved',
+      'Conflicting Server Bookmark',
+      'Bookmark Author A',
+      1,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+    insertArticle.run(
+      'bm-server-unsaved',
+      'https://example.com/bm-server-unsaved',
+      'Conflicting Unsaved Bookmark',
+      'Bookmark Author B',
+      1,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+    insertArticle.run(
+      'open-captured-hide',
+      'https://example.com/open-captured-hide',
+      'Captured Open Intent',
+      'Bookmark Author C',
+      0,
+      null,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+
+    const offlineQueuedAt = baseTime - 10_000;
+    let outbox: OfflineMutation[] = coalesceMutations([
+      {
+        id: 'm-1-unsave',
+        idempotencyKey: 'idem-1-unsave',
+        scope: 'reader',
+        articleId: 'bm-server-saved',
+        type: 'unsave',
+        dedupeKey: mutationDedupeKey('bm-server-saved', 'unsave'),
+        sequence: 1,
+        queuedAt: offlineQueuedAt,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt,
+        state: 'pending',
+      },
+      {
+        id: 'm-2-open-a',
+        idempotencyKey: 'idem-2-open-a',
+        scope: 'reader',
+        articleId: 'bm-server-saved',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('bm-server-saved', 'open'),
+        sequence: 2,
+        queuedAt: offlineQueuedAt + 10,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 10,
+        state: 'pending',
+        hideOnOpen: true,
+      },
+      {
+        id: 'm-3-save-b',
+        idempotencyKey: 'idem-3-save-b',
+        scope: 'reader',
+        articleId: 'bm-server-unsaved',
+        type: 'save',
+        dedupeKey: mutationDedupeKey('bm-server-unsaved', 'save'),
+        sequence: 3,
+        queuedAt: offlineQueuedAt + 20,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 20,
+        state: 'pending',
+      },
+      {
+        id: 'm-4-open-b',
+        idempotencyKey: 'idem-4-open-b',
+        scope: 'reader',
+        articleId: 'bm-server-unsaved',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('bm-server-unsaved', 'open'),
+        sequence: 4,
+        queuedAt: offlineQueuedAt + 30,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 30,
+        state: 'pending',
+        hideOnOpen: false,
+      },
+      {
+        id: 'm-5-open-c',
+        idempotencyKey: 'idem-5-open-c',
+        scope: 'reader',
+        articleId: 'open-captured-hide',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('open-captured-hide', 'open'),
+        sequence: 5,
+        queuedAt: offlineQueuedAt + 40,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 40,
+        state: 'pending',
+        hideOnOpen: true,
+      },
+    ]);
+
+    applyArticleState({ articleIds: ['bm-server-saved'], action: 'unsave' });
+    applyArticleState({ articleIds: ['bm-server-saved'], action: 'save' });
+    applyArticleState({ articleIds: ['bm-server-unsaved'], action: 'unsave' });
+    applyArticleState({ articleIds: ['open-captured-hide'], action: 'read' });
+    applyArticleState({ articleIds: ['open-captured-hide'], action: 'unread' });
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(Date.now());
+
+    const sendToServer = async (mutation: OfflineMutation) => {
+      const reqInit = buildInteractionRequest(mutation);
+      const res = await postInteractions({
+        request: new Request('http://localhost/api/interactions', reqInit),
+        locals: { sessionId: 'sess' },
+      } as never);
+      return {
+        ok: res.ok,
+        status: res.status,
+        error: res.ok ? undefined : await res.text(),
+      };
+    };
+
+    const firstBatch = await replayMutationBatch(outbox, sendToServer, {
+      now: Date.now(),
+    });
+    expect(firstBatch).toMatchObject({
+      synced: 2,
+      conflicts: 3,
+      blocked: 0,
+      retried: 0,
+    });
+    outbox = firstBatch.updated;
+
+    expect(getArticleState('bm-server-saved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('bm-server-unsaved')).toMatchObject({
+      saved: false,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('open-captured-hide')).toMatchObject({
+      saved: false,
+      read: false,
+      hidden: false,
+    });
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(Date.now());
+    outbox = outbox.filter((item) => item.id !== 'm-1-unsave');
+
+    const retryTime = Date.now() + 5_000;
+    const requeued = requeueBlockedMutations(outbox, retryTime);
+    const requeuedSave = requeued.find((item) => item.id === 'm-3-save-b');
+    const requeuedOpen = requeued.find((item) => item.id === 'm-5-open-c');
+    expect(requeuedSave?.idempotencyKey).not.toBe('idem-3-save-b');
+    expect(requeuedOpen?.idempotencyKey).toBe('idem-5-open-c');
+    expect(requeuedOpen?.hideOnOpen).toBe(true);
+
+    const retryBatch = await replayMutationBatch(requeued, sendToServer, {
+      now: retryTime,
+    });
+    expect(retryBatch).toMatchObject({
+      synced: 2,
+      conflicts: 0,
+      blocked: 0,
+      updated: [],
+    });
+
+    expect(getArticleState('bm-server-saved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('bm-server-unsaved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('open-captured-hide')).toMatchObject({
+      saved: false,
+      read: true,
+      hidden: true,
+    });
+    expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toMatchObject({
+      actionable: 0,
+      hide_on_open: 1,
+    });
+
+    // Duplicate replay of the retried conflicted open uses the preserved idempotencyKey and keeps open evidence at 1
+    const duplicateOpenRes = await postInteractions({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(requeuedOpen!),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(duplicateOpenRes.status).toBe(200);
+    expect(await duplicateOpenRes.json()).toMatchObject({ idempotent: true });
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:bookmark_author_c'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'open-captured-hide' AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+  });
+
+  it('preserves stable idempotency evidence and webhooks across online-to-outbox fallback, duplicate retries, and missing-item 404 recovery', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState } = await import('./article-state');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { submitArticleOpenIntent } =
+      await import('#lib/client/open-article.ts');
+    const {
+      buildInteractionRequest,
+      requeueBlockedMutations,
+      replayMutationBatch,
+    } = await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    type OfflineMutation = import('#lib/offline/types.ts').OfflineMutation;
+
+    const db = getDb();
+    const now = Date.now();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-all-events',
+      'https://hooks.example.com/all',
+      'All Hook',
+      null,
+      JSON.stringify(['article.read', 'article.saved', 'article.thumbs_up']),
+      now,
+      now,
+    );
+    db.prepare(
+      'UPDATE articles SET author = ?, categories = ? WHERE id = ?',
+    ).run('Idempotent Author', '["distributed"]', 'state-a');
+
+    const queuedFallback: OfflineMutation[] = [];
+    const fallbackResult = await submitArticleOpenIntent({
+      scope: 'reader',
+      article: {
+        id: 'state-a',
+        url: 'https://example.com/a',
+        title: 'State A',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      hideOnOpen: true,
+      idempotencyKey: 'state-a:shared-open-uuid',
+      queuedAt: now - 1_000,
+      isOnline: true,
+      fetchImpl: async (_input, init) => {
+        const res = await postInteractions({
+          request: new Request('http://localhost/api/interactions', init),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        throw new TypeError('Network connection lost after server commit');
+      },
+      enqueueMutation: async (_scope, input) => {
+        const record: OfflineMutation = {
+          id: 'mut-fallback-open',
+          idempotencyKey: input.idempotencyKey!,
+          scope: 'reader',
+          articleId: input.articleId,
+          type: input.type,
+          dedupeKey: mutationDedupeKey(input.articleId, input.type),
+          sequence: 1,
+          queuedAt: input.queuedAt ?? now - 1_000,
+          attempts: 0,
+          nextAttemptAt: 0,
+          state: 'pending',
+          hideOnOpen: input.hideOnOpen,
+        };
+        queuedFallback.push(record);
+        return record;
+      },
+    });
+
+    expect(fallbackResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'state-a:shared-open-uuid',
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+    expect(dispatchWebhookEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'article.read' }),
+    );
+
+    const replayReq = buildInteractionRequest(queuedFallback[0]!);
+    const replayRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', replayReq),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toMatchObject({ idempotent: true });
+
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:idempotent_author'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+
+    const missingOpen: OfflineMutation = {
+      id: 'mut-missing-404',
+      idempotencyKey: 'missing-story:idem-404',
+      scope: 'reader',
+      articleId: 'missing-story',
+      type: 'open',
+      dedupeKey: mutationDedupeKey('missing-story', 'open'),
+      sequence: 2,
+      queuedAt: now - 500,
+      attempts: 0,
+      nextAttemptAt: 0,
+      state: 'pending',
+      hideOnOpen: true,
+    };
+
+    const sendOffline = async (mutation: OfflineMutation) => {
+      const req = buildInteractionRequest(mutation);
+      const res = await postInteractions({
+        request: new Request('http://localhost/api/interactions', req),
+        locals: { sessionId: 'sess' },
+      } as never);
+      return {
+        ok: res.ok,
+        status: res.status,
+        error: res.ok ? undefined : await res.text(),
+      };
+    };
+
+    const blocked404 = await replayMutationBatch([missingOpen], sendOffline, {
+      now,
+    });
+    expect(blocked404.blocked).toBe(1);
+    expect(blocked404.updated[0]).toMatchObject({
+      state: 'blocked',
+      blockedStatus: 404,
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(now + 100);
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+       VALUES ('missing-story', 'feed-state', 'https://example.com/missing', 'Arrived Story', 'Idempotent Author', '["distributed"]', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const requeuedMissing = requeueBlockedMutations(
+      blocked404.updated,
+      now + 200,
+    );
+    const retriedMissing = await replayMutationBatch(
+      requeuedMissing,
+      sendOffline,
+      { now: now + 200 },
+    );
+    expect(retriedMissing).toMatchObject({
+      synced: 1,
+      blocked: 0,
+      updated: [],
+    });
+    expect(getArticleState('missing-story')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:idempotent_author'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', evidence_count: 2 }]);
+
+    // 3. Rejects non-boolean hideOnOpen payloads with HTTP 400 in both /api/interactions and /api/article-state
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    for (const invalidHideOnOpen of ['true', 1, null, {}]) {
+      const badInteractionRes = await postInteractions({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleId: 'state-a',
+            type: 'open',
+            hideOnOpen: invalidHideOnOpen,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(badInteractionRes.status).toBe(400);
+
+      const badStateRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleId: 'state-a',
+            action: 'open',
+            hideOnOpen: invalidHideOnOpen,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(badStateRes.status).toBe(400);
+    }
+  });
 });

@@ -679,9 +679,10 @@
 
   /**
    * @param {OfflineMutationType} type
-   * @returns {'read' | 'save' | 'hide'}
+   * @returns {'open' | 'read' | 'save' | 'hide'}
    */
   function dedupeGroupForType(type) {
+    if (type === 'open') return 'open';
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
     return 'hide';
@@ -692,7 +693,8 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
-    if (type === 'read') article.read = true;
+    if (type === 'open') article.read = true;
+    else if (type === 'read') article.read = true;
     else if (type === 'unread') article.read = false;
     else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;

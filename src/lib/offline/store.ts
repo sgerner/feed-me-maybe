@@ -8,7 +8,12 @@ import {
   replaceRecords,
   scopedKey,
 } from './db';
-import { applyMutationToArticle, matchesOfflineVisibility } from './state';
+import {
+  applyMutationToArticle,
+  DEFAULT_OFFLINE_GLOBAL_SETTINGS,
+  matchesOfflineVisibility,
+  parseStoredHideOnOpen,
+} from './state';
 import {
   inferDigestSynthesisStatus,
   WEEKLY_DIGEST_LIMIT,
@@ -20,6 +25,7 @@ import {
   type CachedDigest,
   type OfflineArticle,
   type OfflineDigest,
+  type OfflineGlobalSettings,
   type OfflineJsonValue,
   type OfflineMutation,
   type OfflineMutationType,
@@ -28,6 +34,15 @@ import {
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
+const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
+
+function hideOnOpenMetaKey(scope: string): string {
+  return `hide-on-open:${scope}`;
+}
+
+function articleOpenModeMetaKey(scope: string): string {
+  return `article-open-mode:${scope}`;
+}
 
 let operationQueue: Promise<void> = Promise.resolve();
 
@@ -68,6 +83,7 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
   // Account switches are a hard privacy boundary. A single-origin PWA must
   // not leave the previous account's articles available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
+    cachedGlobalSettingsByScope.clear();
     await clearOfflineStores();
   }
 
@@ -76,6 +92,73 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
     await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
   }
   return scope;
+}
+
+async function getOfflineGlobalSettingsInternal(
+  scope: string,
+): Promise<OfflineGlobalSettings> {
+  const [rawHideOnOpen, rawOpenMode] = await Promise.all([
+    getMetaValue(hideOnOpenMetaKey(scope)),
+    getMetaValue(articleOpenModeMetaKey(scope)),
+  ]);
+  const cached = cachedGlobalSettingsByScope.get(scope);
+  const resolved: OfflineGlobalSettings = {
+    articleOpenMode:
+      typeof rawOpenMode === 'string' && rawOpenMode
+        ? rawOpenMode
+        : (cached?.articleOpenMode ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.articleOpenMode),
+    hideOnOpen:
+      rawHideOnOpen !== undefined
+        ? parseStoredHideOnOpen(rawHideOnOpen)
+        : (cached?.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen),
+  };
+  cachedGlobalSettingsByScope.set(scope, resolved);
+  return resolved;
+}
+
+export async function getOfflineGlobalSettings(
+  userScope: string,
+): Promise<OfflineGlobalSettings> {
+  const scope = normalizeOfflineScope(userScope);
+  return getOfflineGlobalSettingsInternal(scope);
+}
+
+export function getCachedOfflineGlobalSettings(
+  userScope: string,
+): OfflineGlobalSettings | undefined {
+  try {
+    return cachedGlobalSettingsByScope.get(normalizeOfflineScope(userScope));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function persistOfflineGlobalSettings(
+  userScope: string,
+  settings: Partial<OfflineGlobalSettings>,
+): Promise<OfflineGlobalSettings> {
+  return serialize(async () => {
+    const scope = await activateOfflineUserInternal(userScope);
+    const current = await getOfflineGlobalSettingsInternal(scope);
+    const next: OfflineGlobalSettings = {
+      articleOpenMode:
+        typeof settings.articleOpenMode === 'string' && settings.articleOpenMode
+          ? settings.articleOpenMode
+          : current.articleOpenMode,
+      hideOnOpen:
+        typeof settings.hideOnOpen === 'boolean'
+          ? settings.hideOnOpen
+          : current.hideOnOpen,
+    };
+    cachedGlobalSettingsByScope.set(scope, next);
+    await putMetaValue(
+      hideOnOpenMetaKey(scope),
+      next.hideOnOpen ? 'true' : 'false',
+    );
+    await putMetaValue(articleOpenModeMetaKey(scope), next.articleOpenMode);
+    return next;
+  });
 }
 
 export async function activateOfflineUser(userScope: string): Promise<string> {
@@ -213,6 +296,7 @@ function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
   mutations: OfflineMutation[],
+  defaultHideOnOpen = DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen,
 ): OfflineArticle {
   return mutations
     .filter(
@@ -223,7 +307,10 @@ function applyPendingIntent(
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
-      (current, mutation) => applyMutationToArticle(current, mutation.type),
+      (current, mutation) =>
+        applyMutationToArticle(current, mutation.type, {
+          hideOnOpen: mutation.hideOnOpen ?? defaultHideOnOpen,
+        }),
       article,
     );
 }
@@ -314,6 +401,8 @@ export async function cacheArticles(
   return serialize(async () => {
     const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
@@ -330,6 +419,7 @@ export async function cacheArticles(
             content: preserveArticleContent(article.content, previous?.content),
           },
           pending,
+          defaultHideOnOpen,
         );
         merged.set(
           key,
@@ -354,6 +444,8 @@ export async function cacheSavedArticles(
   return serialize(async () => {
     const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
@@ -362,7 +454,7 @@ export async function cacheSavedArticles(
       .map((article) =>
         makeCachedArticle(
           scope,
-          applyPendingIntent(scope, article, pending),
+          applyPendingIntent(scope, article, pending, defaultHideOnOpen),
           article,
           timestamp,
         ),
@@ -386,6 +478,7 @@ export async function cacheSavedArticles(
           saved: true,
         },
         pending,
+        defaultHideOnOpen,
       );
       return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
@@ -886,9 +979,22 @@ export async function cacheOfflineSnapshot(
   await serialize(async () => {
     const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const blockedMissingSaveKeys = new Set(
+      pending
+        .filter(
+          (mutation) =>
+            mutation.scope === scope &&
+            mutation.state === 'blocked' &&
+            mutation.blockedStatus === 404 &&
+            mutation.type === 'save',
+        )
+        .map((mutation) => scopedKey(scope, mutation.articleId)),
+    );
     const pendingArticleKeys = new Set(
       pending
         .filter(
@@ -929,6 +1035,7 @@ export async function cacheOfflineSnapshot(
           content: preserveArticleContent(article.content, previous?.content),
         },
         pending,
+        defaultHideOnOpen,
       );
       reconciled.set(
         key,
@@ -945,15 +1052,19 @@ export async function cacheOfflineSnapshot(
       if (reconciled.has(previous.key)) continue;
       if (
         pendingSaveKeys.has(previous.key) ||
-        pendingArticleKeys.has(previous.key)
+        pendingArticleKeys.has(previous.key) ||
+        blockedMissingSaveKeys.has(previous.key)
       ) {
         const withLocalIntent = applyPendingIntent(
           scope,
           {
             ...previous,
-            saved: pendingSaveKeys.has(previous.key),
+            saved:
+              pendingSaveKeys.has(previous.key) ||
+              blockedMissingSaveKeys.has(previous.key),
           },
           pending,
+          defaultHideOnOpen,
         );
         reconciled.set(
           previous.key,
@@ -962,10 +1073,14 @@ export async function cacheOfflineSnapshot(
       }
     }
 
+    const protectedSavedKeys = new Set([
+      ...pendingSaveKeys,
+      ...blockedMissingSaveKeys,
+    ]);
     const kept = trimArticles(
       [...reconciled.values()],
       normalizeLimits(limits),
-      pendingSaveKeys,
+      protectedSavedKeys,
     );
     await commitArticleChanges(existing, kept);
   });
@@ -1085,24 +1200,30 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  options: { hideOnOpen?: boolean; fallbackArticle?: OfflineArticle } = {},
 ): Promise<void> {
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
+    const hideOnOpen =
+      options.hideOnOpen ??
+      (await getOfflineGlobalSettingsInternal(scope)).hideOnOpen;
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
+    const baseArticle = article ?? options.fallbackArticle;
+    if (!baseArticle) return;
     const updated = makeCachedArticle(
       scope,
-      applyMutationToArticle(article, type),
+      applyMutationToArticle(baseArticle, type, { hideOnOpen }),
       article,
     );
-    if (updated === article) return;
+    if (article && updated === article) return;
     await putRecords('articles', [updated]);
   });
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
   return serialize(async () => {
+    cachedGlobalSettingsByScope.clear();
     await clearOfflineStores();
 
     if (

@@ -450,12 +450,11 @@ describe('keyboard-shortcuts utilities', () => {
       expect(shortcutsModal).toContain(
         "{ key: 'g b', description: 'Go to Saved' }",
       );
-      expect(shortcutsModal).toContain(
-        "{ key: 'b', description: 'Open original link in background tab' }",
-      );
-      expect(shortcutsModal).toContain(
-        "{ key: 'b', description: 'Open publisher page in background tab' }",
-      );
+      expect(
+        shortcutsModal.match(
+          /\{ key: 'b', description: 'Open original link in background tab' \}/g,
+        ),
+      ).toHaveLength(2);
     });
 
     it('honors Escape for closing open menus and exiting reader when single-key shortcuts are disabled while enforcing guards', () => {

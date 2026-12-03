@@ -6,6 +6,7 @@ import {
   refreshCachedSnapshot,
   replayOfflineMutations,
   requestOfflineBackgroundSync,
+  resetPendingOfflineMutations,
 } from './outbox';
 import type { OfflineReplayResult } from './types';
 
@@ -51,7 +52,7 @@ export function installOfflineSync(
     );
   };
 
-  const replay = (forceSnapshot = false) => {
+  const replay = (forceSnapshot = false, wakePendingBackoff = false) => {
     if (
       replaying ||
       navigator.onLine === false ||
@@ -64,6 +65,9 @@ export function installOfflineSync(
     void (async () => {
       try {
         await getSnapshotRefreshInFlight(normalizedScope);
+        if (wakePendingBackoff) {
+          await resetPendingOfflineMutations(normalizedScope);
+        }
         const shouldRetryUnauthorized = retryExpiredSession;
         retryExpiredSession = false;
         const result = await replayOfflineMutations(normalizedScope, {
@@ -100,7 +104,7 @@ export function installOfflineSync(
     if (sawBlockedReplay) {
       retryExpiredSession = true;
     }
-    replay(true);
+    replay(true, true);
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -125,10 +129,11 @@ export function installOfflineSync(
     } | null;
     if (
       message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      message.scope === userScope &&
+      message.scope === normalizedScope &&
       message.result
     ) {
       options.onReplay?.(message.result);
+      scheduleRetry(message.result);
       if (message.result.synced > 0 || message.result.conflicts > 0) {
         refreshSnapshot(true);
       }
@@ -136,7 +141,8 @@ export function installOfflineSync(
     }
     if (
       message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
-      (!message.scope || message.scope === userScope)
+      (!message.scope ||
+        normalizeOfflineScope(message.scope) === normalizedScope)
     ) {
       replay();
     }
@@ -146,7 +152,7 @@ export function installOfflineSync(
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
-  void requestOfflineBackgroundSync(userScope);
+  void requestOfflineBackgroundSync(normalizedScope);
 
   return () => {
     window.removeEventListener('online', handleOnline);

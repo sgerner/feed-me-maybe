@@ -57,9 +57,13 @@ import {
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
+  getOfflineGlobalSettings,
+  persistOfflineGlobalSettings,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
+import { enqueueOfflineMutation } from './outbox';
+import { matchesOfflineVisibility } from './state';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
@@ -334,6 +338,99 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('persists hide_on_open settings in meta and applies offline open, restore, and unread intents in sequence', async () => {
+    await persistOfflineGlobalSettings('reader', {
+      articleOpenMode: 'tab',
+      hideOnOpen: true,
+    });
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'tab',
+      hideOnOpen: true,
+    });
+    expect(memory.meta.get('hide-on-open:reader')).toBe('true');
+    expect(memory.meta.get('article-open-mode:reader')).toBe('tab');
+
+    await cacheArticles('reader', [
+      {
+        id: 'unsaved-open',
+        url: 'https://example.com/unsaved-open',
+        title: 'Unsaved Open',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'saved-open',
+        url: 'https://example.com/saved-open',
+        title: 'Saved Open',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'unsaved-open',
+      type: 'open',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-open',
+      type: 'open',
+    });
+
+    const afterOpen = await getCachedArticles('reader');
+    const unsavedAfterOpen = afterOpen.find((a) => a.id === 'unsaved-open');
+    const savedAfterOpen = afterOpen.find((a) => a.id === 'saved-open');
+    expect(unsavedAfterOpen).toMatchObject({ read: true, hidden: true });
+    expect(matchesOfflineVisibility(unsavedAfterOpen!)).toBe(false);
+    expect(savedAfterOpen).toMatchObject({
+      read: true,
+      saved: true,
+      hidden: false,
+    });
+
+    // Later restore and unread actions override queued open in sequence order
+    await enqueueOfflineMutation('reader', {
+      articleId: 'unsaved-open',
+      type: 'restore',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-open',
+      type: 'unread',
+    });
+
+    // Re-caching stale server snapshots preserves the pending sequence
+    await cacheArticles('reader', [
+      {
+        id: 'unsaved-open',
+        url: 'https://example.com/unsaved-open',
+        title: 'Unsaved Open',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'saved-open',
+        url: 'https://example.com/saved-open',
+        title: 'Saved Open',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+
+    const afterOverrides = await getCachedArticles('reader');
+    expect(afterOverrides.find((a) => a.id === 'unsaved-open')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+    expect(afterOverrides.find((a) => a.id === 'saved-open')).toMatchObject({
+      read: false,
+      saved: true,
+      hidden: false,
+    });
   });
 
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
@@ -635,7 +732,7 @@ describe('offline article cache', () => {
     ).toBeLessThanOrEqual(300);
   });
 
-  it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked', async () => {
+  it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked while retaining 404-blocked save bodies until dismissed', async () => {
     const outbox = memory.stores.get('outbox')!;
     const conflictSave: OfflineMutation = {
       id: 'mut-conflict-save',
@@ -745,7 +842,8 @@ describe('offline article cache', () => {
       },
     ]);
 
-    // 3. cacheOfflineSnapshot resets stale optimistic flags and omits ghost conflicted articles
+    // 3. cacheOfflineSnapshot resets stale optimistic flags and omits ghost conflicted articles,
+    //    while preserving 404-blocked missing save bodies until explicitly retried or dismissed
     const ghostConflict: OfflineMutation = {
       id: 'mut-ghost-conflict',
       idempotencyKey: 'key-ghost-conflict',
@@ -760,11 +858,33 @@ describe('offline article cache', () => {
       state: 'conflict',
       blockedStatus: 409,
     };
+    const missingBlockedSave: OfflineMutation = {
+      id: 'mut-missing-save',
+      idempotencyKey: 'key-missing-save',
+      scope: 'reader',
+      articleId: 'art-missing-save',
+      type: 'save',
+      dedupeKey: 'art-missing-save:save',
+      sequence: 6,
+      queuedAt: 60,
+      attempts: 1,
+      nextAttemptAt: 60,
+      state: 'blocked',
+      blockedStatus: 404,
+    };
     outbox.set(ghostConflict.id, ghostConflict);
+    outbox.set(missingBlockedSave.id, missingBlockedSave);
+
     const ghostCached = cachedArticle('art-ghost', 55);
     ghostCached.saved = false;
     ghostCached.hidden = true;
+    const missingSaveCached = cachedArticle('art-missing-save', 65);
+    missingSaveCached.content =
+      '<article><p>Preserved offline bookmark HTML</p></article>';
     memory.stores.get('articles')!.set(ghostCached.key, ghostCached);
+    memory.stores
+      .get('articles')!
+      .set(missingSaveCached.key, missingSaveCached);
     memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
 
     let tickingClock = 10_000;
@@ -806,9 +926,38 @@ describe('offline article cache', () => {
         saved: false,
         hidden: false,
       },
+      {
+        id: 'art-missing-save',
+        saved: true,
+        content: '<article><p>Preserved offline bookmark HTML</p></article>',
+      },
     ]);
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'art-missing-save',
+        saved: true,
+        content: '<article><p>Preserved offline bookmark HTML</p></article>',
+      },
+    ]);
+
+    // Once the user explicitly dismisses the 404-blocked save, snapshot refresh drops the missing item
+    outbox.delete(missingBlockedSave.id);
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'art-conflict',
+          url: 'https://example.com/art-conflict',
+          title: 'Snapshot Authoritative',
+          read: false,
+          hidden: false,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+      ],
+      savedArticles: [],
+    });
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
 });

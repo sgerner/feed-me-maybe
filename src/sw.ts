@@ -15,6 +15,11 @@ import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
 import { replayOfflineMutations } from './lib/offline/outbox';
+import { refreshOfflineArticleBodies } from './lib/offline/store';
+import {
+  buildOfflineDataEnvelope,
+  parseStoredHideOnOpen,
+} from './lib/offline/state';
 
 declare let self: ServiceWorkerGlobalScope & typeof globalThis;
 
@@ -27,72 +32,23 @@ clientsClaim();
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
 
-function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
-  const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
-  if (routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved') {
-    return null;
-  }
-  const category = url.searchParams.get('category')?.trim() || '';
-  const rawSort = url.searchParams.get('sort');
-  const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
-  const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
-  const layoutNode = invalidated.startsWith('1')
-    ? {
-        type: 'data',
-        data: [
-          {
-            feeds: 1,
-            pinnedSearches: 1,
-            sessionId: 2,
-            userId: 3,
-            globalSettings: 4,
-          },
-          [],
-          'offline',
-          'admin',
-          { articleOpenMode: 5, hideOnOpen: 6 },
-          'app',
-          false,
-        ],
-        uses: { dependencies: ['app:reader-counts'] },
-      }
-    : null;
-  const pageNode = {
-    type: 'data',
-    data: [
-      {
-        category: 1,
-        sort: 2,
-        articles: 3,
-        page: 4,
-        totalPages: 4,
-        totalArticles: 5,
-        initialHasMore: 6,
-        snapshotAt: 5,
-      },
-      category,
-      sort,
-      [],
-      1,
-      0,
-      false,
-    ],
-    uses: { url: 1 },
-  };
-  return new Response(
-    JSON.stringify({
-      type: 'data',
-      nodes: [layoutNode, pageNode],
-    }),
-    {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'private, no-store, max-age=0',
-      },
+function buildOfflineSvelteKitDataResponse(
+  url: URL,
+  options: {
+    userId?: string;
+    articleOpenMode?: string;
+    hideOnOpen?: boolean;
+  } = {},
+): Response | null {
+  const envelope = buildOfflineDataEnvelope(url, options);
+  if (!envelope) return null;
+  return new Response(JSON.stringify(envelope), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'private, no-store, max-age=0',
     },
-  );
+  });
 }
 
 // Keep authenticated SSR navigations network-only. If the request fails at
@@ -129,7 +85,20 @@ registerRoute(
         () => undefined,
       );
       if (typeof activeScope === 'string' && activeScope) {
-        const fallback = buildOfflineSvelteKitDataResponse(url);
+        const [storedHideOnOpen, storedOpenMode] = await Promise.all([
+          getMetaValue(`hide-on-open:${activeScope}`).catch(() => undefined),
+          getMetaValue(`article-open-mode:${activeScope}`).catch(
+            () => undefined,
+          ),
+        ]);
+        const fallback = buildOfflineSvelteKitDataResponse(url, {
+          userId: activeScope,
+          articleOpenMode:
+            typeof storedOpenMode === 'string' && storedOpenMode
+              ? storedOpenMode
+              : 'app',
+          hideOnOpen: parseStoredHideOnOpen(storedHideOnOpen),
+        });
         if (fallback) return fallback;
       }
       return Response.error();
@@ -185,6 +154,9 @@ async function clearPrivateCaches(): Promise<void> {
 }
 
 async function replayForClients(scope?: string): Promise<void> {
+  if (self.navigator.onLine === false) {
+    return;
+  }
   const resolvedScope = scope ?? (await getMetaValue('active-scope'));
   if (typeof resolvedScope !== 'string' || !resolvedScope) {
     await notifyClients({ type: 'FEED_ME_MAYBE_REPLAY_OUTBOX' });
@@ -194,6 +166,11 @@ async function replayForClients(scope?: string): Promise<void> {
   const result = await replayOfflineMutations(resolvedScope, {
     fetchImpl: fetch.bind(self),
   });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshOfflineArticleBodies(resolvedScope, fetch.bind(self)).catch(
+      () => false,
+    );
+  }
   await notifyClients({
     type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
     scope: resolvedScope,

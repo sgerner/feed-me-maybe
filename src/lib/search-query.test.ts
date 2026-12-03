@@ -13,6 +13,7 @@ import {
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
+  streamIncludesHiddenOrRejectedSearch,
   type SavedSearchQueryTarget,
 } from './search-query';
 
@@ -112,6 +113,25 @@ describe('unread removal rules across streams', () => {
         { unreadOnly: false, savedOnly: true },
       ),
     ).toBe(true);
+
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: false, hidden: true, thumbs_down: false },
+        { unreadOnly: false, savedOnly: false, allowHidden: true },
+      ),
+    ).toBe(false);
+  });
+
+  it('detects unquoted is:hidden and is:rejected search tokens while ignoring quoted phrases', () => {
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:hidden')).toBe(true);
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:REJECTED')).toBe(true);
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:unread,hidden')).toBe(
+      true,
+    );
+    expect(streamIncludesHiddenOrRejectedSearch('rust "is:hidden"')).toBe(
+      false,
+    );
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:unread')).toBe(false);
   });
 });
 
