@@ -324,6 +324,74 @@ describe('offline article cache', () => {
     expect(await getCachedArticles('reader')).toEqual([]);
   });
 
+  it('reconciles feed_category across multiple feeds via syncOfflineFeedAction and reconcileCachedFeeds', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'tech-unread',
+        feed_id: 'feed-tech-1',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-1',
+        title: 'Tech 1',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'tech-saved',
+        feed_id: 'feed-tech-2',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-2',
+        title: 'Tech 2',
+        read: true,
+        saved: true,
+      },
+      {
+        id: 'ai-unread',
+        feed_id: 'feed-ai',
+        feed_category: 'AI',
+        feed_enabled: true,
+        url: 'https://example.com/ai-1',
+        title: 'AI 1',
+        read: false,
+        saved: false,
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-tech-1', 'feed-tech-2'], {
+      type: 'update',
+      category: 'Engineering',
+    });
+
+    const afterRename = await getCachedArticles('reader');
+    expect(
+      afterRename.map((article) => ({
+        id: article.id,
+        category: article.feed_category,
+        enabled: article.feed_enabled,
+      })),
+    ).toEqual(
+      expect.arrayContaining([
+        { id: 'tech-unread', category: 'Engineering', enabled: true },
+        { id: 'tech-saved', category: 'Engineering', enabled: true },
+        { id: 'ai-unread', category: 'AI', enabled: true },
+      ]),
+    );
+
+    await reconcileCachedFeeds('reader', ['feed-tech-1', 'feed-tech-2'], {
+      type: 'update',
+      enabled: false,
+    });
+    const afterPause = await getCachedArticles('reader');
+    expect(afterPause.map((article) => article.id).sort()).toEqual([
+      'ai-unread',
+      'tech-saved',
+    ]);
+    expect(
+      afterPause.find((article) => article.id === 'tech-saved')?.feed_category,
+    ).toBe('Engineering');
+  });
+
   it('skips rewriting unchanged cached articles on repeat snapshot sync', async () => {
     const replaceSpy = vi.spyOn(memory, 'replaceRecords');
     const article = {
@@ -1061,6 +1129,101 @@ describe('offline article cache', () => {
       'bob-art-1',
     ]);
     expect(memory.meta.get('active-scope')).toBe('bob');
+  });
+
+  it('reconciles category renames and triggers background article body refresh when resuming paused feeds online', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'art-tech-1',
+        feed_id: 'feed-tech',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-1',
+        title: 'Tech Story',
+        saved: false,
+      },
+      {
+        id: 'art-tech-saved',
+        feed_id: 'feed-tech',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-saved',
+        title: 'Saved Tech Story',
+        saved: true,
+      },
+    ]);
+
+    // Rename category in IndexedDB
+    await syncOfflineFeedAction('reader', ['feed-tech'], {
+      type: 'update',
+      category: 'Engineering',
+    });
+    let cached = await getCachedArticles('reader');
+    expect(cached.map((a) => [a.id, a.feed_category])).toEqual([
+      ['art-tech-1', 'Engineering'],
+      ['art-tech-saved', 'Engineering'],
+    ]);
+
+    // Pausing removes unsaved articles while keeping saved articles marked disabled
+    await syncOfflineFeedAction('reader', 'feed-tech', {
+      type: 'update',
+      enabled: false,
+    });
+    cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(1);
+    expect(cached[0]).toMatchObject({
+      id: 'art-tech-saved',
+      feed_enabled: false,
+      feed_category: 'Engineering',
+    });
+
+    // Resuming online refreshes offline article bodies in the background
+    let resolveFetch!: () => void;
+    const fetchedPromise = new Promise<void>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const fetchMock = vi.fn(async () => {
+      resolveFetch();
+      return Response.json({
+        articles: [
+          {
+            id: 'art-resumed',
+            feed_id: 'feed-tech',
+            feed_category: 'Engineering',
+            feed_enabled: true,
+            url: 'https://example.com/resumed',
+            title: 'Resumed Engineering Story',
+          },
+        ],
+        savedArticles: [
+          {
+            id: 'art-tech-saved',
+            feed_id: 'feed-tech',
+            feed_category: 'Engineering',
+            feed_enabled: true,
+            url: 'https://example.com/tech-saved',
+            title: 'Saved Tech Story',
+            saved: true,
+          },
+        ],
+      });
+    });
+
+    await syncOfflineFeedAction(
+      'reader',
+      'feed-tech',
+      { type: 'update', enabled: true },
+      { resumed: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    );
+    await fetchedPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const refreshed = await getCachedArticles('reader');
+    expect(refreshed.map((a) => a.id).sort()).toEqual([
+      'art-resumed',
+      'art-tech-saved',
+    ]);
   });
 
   it('reconciles batch enable, disable, set_category, and delete across multiple feeds in a single replaceRecords pass', async () => {

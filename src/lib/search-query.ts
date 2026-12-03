@@ -1,3 +1,5 @@
+import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
+
 export const MAX_SEARCH_LENGTH = 500;
 export const EMPTY_SEARCH_QUERY_MESSAGE =
   'Enter a search word or supported filter.';
@@ -827,13 +829,18 @@ export function parseSearchQuery(
           filters.feed = value;
         }
         break;
-      case 'category':
+      case 'category': {
+        const normalizedCat = normalizeCategory(value);
+        if (!normalizedCat) {
+          throw new SearchQueryError('category requires a value');
+        }
         if (negated) {
-          pushFilterValue(filters, 'excludeCategories', value);
+          pushFilterValue(filters, 'excludeCategories', normalizedCat);
         } else {
-          filters.category = value;
+          filters.category = normalizedCat;
         }
         break;
+      }
       case 'before':
         if (negated) {
           throw new SearchQueryError('before filter does not support negation');
@@ -1411,12 +1418,75 @@ export function isSavedSearchLoaded(
 export function formatCategorySearchToken(
   category: string | null | undefined,
 ): string {
-  const trimmed = category?.trim() || '';
+  const trimmed = normalizeCategory(category);
   if (!trimmed) return '';
   if (/[\s"]/.test(trimmed)) {
     return `category:"${trimmed.replace(/"/g, '""')}"`;
   }
   return `category:${trimmed}`;
+}
+
+export function renameCategoryInSearchQuery(
+  rawQuery: string,
+  sourceCategory: string,
+  targetCategory: string,
+  options: { caseInsensitive?: boolean } = {},
+): string {
+  const fromTrimmed = normalizeCategory(sourceCategory);
+  const toToken = formatCategorySearchToken(targetCategory);
+  if (!fromTrimmed || !toToken || !rawQuery.trim()) {
+    return rawQuery;
+  }
+  const caseInsensitive = options.caseInsensitive !== false;
+  const fromNormalized = caseInsensitive
+    ? normalizeCategoryKey(fromTrimmed)
+    : fromTrimmed;
+
+  const tokens = tokenizeSearchInput(rawQuery);
+  let changed = false;
+  const rewritten = tokens.map((token) => {
+    if (isQuotedToken(token)) return token;
+    const match = token.match(/^category\s*:(.*)$/i);
+    if (!match) return token;
+    const value = normalizeCategory(unquoteSearchValue(match[1]));
+    if (!value) return token;
+    const matches = caseInsensitive
+      ? normalizeCategoryKey(value) === fromNormalized
+      : value === fromTrimmed;
+    if (!matches) return token;
+    changed = true;
+    return toToken;
+  });
+
+  return changed ? rewritten.join(' ').trim() : rawQuery;
+}
+
+export function extractCategorySearchFilter(rawQuery: string): {
+  category: string | null;
+  remainingQuery: string;
+} {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const remaining: string[] = [];
+  let category: string | null = null;
+
+  for (const token of tokens) {
+    if (!isQuotedToken(token)) {
+      const match = token.match(/^category\s*:(.*)$/i);
+      if (match) {
+        const value = normalizeCategory(unquoteSearchValue(match[1]));
+        if (value) {
+          category = value;
+          continue;
+        }
+      }
+    }
+    remaining.push(token);
+  }
+
+  return {
+    category,
+    remainingQuery: remaining.join(' ').trim(),
+  };
 }
 
 export function buildUnreadSearchQuery(category?: string | null): string {
