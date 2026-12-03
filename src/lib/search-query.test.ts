@@ -1000,4 +1000,44 @@ describe('category unread search scoping and match count deltas', () => {
     expect(applyMatchCountDelta(0, -1)).toBe(0);
     expect(applyMatchCountDelta(1, -5)).toBe(0);
   });
+
+  it('retains pure hide_on_open read stories in default and is:read search streams until manually hidden or disliked', () => {
+    const pureHideOnOpenUpdate = {
+      read: true,
+      saved: true,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      rejected: false,
+      cleared_at: null,
+    };
+
+    // Home feed (includeHideOnOpenRead: false) removes opened hide_on_open items
+    expect(shouldRemoveOfflineUpdatedArticle(pureHideOnOpenUpdate, {})).toBe(
+      true,
+    );
+
+    // Default / is:read search (includeHideOnOpenRead: true) retains pure hide_on_open items on save/like
+    expect(
+      shouldRemoveOfflineUpdatedArticle(pureHideOnOpenUpdate, {
+        includeHideOnOpenRead: true,
+      }),
+    ).toBe(false);
+
+    // Manual hide clears hide_on_open and removes the card from default / is:read search
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { ...pureHideOnOpenUpdate, hide_on_open: false },
+        { includeHideOnOpenRead: true },
+      ),
+    ).toBe(true);
+
+    // Dislike / rejection removes the card from default / is:read search
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { ...pureHideOnOpenUpdate, thumbs_down: true, rejected: true },
+        { includeHideOnOpenRead: true },
+      ),
+    ).toBe(true);
+  });
 });

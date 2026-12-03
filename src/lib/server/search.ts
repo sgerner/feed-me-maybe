@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildPureHideOnOpenWhereClause,
+  getPureHideOnOpenArticleIds,
   readOrderExpression,
 } from '#lib/server/history.ts';
 import {
@@ -47,6 +48,8 @@ export type SearchArticle = {
   id: string;
   feedId: string;
   url: string;
+  externalUrl: string | null;
+  commentsUrl: string | null;
   title: string;
   author: string | null;
   summary: string | null;
@@ -57,6 +60,7 @@ export type SearchArticle = {
   read: number;
   saved: number;
   hidden: number;
+  hideOnOpen: boolean;
   thumbsUp: number;
   thumbsDown: number;
   rejected: number;
@@ -376,7 +380,7 @@ function limitValue(limit: number | undefined): number {
 }
 
 const BASE_ARTICLE_COLUMNS = `
-  a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url,
+  a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
   a.categories, a.published_at, a.fetched_at, a.read, a.saved,
   a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
   a.read_at, a.saved_at, a.hidden_at, a.rejected_at, a.state_version,
@@ -413,11 +417,16 @@ function formatHighlight(value: unknown): string | null {
   return formatted.includes('<mark>') ? formatted : null;
 }
 
-function toSearchArticle(row: Record<string, unknown>): SearchArticle {
+function toSearchArticle(
+  row: Record<string, unknown>,
+  hideOnOpen = false,
+): SearchArticle {
   return {
     id: String(row.id),
     feedId: String(row.feed_id),
     url: String(row.url),
+    externalUrl: (row.external_url as string | null) ?? null,
+    commentsUrl: (row.comments_url as string | null) ?? null,
     title: String(row.title || ''),
     author: (row.author as string | null) ?? null,
     summary: (row.summary as string | null) ?? null,
@@ -428,6 +437,7 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     read: Number(row.read),
     saved: Number(row.saved),
     hidden: Number(row.hidden),
+    hideOnOpen,
     thumbsUp: Number(row.thumbs_up),
     thumbsDown: Number(row.thumbs_down),
     rejected: Number(row.rejected || row.thumbs_down),
@@ -954,7 +964,22 @@ export function searchArticles(
 
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
-  const articles = resultRows.map(toSearchArticle);
+  const hideOnOpenCandidateIds = resultRows
+    .filter(
+      (row) =>
+        Boolean(row.hidden) &&
+        Boolean(row.read) &&
+        !row.rejected &&
+        !row.thumbs_down,
+    )
+    .map((row) => String(row.id));
+  const pureHideOnOpenIds =
+    hideOnOpenCandidateIds.length > 0
+      ? getPureHideOnOpenArticleIds(hideOnOpenCandidateIds)
+      : new Set<string>();
+  const articles = resultRows.map((row) =>
+    toSearchArticle(row, pureHideOnOpenIds.has(String(row.id))),
+  );
   const last = resultRows.at(-1);
   const lastArticle = articles.at(-1);
   const nextCursor =

@@ -322,7 +322,7 @@ describe('personal search engine', () => {
     ).toBe(2);
   });
 
-  it('runs the versioned migrations idempotently through v15', async () => {
+  it('runs the versioned migrations idempotently through v17', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
     initializeDatabase();
@@ -334,18 +334,18 @@ describe('personal search engine', () => {
       version: 1,
       name: 'article_state_search_foundation',
     });
-    const migration14 = getDb()
-      .prepare('SELECT version, name FROM schema_migrations WHERE version = 14')
+    const migration16 = getDb()
+      .prepare('SELECT version, name FROM schema_migrations WHERE version = 16')
       .get() as { version: number; name: string };
-    expect(migration14).toEqual({
-      version: 14,
+    expect(migration16).toEqual({
+      version: 16,
       name: 'decouple_fts_keys_and_triggers',
     });
-    const migration15 = getDb()
-      .prepare('SELECT version, name FROM schema_migrations WHERE version = 15')
+    const migration17 = getDb()
+      .prepare('SELECT version, name FROM schema_migrations WHERE version = 17')
       .get() as { version: number; name: string };
-    expect(migration15).toEqual({
-      version: 15,
+    expect(migration17).toEqual({
+      version: 17,
       name: 'articles_read_order_and_search_indexes',
     });
     expect(
@@ -432,7 +432,7 @@ describe('personal search engine', () => {
       searchArticles({ query: 'legacyattr', sort: 'relevance' }).articles,
     ).toHaveLength(1);
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
     expect(
       searchArticles({ query: 'legacyattr', sort: 'relevance' }).articles,
@@ -1000,7 +1000,7 @@ describe('personal search engine', () => {
       await import('./search');
     const db = getDb();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
     initializeDatabase();
 
@@ -1157,7 +1157,7 @@ describe('personal search engine', () => {
       await import('./search');
     const db = getDb();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
 
     // 1. INSERT OR REPLACE on primary key (same id) removes stale terms and indexes updated terms
@@ -1928,5 +1928,199 @@ describe('personal search engine', () => {
       expect(onlineMessage).not.toBe('');
       expect(offlineMessage).toBe(onlineMessage);
     }
+  });
+
+  it('projects externalUrl and commentsUrl on search results', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      'UPDATE articles SET external_url = ?, comments_url = ? WHERE id = ?',
+    ).run(
+      'https://publisher.example/quantum-paper',
+      'https://news.ycombinator.com/item?id=4242',
+      'article-quantum',
+    );
+
+    const res = searchArticles({ query: 'quantum', sort: 'relevance' });
+    const match = res.articles.find((item) => item.id === 'article-quantum');
+    expect(match).toMatchObject({
+      id: 'article-quantum',
+      externalUrl: 'https://publisher.example/quantum-paper',
+      commentsUrl: 'https://news.ycombinator.com/item?id=4242',
+    });
+  });
+
+  it('projects hideOnOpen on search results and preserves 300-item (150+100+50) offline snapshot parity including saved hide_on_open bookmarks', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET: getOfflineSnapshot } =
+      await import('../../routes/api/offline/articles/+server');
+    const { recordInteraction } = await import('./interactions');
+    const { searchArticles } = await import('./search');
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+    const db = getDb();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const insertBulk = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, saved_at, hidden,
+         thumbs_down, heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-science', ?, ?, 'Bulk Author', ?, ?, '["bulk"]',
+               ?, ?, ?, ?, ?, ?, ?, 0, 70, 70, ?, ?)`,
+    );
+
+    // Insert 1 saved bookmark that was opened via hide_on_open (older than 50 newer history rows)
+    insertBulk.run(
+      'saved-opened-older',
+      'https://example.com/saved-opened-older',
+      'Saved opened older archive note',
+      'Summary of saved opened older note.',
+      'Full text with unique keyword zymurgyarchive.',
+      now - 900_000,
+      now - 900_000,
+      0,
+      null,
+      0,
+      null,
+      0,
+      now,
+      now,
+    );
+    recordInteraction('saved-opened-older', 'open');
+    recordInteraction('saved-opened-older', 'save');
+    db.prepare(
+      'UPDATE articles SET read_at = ?, saved_at = ? WHERE id = ?',
+    ).run(now - 900_000, now - 100, 'saved-opened-older');
+
+    // Fill full 150 unread + 99 additional saved + 50 newer read history rows
+    const bulkTx = db.transaction(() => {
+      for (let i = 0; i < 150; i += 1) {
+        const ts = now - 100_000 + i * 10;
+        insertBulk.run(
+          `bulk-unread-${i}`,
+          `https://example.com/bulk-unread-${i}`,
+          `Bulk unread ${i}`,
+          `Summary unread ${i}`,
+          `Body unread ${i}`,
+          ts,
+          ts,
+          0,
+          null,
+          0,
+          null,
+          0,
+          now,
+          now,
+        );
+      }
+      for (let i = 0; i < 99; i += 1) {
+        const ts = now - 300_000 + i * 10;
+        insertBulk.run(
+          `bulk-saved-${i}`,
+          `https://example.com/bulk-saved-${i}`,
+          `Bulk saved ${i}`,
+          `Summary saved ${i}`,
+          `Body saved ${i}`,
+          ts,
+          ts,
+          1,
+          ts,
+          1,
+          ts,
+          0,
+          now,
+          now,
+        );
+      }
+      for (let i = 0; i < 50; i += 1) {
+        const ts = now - 50_000 + i * 10;
+        insertBulk.run(
+          `bulk-history-${i}`,
+          `https://example.com/bulk-history-${i}`,
+          `Bulk history ${i}`,
+          `Summary history ${i}`,
+          `Body history ${i}`,
+          ts,
+          ts,
+          1,
+          ts,
+          0,
+          null,
+          0,
+          now,
+          now,
+        );
+      }
+    });
+    bulkTx();
+
+    // Online search marks pure hide_on_open read article with hideOnOpen: true, and manual hidden with hideOnOpen: false
+    const onlineOpened = searchArticles({
+      query: 'zymurgyarchive',
+      sort: 'recent',
+    });
+    expect(onlineOpened.articles).toHaveLength(1);
+    expect(onlineOpened.articles[0]).toMatchObject({
+      id: 'saved-opened-older',
+      read: 1,
+      saved: 1,
+      hidden: 1,
+      hideOnOpen: true,
+    });
+
+    const onlineHidden = searchArticles({
+      query: 'quantum is:hidden',
+      sort: 'recent',
+    });
+    const manualHidden = onlineHidden.articles.find(
+      (item) => item.id === 'article-hidden',
+    );
+    expect(manualHidden?.hideOnOpen).toBe(false);
+
+    // Offline snapshot returns 150 unread + 100 saved + 50 history = 300 distinct items
+    const snapshotRes = await getOfflineSnapshot({
+      locals: { sessionId: 'sess-300' },
+    } as never);
+    type OfflineItem = Parameters<typeof searchCachedArticles>[0][number];
+    const snapshotJson = (await snapshotRes.json()) as {
+      articles: OfflineItem[];
+      savedArticles: OfflineItem[];
+      historyArticles: OfflineItem[];
+    };
+    expect(snapshotJson.articles).toHaveLength(150);
+    expect(snapshotJson.savedArticles).toHaveLength(100);
+    expect(snapshotJson.historyArticles).toHaveLength(50);
+
+    const byId = new Map<string, OfflineItem>();
+    for (const item of [
+      ...snapshotJson.articles,
+      ...snapshotJson.savedArticles,
+      ...snapshotJson.historyArticles,
+    ]) {
+      byId.set(item.id, item);
+    }
+    const cached300 = [...byId.values()];
+    expect(cached300).toHaveLength(300);
+
+    // Even though saved-opened-older fell outside the 50-item history window,
+    // savedArticles annotated hide_on_open = 1 so default offline keyword search still finds it!
+    const offlineOpened = searchCachedArticles(cached300, {
+      query: 'zymurgyarchive',
+      sort: 'recent',
+    });
+    expect(offlineOpened.articles.map((a) => a.id)).toEqual([
+      'saved-opened-older',
+    ]);
+    expect(
+      searchCachedArticles(cached300, {
+        query: 'is:saved',
+        sort: 'recent',
+      }).articles,
+    ).toHaveLength(100);
   });
 });

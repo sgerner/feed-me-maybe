@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, replaceState } from '$app/navigation';
+  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -67,6 +67,8 @@
     id: string;
     feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -269,6 +271,14 @@
       id: String(article.id),
       feed_id: feedId,
       url: String(article.url || ''),
+      external_url:
+        (article.externalUrl as string | null) ??
+        (article.external_url as string | null) ??
+        null,
+      comments_url:
+        (article.commentsUrl as string | null) ??
+        (article.comments_url as string | null) ??
+        null,
       title: String(article.title || 'Untitled'),
       author: (article.author as string | null) ?? null,
       summary: (article.summary as string | null) ?? null,
@@ -501,16 +511,21 @@
     if (options.sequence !== searchSequence) return;
     const queryString = params.toString();
     const target = `/search${queryString ? `?${queryString}` : ''}`;
-    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    const isOfflineSync =
+      options.offline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const current =
+      isOfflineSync && typeof window !== 'undefined'
+        ? `${window.location.pathname}${window.location.search}`
+        : `${pageStore.url.pathname}${pageStore.url.search}`;
     if (target !== current) {
-      lastAppliedUrlSearch = queryString ? `?${queryString}` : '';
       try {
-        if (
-          options.offline ||
-          (typeof navigator !== 'undefined' && navigator.onLine === false)
-        ) {
-          replaceState(target, {});
+        if (isOfflineSync) {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState(window.history.state, '', target);
+          }
         } else {
+          lastAppliedUrlSearch = queryString ? `?${queryString}` : '';
           await goto(target, { replace: true, reset: false });
         }
       } catch {
@@ -2195,6 +2210,12 @@
         activeParsedFilters?.saved ||
         activeParsedFilters?.hidden ||
         activeParsedFilters?.rejected,
+      )}
+      includeHideOnOpenRead={Boolean(
+        !activeParsedFilters?.unread &&
+        !activeParsedFilters?.saved &&
+        !activeParsedFilters?.hidden &&
+        !activeParsedFilters?.rejected,
       )}
       onSnapshotCountDelta={handleSnapshotCountDelta}
       queuePagination={searchQueuePagination}

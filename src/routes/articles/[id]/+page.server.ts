@@ -85,7 +85,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
-           f.category as feed_category,
+           f.category as feed_category, f.enabled as feed_enabled,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
@@ -174,7 +174,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
     );

@@ -148,6 +148,7 @@ export type StreamRemovalOptions = {
   removeOnRestore?: boolean;
   removeOnUnread?: boolean;
   keepHiddenCards?: boolean;
+  includeHideOnOpenRead?: boolean;
 };
 
 const VALID_STATE_SET = new Set<string>(STATE_FILTER_VALUES);
@@ -2272,8 +2273,19 @@ export function shouldRemoveOfflineUpdatedArticle(
     return true;
   }
 
+  const isPureHideOnOpenRead = Boolean(
+    options.includeHideOnOpenRead &&
+    updated.read === true &&
+    updated.hidden &&
+    updated.hide_on_open &&
+    !updated.thumbs_down &&
+    !updated.rejected &&
+    updated.cleared_at == null,
+  );
   const isNowHiddenOrRejected = Boolean(
-    updated.hidden || updated.thumbs_down || updated.rejected,
+    (updated.hidden && !isPureHideOnOpenRead) ||
+    updated.thumbs_down ||
+    updated.rejected,
   );
   const becameRestored = Boolean(
     options.wasHiddenOrRejected && !isNowHiddenOrRejected,

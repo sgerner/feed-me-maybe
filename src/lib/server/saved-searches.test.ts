@@ -642,14 +642,14 @@ describe('saved searches service, counts, and migration', () => {
     expect(pageData.savedSearches[0]?.totalCount).toBe(3);
   });
 
-  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v15', () => {
+  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v17', () => {
     const db = getDb();
     const now = Date.now();
 
     const maxMigration = db
       .prepare('SELECT MAX(version) AS version FROM schema_migrations')
       .get() as { version: number };
-    expect(maxMigration.version).toBe(15);
+    expect(maxMigration.version).toBe(17);
 
     insertTestFeed(db, {
       id: 'feed-noise',

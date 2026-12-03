@@ -4,6 +4,7 @@ import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildHistoryVisibleWhereClause,
+  getPureHideOnOpenArticleIds,
   readOrderExpression,
 } from '#lib/server/history.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
@@ -17,7 +18,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const columns = `a.id, a.feed_id, a.url, a.title, a.author,
+  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.categories, a.published_at, a.fetched_at,
@@ -28,7 +29,7 @@ export const GET: RequestHandler = async ({ locals }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
-  const savedArticles = db
+  const rawSavedArticles = db
     .prepare(
       `SELECT ${columns}
        FROM articles a JOIN feeds f ON f.id = a.feed_id
@@ -37,6 +38,27 @@ export const GET: RequestHandler = async ({ locals }) => {
        LIMIT ?`,
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
+  const savedHideOnOpenCandidates = rawSavedArticles
+    .filter(
+      (article) =>
+        Boolean(article.read) &&
+        Boolean(article.hidden) &&
+        !article.rejected &&
+        !article.thumbs_down,
+    )
+    .map((article) => article.id);
+  const pureSavedHideOnOpenIds =
+    savedHideOnOpenCandidates.length > 0
+      ? getPureHideOnOpenArticleIds(savedHideOnOpenCandidates)
+      : new Set<string>();
+  const savedArticles = rawSavedArticles.map((article) =>
+    article.hidden
+      ? {
+          ...article,
+          hide_on_open: pureSavedHideOnOpenIds.has(article.id) ? 1 : 0,
+        }
+      : article,
+  );
 
   const historyOrder = readOrderExpression('a');
   const historyArticles = db
