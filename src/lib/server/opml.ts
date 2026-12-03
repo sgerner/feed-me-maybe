@@ -10,6 +10,7 @@ import {
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -55,6 +56,7 @@ type ExistingOpmlFeedRow = {
   remove_selector: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
+  poll_suspended_reason?: string | null;
   updated_at: number | null;
 };
 
@@ -836,6 +838,16 @@ export function importOpml(xml: string): OpmlImportSummary {
   let shouldWakePoller = false;
   const errors: string[] = [];
 
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name?: string }>
+    ).map((col) => col.name || ''),
+  );
+  const hasRedirectedFromCol = feedCols.has('redirected_from_url');
+  const hasPollSuspendedCol = feedCols.has('poll_suspended_reason');
+  const hasLastHttpStatusCol = feedCols.has('last_http_status');
+  const sawExplicitEnable = new Map<string, boolean>();
+
   type OutlineOutcome =
     | { status: 'skipped' }
     | { status: 'added'; feedId: string }
@@ -844,20 +856,27 @@ export function importOpml(xml: string): OpmlImportSummary {
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
         disabledStep: boolean;
+        explicitFmmEnabled: boolean | null;
       }
     | {
         status: 'unchanged';
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
+        explicitFmmEnabled: boolean | null;
       };
 
   const selectExistingFeed = db.prepare(
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
             category, enabled, use_proxy, fetch_full_text, css_selector,
-            remove_selector, open_mode, poll_interval_mins, updated_at
+            remove_selector, open_mode, poll_interval_mins${
+              hasPollSuspendedCol ? ', poll_suspended_reason' : ''
+            }, updated_at
      FROM feeds
      WHERE id = ?`,
   );
+  const selectByRedirectedFrom = hasRedirectedFromCol
+    ? db.prepare('SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1')
+    : null;
 
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
@@ -886,7 +905,12 @@ export function importOpml(xml: string): OpmlImportSummary {
                 db
                   .prepare('SELECT id FROM feeds WHERE url = ?')
                   .get(storedUrl) as { id: string } | undefined
-              )?.id ?? null);
+              )?.id ??
+              (
+                selectByRedirectedFrom?.get(storedUrl) as
+                  { id: string } | undefined
+              )?.id ??
+              null);
 
           const now = Date.now();
           if (existingId) {
@@ -1131,11 +1155,15 @@ export function importOpml(xml: string): OpmlImportSummary {
               values.push(nextPollIntervalMins);
             }
 
+            const explicitFmmEnabled =
+              outline.fmmEnabled !== undefined ? Boolean(nextEnabled) : null;
+
             if (updates.length === 0) {
               return {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
+                explicitFmmEnabled,
               };
             }
 
@@ -1151,6 +1179,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
+                explicitFmmEnabled,
               };
             }
 
@@ -1159,6 +1188,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               feedId: existing.id,
               initialRow: existing,
               disabledStep,
+              explicitFmmEnabled,
             };
           }
 
@@ -1264,6 +1294,9 @@ export function importOpml(xml: string): OpmlImportSummary {
           if (outcome.status === 'updated' && outcome.disabledStep) {
             sawDisableTransition.add(outcome.feedId);
           }
+          if (outcome.explicitFmmEnabled !== null) {
+            sawExplicitEnable.set(outcome.feedId, outcome.explicitFmmEnabled);
+          }
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
@@ -1281,6 +1314,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         shouldWakePoller = true;
       } else if (sawDisableTransition.has(addedId)) {
         cancelQueuedArticleWorkForFeeds([addedId], db);
+        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1289,7 +1323,14 @@ export function importOpml(xml: string): OpmlImportSummary {
         ExistingOpmlFeedRow | undefined;
       if (!final) continue;
 
+      const resumedSuspended =
+        hasPollSuspendedCol &&
+        Boolean(initial.poll_suspended_reason?.trim()) &&
+        sawExplicitEnable.get(feedId) === true &&
+        Boolean(final.enabled);
+
       const hasNetChange =
+        resumedSuspended ||
         (final.title ?? '') !== (initial.title ?? '') ||
         (final.custom_title ? 1 : 0) !== (initial.custom_title ? 1 : 0) ||
         (final.description ?? '') !== (initial.description ?? '') ||
@@ -1337,6 +1378,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         !netDisabledNow &&
         !netFullTextDisabledNow &&
         (netFullTextEnabledNow ||
+          (netUseProxyChanged && Boolean(final.fetch_full_text)) ||
           ((netCssSelectorChanged || netRemoveSelectorChanged) &&
             (Boolean(final.fetch_full_text) ||
               Boolean((final.css_selector ?? '').trim()) ||
@@ -1348,25 +1390,32 @@ export function importOpml(xml: string): OpmlImportSummary {
         ).run(feedId);
       }
 
-      if (netUseProxyChanged || netReEnabled) {
+      if (netUseProxyChanged || netReEnabled || resumedSuspended) {
+        const errorResetCols = [
+          'error_count = 0',
+          'last_error = NULL',
+          ...(hasPollSuspendedCol ? ['poll_suspended_reason = NULL'] : []),
+          ...(hasLastHttpStatusCol ? ['last_http_status = NULL'] : []),
+          "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
+        ];
+        if (resumedSuspended && final.updated_at === initial.updated_at) {
+          errorResetCols.push(`updated_at = ${reconcileNow}`);
+        }
         db.prepare(
-          `UPDATE feeds
-           SET error_count = 0,
-               last_error = NULL,
-               last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END
-           WHERE id = ?`,
+          `UPDATE feeds SET ${errorResetCols.join(', ')} WHERE id = ?`,
         ).run(feedId);
       }
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
         cancelQueuedArticleWorkForFeeds([feedId], db);
+        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       }
 
       if (netReEnabled) {
         needsResumeReconcile.add(feedId);
-      } else if (netUseProxyChanged && isEnabled) {
+      } else if ((netUseProxyChanged || resumedSuspended) && isEnabled) {
         enqueueFeedFetch(feedId, { force: true, now: reconcileNow });
         shouldWakePoller = true;
       }

@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
+  cancelActiveFetchLogsForFeeds,
   discoverAndValidateFeedSource,
   getFeedHealth,
   isGenericFeedFormatLabel,
@@ -63,9 +64,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name?: string }>
+    ).map((col) => col.name || ''),
+  );
+  const hasPollSuspendedCol = feedCols.has('poll_suspended_reason');
+  const hasLastHttpStatusCol = feedCols.has('last_http_status');
+  const hasRedirectedFromCol = feedCols.has('redirected_from_url');
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, poll_interval_mins FROM feeds WHERE id = ?',
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, poll_interval_mins${
+        hasPollSuspendedCol ? ', poll_suspended_reason' : ''
+      } FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -79,6 +90,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         css_selector: string | null;
         remove_selector: string | null;
         poll_interval_mins: number | null;
+        poll_suspended_reason?: string | null;
       }
     | undefined;
   if (!existing) {
@@ -156,7 +168,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextEnabled = body.enabled;
-    reEnabled = body.enabled && !existing.enabled;
+    reEnabled =
+      body.enabled &&
+      (!existing.enabled || Boolean(existing.poll_suspended_reason));
     updates.push('enabled = ?');
     values.push(body.enabled ? 1 : 0);
   }
@@ -455,6 +469,23 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
       if (urlChanged) {
+        let crossesOrigin: boolean;
+        try {
+          crossesOrigin = new URL(url).origin !== new URL(existing.url).origin;
+        } catch {
+          crossesOrigin = true;
+        }
+        if (crossesOrigin) {
+          for (const credCol of [
+            'auth_username',
+            'auth_password',
+            'cookie_header',
+          ] as const) {
+            if (feedCols.has(credCol) && body[credCol] === undefined) {
+              updates.push(`${credCol} = ''`);
+            }
+          }
+        }
         updates.push(
           'url = ?',
           'etag = ?',
@@ -464,12 +495,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           "last_fetch_status = 'never'",
           'error_count = 0',
           'fetch_count_since_change = 0',
+          ...(hasPollSuspendedCol ? ['poll_suspended_reason = NULL'] : []),
+          ...(hasLastHttpStatusCol ? ['last_http_status = NULL'] : []),
+          ...(hasRedirectedFromCol ? ['redirected_from_url = NULL'] : []),
         );
         values.push(
           url,
           validatedUrlResult.etag || null,
           validatedUrlResult.lastModified || null,
         );
+      } else if (existing.poll_suspended_reason) {
+        reEnabled = true;
       }
     }
   }
@@ -488,6 +524,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
+      ...(hasPollSuspendedCol ? ['poll_suspended_reason = NULL'] : []),
+      ...(hasLastHttpStatusCol ? ['last_http_status = NULL'] : []),
       "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
     );
   }
@@ -514,6 +552,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     !fullTextDisabledNow &&
     (fullTextEnabledNow ||
       reloadArticles ||
+      (useProxyChanged && nextFetchFullText) ||
       ((cssSelectorChanged || removeSelectorChanged) &&
         body.fetch_full_text !== false &&
         (nextFetchFullText ||
@@ -536,12 +575,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         if (!result.changes) return 0;
 
         if (disabledNow) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
         }
 
         if (urlChanged) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           // Retry delays belong to the previous subscription URL.
           db.prepare(
             `UPDATE jobs SET status = 'completed', completed_at = ?

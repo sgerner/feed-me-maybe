@@ -1,9 +1,11 @@
 import type { RequestHandler } from './$types';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   previewPublisherArticle,
   validateCssSelector,
 } from '#lib/server/archive.ts';
+import { readSchemaTolerantFeedPublisherAuth } from '#lib/server/feed/article-crawl.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -212,12 +214,36 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     );
   }
 
-  const proxyBaseUrl = useProxy ? getConfiguredProxyBaseUrl() : undefined;
-  const preview = await previewPublisherArticle(targetUrl, {
-    proxyBaseUrl,
-    cssSelector,
-    removeSelector,
-  });
+  const auth = readSchemaTolerantFeedPublisherAuth(db, params.id, targetUrl);
+  const proxyBaseUrl =
+    useProxy && !auth.hasSensitiveHeaders
+      ? getConfiguredProxyBaseUrl()
+      : undefined;
+  let preview: Awaited<ReturnType<typeof previewPublisherArticle>>;
+  try {
+    preview = await previewPublisherArticle(targetUrl, {
+      proxyBaseUrl,
+      cssSelector,
+      removeSelector,
+      ...(auth.options ?? {}),
+    });
+  } catch (error) {
+    const rawMessage =
+      error instanceof Error
+        ? error.message
+        : 'Could not extract readable preview content from the publisher page.';
+    const safeMessage = redactUrlCredentials(
+      redactSecrets(rawMessage, auth.secrets),
+    );
+    return Response.json(
+      {
+        error:
+          safeMessage ||
+          'Could not extract readable preview content from the publisher page.',
+      },
+      { status: 422 },
+    );
+  }
   if (!preview) {
     return Response.json(
       {

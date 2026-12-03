@@ -1096,6 +1096,36 @@ describe('archive fetching safety and challenge detection', () => {
         '#EEEEEE',
       ),
     ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> ]><html data-cmp="2 > 1" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" title="unclosed><body></body></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" style="color:red"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="color:red" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    const unclosedDoctypeChallenge =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <html style="background-color:#EEEEEE"></html>Just a moment... Verify you are a human';
+    expect(
+      hasRootHtmlBackgroundColor(unclosedDoctypeChallenge, '#EEEEEE'),
+    ).toBe(false);
+    expect(isCloudflareChallenge(unclosedDoctypeChallenge)).toBe(true);
   });
 
   it('completes root style checks and POST /api/articles/[id]/content in linear time on repeated unclosed <html tokens without stalling GET /login', async () => {
@@ -2091,6 +2121,127 @@ describe('archive fetching safety and challenge detection', () => {
       '.story',
     );
     expect(singleQuoteResult?.title).toBe('Single Quoted Title');
+
+    // Quoted '>' comparisons, double-quoted unclosed quote recovery, decoded '&amp;' in og:image, and numeric/named entities in fallback <title>
+    const quotedGtAndCoverEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="unclosed double quote>
+          <meta property="og:title" content="Why 2 > 1 &amp; Array&lt;T&gt; Wins">
+          <meta property="og:image" content="https://93.184.216.34/covers/hero.jpg?w=1200&amp;h=630&amp;fit=crop">
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(quotedGtAndCoverEntitiesHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const quotedMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/quoted-gt',
+      undefined,
+      '.story',
+    );
+    expect(quotedMetaPublisher?.title).toBe('Why 2 > 1 & Array<T> Wins');
+    expect(quotedMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/hero.jpg?w=1200&h=630&fit=crop',
+    );
+
+    const quotedTitleAndEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <title data-broken="unclosed><title data-cmp="3 > 2">Fallback &#8212; &apos;Clean&apos;&nbsp;&amp; &#x2713;</title>
+        </head>
+        <body>
+          <article class="story" data-cmp="1 > 0"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const fallbackTitleExtracted = extractWithCssSelector(
+      quotedTitleAndEntitiesHtml,
+      'https://93.184.216.34/posts/fallback-entities',
+      '.story',
+    );
+    expect(fallbackTitleExtracted?.title).toBe("Fallback — 'Clean' & ✓");
+
+    // Duplicate attributes (first-wins), unquoted '<' malformed-tag recovery, and closed/incomplete DOCTYPE subsets
+    const doctypeAndDuplicateMetaHtml =
+      "<!DOCTYPE html [ <!ENTITY fake \"<meta property='og:title' content='Spoofed Doctype Title'>\"> ]>" +
+      '<html><head>' +
+      '<meta property="og:title" content="Unclosed Meta" <meta property="og:title" property="twitter:card" content="First Duplicate Wins" content="Second Duplicate Ignored">' +
+      '<meta property="og:image" content="https://93.184.216.34/covers/first.jpg" content="https://93.184.216.34/covers/second.jpg">' +
+      `</head><body><article class="story"><p>${body}</p></article></body></html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(doctypeAndDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const duplicateMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/duplicate-meta',
+      undefined,
+      '.story',
+    );
+    expect(duplicateMetaPublisher?.title).toBe('First Duplicate Wins');
+    expect(duplicateMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/first.jpg',
+    );
+
+    const emptyFirstDuplicateMetaHtml =
+      '<!DOCTYPE html [ <!ENTITY cmt "<!--"> ]><html><head>' +
+      '<meta property="og:title" content="   " content="Recovered After Empty" content="Ignored Third">' +
+      '<meta property="og:image" content="" content="/covers/after-empty.jpg" content="/covers/ignored.jpg">' +
+      '</head><body><article class="story"><p>' +
+      body +
+      '</p></article></body></html>';
+    const emptyFirstExtracted = extractWithCssSelector(
+      emptyFirstDuplicateMetaHtml,
+      'https://93.184.216.34/posts/empty-first-meta',
+      '.story',
+    );
+    expect(emptyFirstExtracted?.title).toBe('Recovered After Empty');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(emptyFirstDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const emptyFirstPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/empty-first-meta',
+      undefined,
+      '.story',
+    );
+    expect(emptyFirstPublisher?.title).toBe('Recovered After Empty');
+    expect(emptyFirstPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/after-empty.jpg',
+    );
+
+    const incompleteDoctypeHtml =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <meta property="og:title" content="Leaked"><article class="story"><p>' +
+      body +
+      '</p></article>';
+    expect(
+      extractWithCssSelector(
+        incompleteDoctypeHtml,
+        'https://93.184.216.34/posts/incomplete-doctype',
+        '.story',
+      ),
+    ).toBeNull();
   });
 
   it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {
@@ -2158,5 +2309,107 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
+  });
+
+  it('coordinates PublisherArticleRequestOptions (#172) with removeSelector (#162), quote-safe attribute selectors, proxy bypass, and #188 selectorMatched', async () => {
+    const multiSpaceSelector = '[data-slot="sponsor   banner"], .promo-rail';
+    const validated = validateCssSelector(multiSpaceSelector);
+    expect(validated).toEqual({
+      valid: true,
+      normalized: '[data-slot="sponsor   banner"], .promo-rail',
+    });
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Authenticated Essay</title></head>
+        <body>
+          <article class="member-body">
+            <h1>Authenticated Essay</h1>
+            <p>Exclusive subscriber analysis of distributed consensus protocols and quorum read trade-offs across regions.</p>
+            <div data-slot="sponsor   banner"><p>Sponsor message with triple-spaced attribute token</p></div>
+            <aside class="promo-rail"><p>Sidebar upsell widget</p></aside>
+            <p>Second subscriber paragraph detailing leader lease durations, clock drift bounds, and recovery latency.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const seenRequests: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        seenRequests.push({
+          url: reqUrl,
+          headers: new Headers(init?.headers),
+        });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const tokenValue = Buffer.from(
+      ['member', 'dynamic-pass'].join(':'),
+      'utf8',
+    ).toString('base64');
+    const authHeader = `Basic ${tokenValue}`;
+    const cookieHeader = ['sid', 'dynamic-cookie-val'].join('=');
+
+    // 1. Same-origin request attaches Authorization, Cookie, and User-Agent while bypassing external proxyBaseUrl
+    const sameOriginResult = await fetchPublisherArticle(
+      'https://93.184.216.34/member-post',
+      'https://93.184.216.34:8443/proxy',
+      'article.member-body',
+      {
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://93.184.216.34',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(sameOriginResult?.selectorMatched).toBe(true);
+    expect(sameOriginResult?.content).toContain(
+      'Exclusive subscriber analysis',
+    );
+    expect(sameOriginResult?.content).not.toContain('Sponsor message');
+    expect(sameOriginResult?.content).not.toContain('Sidebar upsell widget');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].url).toBe('https://93.184.216.34/member-post');
+    expect(seenRequests[0].headers.get('authorization')).toBe(authHeader);
+    expect(seenRequests[0].headers.get('cookie')).toBe(cookieHeader);
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
+
+    // 2. Cross-origin publisher URL withholds Authorization and Cookie, retains User-Agent, and strips removeSelector in Readability fallback
+    seenRequests.length = 0;
+    const crossOriginPreview = await previewPublisherArticle(
+      'https://93.184.216.34/public-story',
+      {
+        cssSelector: '.non-existent-selector',
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://example.org',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(crossOriginPreview?.mode).toBe('readability');
+    expect(crossOriginPreview?.usedFallback).toBe(true);
+    expect(crossOriginPreview?.removedMatches).toBe(2);
+    expect(crossOriginPreview?.content).not.toContain('Sponsor message');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].headers.get('authorization')).toBeNull();
+    expect(seenRequests[0].headers.get('cookie')).toBeNull();
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
   });
 });

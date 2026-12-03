@@ -1761,4 +1761,358 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('cancels active fetch logs and reconciles feed status on PATCH disable/URL edit and batch disable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-patch-pause', 'https://pause.example/rss', 'Pause Me', 1, 'fetching', ?, ?, ?),
+              ('feed-batch-pause', 'https://batch.example/rss', 'Batch Pause', 1, 'fetching', NULL, ?, ?)`,
+    ).run(now - 60_000, now, now, now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('pause-prior-ok', 'feed-patch-pause', 'success', ?, ?, ?),
+              ('pause-inflight', 'feed-patch-pause', 'fetching', ?, NULL, ?),
+              ('batch-inflight', 'feed-batch-pause', 'fetching', ?, NULL, ?)`,
+    ).run(now - 60_000, now - 60_000, now - 60_000, now, now, now, now);
+
+    const patchRes = await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-patch-pause' }),
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json();
+    expect(patchBody.feed).toMatchObject({
+      enabled: 0,
+      last_fetch_status: 'success',
+    });
+    expect(patchBody.health.status).toBe('disabled');
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('pause-inflight'),
+    ).toBe('canceled');
+
+    const batchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['feed-batch-pause'],
+        action: 'disable',
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT enabled, last_fetch_status FROM feeds WHERE id = ?')
+        .get('feed-batch-pause'),
+    ).toEqual({ enabled: 0, last_fetch_status: 'never' });
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('batch-inflight'),
+    ).toBe('canceled');
+  });
+
+  it('executes queued backfill on extraction settings changes end-to-end and coordinates schema-tolerantly with #172 credentials, #222 suspension, and #188 body_origin', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+
+    const db = getDb();
+    const now = Date.now();
+
+    // Simulate sibling schema migrations (#172 auth columns, #222 suspension/redirect columns, #188 body_origin)
+    db.exec(`
+      ALTER TABLE feeds ADD COLUMN auth_username TEXT DEFAULT '';
+      ALTER TABLE feeds ADD COLUMN auth_password TEXT DEFAULT '';
+      ALTER TABLE feeds ADD COLUMN cookie_header TEXT DEFAULT '';
+      ALTER TABLE feeds ADD COLUMN user_agent TEXT DEFAULT '';
+      ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT;
+      ALTER TABLE feeds ADD COLUMN last_http_status INTEGER;
+      ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT;
+      ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT '';
+    `);
+
+    const secretPass = ['sub', 'secret-token-99'].join('-');
+    const secretCookie = ['session', 'private-cookie-88'].join('=');
+    const encPass = encrypt(secretPass);
+    const encCookie = encrypt(secretCookie);
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector,
+        auth_username, auth_password, cookie_header, user_agent,
+        poll_suspended_reason, last_http_status, redirected_from_url,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 1, 1, 'article.entry', '', ?, ?, ?, ?, 'gone_410', 410, 'https://old-member.example/rss', ?, ?)`,
+    ).run(
+      'feed-coord',
+      'https://member.example/rss',
+      'Member Feed',
+      'subscriber',
+      `v1:${encPass.nonce}:${encPass.encrypted}`,
+      `v1:${encCookie.nonce}:${encCookie.encrypted}`,
+      'MemberReader/1.0',
+      now,
+      now,
+    );
+
+    const bloatedStoredHtml =
+      '<p>' +
+      'Bloated stored article body with sponsor banners and newsletter widgets repeated. '.repeat(
+        8,
+      ) +
+      '</p>';
+    const curatedSavedHtml = '<p>Curated saved body that must never change</p>';
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, external_url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-same-origin', 'feed-coord', 'https://member.example/posts/1', NULL, 'Same Origin Post', 'Short teaser', ?, 'summary', 0, 0, 0, ?, ?, ?),
+        ('art-cross-origin', 'feed-coord', 'https://member.example/posts/2', 'https://external-pub.example/story', 'Cross Origin Post', 'Short teaser', ?, 'summary', 0, 0, 0, ?, ?, ?),
+        ('art-saved-guard', 'feed-coord', 'https://member.example/posts/3', NULL, 'Saved Post', 'Short teaser', ?, 'crawled', 0, 1, 0, ?, ?, ?)`,
+    ).run(
+      bloatedStoredHtml,
+      now,
+      now,
+      now,
+      bloatedStoredHtml,
+      now - 1000,
+      now - 1000,
+      now - 1000,
+      curatedSavedHtml,
+      now - 2000,
+      now - 2000,
+      now - 2000,
+    );
+
+    const expectedBasic = `Basic ${Buffer.from(`subscriber:${secretPass}`, 'utf8').toString('base64')}`;
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Same Origin Post',
+        content: '<p>Clean same-origin preview.</p>',
+        plainTextLength: 26,
+        selectorMatches: 1,
+        removedMatches: 2,
+        matchCounts: { selector: 1, removed: 2 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://member.example/posts/1',
+      })
+      .mockResolvedValueOnce({
+        title: 'Cross Origin Post',
+        content: '<p>Clean cross-origin preview.</p>',
+        plainTextLength: 27,
+        selectorMatches: 1,
+        removedMatches: 1,
+        matchCounts: { selector: 1, removed: 1 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://external-pub.example/story',
+      })
+      .mockRejectedValueOnce(
+        new Error(`Upstream leaked ${secretPass} and ${secretCookie}`),
+      );
+
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(
+        async (targetUrl, _proxyBaseUrl, _cssSelector, opts) => {
+          const removeRule =
+            typeof opts === 'string' ? opts : (opts?.removeSelector ?? '');
+          return {
+            title: 'Extracted Title',
+            content: removeRule
+              ? `<p>Clean shorter body for ${targetUrl} stripped(${removeRule})</p>`
+              : `<p>Unstripped full body for ${targetUrl} after clearing remove_selector</p>`,
+            selectorMatched: true,
+          };
+        },
+      );
+
+    try {
+      // 1. Same-origin preview forwards decrypted Authorization + Cookie + User-Agent and bypasses proxyBaseUrl
+      const sameOriginPreviewRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-same-origin',
+            remove_selector: '.sponsor-card',
+            use_proxy: true,
+          },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(sameOriginPreviewRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenNthCalledWith(
+        1,
+        'https://member.example/posts/1',
+        {
+          proxyBaseUrl: undefined,
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor-card',
+          feedOrigin: 'https://member.example',
+          authorization: expectedBasic,
+          cookie: secretCookie,
+          userAgent: 'MemberReader/1.0',
+        },
+      );
+
+      // 2. Cross-origin external_url preview withholds Authorization & Cookie, keeps User-Agent & proxyBaseUrl
+      const crossOriginPreviewRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-cross-origin',
+            remove_selector: '.sponsor-card',
+            use_proxy: true,
+          },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(crossOriginPreviewRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenNthCalledWith(
+        2,
+        'https://external-pub.example/story',
+        {
+          proxyBaseUrl: 'https://proxy.test',
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor-card',
+          feedOrigin: 'https://member.example',
+          userAgent: 'MemberReader/1.0',
+        },
+      );
+
+      // 3. Thrown preview errors redact stored secrets before returning 422
+      const redactedErrRes = await previewPost(
+        requestEvent(
+          'POST',
+          { article_id: 'art-same-origin' },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(redactedErrRes.status).toBe(422);
+      const redactedErrText = JSON.stringify(await redactedErrRes.json());
+      expect(redactedErrText).not.toContain(secretPass);
+      expect(redactedErrText).not.toContain(secretCookie);
+
+      // 4. PATCH remove_selector preserves #222 poll_suspended_reason/redirected_from_url, queues forced backfill, and runDueJobs overwrites shorter clean HTML + sets #188 body_origin = 'crawled'
+      pollerMocks.wakePoller.mockClear();
+      const patchAddRemove = await PATCH(
+        requestEvent(
+          'PATCH',
+          { remove_selector: '.sponsor-card, .newsletter-modal' },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(patchAddRemove.status).toBe(200);
+      const patchAddBody = await patchAddRemove.json();
+      expect(patchAddBody.queuedCrawls).toBe(2);
+      expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, last_http_status, redirected_from_url, remove_selector FROM feeds WHERE id = ?',
+          )
+          .get('feed-coord'),
+      ).toEqual({
+        poll_suspended_reason: 'gone_410',
+        last_http_status: 410,
+        redirected_from_url: 'https://old-member.example/rss',
+        remove_selector: '.sponsor-card, .newsletter-modal',
+      });
+
+      const jobRun1 = await runDueJobs({ now: now + 50, maxJobs: 10 });
+      expect(jobRun1.completed).toBeGreaterThanOrEqual(2);
+
+      const afterStripRows = db
+        .prepare(
+          'SELECT id, content, body_origin FROM articles WHERE feed_id = ? ORDER BY id ASC',
+        )
+        .all('feed-coord') as Array<{
+        id: string;
+        content: string;
+        body_origin: string;
+      }>;
+      expect(afterStripRows).toEqual([
+        {
+          id: 'art-cross-origin',
+          content:
+            '<p>Clean shorter body for https://external-pub.example/story stripped(.sponsor-card, .newsletter-modal)</p>',
+          body_origin: 'crawled',
+        },
+        {
+          id: 'art-same-origin',
+          content:
+            '<p>Clean shorter body for https://member.example/posts/1 stripped(.sponsor-card, .newsletter-modal)</p>',
+          body_origin: 'crawled',
+        },
+        {
+          id: 'art-saved-guard',
+          content: curatedSavedHtml,
+          body_origin: 'crawled',
+        },
+      ]);
+
+      // Verify same-origin crawl received credentials & bypassed proxy while cross-origin crawl did not receive credentials
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://member.example/posts/1',
+        undefined,
+        'article.entry',
+        {
+          feedOrigin: 'https://member.example',
+          authorization: expectedBasic,
+          cookie: secretCookie,
+          userAgent: 'MemberReader/1.0',
+          removeSelector: '.sponsor-card, .newsletter-modal',
+        },
+      );
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://external-pub.example/story',
+        'https://proxy.test',
+        'article.entry',
+        {
+          feedOrigin: 'https://member.example',
+          userAgent: 'MemberReader/1.0',
+          removeSelector: '.sponsor-card, .newsletter-modal',
+        },
+      );
+
+      // 5. Clearing remove_selector back to '' on a full-text feed ALSO queues forced backfill and restores unstripped content
+      pollerMocks.wakePoller.mockClear();
+      const patchClearRemove = await PATCH(
+        requestEvent('PATCH', { remove_selector: '' }, { id: 'feed-coord' }),
+      );
+      expect(patchClearRemove.status).toBe(200);
+      expect((await patchClearRemove.json()).queuedCrawls).toBe(2);
+      expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+      await runDueJobs({ now: now + 100, maxJobs: 10 });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .get('art-same-origin'),
+      ).toEqual({
+        content:
+          '<p>Unstripped full body for https://member.example/posts/1 after clearing remove_selector</p>',
+      });
+    } finally {
+      previewSpy.mockRestore();
+      publisherSpy.mockRestore();
+    }
+  });
 });
