@@ -16,7 +16,10 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { decodeHtmlEntities, stripHtml } from '#lib/server/normalization.ts';
+import {
+  decodeHtmlEntities,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
 import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
 
 export { isRedditUrl };
@@ -286,7 +289,7 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return stripHtml(text).slice(0, 500).trim();
+  return truncateSummary(text);
 }
 
 const NON_GENERIC_DANGEROUS_TAGS = new Set<string>([

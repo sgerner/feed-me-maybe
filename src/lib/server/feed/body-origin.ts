@@ -162,9 +162,12 @@ export function normalizePersistedBodyOrigin(
 export function shouldCrawlArticleBody(
   origin: ArticleBodyOrigin,
   cssSelector?: string | null,
+  removeSelector?: string | null,
 ): boolean {
   if (origin === 'crawled') return false;
   if (origin === 'empty' || origin === 'summary') return true;
-  if (origin === 'full') return Boolean(cssSelector?.trim());
+  if (origin === 'full') {
+    return Boolean(cssSelector?.trim() || removeSelector?.trim());
+  }
   return false;
 }

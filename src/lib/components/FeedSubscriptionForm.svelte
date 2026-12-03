@@ -495,18 +495,18 @@
 
     try {
       const trimmedTitle = feedTitle.trim();
+      const trimmedCssSelector = cssSelector.trim();
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
         const matchedCandidate =
           candidates.find((candidate) => candidate.url === targetUrl) ?? null;
-        const trimmedSelector = cssSelector.trim();
         requestBody = {
           url: targetUrl,
           title: trimmedTitle,
           category: feedCategory.trim(),
           ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
@@ -515,7 +515,6 @@
             : {}),
         };
       } else {
-        const trimmedSelector = cssSelector.trim();
         const candidateTitles: Record<string, string> = {};
         for (const url of targetUrls) {
           const matched = candidates.find((candidate) => candidate.url === url);
@@ -527,7 +526,7 @@
           urls: targetUrls,
           category: feedCategory.trim(),
           ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }

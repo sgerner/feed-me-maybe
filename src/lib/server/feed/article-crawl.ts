@@ -122,16 +122,23 @@ export function isArticleBlockedForBackgroundCrawl(
 
 function getCrawlSkipOutcome(
   row: ArticleCrawlRow | undefined,
-  options: { interactive?: boolean; force?: boolean },
+  options: { interactive?: boolean; force?: boolean; forceOverwrite?: boolean },
 ): Extract<ArticleCrawlOutcome, { status: 'skipped' }> | null {
   if (!row) {
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
-  if (!options.force && row.saved && stripHtml(row.content || '').length > 0) {
+  if (
+    !options.force &&
+    row.saved &&
+    (Boolean(options.forceOverwrite) || stripHtml(row.content || '').length > 0)
+  ) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
   if (!options.interactive) {
-    if (!row.feed_enabled || !row.feed_fetch_full_text) {
+    if (
+      !row.feed_enabled ||
+      (!row.feed_fetch_full_text && !options.forceOverwrite)
+    ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
     if (isArticleBlockedForBackgroundCrawl(row)) {
@@ -151,7 +158,7 @@ async function fetchArticlePublisherWithDiagnostics(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  >,
+  > & { feed_remove_selector?: string | null },
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -171,12 +178,16 @@ async function fetchArticlePublisherWithDiagnostics(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
+  const removeSelector = row.feed_remove_selector?.trim() || undefined;
   try {
-    const value = await fetchPublisherArticle(
-      targetUrl,
-      proxyBaseUrl,
-      cssSelector,
-    );
+    const value = removeSelector
+      ? await fetchPublisherArticle(
+          targetUrl,
+          proxyBaseUrl,
+          cssSelector,
+          removeSelector,
+        )
+      : await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
     if (value && !value.content?.trim()) {
       const retryable = Boolean(value.retryable);
       return {
@@ -236,12 +247,13 @@ export async function fetchArticlePublisherContent(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  >,
+  > & { feed_remove_selector?: string | null },
 ): Promise<{
   title: string;
   content: string;
   imageUrl?: string;
   selectorMatched?: boolean;
+  removedSelectorMatched?: boolean;
 } | null> {
   const { extracted } = await fetchArticlePublisherWithDiagnostics(row);
   return extracted?.content?.trim() ? extracted : null;
@@ -251,7 +263,7 @@ export async function fetchArticlePublisherOutcome(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  >,
+  > & { feed_remove_selector?: string | null },
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -371,6 +383,8 @@ export async function crawlAndSaveArticleFullText(
     interactive?: boolean;
     /** Allow replacing longer bloated content when CSS selector matched or user requested forced refresh. */
     force?: boolean;
+    /** Allow queued selector backfill crawls to replace longer noisy stored HTML on unsaved articles. */
+    forceOverwrite?: boolean;
     /** Whether to emit SSE `article_updated` on upgrade/unchanged (defaults to true). */
     broadcast?: boolean;
     now?: number;
@@ -450,11 +464,14 @@ export async function crawlAndSaveArticleFullText(
       );
       const summaryLength = stripHtml(fresh.summary || '').length;
       const hasCssSelector = Boolean(fresh.feed_css_selector?.trim());
+      const removedSelectorMatched = Boolean(extracted.removedSelectorMatched);
       const contentChanged = extracted.content !== (fresh.content || '');
       const allowShorterUpgrade =
         contentChanged &&
         extractedPlainLength > 0 &&
-        ((selectorMatched && (Boolean(options.force) || hasCssSelector)) ||
+        (Boolean(options.forceOverwrite) ||
+          removedSelectorMatched ||
+          (selectorMatched && (Boolean(options.force) || hasCssSelector)) ||
           (Boolean(options.force) && extractedPlainLength > summaryLength));
 
       if (extractedPlainLength <= previousLength && !allowShorterUpgrade) {

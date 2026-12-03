@@ -1267,6 +1267,40 @@ describe('Feed Fetcher', () => {
     });
   });
 
+  it('preserves escaped generics, JSX, and comparisons in >500-char summaries without trailing partial entities', async () => {
+    const padding = 'x'.repeat(435);
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0">
+        <channel>
+          <title>Engineering Feed</title>
+          <item>
+            <title>Escaped Generics</title>
+            <link>https://example.com/posts/generics</link>
+            <description><![CDATA[<script>evil()</script><p>Use <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code> when <code>a &lt; b</code> ${padding}&lt;Trailing&gt;</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/rss');
+    expect(result.success).toBe(true);
+    const summary = result.items[0]?.summary ?? '';
+    expect(summary).not.toContain('evil()');
+    expect(summary).toContain('Vec&lt;String&gt;');
+    expect(summary).toContain('&amp;');
+    expect(summary).toContain('&lt;Button /&gt;');
+    expect(summary).toContain('a &lt; b');
+    expect(summary.length).toBeLessThanOrEqual(500);
+    expect(summary).not.toMatch(/&[^;]*$/);
+  });
+
   it('discovers a valid 4th feed after 3 broken links and caps alternate link scanning at 12', async () => {
     const links = Array.from({ length: 14 }, (_, idx) => {
       const n = idx + 1;

@@ -836,6 +836,18 @@ describe('Database initialization', () => {
           now,
           now,
         );
+        insertArt.run(
+          'legacy-escaped-jsx-note',
+          'https://legacy.example/16',
+          'Escaped JSX Note',
+          '',
+          '<pre><code>&lt;Button variant="primary" /&gt;</code></pre>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
 
         const insertJob = raw.prepare(
           `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
@@ -904,6 +916,7 @@ describe('Database initialization', () => {
         'legacy-crawl-unchanged-stub': 'summary',
         'legacy-crawl-upgraded': 'crawled',
         'legacy-empty': 'empty',
+        'legacy-escaped-jsx-note': 'full',
         'legacy-media-only': 'full',
         'legacy-multiblock-full': 'full',
         'legacy-short-note': 'full',

@@ -2140,4 +2140,159 @@ describe('archive fetching safety and challenge detection', () => {
       expect(publisherElapsedMs).toBeLessThan(200);
     }
   });
+
+  it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {
+    const storyParagraph =
+      'Clean editorial paragraph with substantive reporting on compiler design and memory layouts. '.repeat(
+        4,
+      );
+    const bloatedHtml = `<!doctype html><html><head><title>Compiler Notes</title></head><body>
+      <article class="post-body">
+        <dialog><p>Closed modal subscriber gate that must be pruned.</p></dialog>
+        <aside aria-hidden="true"><p>Hidden screen-reader duplicate sidebar text that must not appear.</p></aside>
+        <div hidden><p>Hidden modal promo text that must be stripped.</p></div>
+        <nav><a href="#s1">Jump to section</a></nav>
+        <div role="navigation">Docs / Compilers</div>
+        <button type="button">Copy article link</button>
+        <h1>Compiler Notes</h1>
+        <p>${storyParagraph}</p>
+        <dialog open><p>Open callout note retained for readers.</p></dialog>
+        <table><thead><tr><th>Pass</th><th>Time</th></tr></thead><tbody><tr><td>SSA</td><td>1.2ms</td></tr></tbody></table>
+        <div class="newsletter-signup" style="display: none"><p>Subscribe to our daily newsletter for exclusive updates.</p></div>
+      </article>
+    </body></html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bloatedHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      'https://93.184.216.34/compiler-notes',
+      undefined,
+      'article.post-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.content).toContain(
+      'Clean editorial paragraph with substantive reporting',
+    );
+    expect(selectorResult?.content).toContain(
+      'Open callout note retained for readers.',
+    );
+    expect(selectorResult?.content).toContain('<table>');
+    expect(selectorResult?.content).not.toContain(
+      'Closed modal subscriber gate',
+    );
+    expect(selectorResult?.content).not.toContain(
+      'Hidden screen-reader duplicate',
+    );
+    expect(selectorResult?.content).not.toContain('Hidden modal promo');
+    expect(selectorResult?.content).not.toContain('Jump to section');
+    expect(selectorResult?.content).not.toContain('Docs / Compilers');
+    expect(selectorResult?.content).not.toContain('Copy article link');
+    expect(selectorResult?.content).not.toContain('daily newsletter');
+  });
+
+  it('supports optional removeSelector in CSS selector and Readability extraction, prunes descendants of hidden ancestors, and scopes Retry-After to retryable HTTP statuses', async () => {
+    const clutteredHtml = `<!doctype html><html><head><title>Selector Compatibility</title></head><body>
+      <article class="post-root">
+        <h1>Selector Compatibility</h1>
+        <p>${'Substantive technical paragraph about feed extraction and DOM pruning behavior. '.repeat(3)}</p>
+        <div class="promo-banner" data-widget="sponsor">
+          <p>Sponsor promo copy that removeSelector strips before normalization.</p>
+        </div>
+        <div hidden>
+          <p class="story-chunk">Hidden ancestor paragraph that must stay pruned even when matched directly.</p>
+        </div>
+        <p class="story-chunk">${'Second substantive editorial paragraph retained by direct child selector. '.repeat(2)}</p>
+      </article>
+    </body></html>`;
+
+    const directCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/selector-compat',
+      '.story-chunk, article.post-root > h1',
+      '.promo-banner',
+    );
+    expect(directCleaned?.content).toContain(
+      'Second substantive editorial paragraph retained',
+    );
+    expect(directCleaned?.content).not.toContain('Hidden ancestor paragraph');
+    expect(directCleaned?.content).not.toContain('Sponsor promo copy');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(clutteredHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-compat',
+      undefined,
+      undefined,
+      '[data-widget="sponsor"]',
+    );
+    expect(readabilityCleaned?.removedSelectorMatched).toBe(true);
+    expect(readabilityCleaned?.content).toContain(
+      'Substantive technical paragraph about feed extraction',
+    );
+    expect(readabilityCleaned?.content).not.toContain('Sponsor promo copy');
+
+    // Permanent 404 ignores stray Retry-After header while 429 preserves multi-hour Retry-After (#196)
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Not Found', {
+            status: 404,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        ),
+    );
+    const { capturePublisherFetchFailure } = await import('./archive');
+    const notFound = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/missing'),
+    );
+    expect(notFound.value).toBeNull();
+    expect(notFound.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      httpStatus: 404,
+      reason: 'http_error',
+    });
+    expect(notFound.failure?.retryAt).toBeUndefined();
+
+    const before429 = Date.now();
+    const throttled = await fetchPublisherArticle(
+      'https://93.184.216.34/throttled',
+    );
+    expect(throttled?.retryable).toBe(true);
+    expect(throttled?.httpStatus).toBe(429);
+    expect(throttled?.retryAt).toBeGreaterThanOrEqual(
+      before429 + 7_195 * 1_000,
+    );
+  });
 });

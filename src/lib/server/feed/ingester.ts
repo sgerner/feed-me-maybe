@@ -18,6 +18,7 @@ import {
   coerceText,
   parseJsonTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
@@ -1047,7 +1048,11 @@ export function commitFetchedFeedResult(options: {
 
       const isPopulatedGuidMatch =
         Boolean(guid) && normalizeGuid(existing.guid || undefined) === guid;
-      const isNonRedditGuidMatch = isPopulatedGuidMatch && !isRedditFeed;
+      const isRedditCanonicalGuid = Boolean(
+        guid && getRedditCanonicalIdSuffix(guid),
+      );
+      const isNonRedditGuidMatch =
+        isPopulatedGuidMatch && !isRedditFeed && !isRedditCanonicalGuid;
 
       if (
         ((!existing.title || existing.title === 'Untitled') && item.title) ||
@@ -1065,13 +1070,20 @@ export function commitFetchedFeedResult(options: {
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
+      const normalizeAuthorComparison = (val: string | null | undefined) =>
+        isRedditFeed || isRedditCanonicalGuid
+          ? (val || '').trim().replace(/^\/?(?=u\/)/i, '')
+          : (val || '').trim();
       if (
         (!existing.author && boundedAuthor) ||
         (isNonRedditGuidMatch &&
           Boolean(boundedAuthor) &&
-          boundedAuthor !== existing.author) ||
+          normalizeAuthorComparison(boundedAuthor) !==
+            normalizeAuthorComparison(existing.author)) ||
         (upgradedLegacyRedditGuid &&
-          ((boundedAuthor && boundedAuthor !== existing.author) ||
+          ((boundedAuthor &&
+            normalizeAuthorComparison(boundedAuthor) !==
+              normalizeAuthorComparison(existing.author)) ||
             (!boundedAuthor &&
               (existing.author === 'u/[deleted]' ||
                 existing.author === 'u/[removed]'))))
@@ -1209,6 +1221,12 @@ export function commitFetchedFeedResult(options: {
         !/<\/?[a-z!][^>]*>/i.test(existingSummary);
       const mayNeedSummary =
         !shouldUpgradeContent &&
+        !(
+          existing.saved &&
+          !existing.has_content &&
+          existing.has_summary &&
+          !upgradedLegacyRedditGuid
+        ) &&
         (!existing.has_summary
           ? Boolean(rawBodies ? rawSummaryCandidate : item.summary)
           : isPopulatedGuidMatch &&
@@ -1217,10 +1235,8 @@ export function commitFetchedFeedResult(options: {
               !rawBodies ||
               (rawSummaryCandidate !== existingSummary &&
                 (!isLongTagFreeSummary ||
-                  stripHtml(rawSummaryCandidate || '')
-                    .slice(0, 500)
-                    .trim() !==
-                    stripHtml(existingSummary).slice(0, 500).trim()))));
+                  truncateSummary(rawSummaryCandidate || '') !==
+                    existingSummary))));
 
       if (mayNeedSummary) {
         const sanitizedSummary = item.summary;
@@ -1239,9 +1255,18 @@ export function commitFetchedFeedResult(options: {
             (!existing.body_origin || existing.body_origin === 'empty') &&
             sanitizedSummary
           ) {
+            const healedOrigin = checkIsCrawledBody()
+              ? 'crawled'
+              : existing.has_content
+                ? normalizePersistedBodyOrigin(
+                    undefined,
+                    sanitizedSummary,
+                    getStoredContent() || '',
+                  )
+                : 'summary';
             articleUpdates.push('body_origin = ?');
-            params.push('summary');
-            existing.body_origin = 'summary';
+            params.push(healedOrigin);
+            existing.body_origin = healedOrigin;
           }
           needsUpdate = true;
           rankingInputChanged = true;
@@ -1402,11 +1427,13 @@ export function commitFetchedFeedResult(options: {
           ? existing.body_origin
           : undefined;
         if (!origin) {
-          origin = resolveArticleBodyOrigin({
-            bodyOrigin: item.bodyOrigin,
-            summary: existing.summary,
-            content: getStoredContent(),
-          });
+          origin = checkIsCrawledBody()
+            ? 'crawled'
+            : resolveArticleBodyOrigin({
+                bodyOrigin: shouldUpgradeContent ? item.bodyOrigin : undefined,
+                summary: existing.summary,
+                content: getStoredContent(),
+              });
         }
         if (shouldCrawlArticleBody(origin, crawlSettings.cssSelector)) {
           crawlCandidateIds.push(existing.id);
