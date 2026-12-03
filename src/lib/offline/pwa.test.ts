@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import vm from 'node:vm';
+import { parseHTML } from 'linkedom';
+import { describe, expect, it, vi } from 'vitest';
 
 const root = process.cwd();
 
@@ -114,7 +116,6 @@ describe('offline PWA contract', () => {
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
-    const { parseHTML } = await import('linkedom');
     const offlineHtml = readFileSync(
       resolve(root, 'static/offline.html'),
       'utf8',
@@ -261,10 +262,209 @@ describe('offline PWA contract', () => {
     expect(results.textContent).not.toContain('Fallback Story');
   });
 
+  it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
+    const offlineHtml = readFileSync(
+      resolve(root, 'static/offline.html'),
+      'utf8',
+    );
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
+
+    const {
+      window,
+      document,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Element,
+      Node,
+    } = parseHTML(offlineHtml);
+    const scrolledTargets: string[] = [];
+    (
+      HTMLElement.prototype as unknown as Record<string, unknown>
+    ).scrollIntoView = function (this: HTMLElement) {
+      scrolledTargets.push(this.id);
+    };
+    (HTMLElement.prototype as unknown as Record<string, unknown>).focus =
+      vi.fn();
+
+    const articleRecord = {
+      id: 'art-offline-1',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://publisher.example.com/essays/deep-dive',
+      title: 'Offline Footnotes',
+      read: true,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+      content: [
+        '<h2 id="heading">Clobber Attempt</h2>',
+        '<h2>Benchmarks</h2>',
+        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="http://www.publisher.example.com/essays/deep-dive/?utm_source=rss#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a> and <a id="encoded-slash-link" href="https://publisher.example.com/essays%2Fdeep-dive#fn1">encoded slash</a>.</p>',
+        '<details><summary>Notes</summary><ol><li id="fn1">Note 1 <a id="back-1" href="#fnref1">↩</a></li><li id="fn2">Note 2</li></ol></details>',
+      ].join(''),
+    };
+
+    const fakeIndexedDb = {
+      open: () => {
+        const req: Record<string, unknown> = {
+          result: {
+            objectStoreNames: {
+              contains: (name: string) =>
+                name === 'meta' || name === 'articles' || name === 'digests',
+            },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                objectStore: (storeName: string) => {
+                  if (storeName === 'meta') {
+                    return {
+                      get: () => ({ result: { value: 'admin' } }),
+                    };
+                  }
+                  if (storeName === 'articles') {
+                    return {
+                      getAll: () => ({ result: [articleRecord] }),
+                    };
+                  }
+                  return {
+                    getAll: () => ({ result: [] }),
+                  };
+                },
+              };
+              queueMicrotask(() => {
+                if (typeof tx.oncomplete === 'function') tx.oncomplete();
+              });
+              return tx;
+            },
+          },
+        };
+        queueMicrotask(() => {
+          if (typeof req.onsuccess === 'function') req.onsuccess();
+        });
+        return req;
+      },
+    };
+
+    class DomParserShim {
+      parseFromString(markup: string) {
+        return parseHTML(`<!doctype html><html><body>${markup}</body></html>`)
+          .document;
+      }
+    }
+
+    const fakeLocation = {
+      origin: 'http://localhost:4173',
+      pathname: '/articles/art-offline-1',
+      search: '',
+      hash: '#benchmarks',
+      reload: vi.fn(),
+    };
+
+    const fakeNavigator = { onLine: false };
+    const fakeCss = {
+      escape: (val: string) => val.replace(/[^a-zA-Z0-9_-]/g, '\\$&'),
+    };
+    const windowGlobal = new Proxy(
+      window as unknown as Record<string, unknown>,
+      {
+        get(target, prop) {
+          if (prop === 'location') return fakeLocation;
+          if (prop === 'navigator') return fakeNavigator;
+          if (prop === 'indexedDB') return fakeIndexedDb;
+          if (prop === 'DOMParser') return DomParserShim;
+          if (prop === 'CSS') return fakeCss;
+          if (prop === 'matchMedia') return () => ({ matches: true });
+          const val = target[prop as string];
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      },
+    );
+
+    vm.runInNewContext(offlineScript, {
+      window: windowGlobal,
+      document,
+      location: fakeLocation,
+      navigator: fakeNavigator,
+      indexedDB: fakeIndexedDb,
+      DOMParser: DomParserShim,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Element,
+      Node,
+      CSS: fakeCss,
+      URL,
+      URLSearchParams,
+      Promise,
+      Set,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Date,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    const body = document.querySelector('.article-body')!;
+    expect(body).toBeTruthy();
+    expect(document.getElementById('heading')?.textContent).toBe(
+      'Offline Footnotes',
+    );
+    expect(body.querySelector('#user-content-heading')?.textContent).toBe(
+      'Clobber Attempt',
+    );
+    expect(body.querySelector('#user-content-benchmarks')?.textContent).toBe(
+      'Benchmarks',
+    );
+    expect(body.querySelector('#user-content-fnref1')?.tagName).toBe('SUP');
+    expect(body.querySelector('#user-content-fn1')?.tagName).toBe('LI');
+
+    const cite1 = body.querySelector('#user-content-cite-1')!;
+    const cite2 = body.querySelector('#user-content-cite-2')!;
+    const extLink = body.querySelector('#user-content-ext-link')!;
+    const encodedSlashLink = body.querySelector(
+      '#user-content-encoded-slash-link',
+    )!;
+    expect(cite1.getAttribute('href')).toBe('#user-content-fn1');
+    expect(cite1.getAttribute('target')).toBeNull();
+    expect(cite2.getAttribute('href')).toBe('#user-content-fn2');
+    expect(cite2.getAttribute('target')).toBeNull();
+    expect(extLink.getAttribute('href')).toBe(
+      'https://other.example.org/ref#fn1',
+    );
+    expect(extLink.getAttribute('target')).toBe('_blank');
+    expect(encodedSlashLink.getAttribute('href')).toBe(
+      'https://publisher.example.com/essays%2Fdeep-dive#fn1',
+    );
+    expect(encodedSlashLink.getAttribute('target')).toBe('_blank');
+
+    // Initial #benchmarks hash scrolled on render
+    expect(scrolledTargets).toContain('user-content-benchmarks');
+
+    // Clicking #user-content-fn1 opens <details>, prevents navigation, and scrolls locally
+    const clickEvent = new window.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    }) as Event & { button: number };
+    Object.defineProperty(clickEvent, 'button', { value: 0 });
+    cite1.dispatchEvent(clickEvent);
+
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(body.querySelector('details')?.hasAttribute('open')).toBe(true);
+    expect(scrolledTargets.at(-1)).toBe('user-content-fn1');
+  });
+
   describe('offline hidden controls and focus management', () => {
     interface TestOfflineEnvOptions {
       pathname?: string;
       search?: string;
+      hash?: string;
+      origin?: string;
       onLine?: boolean;
       scope?: string | null;
       articles?: Array<Record<string, unknown>>;
@@ -289,8 +489,14 @@ describe('offline PWA contract', () => {
         HTMLAnchorElement,
         HTMLInputElement,
         Node,
-        DOMParser,
       } = parsed;
+
+      class DomParserShim {
+        parseFromString(markup: string) {
+          return parseHTML(`<!doctype html><html><body>${markup}</body></html>`)
+            .document;
+        }
+      }
 
       let focusedElement: Element | null = null;
       let lastFocusOptions: FocusOptions | undefined;
@@ -311,6 +517,12 @@ describe('offline PWA contract', () => {
           };
         }
       ).prototype;
+      const scrolledIds: string[] = [];
+      (htmlProto as Record<string, unknown>).scrollIntoView = function (
+        this: HTMLElement,
+      ) {
+        scrolledIds.push(this.id);
+      };
       htmlProto.focus = function (this: Element, focusOptions?: FocusOptions) {
         if (!document.contains(this)) return;
         if ((this as HTMLElement).hidden) return;
@@ -476,15 +688,17 @@ describe('offline PWA contract', () => {
 
       const listeners = new Map<string, Array<() => void>>();
       const fakeNavigator = { onLine: options.onLine ?? false };
+      const baseOrigin = options.origin ?? 'http://localhost:4173';
       const fakeLocation = {
         pathname: options.pathname ?? '/',
         search: options.search ?? '',
-        origin: 'http://localhost:4173',
+        hash: options.hash ?? '',
+        origin: baseOrigin,
         reload: () => undefined,
       };
       const SafeURL = class extends URL {
         constructor(input: string | URL, base?: string | URL) {
-          super(input, base ?? 'http://localhost:4173');
+          super(input, base ?? baseOrigin);
         }
       };
       const fakeWindow = {
@@ -529,7 +743,7 @@ describe('offline PWA contract', () => {
         HTMLAnchorElement,
         HTMLInputElement,
         Node,
-        DOMParser,
+        DomParserShim,
         SafeURL,
         URLSearchParams,
       );
@@ -548,6 +762,7 @@ describe('offline PWA contract', () => {
         results: document.getElementById('results') as HTMLElement,
         fakeNavigator,
         fakeWindow,
+        scrolledIds,
         articleStore,
         outboxStore,
         flush,
@@ -912,6 +1127,192 @@ describe('offline PWA contract', () => {
 
       expect(env.document.activeElement).toBe(env.heading);
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+    });
+
+    it('resolves legacy <a name> focus without removing <a href> from Tab order and skips initial hash scroll on triage rerender', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/articles/art-hash-focus',
+        hash: '#benchmarks',
+        articles: [
+          {
+            id: 'art-hash-focus',
+            url: 'https://publisher.example.com/posts/anchors',
+            read: true,
+            saved: false,
+            content: [
+              '<h2>Benchmarks</h2>',
+              '<p>Claim <a name="fnref1"></a><a id="cite-1" href="#fn1">[1]</a></p>',
+              '<p><a name="fn1"></a><a id="back-1" href="#fnref1">↩</a> Note 1</p>',
+            ].join(''),
+          },
+        ],
+      });
+
+      // Initial render honors location.hash (#benchmarks -> #user-content-benchmarks)
+      expect(env.scrolledIds).toEqual(['user-content-benchmarks']);
+      const benchmarksHeading = env.results.querySelector(
+        '#user-content-benchmarks',
+      ) as HTMLElement;
+      expect(env.document.activeElement).toBe(benchmarksHeading);
+      expect(benchmarksHeading.getAttribute('tabindex')).toBe('-1');
+
+      // Clicking #fn1 resolves legacy empty <a id="user-content-fn1"></a> to sibling <a href="#user-content-fnref1"> without setting tabindex="-1"
+      const citeLink = env.results.querySelector(
+        '#user-content-cite-1',
+      ) as HTMLAnchorElement;
+      const clickEvt = new env.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { button: number };
+      Object.defineProperty(clickEvt, 'button', { value: 0 });
+      citeLink.dispatchEvent(clickEvt);
+
+      const backLink = env.results.querySelector(
+        '#user-content-back-1',
+      ) as HTMLAnchorElement;
+      expect(clickEvt.defaultPrevented).toBe(true);
+      expect(env.scrolledIds.at(-1)).toBe('user-content-back-1');
+      expect(env.document.activeElement).toBe(backLink);
+      expect(backLink.hasAttribute('tabindex')).toBe(false);
+
+      // Subsequent triage action ('Save') preserves focus on [data-action="save"] without re-running initial #benchmarks hash scroll
+      env.scrolledIds.length = 0;
+      const saveBtn = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtn.focus();
+      saveBtn.click();
+      await env.flush();
+
+      const unsaveBtn = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(unsaveBtn.textContent).toBe('Unsave');
+      expect(env.document.activeElement).toBe(unsaveBtn);
+      expect(env.scrolledIds).toEqual([]);
+    });
+
+    it('queues offline actions with distinct UUIDs when crypto.randomUUID is available', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/',
+        articles: [{ id: 'art-1', title: 'Offline Action Story' }],
+      });
+
+      const saveButton = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveButton).toBeDefined();
+      saveButton.click();
+      await env.flush();
+
+      const queuedOutbox = Array.from(env.outboxStore.values());
+      expect(queuedOutbox).toHaveLength(1);
+      const queued = queuedOutbox[0]!;
+      expect(queued).toMatchObject({
+        scope: 'admin',
+        articleId: 'art-1',
+        type: 'save',
+        sequence: 1,
+        attempts: 0,
+        state: 'pending',
+      });
+      expect(queued.id).toMatch(
+        /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(queued.idempotencyKey).toMatch(
+        /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(String(queued.id).slice('offline-mutation-'.length)).not.toBe(
+        String(queued.idempotencyKey).slice('offline-idempotency-'.length),
+      );
+      expect(typeof queued.queuedAt).toBe('number');
+      expect(queued.nextAttemptAt).toBe(queued.queuedAt);
+    });
+
+    it('falls back to timestamp-random IDs in static/offline.js when crypto.randomUUID is unavailable over plain HTTP LAN', async () => {
+      const insecureCrypto = {
+        getRandomValues: globalThis.crypto.getRandomValues.bind(
+          globalThis.crypto,
+        ),
+      };
+      vi.stubGlobal('crypto', insecureCrypto);
+
+      const listEnv = await bootOfflinePage({
+        pathname: '/',
+        origin: 'http://192.168.1.50:3000',
+        articles: [{ id: 'art-lan-1', title: 'LAN Offline Story' }],
+      });
+
+      const listSaveBtn = listEnv.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      listSaveBtn.focus();
+      listSaveBtn.click();
+      await listEnv.flush();
+
+      const listQueued = Array.from(listEnv.outboxStore.values());
+      expect(listQueued).toHaveLength(1);
+      expect(listQueued[0]).toMatchObject({
+        scope: 'admin',
+        articleId: 'art-lan-1',
+        type: 'save',
+        sequence: 1,
+        state: 'pending',
+      });
+      expect(listQueued[0]!.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+      expect(listQueued[0]!.idempotencyKey).toMatch(
+        /^offline-idempotency-\d+-[a-z0-9]+$/,
+      );
+      expect(
+        String(listQueued[0]!.id).slice('offline-mutation-'.length),
+      ).not.toBe(
+        String(listQueued[0]!.idempotencyKey).slice(
+          'offline-idempotency-'.length,
+        ),
+      );
+
+      // Also verify reader auto-read + explicit triage when globalThis.crypto is undefined
+      vi.stubGlobal('crypto', undefined);
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/reader-lan-1',
+        origin: 'http://192.168.1.50:3000',
+        articles: [
+          {
+            id: 'reader-lan-1',
+            title: 'LAN Reader Story',
+            read: false,
+            saved: false,
+          },
+        ],
+      });
+
+      const readBtn = readerEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readBtn.textContent).toBe('Mark unread');
+      readBtn.focus();
+      readBtn.click();
+      await readerEnv.flush();
+
+      const saveBtn = readerEnv.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtn.focus();
+      saveBtn.click();
+      await readerEnv.flush();
+
+      expect(readerEnv.document.activeElement?.textContent).toBe('Unsave');
+      const readerQueued = Array.from(readerEnv.outboxStore.values());
+      expect(readerQueued.map((item) => item.type).sort()).toEqual([
+        'save',
+        'unread',
+      ]);
+      for (const item of readerQueued) {
+        expect(item.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+        expect(item.idempotencyKey).toMatch(
+          /^offline-idempotency-\d+-[a-z0-9]+$/,
+        );
+      }
     });
   });
 });

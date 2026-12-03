@@ -274,8 +274,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  stubDomGlobals();
   vi.clearAllMocks();
+  stubDomGlobals();
   mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
@@ -283,11 +283,15 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (mountedInstance) {
+    if (typeof globalThis.document === 'undefined') {
+      stubDomGlobals();
+    }
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
+  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {

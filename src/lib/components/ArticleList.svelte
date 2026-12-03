@@ -46,6 +46,11 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePrimaryExternalUrl,
+    resolveOverflowMenuDiscussionHeightAllowance,
+  } from '#lib/utils/article-links.ts';
   import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
@@ -121,6 +126,8 @@
     id: string;
     feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -401,7 +408,11 @@
     };
 
     if (mode === 'tab') {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(
+        articleExternalHref(article),
+        '_blank',
+        'noopener,noreferrer',
+      );
       openingTimeout = setTimeout(() => {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -1103,6 +1114,13 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'c') {
+      const targetDiscussionHref = resolveArticleDiscussionUrl(focusedArticle);
+      if (!targetDiscussionHref) return false;
+      e.preventDefault();
+      window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
     if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
       const isRejectedCard = Boolean(
@@ -1140,7 +1158,10 @@
   }
 
   async function shareArticle(article: Article) {
-    await shareArticleLink(article, 'Link copied');
+    await shareArticleLink(
+      { title: article.title, url: articleExternalHref(article) },
+      'Link copied',
+    );
   }
 
   function currentStreamOrigin(): string {
@@ -1196,10 +1217,14 @@
     );
   }
 
+  function articleExternalHref(article: Article): string {
+    return resolveArticlePrimaryExternalUrl(article) || article.url;
+  }
+
   function articleHref(article: Article): string {
     const mode = articleMode(article);
     return mode === 'tab'
-      ? article.url
+      ? articleExternalHref(article)
       : buildReaderArticleHref(article.id, {
           mode,
           from: currentStreamOrigin(),
@@ -1373,7 +1398,7 @@
 
   function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
-    articleId?: string,
+    article?: Article,
   ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
@@ -1382,17 +1407,17 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const targetArticle = articleId
-      ? articles.find((item: Article) => item.id === articleId)
-      : undefined;
     const omitsMobileHide = Boolean(
       savedOnly ||
-      targetArticle?.hidden ||
-      targetArticle?.thumbs_down ||
-      targetArticle?.rejected,
+      article?.hidden ||
+      article?.thumbs_down ||
+      article?.rejected,
     );
-    const fallbackMenuHeight =
+    const baseFallbackMenuHeight =
       omitsMobileHide || window.innerWidth >= 768 ? 106 : 154;
+    const fallbackMenuHeight =
+      baseFallbackMenuHeight +
+      (article ? resolveOverflowMenuDiscussionHeightAllowance(article) : 0);
     const measuredMenuHeight = menu
       ? Math.max(
           menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
@@ -1435,15 +1460,15 @@
 
   function prepareOverflowPointerDown(
     event: PointerEvent,
-    articleId: string,
+    article: Article,
   ): void {
     lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details, articleId),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -1451,12 +1476,12 @@
     armOverflowFocusScrollGuard();
   }
 
-  function handleOverflowToggle(event: Event, articleId: string): void {
+  function handleOverflowToggle(event: Event, article: Article): void {
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details) return;
 
     if (!details.open) {
-      clearClosedOverflowMenuState(articleId);
+      clearClosedOverflowMenuState(article.id);
       return;
     }
 
@@ -1473,10 +1498,10 @@
         }
       });
 
-    openOverflowArticleId = articleId;
+    openOverflowArticleId = article.id;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details, articleId),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -2267,6 +2292,7 @@
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
+      {@const discussionHref = resolveArticleDiscussionUrl(article)}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[35]={isOverflowOpen}
@@ -2648,6 +2674,35 @@
                     >
                   {/snippet}
                 </ToggleButton>
+                {#if discussionHref}
+                  <a
+                    href={discussionHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-card-action
+                    class="card-action-btn card-action-desktop no-underline"
+                    aria-label="Discuss {article.title}"
+                    title="Open discussion (c)"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      /></svg
+                    >
+                    <span class="hidden md:inline">Discuss</span>
+                  </a>
+                {/if}
               </div>
               <div
                 role="presentation"
@@ -2724,10 +2779,9 @@
                 <details
                   class="relative"
                   data-article-overflow
-                  onpointerdown={(e) =>
-                    prepareOverflowPointerDown(e, article.id)}
+                  onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
                   onfocusin={handleOverflowFocusIn}
-                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
+                  ontoggle={(e) => handleOverflowToggle(e, article)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
@@ -2796,6 +2850,35 @@
                         >
                         Hide
                       </button>
+                    {/if}
+                    {#if discussionHref}
+                      <a
+                        href={discussionHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="article-menu-item no-underline"
+                        aria-label="Open discussion for {article.title}"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                          /></svg
+                        >
+                        Open discussion
+                      </a>
                     {/if}
                     <button
                       type="button"
