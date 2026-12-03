@@ -76,6 +76,7 @@ describe('shouldStartCardSwipe and target guards', () => {
     expect(isCardControlTarget(makeTarget(['[data-article-overflow]']))).toBe(
       true,
     );
+    expect(isCardControlTarget(makeTarget(['[data-card-action]']))).toBe(true);
 
     const textNodeInsideButton = {
       parentElement: makeTarget(['button']),
@@ -137,15 +138,24 @@ describe('selection-aware and modified card body clicks', () => {
     ).toEqual({ action: 'open-article' });
   });
 
-  it('ignores body clicks when text is selected, target is a.article-card-link, or within swipe cooldown', () => {
+  it('ignores body clicks when text is selected, target is a.article-card-link or [data-card-action], or within swipe cooldown', () => {
     const linkTarget = makeTarget(['a.article-card-link']);
+    const actionLinkTarget = makeTarget(['[data-card-action]']);
     expect(isCardLinkTarget(linkTarget)).toBe(true);
+    expect(isCardLinkTarget(actionLinkTarget)).toBe(true);
 
     expect(
       resolveCardBodyClickAction({
         button: 0,
         type: 'click',
         target: linkTarget,
+      }),
+    ).toEqual({ action: 'ignore' });
+    expect(
+      resolveCardBodyClickAction({
+        button: 0,
+        type: 'click',
+        target: actionLinkTarget,
       }),
     ).toEqual({ action: 'ignore' });
 

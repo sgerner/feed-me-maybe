@@ -5,6 +5,7 @@ import {
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
+  BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
   assertPublicNetworkUrl,
   fetchSafe,
@@ -30,9 +31,6 @@ const SNAPSHOT_CONCURRENCY = 3;
 const MAX_SNAPSHOTS_PER_MIRROR = 5;
 const JINA_TIMEOUT_MS = 5_000;
 
-const ARCHIVE_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-
 export type ArchivedArticle = {
   archiveUrl: string;
   title: string;
@@ -42,7 +40,7 @@ export type ArchivedArticle = {
 
 function buildHeaders(): HeadersInit {
   return {
-    'User-Agent': ARCHIVE_USER_AGENT,
+    'User-Agent': BROWSER_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
@@ -1715,7 +1713,7 @@ async function tryJinaAi(
       jinaUrl,
       {
         headers: {
-          'User-Agent': ARCHIVE_USER_AGENT,
+          'User-Agent': BROWSER_USER_AGENT,
         },
         signal: AbortSignal.timeout(JINA_TIMEOUT_MS),
       },
