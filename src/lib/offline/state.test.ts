@@ -85,34 +85,49 @@ describe('offline article visibility', () => {
     );
   });
 
-  it('treats standalone rejected flag as rejected and clears hide_reason on restore', () => {
-    const aiRejected = {
-      id: 'article-ai-rejected',
-      url: 'https://example.com/rejected',
-      title: 'Rejected Story',
-      hidden: false,
-      rejected: true,
+  it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {
+    const autoHidden = {
+      id: 'pref-1',
+      url: 'https://example.com/pref',
+      title: 'Auto-hidden story',
+      read: false,
+      saved: false,
+      hidden: true,
+      thumbs_up: false,
       thumbs_down: false,
-      hide_reason: 'rejected' as const,
+      hide_reason: 'preference_model' as const,
     };
 
-    expect(matchesOfflineVisibility(aiRejected)).toBe(false);
-    expect(matchesOfflineVisibility(aiRejected, 'rejected')).toBe(true);
-    expect(matchesOfflineVisibility(aiRejected, 'hidden')).toBe(false);
-
-    const restored = applyMutationToArticle(aiRejected, 'restore');
-    expect(restored).toMatchObject({
-      hidden: false,
-      rejected: false,
-      thumbs_down: false,
-      hide_reason: null,
+    expect(applyMutationToArticle(autoHidden, 'read')).toMatchObject({
+      read: true,
+      hidden: true,
+      hide_reason: 'preference_model',
     });
-    expect(matchesOfflineVisibility(restored)).toBe(true);
+    expect(applyMutationToArticle(autoHidden, 'save')).toMatchObject({
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
 
-    const manualHidden = applyMutationToArticle(restored, 'hide');
-    expect(manualHidden).toMatchObject({
+    const explicitlyHidden = applyMutationToArticle(autoHidden, 'hide');
+    expect(explicitlyHidden).toMatchObject({
       hidden: true,
       hide_reason: 'manual_hide',
+    });
+
+    const rejected = applyMutationToArticle(autoHidden, 'thumbs_down');
+    expect(rejected).toMatchObject({
+      hidden: true,
+      thumbs_down: true,
+      rejected: true,
+      hide_reason: 'rejected',
+    });
+
+    expect(applyMutationToArticle(rejected, 'restore')).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+      hide_reason: null,
     });
   });
 });

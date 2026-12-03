@@ -1,31 +1,60 @@
-import type { OfflineArticle, OfflineMutationType } from './types';
+import type {
+  OfflineArticle,
+  OfflineHideReason,
+  OfflineMutationType,
+} from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
-export function matchesOfflineVisibility(
+export function isValidOfflineHideReason(
+  value: unknown,
+): value is OfflineHideReason {
+  return (
+    value === 'preference_model' ||
+    value === 'manual_hide' ||
+    value === 'rejected' ||
+    value === 'hide_on_open'
+  );
+}
+
+export function resolveOfflineHideReason(
   article: Pick<
     OfflineArticle,
-    | 'hidden'
-    | 'rejected'
-    | 'thumbs_down'
-    | 'feed_enabled'
-    | 'cleared_at'
-    | 'saved'
+    'hide_reason' | 'thumbs_down' | 'rejected' | 'hidden'
   >,
+): OfflineHideReason | null {
+  if (!article.hidden && !article.thumbs_down && !article.rejected) {
+    return null;
+  }
+  if (article.thumbs_down || article.rejected) {
+    return 'rejected';
+  }
+  if (isValidOfflineHideReason(article.hide_reason)) {
+    return article.hide_reason;
+  }
+  return 'manual_hide';
+}
+
+export function matchesOfflineVisibility(
+  article: {
+    hidden?: boolean | number | null;
+    rejected?: boolean | number | null;
+    thumbs_down?: boolean | number | null;
+    feed_enabled?: boolean | number | null;
+    cleared_at?: number | null;
+    saved?: boolean | number | null;
+  },
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
-  if (article.cleared_at != null && article.saved !== true) return false;
-  if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') {
-    return article.rejected === true || article.thumbs_down === true;
-  }
+  const isSaved = Boolean(article.saved);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  if (article.cleared_at != null && !isSaved) return false;
+  if (filter === 'hidden') return isHidden;
+  if (filter === 'rejected') return isRejected;
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
-  return (
-    article.hidden !== true &&
-    article.rejected !== true &&
-    article.thumbs_down !== true
-  );
+  return !isHidden && !isRejected;
 }
 
 export function mutationDedupeKey(
@@ -64,30 +93,25 @@ export function applyMutationToArticle(
         ...article,
         hidden: true,
         hide_reason:
-          article.rejected || article.thumbs_down ? 'rejected' : 'manual_hide',
+          article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
     case 'unhide':
       return {
         ...article,
         hidden: false,
-        rejected: false,
         thumbs_down: false,
-        hide_reason: null,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_up':
       return {
         ...article,
         thumbs_up: true,
-        rejected: false,
         thumbs_down: false,
-        ...(article.hidden
-          ? {
-              hide_reason:
-                article.hide_reason === 'rejected'
-                  ? 'manual_hide'
-                  : (article.hide_reason ?? 'manual_hide'),
-            }
-          : { hide_reason: null }),
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        ...(article.hide_reason === 'rejected'
+          ? { hide_reason: article.hidden ? 'manual_hide' : null }
+          : {}),
       };
     case 'unthumbs_up':
       return { ...article, thumbs_up: false };
@@ -95,10 +119,10 @@ export function applyMutationToArticle(
       return {
         ...article,
         thumbs_up: true,
-        rejected: false,
         thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
-        hide_reason: null,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_down':
       return {
@@ -113,9 +137,9 @@ export function applyMutationToArticle(
       return {
         ...article,
         thumbs_down: false,
-        rejected: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
-        hide_reason: null,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
   }
 }

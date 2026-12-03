@@ -15,9 +15,6 @@ export const DEFAULT_OFFLINE_LIMITS = {
   digests: 8,
 } as const;
 
-export type OfflineHideReason =
-  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
-
 export type OfflineMutationType =
   | 'read'
   | 'unread'
@@ -40,20 +37,27 @@ export type OfflineJsonValue =
   | OfflineJsonValue[]
   | { [key: string]: OfflineJsonValue };
 
+export type OfflineHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
+
 export interface OfflineArticle {
   id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
   content?: string | null;
   image_url?: string | null;
+  categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;
   feed_url?: string | null;
   feed_site_url?: string | null;
+  feed_category?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;

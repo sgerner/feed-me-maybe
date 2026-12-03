@@ -6,8 +6,13 @@
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
-  import { openOpmlImportPicker } from '#lib/feeds.ts';
+  import {
+    openOpmlImportPicker,
+    reconcileOpmlOfflineCache,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
 
   type AddedOnboardingFeed = {
     id: string;
@@ -41,39 +46,45 @@
     }
     return seeded;
   }
-
   let step = $state(1);
   const totalSteps = 2;
   let loading = $state(false);
   let importing = $state(false);
   let opmlError = $state('');
-  let feedImportStatus = $state('');
-  let feedImportStatusKind = $state<'success' | 'warning' | 'error' | 'info'>(
-    'info',
-  );
+  let feedImportResult = $state<OpmlImportResult | null>(null);
+  let feedImportErrorsOpen = $state(false);
   let setupError = $state('');
   let addedFeeds = $state<AddedOnboardingFeed[]>(
     seedAddedFeedsFromPageData(page.data.feeds),
   );
-
-  const existingCategories = $derived.by<string[]>(() => {
+  let importedFeedCount = $state(0);
+  const onboardingCategories = $derived.by<string[]>(() => {
     const base = Array.isArray(page.data.feedCategories)
       ? (page.data.feedCategories as string[])
       : [];
     const fromAdded = addedFeeds
       .map((feed) => feed.category || '')
       .filter((category) => category.length > 0);
-    return Array.from(new Set([...base, ...fromAdded]));
+    return Array.from(new Set([...base, ...fromAdded])).sort((left, right) =>
+      left.localeCompare(right),
+    );
   });
+  const hasAddedFeeds = $derived(
+    addedFeeds.length > 0 || importedFeedCount > 0,
+  );
 
   function finishFeeds(preserveImportStatus = false) {
     step = 2;
     opmlError = '';
     setupError = '';
-    if (!preserveImportStatus) feedImportStatus = '';
+    if (!preserveImportStatus) {
+      feedImportResult = null;
+      feedImportErrorsOpen = false;
+    }
   }
 
   function returnToFeedsStep() {
+    if (loading) return;
     step = 1;
     setupError = '';
   }
@@ -119,6 +130,44 @@
     opmlError = '';
   }
 
+  function syncAddedFeedsFromServerRows(
+    serverFeeds: Array<Record<string, unknown>>,
+  ) {
+    const parsedServer = seedAddedFeedsFromPageData(serverFeeds);
+    if (parsedServer.length === 0) return;
+
+    const matchedServer = Array.from(
+      { length: parsedServer.length },
+      () => false,
+    );
+    const reconciled: AddedOnboardingFeed[] = [];
+
+    for (const existing of addedFeeds) {
+      const matchIndex = parsedServer.findIndex(
+        (candidate, idx) =>
+          !matchedServer[idx] &&
+          (candidate.id === existing.id ||
+            (Boolean(existing.url) &&
+              Boolean(candidate.url) &&
+              candidate.url === existing.url)),
+      );
+      if (matchIndex >= 0) {
+        matchedServer[matchIndex] = true;
+        reconciled.push(parsedServer[matchIndex]);
+      } else {
+        reconciled.push(existing);
+      }
+    }
+
+    for (let idx = 0; idx < parsedServer.length; idx += 1) {
+      if (!matchedServer[idx]) {
+        reconciled.push(parsedServer[idx]);
+      }
+    }
+
+    addedFeeds = reconciled;
+  }
+
   async function refreshAddedFeedsFromServer() {
     try {
       const response = await fetch('/api/feeds');
@@ -127,16 +176,12 @@
         feeds?: Array<Record<string, unknown>>;
       };
       if (Array.isArray(payload.feeds) && payload.feeds.length > 0) {
-        recordAddedFeeds(payload.feeds[0], {
-          feeds: payload.feeds,
-          addAnother: false,
-        });
+        syncAddedFeedsFromServerRows(payload.feeds);
       }
     } catch {
       // Keep client-side list if background refresh fails
     }
   }
-
   function importOpml() {
     openOpmlImportPicker({
       isBusy: () => loading || importing,
@@ -145,6 +190,8 @@
       },
       onStart: () => {
         opmlError = '';
+        feedImportResult = null;
+        feedImportErrorsOpen = false;
       },
       onHttpError: (message) => {
         opmlError = message || 'Failed to import OPML';
@@ -152,25 +199,21 @@
       onNetworkError: () => {
         opmlError = 'Connection error';
       },
-      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
-        if (importErrors.length > 0) {
-          const firstError = importErrors[0];
-          feedImportStatus =
-            importedCount > 0
-              ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importErrors.length} could not be imported: ${firstError}`
-              : `No feeds were imported. ${importErrors.length} could not be imported: ${firstError}`;
-          feedImportStatusKind = importedCount > 0 ? 'warning' : 'error';
-        } else if (importedCount > 0) {
-          feedImportStatus = `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}.`;
-          feedImportStatusKind = 'success';
-        } else {
-          feedImportStatus = 'No new feeds were imported.';
-          feedImportStatusKind = 'info';
-        }
+      onSuccess: async (result) => {
+        feedImportResult = result;
+        const changedCount = result.added + result.updated;
+        feedImportErrorsOpen = changedCount === 0 && result.errors.length > 0;
 
-        if (importedCount > 0) {
+        if (changedCount > 0 || result.imported > 0) {
+          importedFeedCount += Math.max(changedCount, result.imported);
+          await reconcileOpmlOfflineCache(
+            String(page.data.userId || 'admin'),
+            result,
+          );
           await refreshAddedFeedsFromServer();
           finishFeeds(true);
+        } else if (result.unchanged > 0) {
+          await refreshAddedFeedsFromServer();
         }
       },
     });
@@ -251,7 +294,7 @@
 
       <FeedSubscriptionForm
         idPrefix="onboarding-feed"
-        categories={existingCategories}
+        categories={onboardingCategories}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}
@@ -288,7 +331,7 @@
                   <p class="truncate font-medium text-surface-100">
                     {added.title}
                   </p>
-                  {#if added.url}
+                  {#if added.url && added.url !== added.title}
                     <p class="truncate text-[11px] text-surface-400">
                       {added.url}
                     </p>
@@ -319,15 +362,16 @@
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
-
-        {#if addedFeeds.length > 0}
+        {#if hasAddedFeeds}
           <button
             type="button"
             class="btn preset-filled-primary-500 min-h-11 px-5"
-            onclick={() => finishFeeds(true)}
+            onclick={() => finishFeeds(Boolean(feedImportResult))}
             disabled={loading || importing}
           >
-            Continue ({addedFeeds.length})
+            {addedFeeds.length > 0
+              ? `Continue (${addedFeeds.length})`
+              : 'Continue'}
           </button>
         {:else}
           <button
@@ -340,18 +384,12 @@
           </button>
         {/if}
       </div>
-      {#if feedImportStatus}
-        <p
-          class="mt-3 text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mt-3"
+        />
       {/if}
       {#if opmlError}
         <p id="opml-error" class="mt-3 text-sm text-error-300" role="alert">
@@ -390,18 +428,12 @@
         AI summaries and recommendations are optional. You can configure them in
         Settings.
       </p>
-      {#if feedImportStatus}
-        <p
-          class="mx-auto mt-4 max-w-lg text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mx-auto mt-4 max-w-lg"
+        />
       {/if}
       <div
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
@@ -410,7 +442,7 @@
           type="button"
           onclick={returnToFeedsStep}
           disabled={loading}
-          class="btn preset-tonal min-h-11 px-4"
+          class="btn preset-tonal inline-flex min-h-11 items-center justify-center px-4"
         >
           Back
         </button>

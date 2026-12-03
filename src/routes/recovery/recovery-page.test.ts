@@ -1,0 +1,1073 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseHTML } from 'linkedom';
+import { compile, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+
+const memory = vi.hoisted(() => {
+  const stores = new Map<string, Map<string, unknown>>();
+  const meta = new Map<string, string | number>();
+  const keyFor = (record: unknown) => {
+    const value = record as { key?: string; id?: string };
+    return value.key ?? value.id ?? '';
+  };
+
+  for (const name of ['articles', 'digests', 'outbox']) {
+    stores.set(name, new Map());
+  }
+
+  return {
+    stores,
+    meta,
+    reset() {
+      for (const records of stores.values()) records.clear();
+      meta.clear();
+    },
+    normalizeOfflineScope: (scope: string) => scope.trim(),
+    scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+    async getAllRecords(name: string) {
+      return [...(stores.get(name)?.values() ?? [])];
+    },
+    async getMetaValue(key: string) {
+      return meta.get(key);
+    },
+    async putMetaValue(key: string, value: string | number) {
+      meta.set(key, value);
+    },
+    async clearOfflineStores() {
+      for (const records of stores.values()) records.clear();
+      meta.clear();
+    },
+    async putRecords(name: string, records: unknown[]) {
+      const store = stores.get(name)!;
+      for (const record of records) store.set(keyFor(record), record);
+    },
+    async putRecord(name: string, record: unknown) {
+      stores.get(name)!.set(keyFor(record), record);
+    },
+    async deleteRecord(name: string, key: string) {
+      stores.get(name)!.delete(key);
+    },
+    async replaceRecords(name: string, records: unknown[], removed: string[]) {
+      const store = stores.get(name)!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+    },
+  };
+});
+
+vi.mock('#lib/offline/db.ts', () => memory);
+
+import {
+  applyMutationsToCachedArticles,
+  cacheArticles,
+  enqueueOfflineMutations,
+  getCachedArticles,
+  resolveOfflineHideReason,
+} from '#lib/offline/index.ts';
+import type { OfflineMutation } from '#lib/offline/types.ts';
+import { cacheOfflineSnapshot } from '#lib/offline/store.ts';
+import * as recoveryClient from '#lib/client/recovery.ts';
+import * as focusUtils from '#lib/utils/focus.ts';
+import * as readerQueue from '#lib/reader-queue.ts';
+
+type ToastAction = {
+  label: string;
+  run: () => void | Promise<void>;
+};
+
+type ToastCall = {
+  message: string;
+  type?: string;
+  durationMs?: number;
+  action?: ToastAction;
+};
+
+type RecoveryPageMocks = {
+  fetchWithCsrf: ReturnType<
+    typeof vi.fn<(url: string, init?: RequestInit) => Promise<Response>>
+  >;
+  addToast: ReturnType<typeof vi.fn>;
+  goto: ReturnType<typeof vi.fn>;
+  invalidate: ReturnType<typeof vi.fn>;
+  redirectToLoginOnUnauthorized: ReturnType<typeof vi.fn>;
+  page: {
+    url: URL;
+    data: {
+      userId: string;
+      feeds: Array<{
+        id: string;
+        title: string;
+        category: string;
+        enabled: boolean;
+      }>;
+    };
+  };
+  offline: {
+    applyMutationsToCachedArticles: typeof applyMutationsToCachedArticles;
+    cacheArticles: typeof cacheArticles;
+    enqueueOfflineMutations: typeof enqueueOfflineMutations;
+    getCachedArticles: typeof getCachedArticles;
+    resolveOfflineHideReason: typeof resolveOfflineHideReason;
+  };
+  recoveryClient: typeof recoveryClient;
+  focusUtils: typeof focusUtils;
+  readerQueue: typeof readerQueue;
+};
+
+declare global {
+  var __recoveryPageTestMocks: RecoveryPageMocks | undefined;
+}
+
+const repoRoot = process.cwd();
+let tempDir = '';
+let svelteClient: typeof import('svelte');
+let RecoveryPageComponent: Parameters<typeof import('svelte').mount>[0];
+
+function createDomEnvironment() {
+  const dom = parseHTML(
+    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+  );
+  let activeEl: Element | null = dom.document.body;
+
+  const nodeProto = dom.Node.prototype;
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const getterCache = new Map<object, (() => Node | null) | null>();
+    const resolveSubclassGetter = (
+      proto: object | null,
+    ): (() => Node | null) | null => {
+      let current = proto;
+      while (current && current !== nodeProto) {
+        const desc = Object.getOwnPropertyDescriptor(current, prop);
+        if (desc?.get) return desc.get;
+        current = Object.getPrototypeOf(current);
+      }
+      return null;
+    };
+
+    Object.defineProperty(nodeProto, prop, {
+      get(this: Node) {
+        const proto = Object.getPrototypeOf(this) as object | null;
+        if (!proto) return null;
+        let getter = getterCache.get(proto);
+        if (getter === undefined) {
+          getter = resolveSubclassGetter(proto);
+          getterCache.set(proto, getter);
+        }
+        return getter ? getter.call(this) : null;
+      },
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(dom.document, 'activeElement', {
+    get() {
+      return activeEl;
+    },
+    configurable: true,
+  });
+
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+
+  dom.HTMLElement.prototype.focus = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+    setActiveElement(this);
+  };
+
+  dom.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (activeEl === this) {
+      setActiveElement(dom.document.body);
+    }
+  };
+
+  const selectProto = Object.getPrototypeOf(
+    dom.document.createElement('select'),
+  ) as object;
+  const selectValues = new WeakMap<object, string>();
+  Object.defineProperty(selectProto, 'value', {
+    get(this: HTMLSelectElement) {
+      if (selectValues.has(this)) return selectValues.get(this)!;
+      const firstOpt = this.querySelector('option');
+      return firstOpt?.getAttribute('value') ?? '';
+    },
+    set(this: HTMLSelectElement, next: unknown) {
+      const str = next == null ? '' : String(next);
+      selectValues.set(this, str);
+    },
+    configurable: true,
+  });
+
+  const optionProto = Object.getPrototypeOf(
+    dom.document.createElement('option'),
+  ) as object;
+  if (!Object.getOwnPropertyDescriptor(optionProto, 'value')?.set) {
+    Object.defineProperty(optionProto, 'value', {
+      get(this: HTMLOptionElement) {
+        return this.getAttribute('value') ?? this.textContent ?? '';
+      },
+      set(this: HTMLOptionElement, next: unknown) {
+        this.setAttribute('value', next == null ? '' : String(next));
+      },
+      configurable: true,
+    });
+  }
+
+  const toggleCheckbox = (el: HTMLElement) => {
+    const input = el as unknown as HTMLInputElement;
+    input.checked = !input.checked;
+    input.dispatchEvent(
+      new dom.Event('change', { bubbles: true, cancelable: true }),
+    );
+  };
+
+  dom.HTMLElement.prototype.click = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+
+    if (
+      this.tagName.toUpperCase() === 'INPUT' &&
+      (this.getAttribute('type') ?? '').toLowerCase() === 'checkbox'
+    ) {
+      toggleCheckbox(this);
+    }
+
+    const clickEvent = new dom.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    }) as MouseEvent;
+    Object.assign(clickEvent, { button: 0 });
+    this.dispatchEvent(clickEvent);
+  };
+
+  const eventTargetProto = Object.getPrototypeOf(dom.Node.prototype) as {
+    addEventListener: typeof EventTarget.prototype.addEventListener;
+    removeEventListener: typeof EventTarget.prototype.removeEventListener;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const boundListeners = new WeakMap<
+    object,
+    Map<string, WeakMap<EventListener, EventListener>>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byType = boundListeners.get(this);
+    if (!byType) {
+      byType = new Map();
+      boundListeners.set(this, byType);
+    }
+    let byFn = byType.get(type);
+    if (!byFn) {
+      byFn = new WeakMap();
+      byType.set(type, byFn);
+    }
+    let bound = byFn.get(listener);
+    if (!bound) {
+      bound = listener.bind(this);
+      byFn.set(listener, bound);
+    }
+    return origAdd.call(this, type, bound, options);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origRemove.call(this, type, listener, options);
+    }
+    const bound =
+      boundListeners.get(this)?.get(type)?.get(listener) ?? listener;
+    return origRemove.call(this, type, bound, options);
+  };
+
+  return dom;
+}
+
+function stubDomGlobals(dom: ReturnType<typeof parseHTML>) {
+  class StubMediaElement {}
+  const globalsToStub: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.document,
+    navigator: { userAgent: 'node', onLine: true },
+    fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+      globalThis.__recoveryPageTestMocks!.fetchWithCsrf(String(input), init),
+    HTMLElement: dom.HTMLElement,
+    HTMLButtonElement: dom.HTMLButtonElement ?? dom.HTMLElement,
+    HTMLHeadingElement: dom.HTMLHeadingElement ?? dom.HTMLElement,
+    HTMLInputElement: dom.HTMLInputElement ?? dom.HTMLElement,
+    HTMLMediaElement:
+      (dom as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      StubMediaElement,
+    Element: dom.Element,
+    Node: dom.Node,
+    Text: dom.Text,
+    Comment: dom.Comment,
+    DocumentFragment: dom.DocumentFragment,
+    Event: dom.Event,
+    CustomEvent: dom.CustomEvent,
+    KeyboardEvent: dom.KeyboardEvent ?? dom.Event,
+    MouseEvent: dom.MouseEvent ?? dom.Event,
+    MutationObserver: dom.MutationObserver,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  };
+
+  for (const [key, value] of Object.entries(globalsToStub)) {
+    vi.stubGlobal(key, value);
+  }
+}
+
+function makeRecoveryArticle(
+  index: number,
+  now = 1_700_000_000_000,
+): recoveryClient.RecoveryArticle {
+  const id = `rec-${String(index).padStart(3, '0')}`;
+  const isPref = index % 2 === 0;
+  return {
+    id,
+    feedId: 'feed-alpha',
+    feedTitle: 'Alpha Tech',
+    title: `Recovery Story ${index}`,
+    url: `https://alpha.example.com/${id}`,
+    read: false,
+    saved: false,
+    hidden: true,
+    rejected: false,
+    thumbsUp: false,
+    thumbsDown: false,
+    hideReason: isPref ? 'preference_model' : 'manual_hide',
+    stateChangedAt: now - index * 100,
+  };
+}
+
+async function flushUi() {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  svelteClient.flushSync?.();
+}
+
+describe('/recovery +page.svelte restores beyond the 100-item cached slice', () => {
+  let dom: ReturnType<typeof parseHTML>;
+  let mountedInstance: Record<string, unknown> | null = null;
+  let mocks: RecoveryPageMocks;
+  let toastCalls: ToastCall[];
+
+  beforeAll(async () => {
+    dom = createDomEnvironment();
+    stubDomGlobals(dom);
+
+    const svelteClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
+    ).href;
+    const svelteInternalClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
+    ).href;
+    const svelteInitOpsUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/init-operations.js',
+      ),
+    ).href;
+    const svelteDiscloseUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/disclose-version.js',
+      ),
+    ).href;
+    const svelteReactivityUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
+    ).href;
+
+    svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'recovery-page-test-'));
+
+    const rewriteSvelteRuntimeImports = (code: string) =>
+      code
+        .replace(
+          /from\s+['"]svelte\/internal\/init-operations['"]/g,
+          `from ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/init-operations['"]/g,
+          `import ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
+          `import ${JSON.stringify(svelteDiscloseUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/internal\/client['"]/g,
+          `from ${JSON.stringify(svelteInternalClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/reactivity['"]/g,
+          `from ${JSON.stringify(svelteReactivityUrl)}`,
+        );
+
+    const compileSvelteFile = async (relPath: string, outName: string) => {
+      const fullPath = path.join(repoRoot, relPath);
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const pre = await preprocess(raw, vitePreprocess(), {
+        filename: fullPath,
+      });
+      const comp = compile(pre.code, {
+        filename: fullPath,
+        generate: 'client',
+      });
+      const outPath = path.join(tempDir, outName);
+      fs.writeFileSync(outPath, rewriteSvelteRuntimeImports(comp.js.code));
+      return pathToFileURL(outPath).href;
+    };
+
+    const paginationUrl = await compileSvelteFile(
+      'src/lib/components/PaginationControl.svelte',
+      'PaginationControl.mjs',
+    );
+    const loadingStateUrl = await compileSvelteFile(
+      'src/lib/components/LoadingState.svelte',
+      'LoadingState.mjs',
+    );
+
+    const stubsPath = path.join(tempDir, 'stubs.mjs');
+    fs.writeFileSync(
+      stubsPath,
+      [
+        'export const goto = (...args) => globalThis.__recoveryPageTestMocks.goto(...args);',
+        'export const invalidate = (...args) => globalThis.__recoveryPageTestMocks.invalidate(...args);',
+        'export const page = {',
+        '  get url() { return globalThis.__recoveryPageTestMocks.page.url; },',
+        '  get data() { return globalThis.__recoveryPageTestMocks.page.data; },',
+        '};',
+        'export const addToast = (...args) => globalThis.__recoveryPageTestMocks.addToast(...args);',
+        'export const redirectToLoginOnUnauthorized = (...args) => globalThis.__recoveryPageTestMocks.redirectToLoginOnUnauthorized(...args);',
+        'export const fetchWithCsrf = (...args) => globalThis.__recoveryPageTestMocks.fetchWithCsrf(...args);',
+        'export const buildRecoveryUrlSearch = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildRecoveryUrlSearch(...args);',
+        'export const compareRecoveryOrder = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.compareRecoveryOrder(...args);',
+        'export const describeRecoveryEmptyState = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.describeRecoveryEmptyState(...args);',
+        'export const effectiveHideReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.effectiveHideReason(...args);',
+        'export const EMPTY_COUNTS = globalThis.__recoveryPageTestMocks.recoveryClient.EMPTY_COUNTS;',
+        'export const mapCachedToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.mapCachedToRecoveryArticle(...args);',
+        'export const matchesActiveReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveReason(...args);',
+        'export const matchesOfflineRecoveryQuery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesOfflineRecoveryQuery(...args);',
+        'export const parseRecoveryUrlFilters = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.parseRecoveryUrlFilters(...args);',
+        'export const projectOfflineRecovery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.projectOfflineRecovery(...args);',
+        'export const REASON_OPTIONS = globalThis.__recoveryPageTestMocks.recoveryClient.REASON_OPTIONS;',
+        'export const toOfflineCacheArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.toOfflineCacheArticle(...args);',
+        'export const createFocusGuard = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.createFocusGuard(...args);',
+        'export const findElementById = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.findElementById(...args);',
+        'export const focusElement = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.focusElement(...args);',
+        'export const guardAriaDisabledClick = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.guardAriaDisabledClick(...args);',
+        'export const isAriaDisabled = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.isAriaDisabled(...args);',
+        'export const restorePaginationFocus = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.restorePaginationFocus(...args);',
+        'export const applyMutationsToCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.applyMutationsToCachedArticles(...args);',
+        'export const cacheArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.cacheArticles(...args);',
+        'export const enqueueOfflineMutations = (...args) => globalThis.__recoveryPageTestMocks.offline.enqueueOfflineMutations(...args);',
+        'export const getCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.getCachedArticles(...args);',
+        'export const resolveOfflineHideReason = (...args) => globalThis.__recoveryPageTestMocks.offline.resolveOfflineHideReason(...args);',
+        'export const buildReaderArticleHref = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.buildReaderArticleHref(...args);',
+        'export const READER_QUEUE_STORAGE_KEY = globalThis.__recoveryPageTestMocks.readerQueue.READER_QUEUE_STORAGE_KEY;',
+        'export const serializeReaderQueue = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.serializeReaderQueue(...args);',
+        'export const validateStreamOrigin = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.validateStreamOrigin(...args);',
+      ].join('\n'),
+      'utf8',
+    );
+    const stubsUrl = pathToFileURL(stubsPath).href;
+
+    const pagePath = path.join(repoRoot, 'src/routes/recovery/+page.svelte');
+    const rawPage = fs.readFileSync(pagePath, 'utf8');
+    const prePage = await preprocess(rawPage, vitePreprocess(), {
+      filename: pagePath,
+    });
+    const compPage = compile(prePage.code, {
+      filename: pagePath,
+      generate: 'client',
+    });
+
+    const rewrittenPage = rewriteSvelteRuntimeImports(compPage.js.code)
+      .replace(
+        /from\s+['"]#lib\/components\/PaginationControl\.svelte['"]/g,
+        `from ${JSON.stringify(paginationUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/components\/LoadingState\.svelte['"]/g,
+        `from ${JSON.stringify(loadingStateUrl)}`,
+      )
+      .replace(
+        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/focus\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      );
+
+    const compiledPagePath = path.join(tempDir, 'RecoveryPage.client.mjs');
+    fs.writeFileSync(compiledPagePath, rewrittenPage, 'utf8');
+    globalThis.__recoveryPageTestMocks = {
+      fetchWithCsrf: vi.fn(),
+      addToast: vi.fn(),
+      goto: vi.fn(),
+      invalidate: vi.fn(),
+      redirectToLoginOnUnauthorized: vi.fn(),
+      page: {
+        url: new URL('http://localhost/recovery'),
+        data: { userId: 'reader', feeds: [] },
+      },
+      offline: {
+        applyMutationsToCachedArticles,
+        cacheArticles,
+        enqueueOfflineMutations,
+        getCachedArticles,
+        resolveOfflineHideReason,
+      },
+      recoveryClient,
+      focusUtils,
+      readerQueue,
+    };
+    const mod = (await import(pathToFileURL(compiledPagePath).href)) as {
+      default: Parameters<typeof import('svelte').mount>[0];
+    };
+    RecoveryPageComponent = mod.default;
+  });
+
+  beforeEach(() => {
+    memory.reset();
+    stubDomGlobals(dom);
+    const target = dom.document.getElementById('app')!;
+    target.innerHTML = '';
+    toastCalls = [];
+
+    mocks = {
+      fetchWithCsrf: vi.fn(),
+      addToast: vi.fn(
+        (
+          message: string,
+          type?: string,
+          durationMs?: number,
+          action?: ToastAction,
+        ) => {
+          toastCalls.push({ message, type, durationMs, action });
+        },
+      ),
+      goto: vi.fn(async () => undefined),
+      invalidate: vi.fn(async () => undefined),
+      redirectToLoginOnUnauthorized: vi.fn(() => false),
+      page: {
+        url: new URL('http://localhost/recovery'),
+        data: {
+          userId: 'reader',
+          feeds: [
+            {
+              id: 'feed-alpha',
+              title: 'Alpha Tech',
+              category: 'Systems',
+              enabled: true,
+            },
+          ],
+        },
+      },
+      offline: {
+        applyMutationsToCachedArticles,
+        cacheArticles,
+        enqueueOfflineMutations,
+        getCachedArticles,
+        resolveOfflineHideReason,
+      },
+      recoveryClient,
+      focusUtils,
+      readerQueue,
+    };
+    globalThis.__recoveryPageTestMocks = mocks;
+  });
+
+  afterEach(async () => {
+    if (mountedInstance) {
+      await svelteClient.unmount(mountedInstance);
+      mountedInstance = null;
+    }
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('pages beyond the 100-item cached slice with includeCounts=0 and supports single, cross-boundary batch, and Undo restores across all 3 pages', async () => {
+    const allItems = Array.from({ length: 120 }, (_, i) =>
+      makeRecoveryArticle(i),
+    );
+    // Seed offline snapshot with 150 unread feed items + 100 cached recovery items (rec-000..rec-099)
+    await cacheOfflineSnapshot('reader', {
+      articles: Array.from({ length: 150 }, (_, i) => ({
+        id: `feed-${String(i).padStart(3, '0')}`,
+        url: `https://alpha.example.com/feed-${i}`,
+        title: `Unread Feed ${i}`,
+        content: `<p>Feed body ${i}</p>`,
+        read: false,
+        saved: false,
+        hidden: false,
+        offline_rank_score: 500 - i,
+      })),
+      savedArticles: [],
+      recoveryArticles: allItems.slice(0, 100).map((item) => ({
+        ...recoveryClient.toOfflineCacheArticle(item),
+        content: `<p>Cached recovery body ${item.id}</p>`,
+      })),
+    });
+
+    const restoredIds = new Set<string>();
+    let lastOperationIds: string[] = [];
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          const parsed = new URL(url, 'http://localhost');
+          const cursor = parsed.searchParams.get('cursor');
+          const includeCounts =
+            parsed.searchParams.get('includeCounts') !== '0';
+          const active = allItems.filter((item) => !restoredIds.has(item.id));
+          let startIdx = 0;
+          if (cursor === 'cur-page-1') {
+            startIdx = active.findIndex((item) => item.id >= 'rec-050');
+          } else if (cursor === 'cur-page-2') {
+            startIdx = active.findIndex((item) => item.id >= 'rec-100');
+          }
+          const slice =
+            startIdx === -1 ? [] : active.slice(startIdx, startIdx + 50);
+          const nextCursor =
+            !cursor && active.length > 50
+              ? 'cur-page-1'
+              : cursor === 'cur-page-1' && active.length > startIdx + 50
+                ? 'cur-page-2'
+                : null;
+          return Response.json({
+            articles: slice,
+            nextCursor,
+            ...(includeCounts
+              ? {
+                  reasonCounts: {
+                    actionable: active.length,
+                    all: active.length,
+                    preference_model: active.filter(
+                      (a) => a.hideReason === 'preference_model',
+                    ).length,
+                    manual_hide: active.filter(
+                      (a) => a.hideReason === 'manual_hide',
+                    ).length,
+                    rejected: 0,
+                    hide_on_open: 0,
+                  },
+                  feeds: [
+                    {
+                      id: 'feed-alpha',
+                      title: 'Alpha Tech',
+                      enabled: true,
+                      count: active.length,
+                    },
+                  ],
+                }
+              : {}),
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: string;
+          };
+          lastOperationIds = body.articleIds;
+          for (const id of body.articleIds) restoredIds.add(id);
+          return Response.json({
+            operationId: `op-${body.articleIds.join(',')}`,
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          for (const id of lastOperationIds) restoredIds.delete(id);
+          return Response.json({
+            restoredArticleIds: lastOperationIds,
+            conflicts: [],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    expect(target.querySelectorAll('article')).toHaveLength(50);
+
+    // Click Load more twice to append page 2 (51..100) and page 3 (101..120, beyond the 100-item cached slice)
+    const findLoadMoreButton = () =>
+      Array.from(target.querySelectorAll('button')).find((btn) =>
+        btn.textContent?.includes('Load more'),
+      ) as HTMLButtonElement | undefined;
+
+    findLoadMoreButton()!.click();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(100);
+
+    findLoadMoreButton()!.click();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(120);
+    expect(findLoadMoreButton()).toBeUndefined();
+
+    // Verify append requests sent includeCounts=0
+    const recoveryFetchUrls = mocks.fetchWithCsrf.mock.calls
+      .map((call) => String(call[0]))
+      .filter((u) => u.startsWith('/api/article-state/recovery'));
+    expect(recoveryFetchUrls[1]).toContain('includeCounts=0');
+    expect(recoveryFetchUrls[2]).toContain('includeCounts=0');
+
+    // Offline cache quota remains capped at 100 recovery + 150 unread feed items
+    const cachedAfterPaging = await getCachedArticles('reader');
+    expect(cachedAfterPaging).toHaveLength(250);
+    expect(cachedAfterPaging.some((a) => a.id === 'rec-105')).toBe(false);
+
+    // Single restore on page-3 item rec-105 (beyond the 100-item cached slice)
+    const singleRestoreBtn = target.querySelector(
+      '#restore-rec-105',
+    ) as HTMLButtonElement;
+    expect(singleRestoreBtn).not.toBeNull();
+    singleRestoreBtn.click();
+    await flushUi();
+
+    expect(restoredIds.has('rec-105')).toBe(true);
+    expect(target.querySelectorAll('article')).toHaveLength(119);
+    expect(target.querySelector('#restore-rec-105')).toBeNull();
+
+    // Clicking Undo restores rec-105 AND preserves all 3 loaded pages (120 items, not truncated to 50)
+    const singleUndoAction = toastCalls.at(-1)?.action;
+    expect(singleUndoAction?.label).toBe('Undo');
+    await singleUndoAction!.run();
+    await flushUi();
+
+    expect(target.querySelectorAll('article')).toHaveLength(120);
+    expect(target.querySelector('#restore-rec-105')).not.toBeNull();
+
+    // Cross-boundary batch selection: cached rec-001 (page 1) + beyond-slice rec-110 & rec-111 (page 3)
+    for (const id of ['rec-001', 'rec-110', 'rec-111']) {
+      const checkbox = target.querySelector(
+        `#select-${id}`,
+      ) as HTMLInputElement;
+      checkbox.click();
+    }
+    await flushUi();
+
+    // Sticky mobile batch bar & native Svelte 5 indeterminate checkbox
+    const selectAllCheckbox = target.querySelector(
+      '#select-all-recovery',
+    ) as HTMLInputElement;
+    expect(selectAllCheckbox.indeterminate).toBe(true);
+    const stickyBar = selectAllCheckbox.closest('div.sticky') as HTMLElement;
+    expect(stickyBar?.getAttribute('class')).toContain('-top-3');
+    expect(stickyBar?.getAttribute('class')).toContain('z-20');
+
+    const batchRestoreBtn = target.querySelector(
+      '#batch-restore-button',
+    ) as HTMLButtonElement;
+    expect(batchRestoreBtn.textContent).toContain('Restore selected (3)');
+    batchRestoreBtn.click();
+    await flushUi();
+
+    expect(lastOperationIds).toEqual(['rec-001', 'rec-110', 'rec-111']);
+    expect(target.querySelectorAll('article')).toHaveLength(117);
+
+    // Cached rec-001 was updated in IndexedDB without inserting bodyless stubs for rec-110/rec-111
+    const cachedAfterBatch = await getCachedArticles('reader');
+    expect(cachedAfterBatch.find((a) => a.id === 'rec-001')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+      content: '<p>Cached recovery body rec-001</p>',
+    });
+    expect(cachedAfterBatch.some((a) => a.id === 'rec-110')).toBe(false);
+    expect(
+      cachedAfterBatch.filter((a) => a.id.startsWith('feed-')),
+    ).toHaveLength(150);
+
+    // Undo batch restore brings back all 3 items across page 1 and page 3
+    await toastCalls.at(-1)!.action!.run();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(120);
+    expect(target.querySelector('#restore-rec-001')).not.toBeNull();
+    expect(target.querySelector('#restore-rec-110')).not.toBeNull();
+    expect(target.querySelector('#restore-rec-111')).not.toBeNull();
+  });
+
+  it('vacates cached recovery slots on Page-1 batch restore so auto-refill and subsequent paging rotate beyond-slice items into the 100-item recovery quota', async () => {
+    const allItems = Array.from({ length: 120 }, (_, i) =>
+      makeRecoveryArticle(i),
+    );
+    await cacheOfflineSnapshot('reader', {
+      articles: Array.from({ length: 150 }, (_, i) => ({
+        id: `feed-${String(i).padStart(3, '0')}`,
+        url: `https://alpha.example.com/feed-${i}`,
+        title: `Unread Feed ${i}`,
+        content: `<p>Feed body ${i}</p>`,
+        read: false,
+        saved: false,
+        hidden: false,
+        offline_rank_score: 500 - i,
+      })),
+      savedArticles: [],
+      recoveryArticles: allItems.slice(0, 100).map((item) => ({
+        ...recoveryClient.toOfflineCacheArticle(item),
+        content: `<p>Cached recovery body ${item.id}</p>`,
+      })),
+    });
+
+    const restoredIds = new Set<string>();
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          const parsed = new URL(url, 'http://localhost');
+          const cursor = parsed.searchParams.get('cursor');
+          const active = allItems.filter((item) => !restoredIds.has(item.id));
+          if (!cursor) {
+            return Response.json({
+              articles: active.slice(0, 50),
+              nextCursor: 'cur-after-page-1',
+              reasonCounts: {
+                actionable: active.length,
+                all: active.length,
+                preference_model: 60,
+                manual_hide: 60,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: active.length,
+                },
+              ],
+            });
+          }
+          if (cursor === 'cur-after-page-1') {
+            const start = active.findIndex((a) => a.id >= 'rec-050');
+            return Response.json({
+              articles: active.slice(start, start + 50),
+              nextCursor: 'cur-after-page-2',
+            });
+          }
+          const start = active.findIndex((a) => a.id >= 'rec-100');
+          return Response.json({
+            articles: active.slice(start, start + 50),
+            nextCursor: null,
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+          };
+          for (const id of body.articleIds) restoredIds.add(id);
+          return Response.json({
+            operationId: 'op-page-1',
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // Select all 50 loaded items on Page 1 and restore them; auto-refill loads Page 2 (rec-050..rec-099)
+    (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
+    await flushUi();
+    (
+      target.querySelector('#batch-restore-button') as HTMLButtonElement
+    ).click();
+    await flushUi();
+
+    expect(target.querySelectorAll('article')).toHaveLength(50);
+    expect(target.querySelector('#restore-rec-050')).not.toBeNull();
+
+    // Click Load more to fetch Page 3 (rec-100..rec-119); because Page-1 slots were vacated, all 20 rotate into IndexedDB!
+    const loadMoreBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Load more'),
+    ) as HTMLButtonElement;
+    loadMoreBtn.click();
+    await flushUi();
+
+    expect(target.querySelectorAll('article')).toHaveLength(70);
+    const cached = await getCachedArticles('reader');
+    const cachedRecovery = cached.filter((a) => a.hidden);
+    expect(
+      cached.filter((a) => a.id.startsWith('feed-') && !a.hidden),
+    ).toHaveLength(150);
+    expect(cachedRecovery).toHaveLength(70);
+    expect(cachedRecovery.some((a) => a.id === 'rec-100')).toBe(true);
+    expect(cachedRecovery.some((a) => a.id === 'rec-119')).toBe(true);
+  });
+
+  it('queues batched restores into the offline outbox when network drops after paging beyond the 100-item cached slice', async () => {
+    const allItems = Array.from({ length: 115 }, (_, i) =>
+      makeRecoveryArticle(i),
+    );
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      recoveryArticles: allItems.slice(0, 100).map((item) => ({
+        ...recoveryClient.toOfflineCacheArticle(item),
+        content: `<p>Cached recovery body ${item.id}</p>`,
+      })),
+    });
+
+    let networkOnline = true;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (!networkOnline) {
+        throw new TypeError('Failed to fetch');
+      }
+      if (url.startsWith('/api/article-state/recovery')) {
+        const parsed = new URL(url, 'http://localhost');
+        const cursor = parsed.searchParams.get('cursor');
+        if (!cursor) {
+          return Response.json({
+            articles: allItems.slice(0, 50),
+            nextCursor: 'cur-1',
+            reasonCounts: {
+              actionable: 115,
+              all: 115,
+              preference_model: 58,
+              manual_hide: 57,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 115,
+              },
+            ],
+          });
+        }
+        if (cursor === 'cur-1') {
+          return Response.json({
+            articles: allItems.slice(50, 100),
+            nextCursor: 'cur-2',
+          });
+        }
+        return Response.json({
+          articles: allItems.slice(100, 115),
+          nextCursor: null,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const clickLoadMore = () =>
+      (
+        Array.from(target.querySelectorAll('button')).find((btn) =>
+          btn.textContent?.includes('Load more'),
+        ) as HTMLButtonElement
+      ).click();
+
+    clickLoadMore();
+    await flushUi();
+    clickLoadMore();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(115);
+
+    // Go offline while viewing page 3, select 1 cached item + 2 beyond-slice items, and batch restore
+    networkOnline = false;
+    for (const id of ['rec-002', 'rec-108', 'rec-114']) {
+      (target.querySelector(`#select-${id}`) as HTMLInputElement).click();
+    }
+    await flushUi();
+
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const batchRestoreBtn = target.querySelector(
+      '#batch-restore-button',
+    ) as HTMLButtonElement;
+    expect(batchRestoreBtn.textContent).toContain('Restore selected (3)');
+    batchRestoreBtn.click();
+    await flushUi();
+
+    // Outbox wrote all 3 mutations in a single batched replaceRecords('outbox', ...) call
+    const outboxCalls = replaceSpy.mock.calls.filter(
+      (call) => call[0] === 'outbox',
+    );
+    expect(outboxCalls).toHaveLength(1);
+    expect(outboxCalls[0][1]).toHaveLength(3);
+    replaceSpy.mockRestore();
+
+    const queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+    expect(queued.map((m) => `${m.articleId}:${m.type}`)).toEqual([
+      'rec-002:restore',
+      'rec-108:restore',
+      'rec-114:restore',
+    ]);
+    expect(target.querySelectorAll('article')).toHaveLength(112);
+    expect(toastCalls.at(-1)?.message).toBe(
+      '3 restores queued — will sync when you’re online',
+    );
+
+    // Cached rec-002 updated locally; beyond-slice rec-108/rec-114 not inserted as bodyless stubs
+    const cached = await getCachedArticles('reader');
+    expect(cached.find((a) => a.id === 'rec-002')?.hidden).toBe(false);
+    expect(cached.some((a) => a.id === 'rec-108')).toBe(false);
+  });
+});

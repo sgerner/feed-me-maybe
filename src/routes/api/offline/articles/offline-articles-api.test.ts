@@ -6,279 +6,600 @@ describe('GET /api/offline/articles', () => {
   let testDb: TestDbHandle;
 
   beforeAll(() => {
-    testDb = createTestDb('feed-me-maybe-offline-articles-');
+    testDb = createTestDb('feed-me-maybe-offline-articles-api-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
   });
 
   afterAll(() => {
     testDb.cleanup();
   });
 
-  beforeEach(() => {
-    testDb.reset();
-    const now = Date.now();
-    testDb.db
-      .prepare(
-        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run('feed-1', 'https://example.com/rss', 'Science Daily', 1, now, now);
-    testDb.db
-      .prepare(
-        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(
-        'feed-paused',
-        'https://example.com/paused',
-        'Paused Feed',
-        0,
-        now,
-        now,
-      );
-  });
-
-  it('requires authentication', async () => {
+  it('rejects unauthenticated requests with 401', async () => {
     const { GET } = await import('./+server');
-    await expect(
-      GET({ locals: { sessionId: null } } as never),
-    ).rejects.toMatchObject({ status: 401 });
+    await expect(GET({ locals: {} } as never)).rejects.toMatchObject({
+      status: 401,
+    });
   });
 
-  it('hydrates a bounded 100-item recovery slice with hide_reason and includes hide_reason on hidden/rejected saved items', async () => {
+  it('hydrates a bounded 100-item recovery slice with full hide_reason and rejected fidelity across recoveryArticles and savedArticles', async () => {
     const { GET } = await import('./+server');
     const db = testDb.db;
-    const now = 1_700_000_000_000;
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, site_url, category, open_mode, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'reader', ?, ?, ?)`,
+    );
+    insertFeed.run(
+      'feed-active',
+      'https://active.example/rss.xml',
+      'Active Systems',
+      'https://active.example',
+      'Systems',
+      1,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-paused',
+      'https://paused.example/rss.xml',
+      'Paused Digest',
+      'https://paused.example',
+      'Digest',
+      0,
+      now,
+      now,
+    );
 
     const insertArticle = db.prepare(
-      `INSERT INTO articles (
-        id, feed_id, url, title, summary, content, read, saved, saved_at,
-        hidden, hidden_at, rejected, thumbs_down, rejected_at, cleared_at,
-        fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO articles
+        (id, feed_id, url, title, categories, published_at, fetched_at,
+         read, saved, saved_at, hidden, hidden_at,
+         rejected, thumbs_down, rejected_at, cleared_at,
+         created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertInteraction = db.prepare(
-      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
     );
 
-    // 1 visible unread item
-    insertArticle.run(
-      'unread-1',
-      'feed-1',
-      'https://example.com/u1',
-      'Unread 1',
-      'Unread summary',
-      '<p>Unread body</p>',
-      0,
-      0,
-      null,
-      0,
-      null,
-      0,
-      0,
-      null,
-      null,
-      now,
-      now,
-      now,
-    );
-
-    // Saved items: 1 visible, 1 auto-hidden, 1 rejected without thumbs_down
+    // Saved items: visible, preference_model hidden, legacy thumbs_down=1/rejected=0, standalone rejected=1/thumbs_down=0, and hide_on_open
     insertArticle.run(
       'saved-visible',
-      'feed-1',
-      'https://example.com/sv',
-      'Saved Visible',
-      'Summary',
-      '<p>Body</p>',
+      'feed-active',
+      'https://active.example/saved-visible',
+      'Saved Visible Story',
+      '["Systems"]',
+      now - 500,
+      now - 500,
       0,
       1,
-      now - 10,
+      now - 100,
       0,
       null,
       0,
       0,
       null,
       null,
-      now - 10,
       now,
       now,
     );
     insertArticle.run(
-      'saved-auto-hidden',
-      'feed-1',
-      'https://example.com/sah',
-      'Saved Auto Hidden',
-      'Summary',
-      '<p>Body</p>',
+      'saved-pref-hidden',
+      'feed-active',
+      'https://active.example/saved-pref',
+      'Saved Auto-Hidden Story',
+      '["Systems"]',
+      now - 600,
+      now - 600,
       0,
       1,
-      now - 20,
+      now - 200,
       1,
-      now - 20,
+      now - 250,
       0,
       0,
       null,
       null,
-      now - 20,
       now,
       now,
     );
     insertInteraction.run(
-      'ui-sah',
-      'saved-auto-hidden',
+      'int-saved-pref',
+      'saved-pref-hidden',
       'hide',
-      now - 20,
+      now - 250,
       '{"auto":true,"reason":"preference_model"}',
     );
 
     insertArticle.run(
-      'saved-rejected',
-      'feed-1',
-      'https://example.com/sr',
-      'Saved Rejected',
-      'Summary',
-      '<p>Body</p>',
+      'saved-legacy-thumbs-down',
+      'feed-active',
+      'https://active.example/saved-legacy-td',
+      'Saved Legacy Thumbs Down',
+      '["Systems"]',
+      now - 700,
+      now - 700,
+      1,
+      1,
+      now - 300,
+      1,
+      now - 350,
       0,
       1,
-      now - 30,
-      0,
+      now - 350,
       null,
-      1,
-      0,
-      now - 30,
-      null,
-      now - 30,
       now,
       now,
     );
 
-    // Cleared hidden item should be excluded from recoveryArticles
+    insertArticle.run(
+      'saved-standalone-rejected',
+      'feed-paused',
+      'https://paused.example/saved-rejected',
+      'Saved Standalone Rejected',
+      '["Digest"]',
+      now - 800,
+      now - 800,
+      0,
+      1,
+      now - 400,
+      0,
+      null,
+      1,
+      0,
+      now - 450,
+      null,
+      now,
+      now,
+    );
+
+    // Cleared hidden item must be excluded from recoveryArticles
     insertArticle.run(
       'cleared-hidden',
-      'feed-1',
-      'https://example.com/ch',
-      'Cleared Hidden',
-      'Summary',
-      '<p>Body</p>',
+      'feed-active',
+      'https://active.example/cleared-hidden',
+      'Cleared Hidden Story',
+      '["Systems"]',
+      now - 900,
+      now - 900,
       0,
       0,
       null,
       1,
-      now,
+      now - 10,
       0,
       0,
       null,
-      now,
-      now,
+      now - 5,
       now,
       now,
     );
 
-    // 105 non-saved recovery items across all 4 hide reasons (including paused feed)
+    // Seed 60 newer hide_on_open items + 80 older actionable items (total 140 non-saved recovery items)
+    // Actionable items must take priority in the 100-item bounded slice so hide_on_open reads do not crowd them out.
     db.transaction(() => {
-      for (let i = 0; i < 105; i += 1) {
-        const id = `rec-${i.toString().padStart(3, '0')}`;
-        const ts = now - (i + 1) * 1000;
-        const bucket = i % 4;
-        const feedId = i % 5 === 0 ? 'feed-paused' : 'feed-1';
-        const isRejected = bucket === 2 ? 1 : 0;
-        const isThumbsDown = bucket === 2 && i % 8 === 2 ? 1 : 0;
+      for (let i = 0; i < 60; i += 1) {
+        const id = `open-${String(i).padStart(2, '0')}`;
+        const ts = now - 1_000 - i * 10;
         insertArticle.run(
           id,
-          feedId,
-          `https://example.com/${id}`,
-          `Recovery ${i}`,
-          `Cached summary ${i}`,
-          `<p>Cached content ${i}</p>`,
-          bucket === 3 ? 1 : 0,
+          'feed-active',
+          `https://active.example/${id}`,
+          `Opened Story ${i}`,
+          '["Systems"]',
+          ts,
+          ts,
+          1,
           0,
           null,
-          bucket === 2 && !isThumbsDown ? 0 : 1,
-          bucket === 2 && !isThumbsDown ? null : ts,
-          isRejected,
-          isThumbsDown,
-          isRejected ? ts : null,
-          null,
+          1,
           ts,
+          0,
+          0,
+          null,
+          null,
           now,
           now,
         );
-        if (bucket === 0) {
+        insertInteraction.run(
+          `int-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"hide_on_open"}',
+        );
+      }
+
+      for (let i = 0; i < 80; i += 1) {
+        const id = `act-${String(i).padStart(2, '0')}`;
+        const ts = now - 10_000 - i * 10;
+        const feedId = i % 2 === 0 ? 'feed-active' : 'feed-paused';
+        if (i % 4 === 0) {
+          // preference_model
+          insertArticle.run(
+            id,
+            feedId,
+            `https://active.example/${id}`,
+            `Auto Hidden ${i}`,
+            '["Systems"]',
+            ts,
+            ts,
+            0,
+            0,
+            null,
+            1,
+            ts,
+            0,
+            0,
+            null,
+            null,
+            now,
+            now,
+          );
           insertInteraction.run(
-            `ui-${id}`,
+            `int-${id}`,
             id,
             'hide',
             ts,
             '{"auto":true,"reason":"preference_model"}',
           );
-        } else if (bucket === 1) {
-          insertInteraction.run(`ui-${id}`, id, 'hide', ts, '{}');
-        } else if (bucket === 3) {
-          insertInteraction.run(
-            `ui-${id}`,
+        } else if (i % 4 === 1) {
+          // manual_hide
+          insertArticle.run(
             id,
-            'hide',
+            feedId,
+            `https://active.example/${id}`,
+            `Manual Hidden ${i}`,
+            '["Systems"]',
             ts,
-            '{"auto":true,"reason":"hide_on_open"}',
+            ts,
+            0,
+            0,
+            null,
+            1,
+            ts,
+            0,
+            0,
+            null,
+            null,
+            now,
+            now,
+          );
+          insertInteraction.run(`int-${id}`, id, 'hide', ts, '{}');
+        } else if (i % 4 === 2) {
+          // standalone rejected = 1, thumbs_down = 0
+          insertArticle.run(
+            id,
+            feedId,
+            `https://active.example/${id}`,
+            `Standalone Rejected ${i}`,
+            '["Systems"]',
+            ts,
+            ts,
+            0,
+            0,
+            null,
+            0,
+            null,
+            1,
+            0,
+            ts,
+            null,
+            now,
+            now,
+          );
+        } else {
+          // legacy thumbs_down = 1, rejected = 0
+          insertArticle.run(
+            id,
+            feedId,
+            `https://active.example/${id}`,
+            `Legacy Thumbs Down ${i}`,
+            '["Systems"]',
+            ts,
+            ts,
+            0,
+            0,
+            null,
+            1,
+            ts,
+            0,
+            1,
+            ts,
+            null,
+            now,
+            now,
           );
         }
       }
     })();
 
-    const res = await GET({ locals: { sessionId: 'sess-1' } } as never);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('cache-control')).toContain('no-store');
+    const response = await GET({ locals: { sessionId: 'sess-1' } } as never);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe(
+      'private, no-store, max-age=0',
+    );
 
-    const payload = (await res.json()) as {
+    const payload = (await response.json()) as {
       articles: OfflineArticle[];
       savedArticles: OfflineArticle[];
       recoveryArticles: OfflineArticle[];
     };
 
-    expect(payload.articles.map((a) => a.id)).toEqual(['unread-1']);
+    // Bounded at 100 items: all 80 actionable items + 20 newest hide_on_open items, excluding cleared and saved items
     expect(payload.recoveryArticles).toHaveLength(100);
-    expect(payload.recoveryArticles.map((a) => a.id)).not.toContain(
-      'cleared-hidden',
-    );
-    expect(payload.recoveryArticles[0]).toMatchObject({
-      id: 'rec-000',
-      hide_reason: 'preference_model',
-      summary: 'Cached summary 0',
-      content: '<p>Cached content 0</p>',
-      state_changed_at: now - 1000,
-    });
-    expect(payload.recoveryArticles[1]).toMatchObject({
-      id: 'rec-001',
-      hide_reason: 'manual_hide',
-    });
-    expect(payload.recoveryArticles[2]).toMatchObject({
-      id: 'rec-002',
-      rejected: 1,
-      hide_reason: 'rejected',
-    });
-    expect(payload.recoveryArticles[3]).toMatchObject({
-      id: 'rec-003',
-      hide_reason: 'hide_on_open',
-    });
-    // Oldest 5 beyond 100 limit are excluded
-    expect(payload.recoveryArticles.some((a) => a.id === 'rec-100')).toBe(
+    expect(
+      payload.recoveryArticles.some((item) => item.id === 'cleared-hidden'),
+    ).toBe(false);
+    expect(payload.recoveryArticles.some((item) => Boolean(item.saved))).toBe(
       false,
     );
 
-    const savedById = new Map(payload.savedArticles.map((a) => [a.id, a]));
-    expect(savedById.get('saved-visible')).toMatchObject({
+    const byReason = payload.recoveryArticles.reduce<Record<string, number>>(
+      (acc, item) => {
+        const key = String(item.hide_reason);
+        acc[key] = (acc[key] || 0) + 1;
+        return acc;
+      },
+      {},
+    );
+    expect(byReason).toEqual({
+      preference_model: 20,
+      manual_hide: 20,
+      rejected: 40,
+      hide_on_open: 20,
+    });
+
+    // Both standalone rejected=1/thumbs_down=0 and legacy thumbs_down=1/rejected=0 normalize rejected=1 and hide_reason='rejected'
+    const standaloneRec = payload.recoveryArticles.find(
+      (item) => item.id === 'act-02',
+    );
+    expect(standaloneRec).toMatchObject({
+      rejected: 1,
+      thumbs_down: 0,
+      hide_reason: 'rejected',
+      state_changed_at: now - 10_020,
+    });
+    const legacyRec = payload.recoveryArticles.find(
+      (item) => item.id === 'act-03',
+    );
+    expect(legacyRec).toMatchObject({
+      rejected: 1,
+      thumbs_down: 1,
+      hide_reason: 'rejected',
+      state_changed_at: now - 10_030,
+    });
+
+    // Saved articles preserve exact hide_reason + state_changed_at when hidden/rejected and null when visible
+    expect(
+      payload.savedArticles.find((item) => item.id === 'saved-visible'),
+    ).toMatchObject({
       rejected: 0,
       hide_reason: null,
       state_changed_at: null,
     });
-    expect(savedById.get('saved-auto-hidden')).toMatchObject({
-      hidden: 1,
+    expect(
+      payload.savedArticles.find((item) => item.id === 'saved-pref-hidden'),
+    ).toMatchObject({
       rejected: 0,
       hide_reason: 'preference_model',
-      state_changed_at: now - 20,
+      state_changed_at: now - 250,
     });
-    expect(savedById.get('saved-rejected')).toMatchObject({
+    expect(
+      payload.savedArticles.find(
+        (item) => item.id === 'saved-legacy-thumbs-down',
+      ),
+    ).toMatchObject({
       rejected: 1,
+      thumbs_down: 1,
       hide_reason: 'rejected',
-      state_changed_at: now - 30,
+      state_changed_at: now - 350,
     });
+    expect(
+      payload.savedArticles.find(
+        (item) => item.id === 'saved-standalone-rejected',
+      ),
+    ).toMatchObject({
+      rejected: 1,
+      thumbs_down: 0,
+      hide_reason: 'rejected',
+      state_changed_at: now - 450,
+      feed_enabled: 0,
+      feed_category: 'Digest',
+    });
+  });
+
+  it('shares exact hide-reason classification with GET /api/article-state/recovery (including same-ms rowid tie-breaking) and supports paging + restoring beyond the 100-item cached slice', async () => {
+    const { GET: getOfflineSnapshot } = await import('./+server');
+    const { GET: getLiveRecovery } =
+      await import('../../article-state/recovery/+server');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, open_mode, enabled, created_at, updated_at)
+       VALUES ('feed-parity', 'https://parity.example/rss.xml', 'Parity Feed', 'Tech', 'reader', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, content, published_at, fetched_at,
+         read, saved, hidden, hidden_at, rejected, rejected_at, thumbs_down, created_at, updated_at
+       ) VALUES (?, 'feed-parity', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    db.transaction(() => {
+      // Same-millisecond tie-break: first auto-hidden by preference_model, then unhidden and manually re-hidden in same ms
+      insertArticle.run(
+        'tie-manual-after-pref',
+        'guid-tie-1',
+        'https://parity.example/tie-1',
+        'Same-ms Manual Wins',
+        '<p>Body</p>',
+        now - 500,
+        now - 500,
+        0,
+        1,
+        now - 100,
+        0,
+        null,
+        0,
+        now,
+        now,
+      );
+      insertInteraction.run(
+        'ui-tie-1a',
+        'tie-manual-after-pref',
+        'hide',
+        now - 100,
+        JSON.stringify({ auto: true, reason: 'preference_model' }),
+      );
+      insertInteraction.run(
+        'ui-tie-1b',
+        'tie-manual-after-pref',
+        'restore',
+        now - 100,
+        null,
+      );
+      insertInteraction.run(
+        'ui-tie-1c',
+        'tie-manual-after-pref',
+        'hide',
+        now - 100,
+        JSON.stringify({ source: 'manual' }),
+      );
+
+      // Seed 129 more recovery items (total 130 > 100 cached slice) spanning all 4 hide reasons
+      for (let i = 1; i <= 129; i += 1) {
+        const id = `slice-${String(i).padStart(3, '0')}`;
+        const ts = now - 1_000 - i * 10;
+        const mod = i % 4;
+        const isRejected = mod === 2;
+        insertArticle.run(
+          id,
+          `guid-${id}`,
+          `https://parity.example/${id}`,
+          `Parity Item ${id}`,
+          '<p>Body</p>',
+          ts,
+          ts,
+          mod === 3 ? 1 : 0,
+          isRejected ? 0 : 1,
+          isRejected ? null : ts,
+          isRejected ? 1 : 0,
+          isRejected ? ts : null,
+          0,
+          now,
+          now,
+        );
+        if (mod === 0) {
+          insertInteraction.run(
+            `ui-${id}`,
+            id,
+            'hide',
+            ts,
+            JSON.stringify({ auto: true, reason: 'preference_model' }),
+          );
+        } else if (mod === 3) {
+          insertInteraction.run(`ui-${id}`, id, 'hide', ts, null);
+        }
+      }
+    })();
+
+    const offlineRes = await getOfflineSnapshot({
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    const offlineJson = (await offlineRes.json()) as {
+      recoveryArticles: OfflineArticle[];
+    };
+    expect(offlineJson.recoveryArticles).toHaveLength(100);
+
+    // Page through all 130 items on GET /api/article-state/recovery (page 1 with counts, pages 2 & 3 with includeCounts=0)
+    const liveAll: Array<{ id: string; hideReason: string }> = [];
+    let cursor: string | null = null;
+    let pageNum = 0;
+    do {
+      pageNum += 1;
+      const qs = new URLSearchParams({
+        limit: '50',
+        reason: 'all',
+        ...(cursor ? { cursor, includeCounts: '0' } : {}),
+      });
+      const res = await getLiveRecovery({
+        locals: { sessionId: 'sess-1' },
+        url: new URL(`http://localhost/api/article-state/recovery?${qs}`),
+      } as never);
+      const body = (await res.json()) as {
+        articles: Array<{ id: string; hideReason: string }>;
+        nextCursor: string | null;
+        reasonCounts?: unknown;
+      };
+      if (pageNum > 1) {
+        expect(body.reasonCounts).toBeUndefined();
+      } else {
+        expect(body.reasonCounts).toBeDefined();
+      }
+      liveAll.push(...body.articles);
+      cursor = body.nextCursor;
+    } while (cursor);
+
+    expect(pageNum).toBe(3);
+    expect(liveAll).toHaveLength(130);
+
+    const liveReasonById = new Map(
+      liveAll.map((item) => [item.id, item.hideReason]),
+    );
+    expect(liveReasonById.get('tie-manual-after-pref')).toBe('manual_hide');
+
+    // Every single item in the 100-item offline recovery slice has the exact same hide_reason as the live recovery API
+    for (const cached of offlineJson.recoveryArticles) {
+      expect(cached.hide_reason, `hide_reason parity for ${cached.id}`).toBe(
+        liveReasonById.get(cached.id),
+      );
+    }
+
+    // Restore beyond-slice items from Page 3 (slice-120, slice-122) and verify Undo restores their exact hide_reason
+    const offlineIds = new Set(offlineJson.recoveryArticles.map((a) => a.id));
+    expect(offlineIds.has('slice-120')).toBe(false);
+    expect(offlineIds.has('slice-122')).toBe(false);
+
+    const op = applyArticleState({
+      articleIds: ['slice-120', 'slice-122'],
+      action: 'restore',
+    });
+    expect(op.changes.every((c) => c.changed)).toBe(true);
+
+    const undo = undoArticleState(op.operationId);
+    expect([...undo.restoredArticleIds].sort()).toEqual([
+      'slice-120',
+      'slice-122',
+    ]);
+
+    const verifyPage3 = await getLiveRecovery({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/api/article-state/recovery?limit=50&reason=all&q=120+OR+122',
+      ),
+    } as never);
+    const verifyBody = (await verifyPage3.json()) as {
+      articles: Array<{ id: string; hideReason: string }>;
+    };
+    expect(
+      verifyBody.articles.find((a) => a.id === 'slice-120')?.hideReason,
+    ).toBe('preference_model');
+    expect(
+      verifyBody.articles.find((a) => a.id === 'slice-122')?.hideReason,
+    ).toBe('rejected');
   });
 });
