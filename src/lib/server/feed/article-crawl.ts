@@ -239,7 +239,7 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
-    now?: number;
+    now?: number | (() => number);
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
@@ -274,7 +274,10 @@ export async function crawlAndSaveArticleFullText(
 
   const extractedPlainLength = stripHtml(extracted.content).length;
   const queueAi = isAiProcessingConfigured();
-  const commitNow = options.now ?? Date.now();
+  const commitNow =
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
 
   const txResult = db
     .transaction(() => {
@@ -288,11 +291,13 @@ export async function crawlAndSaveArticleFullText(
             reason: 'article_not_found',
           }) satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
+          isUnreadOrSaved: false,
           feedId: fresh?.feed_id ?? initial.feed_id,
           summary: fresh?.summary ?? null,
         };
       }
 
+      const isUnreadOrSaved = !fresh.read || Boolean(fresh.saved);
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
@@ -314,6 +319,7 @@ export async function crawlAndSaveArticleFullText(
             previousLength,
           } satisfies ArticleCrawlOutcome,
           shouldQueueScoring: isVisible,
+          isUnreadOrSaved,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -330,7 +336,8 @@ export async function crawlAndSaveArticleFullText(
           now: commitNow,
           clearJev: true,
           clearAiJobs: true,
-          resetAiMetadata: queueAi,
+          resetAiMetadata:
+            queueAi && (Boolean(options.interactive) || isUnreadOrSaved),
         },
         db,
       );
@@ -343,7 +350,7 @@ export async function crawlAndSaveArticleFullText(
         !fresh.thumbs_down;
 
       if (isVisible && !fresh.read && !fresh.saved) {
-        applyPreferenceModelToArticle(articleId);
+        applyPreferenceModelToArticle(articleId, { now: commitNow, db });
         const refreshed = db
           .prepare(
             'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
@@ -357,8 +364,8 @@ export async function crawlAndSaveArticleFullText(
           !refreshed?.thumbs_down;
       }
 
-      updateHeuristicScore(articleId);
-      refreshCombinedScore(articleId);
+      updateHeuristicScore(articleId, { now: commitNow, db });
+      refreshCombinedScore(articleId, db);
 
       return {
         outcome: {
@@ -370,15 +377,18 @@ export async function crawlAndSaveArticleFullText(
           previousLength,
         } satisfies ArticleCrawlOutcome,
         shouldQueueScoring: isVisible,
+        isUnreadOrSaved,
         feedId: fresh.feed_id,
         summary: fresh.summary,
       };
     })
     .immediate();
 
+  const allowAutoAi = Boolean(options.interactive) || txResult.isUnreadOrSaved;
   if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
     if (
       queueAi &&
+      allowAutoAi &&
       hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
     ) {
       enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
@@ -391,6 +401,7 @@ export async function crawlAndSaveArticleFullText(
   ) {
     if (
       queueAi &&
+      allowAutoAi &&
       hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
     ) {
       const alreadySettledAi = db

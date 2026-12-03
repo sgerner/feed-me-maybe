@@ -920,14 +920,14 @@ describe('synchronous feed resume reconciliation', () => {
       .get() as number;
     expect(hiddenBulkCount).toBe(50);
 
-    // AI job creation is strictly bounded by MAX_RESUME_RECONCILE_ARTICLES (not all 1,950 remaining articles)
+    // Immediate AI job creation is bounded to 25 (MAX_RESUME_AI_JOBS) and drains remaining unread/saved items in waves
     const aiQueuedCount = db
       .prepare(
         "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
       )
       .pluck()
       .get() as number;
-    expect(aiQueuedCount).toBe(MAX_RESUME_RECONCILE_ARTICLES - 50);
+    expect(aiQueuedCount).toBe(25);
     expect(aiQueuedCount).toBeLessThanOrEqual(MAX_RESUME_RECONCILE_ARTICLES);
 
     // Disabling all 500 feeds in batch also succeeds cleanly and cancels queued article work
@@ -951,5 +951,952 @@ describe('synchronous feed resume reconciliation', () => {
         .pluck()
         .get(),
     ).toBe(0);
+  });
+
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawls to 100 and immediate AI jobs to 25', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 60_000;
+
+    await configureAiProvider(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('train-deep', 'https://train-deep.example/rss', 'Train Deep', 1, 0, ?, ?),
+              ('deep-105-feed', 'https://deep-105.example/rss', 'Deep 105 Feed', 0, 1, ?, ?)`,
+    ).run(t0, t0, t0, t0);
+
+    const prose =
+      'Deep systems compiler optimization writeup with ample prose for enrichment.';
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, saved, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'deep-105-feed', ?, ?, ?, ?, '["compilers"]', ?, 0.82, ?, ?, 50, 76, ?, ?, ?)`,
+    );
+    // 100 newer non-saved items (ranks 1..100) + 5 older saved bookmarks (ranks 101..105)
+    for (let i = 1; i <= 105; i += 1) {
+      const isBookmark = i > 100;
+      insertArticle.run(
+        `deep-art-${i}`,
+        `https://deep-105.example/${i}`,
+        `Compiler Optimization Study ${i}`,
+        prose,
+        `<p>${prose}</p>`,
+        isBookmark ? 1 : 0,
+        t0,
+        t0,
+        now - i * 1_000,
+        t0,
+        t0,
+      );
+    }
+
+    // Train positive preference on compilers while deep-105-feed is paused
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, fetched_at, created_at, updated_at)
+       VALUES ('train-compiler-pos', 'train-deep', 'https://train-deep.example/1', 'Compiler IR Pass', '["compilers"]', ?, ?, ?)`,
+    ).run(now, now, now);
+    recordInteraction('train-compiler-pos', 'boost');
+
+    const res = await PATCH(feedPatchEvent('deep-105-feed', { enabled: true }));
+    expect(res.status).toBe(200);
+
+    // All 5 saved bookmarks past rank 100 updated heuristic_score (> 60 with saved +10 and positive compilers preference), cleared stale jev_score, and queued ranking_refresh_queue
+    const bookmarkRows = db
+      .prepare(
+        `SELECT a.id, a.heuristic_score, a.jev_score,
+                CASE WHEN q.article_id IS NOT NULL THEN 1 ELSE 0 END AS in_refresh_queue
+         FROM articles a
+         LEFT JOIN ranking_refresh_queue q ON q.article_id = a.id
+         WHERE a.feed_id = 'deep-105-feed' AND a.saved = 1
+         ORDER BY a.id`,
+      )
+      .all() as Array<{
+      id: string;
+      heuristic_score: number;
+      jev_score: number | null;
+      in_refresh_queue: number;
+    }>;
+    expect(bookmarkRows).toHaveLength(5);
+    for (const row of bookmarkRows) {
+      expect(row.heuristic_score).toBeGreaterThan(60);
+      expect(row.jev_score).toBeNull();
+      expect(row.in_refresh_queue).toBe(1);
+    }
+
+    // Immediate crawl jobs remain bounded to 100 recent non-saved items and immediate AI jobs cap at 25 (MAX_RESUME_AI_JOBS)
+    const crawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    const aiCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    expect(crawlCount).toBe(100);
+    expect(aiCount).toBe(25);
+  });
+
+  it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { enqueueJevBackfill, runDueJobs, JEV_PROCESS_JOB_TYPE } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 120_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('pref-25-seed', 'https://pref-25.example/rss', 'Pref Seed', 1, ?, ?)`,
+    ).run(t0, t0);
+
+    const feedIds: string[] = [];
+    db.transaction(() => {
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+      );
+      const insDisliked = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', 0, 0, ?, ?, ?)`,
+      );
+      const insVisible = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, hidden, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Database storage engine internals', '<p>Database storage engine internals</p>', '["databases"]', 0, 0, 0.71, ?, ?, ?, ?, ?)`,
+      );
+      const insBackfillJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?)`,
+      );
+
+      for (let f = 0; f < 25; f += 1) {
+        const feedId = `batch25-feed-${f}`;
+        feedIds.push(feedId);
+        insFeed.run(
+          feedId,
+          `https://batch25-${f}.example/rss`,
+          `Batch 25 Feed ${f}`,
+          t0,
+          t0,
+        );
+        // 22 visible scored database articles per feed = 550 visible articles (50+ overflow past 500 cap)
+        for (let v = 0; v < 22; v += 1) {
+          const artId = `batch25-vis-${f}-${v}`;
+          insVisible.run(
+            artId,
+            feedId,
+            `https://batch25-${f}.example/vis-${v}`,
+            `Storage B-Tree Notes ${f}-${v}`,
+            t0,
+            t0,
+            now - v * 1_000 - f,
+            t0,
+            t0,
+          );
+          insBackfillJob.run(
+            `prior-bf-${f}-${v}`,
+            JEV_PROCESS_JOB_TYPE,
+            JSON.stringify({ articleId: artId, feedId, backfill: true }),
+            t0,
+            t0,
+          );
+        }
+        // 30 disliked unread articles per feed = 750 disliked unread articles total
+        for (let d = 0; d < 30; d += 1) {
+          insDisliked.run(
+            `batch25-dis-${f}-${d}`,
+            feedId,
+            `https://batch25-${f}.example/dis-${d}`,
+            `Tabloid Gossip Drama ${f}-${d}`,
+            now - 30_000 - d * 1_000 - f,
+            t0,
+            t0,
+          );
+        }
+      }
+    })();
+
+    // Train strong negative preference against tabloid_gossip + celebrity_drama after t0
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'pref-25-seed', ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', ?, ?, ?)`,
+      ).run(
+        `pref-25-neg-${i}`,
+        `https://pref-25.example/${i}`,
+        `Tabloid Gossip Drama ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`pref-25-neg-${i}`, 'thumbs_down');
+    }
+
+    const res = await batchPost(feedBatchEvent({ feedIds, action: 'enable' }));
+    expect(res.status).toBe(200);
+
+    // All 750 disliked unread articles hidden synchronously (0 unfiltered items)
+    const hiddenDisliked = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-dis-%' AND hidden = 1",
+      )
+      .pluck()
+      .get() as number;
+    expect(hiddenDisliked).toBe(750);
+
+    // All 550 visible items had stale jev_score invalidated; 500 queued in ranking_refresh_queue and 50 are overflow
+    const invalidatedVisible = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-vis-%' AND jev_score IS NULL AND hidden = 0",
+      )
+      .pluck()
+      .get() as number;
+    expect(invalidatedVisible).toBe(550);
+
+    const overflowRows = db
+      .prepare(
+        `SELECT a.id FROM articles a
+         WHERE a.id LIKE 'batch25-vis-%'
+           AND a.jev_score IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM ranking_refresh_queue r WHERE r.article_id = a.id
+           )`,
+      )
+      .all() as Array<{ id: string }>;
+    expect(overflowRows.length).toBeGreaterThanOrEqual(50);
+
+    // Clear active jobs from the 500 immediate items to verify enqueueJevBackfill directly picks up the overflow items
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'feed_fetch' AND status = 'queued'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.8 WHERE id LIKE 'batch25-vis-%' AND id NOT IN (SELECT value FROM json_each(?))",
+    ).run(JSON.stringify(overflowRows.map((r) => r.id)));
+
+    const backfilled = enqueueJevBackfill({ now: now + 5_000, limit: 4 });
+    expect(backfilled).toBe(4);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+          { status: 200 },
+        ),
+    );
+    await runDueJobs({ now: now + 6_000, maxJobs: 4 });
+
+    const rescoredOverflow = db
+      .prepare(
+        `SELECT COUNT(*) FROM articles
+         WHERE id IN (SELECT value FROM json_each(?))
+           AND jev_score = 0.91`,
+      )
+      .pluck()
+      .get(JSON.stringify(overflowRows.map((r) => r.id))) as number;
+    expect(rescoredOverflow).toBe(4);
+  });
+
+  it('unhides decayed preference_model auto-hides on resume while keeping manual hides hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    // 180 days > 4 * 45-day half-life -> strength 1.0 decays to 0.0625 (well below auto-hide threshold)
+    const decayedPast = now - 180 * 24 * 60 * 60 * 1_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('decay-paused-feed', 'https://decay.example/rss', 'Decay Paused Feed', 0, ?, ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('decayed-neg-pref', 'topic:old_fad', 'topic', 'negative', 0.9, 4, ?, '', ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, read, hidden, hidden_at, state_version, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-decayed-autohide', 'decay-paused-feed', 'https://decay.example/1', 'Old Fad Retrospective', 'Summary', '<p>Summary</p>', '["old_fad"]', 0, 1, ?, 2, 20, ?, ?, ?),
+        ('art-manual-hide', 'decay-paused-feed', 'https://decay.example/2', 'Old Fad Manual Hide', 'Summary', '<p>Summary</p>', '["old_fad"]', 0, 0, NULL, 1, 50, ?, ?, ?)`,
+    ).run(
+      decayedPast,
+      now - 1_000,
+      decayedPast,
+      decayedPast,
+      now - 2_000,
+      decayedPast,
+      decayedPast,
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('decayed-autohide-ui', 'art-decayed-autohide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(decayedPast);
+
+    applyArticleState({
+      articleIds: ['art-manual-hide'],
+      action: 'hide',
+      idempotencyKey: 'manual-hide-stay-hidden',
+    });
+
+    const res = await PATCH(
+      feedPatchEvent('decay-paused-feed', { enabled: true }),
+    );
+    expect(res.status).toBe(200);
+
+    expect(
+      db
+        .prepare('SELECT hidden, hidden_at FROM articles WHERE id = ?')
+        .get('art-decayed-autohide'),
+    ).toEqual({ hidden: 0, hidden_at: null });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('art-manual-hide'),
+    ).toEqual({ hidden: 1 });
+  });
+
+  it('coordinates resumed-feed reconciliation with startup claim refunds, lease-expiry retry backoff, and per-feed cancellation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_PROCESS_LEASE_MS,
+      getJob,
+      getRetryDelayMs,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    const prose =
+      'Detailed distributed consensus protocol analysis with sufficient length for crawl and AI enrichment.';
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('resume-fair-a', 'https://fair-a.example/rss', 'Fair Feed A', 0, 1, ?, ?),
+              ('resume-fair-b', 'https://fair-b.example/rss', 'Fair Feed B', 0, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, ?, 1, 0.75, ?, ?, ?, ?, ?),
+              ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
+    ).run(
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 1_000,
+      now - 10_000,
+      now - 10_000,
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 2_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    const enableRes = await batchPost(
+      feedBatchEvent({
+        feedIds: ['resume-fair-a', 'resume-fair-b'],
+        action: 'enable',
+      }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    const crawlA = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'fair-art-a'",
+      )
+      .pluck()
+      .get() as string;
+    const aiB = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'fair-art-b'",
+      )
+      .pluck()
+      .get() as string;
+
+    // Simulate interrupted final-attempt crawl on Feed A across restart -> refunded to queued (1/2)
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 2, max_attempts = 2, started_at = ? WHERE id = ?",
+    ).run(now + 100, crawlA);
+    expect(reclaimInterruptedProcessingJobs(now + 200)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(crawlA)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      maxAttempts: 2,
+      scheduledAt: now + 200,
+    });
+
+    // Simulate expired AI lease on Feed B -> requeued with exponential backoff
+    const leaseStartedAt = now + 300;
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 1, max_attempts = 3, started_at = ? WHERE id = ?",
+    ).run(leaseStartedAt, aiB);
+    const atExpiry = leaseStartedAt + AI_PROCESS_LEASE_MS;
+    expect(recoverAbandonedJobs(atExpiry)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(aiB)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: atExpiry + getRetryDelayMs(1),
+    });
+
+    // Pausing Feed A cancels only Feed A's queued enrichment & refresh rows, preserving Feed B
+    const disableARes = await batchPost(
+      feedBatchEvent({ feedIds: ['resume-fair-a'], action: 'disable' }),
+    );
+    expect(disableARes.status).toBe(200);
+
+    expect(getJob(crawlA)).toBeNull();
+    expect(getJob(aiB)).toMatchObject({ status: 'queued', attempts: 1 });
+    const remainingRefreshes = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
+  });
+
+  it('skips AI enrichment and unscored ranking refreshes for 500 read unsaved archive stories while preserving saved items and stale read scores', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const { refillAiBackfillWave } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    // Seed an active feed article to record feedback at t = now - 5_000
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feedback-anchor-feed',
+      'https://anchor.example/rss',
+      'Anchor',
+      now - 20_000,
+      now - 20_000,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, fetched_at, created_at, updated_at)
+       VALUES ('anchor-art', 'feedback-anchor-feed', 'https://anchor.example/1', 'Anchor Story', 'Anchor summary', '<p>Anchor summary</p>', '["systems"]', 1, ?, ?, ?)`,
+    ).run(now - 20_000, now - 20_000, now - 20_000);
+    recordInteraction('anchor-art', 'thumbs_up');
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare('DELETE FROM jobs').run();
+
+    // Seed 2 paused feeds totaling 500 read unsaved unscored archive stories
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?), (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'archive-feed-1',
+      'https://archive-1.example/rss',
+      'Archive 1',
+      now,
+      now,
+      'archive-feed-2',
+      'https://archive-2.example/rss',
+      'Archive 2',
+      now,
+      now,
+    );
+
+    const insArchive = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, jev_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
+    );
+    const archiveBody =
+      'Detailed archived engineering post body that would waste tokens if enriched.';
+    db.transaction(() => {
+      for (let i = 0; i < 250; i += 1) {
+        insArchive.run(
+          `arch-1-${i}`,
+          'archive-feed-1',
+          `https://archive-1.example/${i}`,
+          `Archived Post 1-${i}`,
+          archiveBody,
+          `<p>${archiveBody}</p>`,
+          now - i * 100,
+          now - i * 100,
+          now - i * 100,
+        );
+        insArchive.run(
+          `arch-2-${i}`,
+          'archive-feed-2',
+          `https://archive-2.example/${i}`,
+          `Archived Post 2-${i}`,
+          archiveBody,
+          `<p>${archiveBody}</p>`,
+          now - i * 100,
+          now - i * 100,
+          now - i * 100,
+        );
+      }
+    })();
+
+    // Enable feed 1 via PATCH /api/feeds/[id] and feed 2 via POST /api/feeds/batch
+    const singleRes = await patchFeed(
+      feedPatchEvent('archive-feed-1', { enabled: true }),
+    );
+    expect(singleRes.status).toBe(200);
+    const batchRes = await batchPost(
+      feedBatchEvent({ feedIds: ['archive-feed-2'], action: 'enable' }),
+    );
+    expect(batchRes.status).toBe(200);
+
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'ai_process'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+    ).toBe(0);
+    expect(refillAiBackfillWave({ now })).toBe(0);
+
+    // Now verify read+saved bookmarks DO schedule AI + refresh, and stale scored read items DO refresh without AI
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'archive-mixed',
+      'https://archive-mixed.example/rss',
+      'Mixed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, jev_score, jev_processed_at, fetched_at, created_at, updated_at)
+       VALUES ('read-saved-bookmark', 'archive-mixed', 'https://archive-mixed.example/saved', 'Saved Bookmark', ?, ?, 1, 1, NULL, NULL, ?, ?, ?),
+              ('read-stale-scored', 'archive-mixed', 'https://archive-mixed.example/stale', 'Stale Read Item', ?, ?, 1, 0, 0.77, ?, ?, ?, ?)`,
+    ).run(
+      archiveBody,
+      `<p>${archiveBody}</p>`,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      archiveBody,
+      `<p>${archiveBody}</p>`,
+      now - 60_000,
+      now - 60_000,
+      now - 60_000,
+      now - 60_000,
+    );
+
+    const mixedRes = await patchFeed(
+      feedPatchEvent('archive-mixed', { enabled: true }),
+    );
+    expect(mixedRes.status).toBe(200);
+
+    const mixedAiIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(mixedAiIds).toEqual(['read-saved-bookmark']);
+
+    const mixedRefreshIds = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+      )
+      .pluck()
+      .all() as string[];
+    expect(mixedRefreshIds).toEqual([
+      'read-saved-bookmark',
+      'read-stale-scored',
+    ]);
+  });
+
+  it(
+    'caps immediate AI jobs at 25 for 100 unread stories, drains remaining waves in 25-item batches, and runs at most 1.0 SystemOne call per story',
+    async () => {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { PATCH: patchFeed } =
+        await import('../../../routes/api/feeds/[id]/+server');
+      const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+      const { recordInteraction } = await import('#lib/server/interactions.ts');
+      const db = getDb();
+      const now = Date.now();
+
+      await configureAiProvider(now);
+      fetcherMocks.fetchFeed.mockResolvedValue({
+        success: true,
+        title: 'Wave Feed',
+        items: [],
+      });
+
+      aiClientMocks.analyzeArticleWithMeta.mockImplementation(async () => {
+        const activeNow = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+          )
+          .pluck()
+          .get() as number;
+        expect(activeNow).toBeLessThanOrEqual(25);
+        return {
+          analysis: {
+            summary: 'Concise AI summary.',
+            topics: ['distributed-systems'],
+            entities: ['SQLite'],
+            contentType: 'analysis',
+            relevanceScore: 0.85,
+            noveltyScore: 0.7,
+            qualityScore: 0.9,
+            signals: ['technical_depth'],
+          },
+          model: 'test-model',
+          usage: { promptTokens: 100, completionTokens: 40 },
+        };
+      });
+
+      const jevCalls = new Map<string, number>();
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async (_input, init) => {
+          const bodyText = typeof init?.body === 'string' ? init.body : '{}';
+          const parsed = JSON.parse(bodyText) as {
+            state?: { candidate?: { title?: string } };
+          };
+          const title = String(parsed.state?.candidate?.title ?? '');
+          const articleId = db
+            .prepare('SELECT id FROM articles WHERE title = ?')
+            .pluck()
+            .get(title) as string | undefined;
+          expect(articleId).toBeTruthy();
+          if (articleId) {
+            const meta = db
+              .prepare(
+                'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+              )
+              .get(articleId) as { analysis_status: string } | undefined;
+            // Every SystemOne call for these 100 unread stories must observe completed AI enrichment
+            expect(meta?.analysis_status).toBe('ready');
+            jevCalls.set(articleId, (jevCalls.get(articleId) ?? 0) + 1);
+          }
+          return new Response(
+            JSON.stringify({ answers: { would_open: { noul: 0.88 } } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        });
+
+      try {
+        db.prepare(
+          'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?), (?, ?, ?, 1, ?, ?)',
+        ).run(
+          'wave-feed',
+          'https://wave.example/rss',
+          'Wave Feed',
+          now,
+          now,
+          'vote-feed',
+          'https://vote.example/rss',
+          'Vote Feed',
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+           VALUES ('vote-target', 'vote-feed', 'https://vote.example/1', 'Vote Target', 0.5, ?, ?, ?)`,
+        ).run(now - 500_000, now - 500_000, now - 500_000);
+
+        const ins = db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+           VALUES (?, 'wave-feed', ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+        );
+        const body =
+          'Detailed systems engineering benchmark covering WAL checkpoints and index selectivity.';
+        db.transaction(() => {
+          for (let i = 0; i < 100; i += 1) {
+            const id = `wave-art-${i.toString().padStart(3, '0')}`;
+            ins.run(
+              id,
+              `https://wave.example/${i}`,
+              `Wave Story ${i}`,
+              body,
+              `<p>${body} #${i}</p>`,
+              now - i * 1_000,
+              now - i * 1_000,
+              now - i * 1_000,
+            );
+          }
+        })();
+
+        const res = await patchFeed(
+          feedPatchEvent('wave-feed', { enabled: true }),
+        );
+        expect(res.status).toBe(200);
+
+        const initialQueuedAi = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .pluck()
+          .get() as number;
+        expect(initialQueuedAi).toBe(25);
+
+        // Trigger an explicit reader feedback sweep while Wave 1 awaits AI enrichment
+        recordInteraction('vote-target', 'thumbs_up');
+        // Remove vote-target from refresh queue so we measure strictly the 100 resumed stories
+        db.prepare(
+          "DELETE FROM ranking_refresh_queue WHERE article_id = 'vote-target'",
+        ).run();
+
+        for (let cycle = 0; cycle < 30; cycle += 1) {
+          const activeBefore = db
+            .prepare(
+              "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+            )
+            .pluck()
+            .get() as number;
+          expect(activeBefore).toBeLessThanOrEqual(25);
+
+          const run = await runDueJobs({
+            now: Date.now() + 20_000,
+            maxJobs: 30,
+          });
+          if (run.processed === 0) break;
+        }
+
+        const readyCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'wave-art-%' AND analysis_status = 'ready'",
+          )
+          .pluck()
+          .get() as number;
+        expect(readyCount).toBe(100);
+        expect(aiClientMocks.analyzeArticleWithMeta).toHaveBeenCalledTimes(100);
+
+        const scoredCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM articles WHERE id LIKE 'wave-art-%' AND jev_score IS NOT NULL",
+          )
+          .pluck()
+          .get() as number;
+        expect(scoredCount).toBe(100);
+
+        const totalJevCalls = [...jevCalls.values()].reduce((a, b) => a + b, 0);
+        expect(totalJevCalls).toBe(100);
+        expect(Math.max(...jevCalls.values())).toBe(1);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    },
+    15_000,
+  );
+
+  it('schedules AI enrichment on resume for pending and skipped rows after content upgrades despite 30-day failed job history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: upgradeContent } =
+      await import('../../../routes/api/articles/[id]/content/+server');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+    const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1_000;
+
+    await configureAiProvider(now);
+
+    archiveMocks.fetchPublisherArticle.mockResolvedValue({
+      title: 'Upgraded Full Article',
+      content:
+        '<p>Full publisher article text extracted cleanly with comprehensive details and benchmarks across storage engines.</p>',
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'upgrade-feed',
+      'https://upgrade.example/rss',
+      'Upgrade Feed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+       VALUES (?, 'upgrade-feed', ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+    );
+    insArt.run(
+      'art-content-upgraded',
+      'https://upgrade.example/1',
+      'Upgraded Story',
+      'Short initial teaser.',
+      '<p>Short initial teaser.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-skipped-prior-fail',
+      'https://upgrade.example/2',
+      'Skipped Story',
+      'Readable summary after feed update.',
+      '<p>Readable summary after feed update.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-terminal-failed',
+      'https://upgrade.example/3',
+      'Still Failed Story',
+      'Readable summary that terminally failed.',
+      '<p>Readable summary that terminally failed.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-untracked-failed',
+      'https://upgrade.example/4',
+      'Untracked Failed Story',
+      'Readable summary with failed job and no metadata.',
+      '<p>Readable summary with failed job and no metadata.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, 'Earlier provider failure', ?, ?)`,
+    );
+    insMeta.run(
+      'meta-1',
+      'art-content-upgraded',
+      'failed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insMeta.run(
+      'meta-2',
+      'art-skipped-prior-fail',
+      'skipped',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insMeta.run(
+      'meta-3',
+      'art-terminal-failed',
+      'failed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insFailedJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'ai_process', 'failed', ?, 'Earlier 500 error', 3, 3, ?, ?)`,
+    );
+    for (const id of [
+      'art-content-upgraded',
+      'art-skipped-prior-fail',
+      'art-terminal-failed',
+      'art-untracked-failed',
+    ]) {
+      insFailedJob.run(
+        `failed-${id}`,
+        JSON.stringify({ articleId: id, feedId: 'upgrade-feed' }),
+        fiveDaysAgo,
+        fiveDaysAgo,
+      );
+    }
+
+    // Upgrade full text on art-content-upgraded (clearing its prior failed tombstone), then pause the feed, re-seed a legacy 5-day-old failed job to verify 30-day retention tolerance, prune, and resume
+    const upgradeRes = await upgradeContent({
+      params: { id: 'art-content-upgraded' },
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(upgradeRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(3);
+
+    insFailedJob.run(
+      'failed-art-content-upgraded-legacy',
+      JSON.stringify({
+        articleId: 'art-content-upgraded',
+        feedId: 'upgrade-feed',
+      }),
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const pauseRes = await patchFeed(
+      feedPatchEvent('upgrade-feed', { enabled: false }),
+    );
+    expect(pauseRes.status).toBe(200);
+
+    pruneOperationalHistory(now);
+    // 5-day-old failed jobs are preserved by the 30-day retention window
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(4);
+
+    const resumeRes = await patchFeed(
+      feedPatchEvent('upgrade-feed', { enabled: true }),
+    );
+    expect(resumeRes.status).toBe(200);
+
+    const queuedAiIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedAiIds).toEqual([
+      'art-content-upgraded',
+      'art-skipped-prior-fail',
+    ]);
+
+    const skippedResetStatus = db
+      .prepare(
+        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .pluck()
+      .get('art-skipped-prior-fail');
+    expect(skippedResetStatus).toBe('pending');
   });
 });

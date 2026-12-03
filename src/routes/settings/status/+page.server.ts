@@ -127,7 +127,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       `SELECT id, feed_id, status, articles_found, articles_new,
               error_message, started_at, completed_at, created_at
        FROM feed_fetch_logs
-       ORDER BY created_at DESC LIMIT 10`,
+       ORDER BY created_at DESC, rowid DESC LIMIT 10`,
     )
     .all();
   const recentErrors = (
@@ -135,7 +135,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       .prepare(
         `SELECT id, source, message, details, path, method, created_at
          FROM app_error_logs
-         ORDER BY created_at DESC LIMIT 10`,
+         ORDER BY created_at DESC, rowid DESC LIMIT 10`,
       )
       .all() as Array<{ details?: string | null; [key: string]: unknown }>
   ).map((row) => ({
