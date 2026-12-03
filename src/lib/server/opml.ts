@@ -56,8 +56,12 @@ type ExistingOpmlFeedRow = {
 
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
+  const title = feed.title || xmlUrl;
+  const exportTitle = parseHttpXmlUrl(title)
+    ? redactUrlCredentials(title)
+    : title;
   const attrs: string[] = [
-    `text="${escapeXml(feed.title || xmlUrl)}"`,
+    `text="${escapeXml(exportTitle)}"`,
     'type="rss"',
     `xmlUrl="${escapeXml(xmlUrl)}"`,
   ];
