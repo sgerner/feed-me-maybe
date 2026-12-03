@@ -6,6 +6,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
 } from './feed/job-queue';
 import {
   findExistingRedditFeedId,
@@ -270,12 +271,14 @@ function resolveUpdatedHttpUrl(
 export function importOpml(xml: string): {
   imported: number;
   errors: string[];
+  warnings?: string[];
 } {
   const db = getDb();
   const outlines = parseOpml(xml);
   const changedFeedIds = new Set<string>();
   let shouldWakePoller = false;
   const errors: string[] = [];
+  const warnings: string[] = [];
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
       if (!outline.xmlUrl) continue;
@@ -403,6 +406,7 @@ export function importOpml(xml: string): {
             const rawCssSelector =
               outline.fmmCssSelector ?? outline.scraperRules;
             let nextCssSelector = existingCssSelector;
+            let selectorWarning: string | null = null;
             if (rawCssSelector !== undefined) {
               if (!rawCssSelector.trim()) {
                 nextCssSelector = '';
@@ -410,6 +414,14 @@ export function importOpml(xml: string): {
                 const validated = validateCssSelector(rawCssSelector);
                 if (validated.valid) {
                   nextCssSelector = validated.normalized;
+                } else {
+                  nextCssSelector = '';
+                  if (
+                    outline.fmmCssSelector !== undefined ||
+                    Boolean(nextFetchFullText)
+                  ) {
+                    selectorWarning = `Ignored invalid CSS selector for ${outline.text || outline.xmlUrl}: ${validated.error}`;
+                  }
                 }
               }
             } else if (isFullFmmOutline) {
@@ -500,14 +512,28 @@ export function importOpml(xml: string): {
             }
 
             if (updates.length === 0) {
-              return { feedId: null, wakePoller: false };
+              return {
+                feedId: null,
+                wakePoller: false,
+                warning: selectorWarning,
+              };
             }
 
             const reEnabled = !existingEnabled && Boolean(nextEnabled);
             const disabledNow = Boolean(existingEnabled) && !nextEnabled;
             const useProxyChanged = nextUseProxy !== existingUseProxy;
+            const fullTextEnabledNow =
+              !existingFetchFullText && Boolean(nextFetchFullText);
             const fullTextDisabledNow =
               Boolean(existingFetchFullText) && !nextFetchFullText;
+            const cssSelectorChanged = nextCssSelector !== existingCssSelector;
+            const shouldBackfillCrawls =
+              Boolean(nextEnabled) &&
+              Boolean(nextFetchFullText) &&
+              (fullTextEnabledNow ||
+                reEnabled ||
+                cssSelectorChanged ||
+                useProxyChanged);
 
             if (useProxyChanged || reEnabled) {
               updates.push(
@@ -524,13 +550,23 @@ export function importOpml(xml: string): {
               .prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`)
               .run(...values);
             if (!result.changes) {
-              return { feedId: null, wakePoller: false };
+              return {
+                feedId: null,
+                wakePoller: false,
+                warning: selectorWarning,
+              };
             }
 
+            let queuedCrawls = 0;
             if (disabledNow) {
               cancelQueuedArticleWorkForFeeds([existing.id], db);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
+            } else if (shouldBackfillCrawls) {
+              queuedCrawls = enqueueUnreadStubCrawlsForFeed(existing.id, {
+                now,
+                clearTombstones: cssSelectorChanged || useProxyChanged,
+              });
             }
 
             const needsPollerWake =
@@ -539,7 +575,11 @@ export function importOpml(xml: string): {
               enqueueFeedFetch(existing.id, { force: true, now });
             }
 
-            return { feedId: existing.id, wakePoller: needsPollerWake };
+            return {
+              feedId: existing.id,
+              wakePoller: needsPollerWake || queuedCrawls > 0,
+              warning: selectorWarning,
+            };
           }
 
           const id = crypto.randomUUID();
@@ -551,13 +591,19 @@ export function importOpml(xml: string): {
               : parseOpmlBoolean(outline.crawler, false);
           const rawCssSelector = outline.fmmCssSelector ?? outline.scraperRules;
           const validatedCssSelector =
-            rawCssSelector !== undefined
+            rawCssSelector !== undefined && rawCssSelector.trim()
               ? validateCssSelector(rawCssSelector)
               : null;
           const cssSelector =
             validatedCssSelector && validatedCssSelector.valid
               ? validatedCssSelector.normalized
               : '';
+          const selectorWarning =
+            validatedCssSelector &&
+            !validatedCssSelector.valid &&
+            (outline.fmmCssSelector !== undefined || Boolean(fetchFullText))
+              ? `Ignored invalid CSS selector for ${outline.text || outline.xmlUrl}: ${validatedCssSelector.error}`
+              : null;
           const customTitle =
             parseOpmlBoolean(outline.fmmCustomTitle, false) &&
             Boolean(outline.text?.trim())
@@ -603,8 +649,15 @@ export function importOpml(xml: string): {
           if (enabled) {
             enqueueFeedFetch(id, { now });
           }
-          return { feedId: id, wakePoller: Boolean(enabled) };
+          return {
+            feedId: id,
+            wakePoller: Boolean(enabled),
+            warning: selectorWarning,
+          };
         })();
+        if (outcome.warning) {
+          warnings.push(outcome.warning);
+        }
         if (outcome.feedId) {
           changedFeedIds.add(outcome.feedId);
           if (outcome.wakePoller) shouldWakePoller = true;
@@ -618,7 +671,11 @@ export function importOpml(xml: string): {
   importTx();
   if (shouldWakePoller) wakePoller();
 
-  return { imported: changedFeedIds.size, errors };
+  return {
+    imported: changedFeedIds.size,
+    errors,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 function safeHttpUrl(value: unknown): string | null {

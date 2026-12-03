@@ -333,4 +333,88 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
+
+  it('allows forced shorter CSS-selector replacement over bloated RSS HTML (#170) and returns 502 on transient publisher errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-shorter-sel',
+      'https://example.com/bloated-rss',
+      'Bloated Chrome Feed',
+      'article.clean-prose',
+      now,
+      now,
+    );
+    const bloatedRss = `<div class="sidebar">${'Related link newsletter signup cookie banner '.repeat(15)}</div><p>Short teaser.</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Short teaser.', ?, 'full', ?, ?, ?)`,
+    ).run(
+      'art-shorter-sel',
+      'feed-shorter-sel',
+      'https://example.com/clean-post',
+      'Clean Post',
+      bloatedRss,
+      now,
+      now,
+      now,
+    );
+
+    const cleanSelectedHtml =
+      '<p>Clean CSS-selected article prose focused strictly on the story body with more than eighty characters of real text.</p>';
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Post',
+      content: cleanSelectedHtml,
+      selectorMatched: true,
+    });
+
+    const forcedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-sel' },
+      request: new Request(
+        'http://localhost/api/articles/art-shorter-sel/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forcedRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-shorter-sel'),
+    ).toEqual({
+      content: cleanSelectedHtml,
+      body_origin: 'crawled',
+    });
+
+    // Transient publisher HTTP 429 surfaces 502 with diagnostic message
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: '',
+      content: '',
+      retryable: true,
+      httpStatus: 429,
+      error: 'Publisher rate limited requests (HTTP 429)',
+    });
+    const transientRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-sel' },
+      request: new Request(
+        'http://localhost/api/articles/art-shorter-sel/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(transientRes.status).toBe(502);
+  });
 });

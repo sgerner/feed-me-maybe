@@ -1439,4 +1439,96 @@ describe('feed settings, refresh, and batch APIs', () => {
       { article_id: 'resume-stub', css_selector: 'main.article-content' },
     ]);
   });
+
+  it('requeues retryable failed crawls via per-feed refresh { retryCrawls: true } (#170) and global /api/feeds/crawl-retry (#215)', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: refreshPost } = await import('./[id]/refresh/+server');
+    const { POST: globalRetryPost } = await import('./crawl-retry/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES
+         ('feed-retry-ctrl-1', 'https://retry1.example/rss', 'Retry Feed 1', 1, 1, ?, ?),
+         ('feed-retry-ctrl-2', 'https://retry2.example/rss', 'Retry Feed 2', 1, 1, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-r1-transient', 'feed-retry-ctrl-1', 'https://retry1.example/1', 'Transient 1', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-r1-perm', 'feed-retry-ctrl-1', 'https://retry1.example/2', 'Perm 404', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-r2-transient', 'feed-retry-ctrl-2', 'https://retry2.example/1', 'Transient 2', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES
+         ('j-r1-trans', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":503}', 'HTTP 503', 3, 3, ?, ?),
+         ('j-r1-perm', 'article_crawl', 'failed', ?, '{"retryable":false,"httpStatus":404}', 'HTTP 404', 1, 3, ?, ?),
+         ('j-r2-trans', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP 429', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-r1-transient',
+        feedId: 'feed-retry-ctrl-1',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-r1-perm',
+        feedId: 'feed-retry-ctrl-1',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-r2-transient',
+        feedId: 'feed-retry-ctrl-2',
+      }),
+      now,
+      now,
+    );
+
+    // Per-feed { retryCrawls: true } requeues failed crawls for feed-retry-ctrl-1 (including manual force retry) without polling the RSS URL
+    const perFeedRes = await refreshPost(
+      requestEvent(
+        'POST',
+        { retryCrawls: true },
+        { id: 'feed-retry-ctrl-1' },
+      ) as never,
+    );
+    expect(perFeedRes.status).toBe(202);
+    const perFeedBody = (await perFeedRes.json()) as {
+      queued: boolean;
+      retriedCrawls: number;
+    };
+    expect(perFeedBody.queued).toBe(true);
+    expect(perFeedBody.retriedCrawls).toBeGreaterThanOrEqual(1);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Global /api/feeds/crawl-retry requeues failed crawls across enabled feeds
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed',
+           result = '{"retryable":false,"httpStatus":404}',
+           completed_at = ?
+       WHERE id = 'j-r1-perm'`,
+    ).run(now);
+    const globalRes = await globalRetryPost(requestEvent('POST', {}) as never);
+    expect(globalRes.status).toBe(200);
+    const globalBody = (await globalRes.json()) as {
+      success: boolean;
+      queued: number;
+      retried: number;
+    };
+    expect(globalBody).toMatchObject({
+      success: true,
+      queued: expect.any(Number),
+      retried: expect.any(Number),
+    });
+    expect(globalBody.queued).toBeGreaterThanOrEqual(1);
+    expect(
+      db.prepare("SELECT status FROM jobs WHERE id = 'j-r2-trans'").get(),
+    ).toEqual({ status: 'queued' });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
 });

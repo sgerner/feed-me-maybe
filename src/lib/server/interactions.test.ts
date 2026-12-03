@@ -573,4 +573,130 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('defers app-mode reader extraction while publisher Retry-After is active and extracts once Retry-After expires (#159/#215)', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const futureRetryAt = now + 10 * 60 * 1000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-reader-retryafter',
+      'https://reader-retryafter.example/rss',
+      'Reader Retry-After Feed',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-queued-retryafter', 'feed-reader-retryafter', 'https://reader-retryafter.example/q', 'Queued 429', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-failed-retryafter', 'feed-reader-retryafter', 'https://reader-retryafter.example/f', 'Settled 429', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES
+         ('q-429', 'article_crawl', 'queued', ?, ?, 1, 3, ?, NULL, ?),
+         ('f-429', 'article_crawl', 'failed', ?, ?, 3, 3, NULL, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-queued-retryafter',
+        feedId: 'feed-reader-retryafter',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({
+        retryable: true,
+        httpStatus: 429,
+        retryAt: futureRetryAt,
+      }),
+      futureRetryAt,
+      now,
+      JSON.stringify({
+        articleId: 'art-failed-retryafter',
+        feedId: 'feed-reader-retryafter',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({
+        retryable: true,
+        httpStatus: 429,
+        retryAt: futureRetryAt,
+      }),
+      now,
+      now,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Recovered After Window',
+        content:
+          '<p>Recovered full publisher text after the Retry-After window elapsed.</p>',
+      });
+
+    try {
+      // 1. Queued retry job with future Retry-After -> returns crawlStatus='pending' without hitting publisher
+      const queuedLoad = (await load({
+        params: { id: 'art-queued-retryafter' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-queued-retryafter?mode=app',
+        ),
+      } as never)) as { crawlStatus: string };
+      expect(queuedLoad.crawlStatus).toBe('pending');
+      expect(spy).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare("SELECT scheduled_at, attempts FROM jobs WHERE id = 'q-429'")
+          .get(),
+      ).toEqual({ scheduled_at: futureRetryAt, attempts: 1 });
+
+      // 2. Settled failed job still inside Retry-After -> returns crawlStatus='failed' without hitting publisher
+      const failedLoad = (await load({
+        params: { id: 'art-failed-retryafter' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-failed-retryafter?mode=app',
+        ),
+      } as never)) as { crawlStatus: string };
+      expect(failedLoad.crawlStatus).toBe('failed');
+      expect(spy).not.toHaveBeenCalled();
+
+      // 3. Once Retry-After has elapsed, opening the reader extracts full text immediately
+      db.prepare(`UPDATE jobs SET result = ? WHERE id = 'f-429'`).run(
+        JSON.stringify({
+          retryable: true,
+          httpStatus: 429,
+          retryAt: now - 1_000,
+          cooldownUntil: now - 1_000,
+        }),
+      );
+      const recoveredLoad = (await load({
+        params: { id: 'art-failed-retryafter' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-failed-retryafter?mode=app',
+        ),
+      } as never)) as {
+        crawlStatus: string;
+        article: { content: string; body_origin: string };
+      };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(recoveredLoad.crawlStatus).toBe('idle');
+      expect(recoveredLoad.article.body_origin).toBe('crawled');
+      expect(recoveredLoad.article.content).toContain(
+        'Recovered full publisher text',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

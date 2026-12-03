@@ -377,7 +377,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             nextFetchFullText &&
             (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
           ) {
-            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, { now });
+            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
+              now,
+              clearTombstones: Boolean(
+                fullTextEnabledNow || cssSelectorChanged,
+              ),
+            });
           }
         }
         return result.changes;

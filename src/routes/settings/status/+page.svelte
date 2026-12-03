@@ -1,8 +1,9 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
-  import { syncFeed } from '#lib/feeds.ts';
+  import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
   type RecentJob = {
+    id?: string;
     status: string;
     created_at: number;
     articles_found?: number | null;
@@ -10,6 +11,7 @@
   };
 
   type RecentError = {
+    id?: string | number;
     source: string;
     message: string;
     path?: string | null;
@@ -18,8 +20,36 @@
     created_at: number;
   };
 
+  type CrawlFailureItem = {
+    id: string;
+    status: string;
+    attempts: number;
+    maxAttempts: number;
+    scheduledAt: number | null;
+    completedAt: number | null;
+    createdAt: number;
+    errorMessage: string;
+    httpStatus: number | null;
+    retryable: boolean | null;
+    cooldownUntil: number | null;
+    articleId: string | null;
+    articleTitle: string | null;
+    feedId: string | null;
+    feedTitle: string | null;
+  };
+
   let { data: pageData } = $props<{
     data: {
+      crawl?: {
+        counts: {
+          queued: number;
+          processing: number;
+          completed: number;
+          failed: number;
+        };
+        retryableFailedCount: number;
+        recentFailures: CrawlFailureItem[];
+      };
       jev?: {
         configured: boolean;
         activeProvider?: 'jev' | 'subq';
@@ -61,14 +91,38 @@
   }>();
 
   let refreshing = $state<string | null>(null);
+  let retryingCrawls = $state(false);
   async function retryFeed(id: string) {
     if (refreshing) return;
     refreshing = id;
     try {
       const result = await syncFeed(id);
-      if (result) await refreshAll();
+      if (result) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve feed sync toast even if background reload fails.
+        }
+      }
     } finally {
       refreshing = null;
+    }
+  }
+
+  async function handleRetryFailedCrawls() {
+    if (retryingCrawls) return;
+    retryingCrawls = true;
+    try {
+      const queued = await retryFailedCrawls();
+      if (queued !== null) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast even if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawls = false;
     }
   }
 </script>
@@ -137,6 +191,99 @@
       </li>
     {/each}
   </ul>
+{/if}
+
+{#if pageData.crawl}
+  <h3 class="mb-3 mt-8 text-sm font-semibold">Full-Text Crawling</h3>
+  <div class="glass-card space-y-3 p-3 text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p>
+        <span class="mr-3">{pageData.crawl.counts.queued} queued</span>
+        <span class="mr-3">{pageData.crawl.counts.processing} processing</span>
+        <span class="mr-3">{pageData.crawl.counts.completed} completed</span>
+        <span>{pageData.crawl.counts.failed} failed</span>
+      </p>
+      <button
+        type="button"
+        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        disabled={retryingCrawls || pageData.crawl.retryableFailedCount === 0}
+        aria-busy={retryingCrawls}
+        onclick={handleRetryFailedCrawls}
+      >
+        {retryingCrawls
+          ? 'Queuing crawl retries…'
+          : pageData.crawl.retryableFailedCount > 0
+            ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
+            : 'Retry failed crawls'}
+      </button>
+    </div>
+    <p style="color: var(--color-surface-300);">
+      Publisher full-text crawls run separately from feed polling so extraction
+      errors never increment feed error backoff.
+    </p>
+    {#if pageData.crawl.recentFailures.length > 0}
+      <div class="space-y-2 border-t border-white/10 pt-2">
+        <p class="font-medium">Recent crawl issues</p>
+        {#each pageData.crawl.recentFailures as failure (failure.id)}
+          <div class="border-t border-white/5 pt-2 first:border-t-0 first:pt-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center px-1.5 py-0.5 font-medium"
+                style={failure.retryable === false
+                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;'
+                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+              >
+                {failure.status === 'queued'
+                  ? 'retrying'
+                  : failure.retryable === false
+                    ? 'permanent'
+                    : 'failed'}
+              </span>
+              {#if failure.httpStatus}
+                <span style="color: var(--color-surface-300);">
+                  HTTP {failure.httpStatus}
+                </span>
+              {/if}
+              <span style="color: var(--color-surface-300);">
+                attempt {failure.attempts}/{failure.maxAttempts}
+              </span>
+              {#if failure.status === 'queued' && failure.scheduledAt}
+                <span style="color: var(--color-surface-300);">
+                  next retry {new Date(failure.scheduledAt).toLocaleString()}
+                </span>
+              {:else if failure.cooldownUntil}
+                <span style="color: var(--color-surface-300);">
+                  cooldown until {new Date(
+                    failure.cooldownUntil,
+                  ).toLocaleString()}
+                </span>
+              {/if}
+            </div>
+            <p class="mt-1">
+              {#if failure.articleId}
+                <a class="underline" href="/articles/{failure.articleId}"
+                  >{failure.articleTitle || 'Untitled article'}</a
+                >
+              {:else}
+                {failure.articleTitle || 'Untitled article'}
+              {/if}
+              {#if failure.feedId}
+                ·
+                <a
+                  class="underline text-surface-300"
+                  href="/feeds/{failure.feedId}"
+                  >{failure.feedTitle || 'Feed'}</a
+                >
+              {/if}
+            </p>
+            {#if failure.errorMessage}
+              <p class="mt-0.5 text-error-300">{failure.errorMessage}</p>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
 {/if}
 
 {#if pageData.jev}

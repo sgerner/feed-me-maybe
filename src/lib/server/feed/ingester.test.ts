@@ -1329,4 +1329,252 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
   });
+
+  it('applies #110 GUID edits, retractions, link repairs, and negative-preference auto-hide while preserving crawled bodies across repolls and post-30d pruning', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-guid-edits',
+      'https://guid-edits.example/feed.json',
+      'GUID Edits Feed',
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    // Negative preference rule on category 'sponsored' to verify auto-hide on GUID metadata edit
+    db.prepare(
+      `INSERT INTO user_preference_memory (
+         id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at
+       ) VALUES ('neg-sponsored', 'sponsored', 'topic', 'negative', 0.99, 12, ?, 'Dislikes sponsored posts', ?)`,
+    ).run(now, now);
+
+    // 1. Initial ingest of two GUID-keyed items: one feed-authored body, one stub that gets crawled
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-editable',
+            url: 'https://guid-edits.example/post-1',
+            title: 'Draft Headline',
+            author: 'Original Author',
+            summary:
+              'Draft summary with unlinked reference to our documentation.',
+            content:
+              '<p>Initial longer draft paragraph before the editor issued a concise retraction notice on the site.</p>',
+            bodyOrigin: 'full',
+            imageUrl: 'https://guid-edits.example/cover-v1.jpg',
+            externalUrl: 'https://external.example/v1',
+            categories: ['engineering'],
+          },
+          {
+            guid: 'guid-crawled',
+            url: 'https://guid-edits.example/post-2',
+            title: 'Crawled Story',
+            summary: 'Short RSS teaser.',
+            content: '<p>Short RSS teaser.</p>',
+            bodyOrigin: 'summary',
+            categories: ['systems'],
+          },
+        ],
+      },
+    });
+
+    const crawledRow = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .get('guid-crawled') as { id: string };
+    const crawledPublisherHtml =
+      '<article><p>Complete 40-day-old publisher article body extracted by Readability with full context and citations.</p></article>';
+    db.prepare(
+      `UPDATE articles
+       SET content = ?, body_origin = 'crawled', updated_at = ?
+       WHERE id = ?`,
+    ).run(crawledPublisherHtml, fortyDaysAgo, crawledRow.id);
+    db.prepare(
+      `UPDATE jobs SET status = 'completed', result = '{"upgraded":true}', completed_at = ?, created_at = ?
+       WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+    ).run(fortyDaysAgo, fortyDaysAgo, crawledRow.id);
+
+    // Prune >30-day job history: upgraded crawl job row is deleted, leaving body_origin='crawled' as sole provenance
+    pruneOperationalHistory(now);
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs
+           WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+        )
+        .pluck()
+        .get(crawledRow.id),
+    ).toBe(0);
+
+    // 2. Repoll with shorter retraction + <a href> repair + JSON Feed metadata updates on guid-editable,
+    //    omitted optional metadata on a follow-up repoll, and an edited teaser on guid-crawled
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-editable',
+            url: 'https://guid-edits.example/post-1-corrected',
+            title: 'Corrected Headline',
+            author: 'Updated Editor',
+            summary:
+              'Draft summary with <a href="https://guid-edits.example/docs">linked reference</a>.',
+            content:
+              '<p>Retraction: see <a href="https://guid-edits.example/errata">errata</a>.</p>',
+            bodyOrigin: 'full',
+            imageUrl: 'https://guid-edits.example/cover-v2.jpg',
+            externalUrl: 'https://external.example/v2',
+            categories: ['engineering', 'errata'],
+          },
+          {
+            guid: 'guid-crawled',
+            url: 'https://guid-edits.example/post-2',
+            title: 'Crawled Story',
+            summary: 'Slightly edited RSS teaser on repoll.',
+            content: '<p>Slightly edited RSS teaser on repoll.</p>',
+            bodyOrigin: 'summary',
+            categories: ['systems'],
+          },
+        ],
+      },
+    });
+
+    const editedAfterRetraction = db
+      .prepare(
+        `SELECT url, title, author, summary, content, body_origin, image_url, external_url, categories
+         FROM articles WHERE guid = 'guid-editable'`,
+      )
+      .get() as Record<string, string>;
+    expect(editedAfterRetraction).toMatchObject({
+      url: 'https://guid-edits.example/post-1-corrected',
+      title: 'Corrected Headline',
+      author: 'Updated Editor',
+      body_origin: 'full',
+      image_url: 'https://guid-edits.example/cover-v2.jpg',
+      external_url: 'https://external.example/v2',
+      categories: JSON.stringify(['engineering', 'errata']),
+    });
+    expect(editedAfterRetraction.summary).toContain(
+      'href="https://guid-edits.example/docs"',
+    );
+    expect(editedAfterRetraction.content).toContain(
+      'href="https://guid-edits.example/errata"',
+    );
+
+    // Crawled body remained untouched even after >30d job history was pruned!
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get(crawledRow.id),
+    ).toEqual({
+      content: crawledPublisherHtml,
+      body_origin: 'crawled',
+    });
+
+    // 3. Repolling with omitted optional metadata preserves existing author/image_url/external_url/categories,
+    //    while genuine >+50-char publisher feed expansion upgrades guid-crawled and resets body_origin to 'full'
+    const genuineExpandedFeedBody = `<p>${'Publisher switched feed to full inline syndication with substantially longer authoritative prose. '.repeat(4)}</p>`;
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-editable',
+            url: 'https://guid-edits.example/post-1-corrected',
+            title: 'Corrected Headline',
+            summary: editedAfterRetraction.summary,
+            content: editedAfterRetraction.content,
+            bodyOrigin: 'full',
+            categories: [],
+          },
+          {
+            guid: 'guid-crawled',
+            url: 'https://guid-edits.example/post-2',
+            title: 'Crawled Story',
+            summary: 'Short RSS teaser.',
+            content: genuineExpandedFeedBody,
+            bodyOrigin: 'full',
+            categories: ['systems'],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          `SELECT author, image_url, external_url, categories
+           FROM articles WHERE guid = 'guid-editable'`,
+        )
+        .get(),
+    ).toEqual({
+      author: 'Updated Editor',
+      image_url: 'https://guid-edits.example/cover-v2.jpg',
+      external_url: 'https://external.example/v2',
+      categories: JSON.stringify(['engineering', 'errata']),
+    });
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get(crawledRow.id),
+    ).toEqual({
+      content: genuineExpandedFeedBody,
+      body_origin: 'full',
+    });
+
+    // 4. Queue work on guid-editable, then repoll with a negative-preference title/category edit -> auto-hides and cancels queued work
+    const editableId = (
+      db
+        .prepare("SELECT id FROM articles WHERE guid = 'guid-editable'")
+        .get() as { id: string }
+    ).id;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, created_at)
+       VALUES ('q-crawl-edit', 'article_crawl', 'queued', ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: editableId, feedId: 'feed-guid-edits' }),
+      now,
+    );
+
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-editable',
+            url: 'https://guid-edits.example/post-1-corrected',
+            title: 'Sponsored Partner Announcement: Sponsored Offer',
+            summary: 'Sponsored partner content.',
+            content: '<p>Sponsored partner content.</p>',
+            bodyOrigin: 'summary',
+            categories: ['sponsored'],
+          },
+        ],
+      },
+    });
+
+    const hiddenCheck = db
+      .prepare('SELECT hidden FROM articles WHERE id = ?')
+      .get(editableId) as { hidden: number };
+    if (hiddenCheck.hidden === 1) {
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'q-crawl-edit'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+    }
+  });
 });

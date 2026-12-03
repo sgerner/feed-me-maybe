@@ -1,6 +1,17 @@
 import { stripHtml } from '#lib/server/normalization.ts';
 
-export type ArticleBodyOrigin = 'empty' | 'summary' | 'full' | 'crawled';
+export const ARTICLE_BODY_ORIGINS = [
+  'empty',
+  'summary',
+  'full',
+  'crawled',
+] as const;
+
+export type ArticleBodyOrigin = (typeof ARTICLE_BODY_ORIGINS)[number];
+
+const RICH_MEDIA_RE = /<(?:img|picture|video|audio|svg|iframe)\b/i;
+const MULTI_BLOCK_ARTICLE_HTML_RE =
+  /<(?:h[1-6]|ul|ol|pre|blockquote|table|figure)\b|<p\b[\s\S]*?<\/p>[\s\S]*?<p\b/i;
 
 export function isArticleBodyOrigin(
   value: unknown,
@@ -13,50 +24,130 @@ export function isArticleBodyOrigin(
   );
 }
 
+/**
+ * Normalize legacy or incompatible provenance strings (including reconciled
+ * `content_source` values `'extracted'` and `'feed'`) into `ArticleBodyOrigin`.
+ */
+export function normalizeLegacyBodyOrigin(
+  origin: unknown,
+  summary?: unknown,
+  content?: unknown,
+): ArticleBodyOrigin | null {
+  if (isArticleBodyOrigin(origin)) {
+    return origin;
+  }
+  if (origin === 'extracted') {
+    return 'crawled';
+  }
+  if (origin === 'feed') {
+    return 'full';
+  }
+  if (origin === 'summary') {
+    return inferBodyOriginFromText(summary, content) === 'empty'
+      ? 'empty'
+      : 'summary';
+  }
+  return null;
+}
+
+export function hasStoredArticleBody(
+  content: unknown,
+  summary?: unknown,
+): boolean {
+  if (typeof content === 'string' && content.length > 0) {
+    if (stripHtml(content).length > 0 || RICH_MEDIA_RE.test(content)) {
+      return true;
+    }
+  }
+  if (typeof summary === 'string' && summary.length > 0) {
+    if (stripHtml(summary).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function inferBodyOriginFromText(
   summary: unknown,
   content: unknown,
 ): 'empty' | 'summary' | 'full' {
   const rawSummary = typeof summary === 'string' ? summary.trim() : '';
   const rawContent = typeof content === 'string' ? content.trim() : '';
-  const summaryPlainLen = rawSummary ? stripHtml(rawSummary).length : 0;
-  const contentPlainLen = rawContent ? stripHtml(rawContent).length : 0;
+  const summaryPlain = rawSummary ? stripHtml(rawSummary) : '';
+  const contentPlain = rawContent ? stripHtml(rawContent) : '';
+  const summaryPlainLen = summaryPlain.length;
+  const contentPlainLen = contentPlain.length;
+  const hasMedia = rawContent.length > 0 && RICH_MEDIA_RE.test(rawContent);
 
-  if (!summaryPlainLen && !contentPlainLen && !rawSummary && !rawContent) {
+  if (!summaryPlainLen && !contentPlainLen && !hasMedia && !rawSummary) {
     return 'empty';
   }
   if (
     contentPlainLen <= summaryPlainLen &&
+    !hasMedia &&
     (contentPlainLen > 0 || summaryPlainLen > 0 || !rawContent)
   ) {
     return 'summary';
+  }
+  if (
+    !hasMedia &&
+    !MULTI_BLOCK_ARTICLE_HTML_RE.test(rawContent) &&
+    summaryPlainLen >= 480 &&
+    contentPlainLen > summaryPlainLen &&
+    contentPlainLen <= 1200
+  ) {
+    const summaryPrefix = summaryPlain.replace(/(?:\.\.\.|…)+$/u, '').trimEnd();
+    if (summaryPrefix.length >= 470 && contentPlain.startsWith(summaryPrefix)) {
+      return 'summary';
+    }
   }
   return 'full';
 }
 
 export function resolveArticleBodyOrigin(input: {
   bodyOrigin?: unknown;
+  contentSource?: unknown;
   summary?: unknown;
   content?: unknown;
 }): ArticleBodyOrigin {
-  if (isArticleBodyOrigin(input.bodyOrigin)) {
-    return input.bodyOrigin;
+  const normalized =
+    normalizeLegacyBodyOrigin(input.bodyOrigin, input.summary, input.content) ??
+    normalizeLegacyBodyOrigin(
+      input.contentSource,
+      input.summary,
+      input.content,
+    );
+  if (normalized) {
+    return normalized;
   }
   return inferBodyOriginFromText(input.summary, input.content);
 }
 
 export function normalizePersistedBodyOrigin(
-  origin: ArticleBodyOrigin | undefined,
+  origin: unknown,
   sanitizedSummary: string,
   sanitizedContent: string,
 ): ArticleBodyOrigin {
-  const hasSummary = sanitizedSummary.trim().length > 0;
-  const hasContent = sanitizedContent.trim().length > 0;
+  const hasSummary =
+    stripHtml(sanitizedSummary).length > 0 ||
+    RICH_MEDIA_RE.test(sanitizedSummary);
+  const hasContent =
+    stripHtml(sanitizedContent).length > 0 ||
+    RICH_MEDIA_RE.test(sanitizedContent);
   if (!hasSummary && !hasContent) {
     return 'empty';
   }
-  if (origin === 'crawled' || origin === 'full' || origin === 'summary') {
-    return origin;
+  const normalized = normalizeLegacyBodyOrigin(
+    origin,
+    sanitizedSummary,
+    sanitizedContent,
+  );
+  if (
+    normalized === 'crawled' ||
+    normalized === 'full' ||
+    normalized === 'summary'
+  ) {
+    return normalized;
   }
   return inferBodyOriginFromText(sanitizedSummary, sanitizedContent);
 }

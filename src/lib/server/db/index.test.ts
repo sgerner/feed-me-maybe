@@ -307,7 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -552,5 +552,436 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 15 with single body_origin provenance', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-db-v15-upgrade-'));
+    const previousUrl = process.env.DATABASE_URL;
+    try {
+      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 16, 22, 162)
+      //    plus #166 content_source and #110 content_extracted columns and ambiguous rows.
+      const legacyPath = join(directory, 'legacy-v13.db');
+      const { closeDb, registerDbFunctions } = await import('./index');
+      closeDb();
+      process.env.DATABASE_URL = legacyPath;
+      initializeDatabase();
+      closeDb();
+
+      const raw = new Database(legacyPath);
+      try {
+        registerDbFunctions(raw);
+        const now = 1_700_000_000_000;
+        raw.exec(`
+          DELETE FROM schema_migrations WHERE version >= 14;
+          INSERT INTO schema_migrations (version, name, applied_at) VALUES
+            (14, 'sibling_pr_138_migration', ${now}),
+            (16, 'sibling_pr_187_migration', ${now}),
+            (22, 'sibling_pr_92_migration', ${now}),
+            (162, 'sibling_pr_162_migration', ${now});
+          ALTER TABLE articles ADD COLUMN content_source TEXT DEFAULT '';
+          ALTER TABLE articles ADD COLUMN content_extracted INTEGER NOT NULL DEFAULT 0;
+          INSERT INTO feeds (id, url, title, created_at, updated_at)
+            VALUES ('f1', 'https://legacy.example/rss', 'Legacy Feed', ${now}, ${now});
+        `);
+
+        const longTeaser = 'Long single-paragraph RSS teaser sentence. '.repeat(
+          16,
+        );
+        const capTeaserSummary = `${longTeaser.slice(0, 497).trimEnd()}...`;
+        const multiBlockBody = `<p>${'Opening context paragraph for full RSS dispatch. '.repeat(6)}</p><h2>Architecture Details</h2><p>${'Second paragraph with concrete implementation notes. '.repeat(6)}</p><ul><li>Point A</li><li>Point B</li></ul>`;
+        const multiBlockSummary = multiBlockBody
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 500)
+          .trim();
+        const fullLongRss = `<p>${'Comprehensive inline essay paragraph with deep technical detail. '.repeat(30)}</p>`;
+
+        const insertArt = raw.prepare(
+          `INSERT INTO articles (
+             id, feed_id, url, title, summary, content, content_source, content_extracted,
+             fetched_at, created_at, updated_at
+           ) VALUES (?, 'f1', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        insertArt.run(
+          'legacy-crawl-upgraded',
+          'https://legacy.example/1',
+          'Upgraded Crawl',
+          'Short teaser',
+          '<p>Publisher extracted article text that replaced the stub.</p>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-crawl-unchanged-stub',
+          'https://legacy.example/2',
+          'Unchanged Crawl Stub',
+          'Short teaser',
+          '<p>Short teaser with extra byline</p>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-crawl-unchanged-full',
+          'https://legacy.example/3',
+          'Already Full Selector Crawl',
+          'Short summary',
+          fullLongRss,
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-cap-teaser',
+          'https://legacy.example/4',
+          'Truncated >500 Teaser',
+          capTeaserSummary,
+          `<p>${longTeaser}</p>`,
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-multiblock-full',
+          'https://legacy.example/5',
+          'Multi-block Full Post',
+          multiBlockSummary,
+          multiBlockBody,
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-media-only',
+          'https://legacy.example/6',
+          'Webcomic Strip',
+          '',
+          '<figure><img src="https://legacy.example/comic.png" alt=""></figure>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-short-note',
+          'https://legacy.example/7',
+          'Standalone Microblog',
+          '',
+          '<p>Released v2.5.0 with faster startup.</p>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-short-teaser',
+          'https://legacy.example/8',
+          'Short Teaser',
+          'Read the full post online.',
+          '<p>Read the full post online.</p>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'legacy-empty',
+          'https://legacy.example/9',
+          'Empty Stub',
+          '',
+          '<p>   </p>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'pr166-extracted',
+          'https://legacy.example/10',
+          'PR 166 Extracted',
+          'Teaser',
+          '<p>Extracted body from #166</p>',
+          'extracted',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'pr166-feed',
+          'https://legacy.example/11',
+          'PR 166 Feed',
+          'Same length',
+          '<p>Same length</p>',
+          'feed',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'pr166-summary-empty',
+          'https://legacy.example/12',
+          'PR 166 Empty Summary',
+          '',
+          '',
+          'summary',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'pr110-content-extracted',
+          'https://legacy.example/13',
+          'PR 110 Extracted',
+          'Teaser',
+          '<p>Extracted body from #110</p>',
+          '',
+          1,
+          now,
+          now,
+          now,
+        );
+
+        const insertJob = raw.prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+           VALUES (?, 'article_crawl', 'completed', ?, ?, ?, ?)`,
+        );
+        insertJob.run(
+          'j-up',
+          JSON.stringify({ articleId: 'legacy-crawl-upgraded', feedId: 'f1' }),
+          JSON.stringify({ upgraded: true }),
+          now,
+          now,
+        );
+        insertJob.run(
+          'j-unchanged-stub',
+          JSON.stringify({
+            articleId: 'legacy-crawl-unchanged-stub',
+            feedId: 'f1',
+          }),
+          JSON.stringify({ upgraded: false }),
+          now,
+          now,
+        );
+        insertJob.run(
+          'j-unchanged-full',
+          JSON.stringify({
+            articleId: 'legacy-crawl-unchanged-full',
+            feedId: 'f1',
+          }),
+          JSON.stringify({ upgraded: false }),
+          now,
+          now,
+        );
+      } finally {
+        raw.close();
+      }
+
+      closeDb();
+      process.env.DATABASE_URL = legacyPath;
+      initializeDatabase();
+      // Idempotent second run
+      initializeDatabase();
+
+      const upgradedDb = getDb();
+      const appliedVersions = upgradedDb
+        .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
+        .pluck()
+        .all() as number[];
+      expect(appliedVersions).toContain(14);
+      expect(appliedVersions).toContain(15);
+      expect(appliedVersions).toContain(16);
+      expect(appliedVersions).toContain(22);
+      expect(appliedVersions).toContain(162);
+
+      const origins = Object.fromEntries(
+        (
+          upgradedDb
+            .prepare('SELECT id, body_origin FROM articles ORDER BY id ASC')
+            .all() as Array<{ id: string; body_origin: string }>
+        ).map((row) => [row.id, row.body_origin]),
+      );
+      expect(origins).toEqual({
+        'legacy-cap-teaser': 'summary',
+        'legacy-crawl-unchanged-full': 'full',
+        'legacy-crawl-unchanged-stub': 'summary',
+        'legacy-crawl-upgraded': 'crawled',
+        'legacy-empty': 'empty',
+        'legacy-media-only': 'full',
+        'legacy-multiblock-full': 'full',
+        'legacy-short-note': 'full',
+        'legacy-short-teaser': 'summary',
+        'pr110-content-extracted': 'crawled',
+        'pr166-extracted': 'crawled',
+        'pr166-feed': 'full',
+        'pr166-summary-empty': 'empty',
+      });
+    } finally {
+      const { closeDb } = await import('./index');
+      closeDb();
+      if (previousUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousUrl;
+      }
+      initializeDatabase();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies legacy and ambiguous article bodies from job history before pruning >30-day jobs and retains unread stub markers', async () => {
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = 1_800_000_000_000;
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-prune-classify',
+      'https://prune-classify.example/rss',
+      'Prune Classify Feed',
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    const longTeaser =
+      'Truncated single-block summary teaser sentence. '.repeat(14);
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, read, cleared_at,
+         fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-prune-classify', ?, ?, ?, ?, '', ?, NULL, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'prune-upgraded-crawl',
+      'https://prune-classify.example/1',
+      'Upgraded 40d Ago',
+      'Teaser',
+      '<p>Full crawled publisher body stored 40 days ago before body_origin existed.</p>',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-unchanged-unread-stub',
+      'https://prune-classify.example/2',
+      'Unchanged Unread Stub 40d Ago',
+      'Short teaser',
+      '<p>Short teaser plus publisher boilerplate</p>',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-long-teaser',
+      'https://prune-classify.example/3',
+      'Ambiguous >500 Teaser',
+      `${longTeaser.slice(0, 497).trimEnd()}…`,
+      `<p>${longTeaser}</p>`,
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-iframe-embed',
+      'https://prune-classify.example/4',
+      'Embedded Video Post',
+      '',
+      '<iframe src="https://video.example/embed/1"></iframe>',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    const insertJob = db.prepare(
+      `INSERT OR REPLACE INTO jobs (
+         id, type, status, payload, result, completed_at, created_at
+       ) VALUES (?, 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    );
+    insertJob.run(
+      'old-upgraded-job',
+      JSON.stringify({
+        articleId: 'prune-upgraded-crawl',
+        feedId: 'feed-prune-classify',
+      }),
+      JSON.stringify({ upgraded: true }),
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertJob.run(
+      'older-stub-marker',
+      JSON.stringify({
+        articleId: 'prune-unchanged-unread-stub',
+        feedId: 'feed-prune-classify',
+      }),
+      JSON.stringify({ upgraded: false }),
+      fortyDaysAgo - 1_000,
+      fortyDaysAgo - 1_000,
+    );
+    insertJob.run(
+      'newest-stub-marker',
+      JSON.stringify({
+        articleId: 'prune-unchanged-unread-stub',
+        feedId: 'feed-prune-classify',
+      }),
+      JSON.stringify({ upgraded: false }),
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    pruneOperationalHistory(now);
+
+    const origins = Object.fromEntries(
+      (
+        db
+          .prepare(
+            `SELECT id, body_origin FROM articles
+             WHERE feed_id = 'feed-prune-classify'
+             ORDER BY id ASC`,
+          )
+          .all() as Array<{ id: string; body_origin: string }>
+      ).map((row) => [row.id, row.body_origin]),
+    );
+    expect(origins).toEqual({
+      'prune-iframe-embed': 'full',
+      'prune-long-teaser': 'summary',
+      'prune-unchanged-unread-stub': 'summary',
+      'prune-upgraded-crawl': 'crawled',
+    });
+
+    // Upgraded crawl job >30d is pruned (provenance is now durably persisted on articles.body_origin),
+    // while ONLY the newest completed marker for the unread non-cleared stub is retained.
+    const remainingJobIds = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE id IN ('old-upgraded-job', 'older-stub-marker', 'newest-stub-marker')
+         ORDER BY id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(remainingJobIds).toEqual(['newest-stub-marker']);
   });
 });

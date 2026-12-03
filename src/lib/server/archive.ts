@@ -1,5 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
+import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
 import { readRetryAt } from '#lib/server/feed/fetcher.ts';
 import {
   formatContent,
@@ -62,15 +67,51 @@ function buildHeaders(): HeadersInit {
   };
 }
 
+export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
+
 export type PublisherArticleResult = {
   title: string;
   content: string;
   imageUrl?: string;
+  selectorMatched?: boolean;
   retryable?: boolean;
   retryAt?: number;
   httpStatus?: number;
+  ssrfBlocked?: boolean;
   error?: string;
 };
+
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  permanent: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+  cause?: unknown;
+};
+
+type PublisherDiagnosticsStore = {
+  failure: PublisherFetchFailure | null;
+};
+
+const publisherDiagnosticsStorage =
+  new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherDiagnosticsStorage.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
+  const store: PublisherDiagnosticsStore = { failure: null };
+  const value = await publisherDiagnosticsStorage.run(store, fn);
+  return { value, failure: store.failure };
+}
 
 type FetchPageResult =
   | { ok: true; url: string; html: string }
@@ -80,6 +121,8 @@ type FetchPageResult =
       retryable: boolean;
       httpStatus?: number;
       retryAt?: number;
+      ssrfBlocked?: boolean;
+      cause?: unknown;
     };
 
 function parseRetryAfterHeader(value: string | null): number | undefined {
@@ -142,22 +185,47 @@ async function fetchPage(
       const retryAt = parseRetryAfterHeader(
         response.headers.get('retry-after'),
       );
+      const retryable = isRetryableHttpStatus(response.status);
+      const error = `Publisher returned HTTP ${response.status}`;
+      recordPublisherFailure({
+        error,
+        retryable,
+        permanent: !retryable,
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
       return {
         ok: false,
-        error: `HTTP error ${response.status}`,
+        error,
         httpStatus: response.status,
-        retryable: isRetryableHttpStatus(response.status),
+        retryable,
         ...(retryAt !== undefined ? { retryAt } : {}),
       };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { ok: true, url: finalUrl, html };
   } catch (err: unknown) {
+    const retryable = isRetryableFetchError(err);
+    const ssrfBlocked =
+      err instanceof SafeFetchError &&
+      (err.code === 'private_network' ||
+        err.code === 'invalid_url' ||
+        err.code === 'unsafe_redirect');
+    const error = err instanceof Error ? err.message : 'Network error';
+    recordPublisherFailure({
+      error,
+      retryable,
+      permanent: !retryable,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
+    });
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Network error',
-      retryable: isRetryableFetchError(err),
+      error,
+      retryable,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
     };
   }
 }
@@ -1031,6 +1099,37 @@ function splitTopLevelCommas(
   return { parts };
 }
 
+function isCssIdentStartChar(ch: string): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+  return /[A-Za-z_]/.test(ch) || code >= 0x80;
+}
+
+function isCssIdentBodyChar(ch: string, allowColon: boolean): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code >= 0x80) return true;
+  return allowColon ? /[A-Za-z0-9_:-]/.test(ch) : /[A-Za-z0-9_-]/.test(ch);
+}
+
+function consumeCssEscape(input: string, slashIndex: number): number | null {
+  if (slashIndex + 1 >= input.length) return null;
+  const next = input[slashIndex + 1];
+  if (/[\r\n\f]/.test(next)) return null;
+  if (/[0-9A-Fa-f]/.test(next)) {
+    let i = slashIndex + 2;
+    let digits = 1;
+    while (i < input.length && digits < 6 && /[0-9A-Fa-f]/.test(input[i])) {
+      i++;
+      digits++;
+    }
+    if (i < input.length && /\s/.test(input[i])) {
+      i++;
+    }
+    return i;
+  }
+  const codePoint = input.codePointAt(slashIndex + 1) ?? 0;
+  return slashIndex + 1 + (codePoint > 0xffff ? 2 : 1);
+}
+
 function consumeCssIdentifier(
   input: string,
   start: number,
@@ -1040,32 +1139,39 @@ function consumeCssIdentifier(
 
   let i = start;
   if (input[i] === '\\') {
-    if (i + 1 >= input.length) return null;
-    i += 2;
+    const escapedEnd = consumeCssEscape(input, i);
+    if (escapedEnd === null) return null;
+    i = escapedEnd;
   } else if (input[i] === '-') {
     if (i + 1 >= input.length) return null;
     const next = input[i + 1];
-    if (next === '\\') {
-      if (i + 2 >= input.length) return null;
-      i += 3;
-    } else if (/[A-Za-z_-]/.test(next)) {
+    if (next === '-') {
       i += 2;
+    } else if (next === '\\') {
+      const escapedEnd = consumeCssEscape(input, i + 1);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
+    } else if (isCssIdentStartChar(next)) {
+      const cp = next.codePointAt(0) ?? 0;
+      i += 1 + (cp > 0xffff ? 2 : 1);
     } else {
       return null;
     }
-  } else if (/[A-Za-z_]/.test(input[i])) {
-    i++;
+  } else if (isCssIdentStartChar(input[i])) {
+    const cp = input.codePointAt(i) ?? 0;
+    i += cp > 0xffff ? 2 : 1;
   } else {
     return null;
   }
 
-  const bodyCharPattern = allowColon ? /[A-Za-z0-9_:-]/ : /[A-Za-z0-9_-]/;
   while (i < input.length) {
     if (input[i] === '\\') {
-      if (i + 1 >= input.length) return null;
-      i += 2;
-    } else if (bodyCharPattern.test(input[i])) {
-      i++;
+      const escapedEnd = consumeCssEscape(input, i);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
+    } else if (isCssIdentBodyChar(input[i], allowColon)) {
+      const cp = input.codePointAt(i) ?? 0;
+      i += cp > 0xffff ? 2 : 1;
     } else {
       break;
     }
@@ -1293,10 +1399,60 @@ const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
   '<div><article><p class="probe">ok</p></article></div>',
 ).document;
 
+function normalizeCssSelectorWhitespace(selector: string): string {
+  const trimmed = selector.trim();
+  if (!trimmed) return '';
+  let result = '';
+  let inPendingSpace = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      result += ch + trimmed[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      const closeQuote = findClosingCssQuote(trimmed, i);
+      if (closeQuote === -1) {
+        result += trimmed.slice(i);
+        break;
+      }
+      result += trimmed.slice(i, closeQuote + 1);
+      i = closeQuote;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      inPendingSpace = true;
+      continue;
+    }
+    if (inPendingSpace) {
+      result += ' ';
+      inPendingSpace = false;
+    }
+    result += ch;
+  }
+  return result;
+}
+
 function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
-  const normalized = selector.trim().replace(/\s+/g, ' ');
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/.test(selector)) {
+    return {
+      valid: false,
+      error: 'CSS selector contains invalid control characters',
+    };
+  }
+  const normalized = normalizeCssSelectorWhitespace(selector);
   if (!normalized) {
     return { valid: true, normalized: '' };
   }
@@ -1307,7 +1463,7 @@ function normalizeCssSelectorSyntax(
     };
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(normalized)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return {
       valid: false,
       error: 'CSS selector contains invalid control characters',
@@ -1360,6 +1516,59 @@ function filterTopLevelMatches<T extends { parentNode: unknown }>(
   });
 }
 
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
+
+const PRUNED_SELECTOR_DESCENDANTS =
+  '[hidden], [aria-hidden="true"], dialog:not([open]), nav, [role="navigation"], button, select, label, form';
+
+function isPrunedSelectorElement(element: Element): boolean {
+  if (element.hasAttribute('hidden')) return true;
+  if (element.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  const styleAttr = element.getAttribute('style');
+  if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+    return true;
+  }
+  const tag = (element.localName || element.tagName || '').toLowerCase();
+  if (
+    tag === 'nav' ||
+    tag === 'button' ||
+    tag === 'select' ||
+    tag === 'label' ||
+    tag === 'form' ||
+    (tag === 'dialog' && !element.hasAttribute('open'))
+  ) {
+    return true;
+  }
+  const role = element.getAttribute('role')?.trim().toLowerCase();
+  return role === 'navigation';
+}
+
+function serializePrunedSelectorMatch(element: Element): string {
+  if (isPrunedSelectorElement(element)) {
+    return '';
+  }
+  const clone = element.cloneNode(true) as Element;
+  for (const noisy of Array.from(
+    clone.querySelectorAll(PRUNED_SELECTOR_DESCENDANTS),
+  )) {
+    noisy.remove();
+  }
+  for (const styled of Array.from(clone.querySelectorAll('[style]'))) {
+    const styleAttr = styled.getAttribute('style');
+    if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+      styled.remove();
+    }
+  }
+  return clone.outerHTML || clone.innerHTML || '';
+}
+
+function plainTextLength(html: string): number {
+  return stripTags(html).replace(/\s+/g, ' ').trim().length;
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1381,7 +1590,7 @@ function extractFromDocumentWithCssSelector(
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => serializePrunedSelectorMatch(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1389,7 +1598,12 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
@@ -1461,22 +1675,48 @@ export async function fetchPublisherArticle(
 ): Promise<PublisherArticleResult | null> {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page.ok) {
-    if (!page.retryable) return null;
-    return {
-      title: '',
-      content: '',
-      retryable: true,
+    recordPublisherFailure({
       error: page.error,
+      retryable: page.retryable,
+      permanent: !page.retryable,
       ...(page.httpStatus !== undefined ? { httpStatus: page.httpStatus } : {}),
       ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
-    };
+      ...(page.ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: page.cause,
+    });
+    if (page.retryable) {
+      return {
+        title: '',
+        content: '',
+        retryable: true,
+        error: page.error,
+        ...(page.httpStatus !== undefined
+          ? { httpStatus: page.httpStatus }
+          : {}),
+        ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+      };
+    }
+    return null;
   }
-  if (isCloudflareChallenge(page.html)) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(page.html));
-  } catch {
+  } catch (error) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      cause: error,
+    });
     return null;
   }
 
@@ -1493,7 +1733,7 @@ export async function fetchPublisherArticle(
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1505,10 +1745,15 @@ export async function fetchPublisherArticle(
     !readabilityParsed.content.trim() ||
     isGarbageContent(readabilityParsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+    });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
 }
 
 function extractWithFallback(

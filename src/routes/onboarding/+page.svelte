@@ -152,7 +152,11 @@
       onNetworkError: () => {
         opmlError = 'Connection error';
       },
-      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
+      onSuccess: async ({
+        imported: importedCount,
+        errors: importErrors,
+        warnings: importWarnings = [],
+      }) => {
         if (importErrors.length > 0) {
           const firstError = importErrors[0];
           feedImportStatus =
@@ -160,6 +164,12 @@
               ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importErrors.length} could not be imported: ${firstError}`
               : `No feeds were imported. ${importErrors.length} could not be imported: ${firstError}`;
           feedImportStatusKind = importedCount > 0 ? 'warning' : 'error';
+        } else if (importWarnings.length > 0) {
+          feedImportStatus =
+            importedCount > 0
+              ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importWarnings[0]}`
+              : importWarnings[0];
+          feedImportStatusKind = 'warning';
         } else if (importedCount > 0) {
           feedImportStatus = `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}.`;
           feedImportStatusKind = 'success';

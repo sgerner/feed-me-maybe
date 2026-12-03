@@ -30,6 +30,7 @@ function prefersReducedNetworkActivity() {
 export type OpmlImportResult = {
   imported: number;
   errors: string[];
+  warnings?: string[];
 };
 
 export type OpmlImportOptions = {
@@ -119,6 +120,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
       const raw = (await response.json()) as {
         imported?: unknown;
         errors?: unknown;
+        warnings?: unknown;
       } | null;
       if (!raw || typeof raw !== 'object') {
         throw new Error('Invalid OPML import response');
@@ -135,8 +137,17 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
             (message): message is string => typeof message === 'string',
           )
         : [];
+      const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
 
-      await options.onSuccess?.({ imported, errors });
+      await options.onSuccess?.({
+        imported,
+        errors,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      });
     } catch (error) {
       await options.onNetworkError?.(error);
     } finally {
@@ -183,6 +194,8 @@ export function importOpmlWithToasts(
           `${importedMessage} ${result.errors[0]}`,
           result.imported > 0 ? 'warning' : 'error',
         );
+      } else if (result.warnings && result.warnings.length > 0) {
+        addToast(`${importedMessage} ${result.warnings[0]}`, 'warning');
       } else {
         addToast(importedMessage, result.imported > 0 ? 'success' : 'info');
       }
@@ -339,6 +352,71 @@ export async function syncFeed(
     if (!silent) {
       addToast('Sync failed', 'error');
     }
+    return false;
+  }
+}
+
+export async function retryFailedCrawls(
+  input: string | { feedId?: string } = {},
+): Promise<{ queuedCount: number } | false> {
+  const options = typeof input === 'string' ? { feedId: input } : input;
+  if (isOffline()) {
+    addToast('Reconnect to retry failed full-text crawls', 'warning');
+    return false;
+  }
+  try {
+    const endpoint = options.feedId
+      ? `/api/feeds/${encodeURIComponent(options.feedId)}/refresh`
+      : '/api/feeds/crawl-retry';
+    const body = options.feedId ? { retryCrawls: true } : {};
+    const res = await fetchWithCsrf(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      queuedCount?: unknown;
+      retriedCrawls?: unknown;
+      retried?: unknown;
+      queued?: unknown;
+      error?: unknown;
+    } | null;
+    if (!res.ok) {
+      throw new Error(
+        typeof payload?.error === 'string' && payload.error
+          ? payload.error
+          : 'Failed to retry full-text crawls',
+      );
+    }
+    const rawCount =
+      payload?.queuedCount ??
+      payload?.retriedCrawls ??
+      payload?.retried ??
+      (typeof payload?.queued === 'number' ? payload.queued : 0);
+    const queuedCount =
+      typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.floor(rawCount)
+        : 0;
+    if (queuedCount > 0) {
+      addToast(
+        `Queued ${queuedCount} full-text ${queuedCount === 1 ? 'crawl' : 'crawls'} for retry`,
+        'success',
+      );
+    } else {
+      addToast('No eligible failed full-text crawls to retry', 'info');
+    }
+    return { queuedCount };
+  } catch (error) {
+    addToast(
+      error instanceof Error && error.message
+        ? error.message
+        : 'Failed to retry full-text crawls',
+      'error',
+    );
     return false;
   }
 }

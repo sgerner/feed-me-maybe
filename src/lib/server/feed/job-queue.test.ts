@@ -3419,10 +3419,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema includes migration version 14 (article_body_origin_provenance)
+    // Schema includes migration version 15 (article_body_origin_provenance)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(15);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
@@ -3687,6 +3687,148 @@ describe('feed job queue', () => {
       expect(getJob('blocked-feed-q')?.status).toBe('completed');
     } finally {
       ingestSpy.mockRestore();
+    }
+  });
+
+  it('preserves publisher Retry-After on interactive reader opens (#159/#215) and drains >25 unread stubs durably across batches and restarts (#161)', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      enqueueArticleCrawl,
+      enqueueUnreadStubCrawlsForFeed,
+      getJob,
+      retryFailedArticleCrawls,
+      runDueJobs,
+    } = await import('./job-queue');
+    const db = testDb.db;
+    const baseNow = 1_900_000_000_000;
+    const publisherRetryAt = baseNow + 15 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-retry-after',
+      'https://retry-after.example/rss',
+      'Retry After Feed',
+      baseNow,
+      baseNow,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at
+       ) VALUES ('art-429', 'feed-retry-after', 'https://retry-after.example/429', 'Rate Limited Story', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(baseNow, baseNow, baseNow);
+
+    // Queued retry job after publisher 429 with Retry-After
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('crawl-429-q', 'article_crawl', 'queued', ?, ?, 'Publisher returned HTTP 429', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-429',
+        feedId: 'feed-retry-after',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({
+        retryable: true,
+        httpStatus: 429,
+        retryAt: publisherRetryAt,
+      }),
+      publisherRetryAt,
+      baseNow,
+    );
+
+    // Reader opens article interactively before Retry-After elapses -> marks interactive: true WITHOUT shortening scheduled_at or wiping attempts!
+    const reopened = enqueueArticleCrawl('art-429', {
+      feedId: 'feed-retry-after',
+      now: baseNow + 5_000,
+      interactive: true,
+    });
+    expect(reopened?.id).toBe('crawl-429-q');
+    expect(getJob('crawl-429-q')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: publisherRetryAt,
+      payload: expect.objectContaining({ interactive: true }),
+      result: expect.objectContaining({ retryAt: publisherRetryAt }),
+    });
+
+    // Global manual retry also respects publisher Retry-After floor on settled failed jobs
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed', completed_at = ?, scheduled_at = NULL
+       WHERE id = 'crawl-429-q'`,
+    ).run(baseNow + 6_000);
+    expect(retryFailedArticleCrawls({ now: baseNow + 10_000 })).toBe(1);
+    expect(getJob('crawl-429-q')?.scheduledAt).toBeGreaterThanOrEqual(
+      publisherRetryAt,
+    );
+
+    // #161 Durable backfill across >25 unread stubs (34 stubs: initial 25 + remaining 9 drained automatically on next runDueJobs / restart)
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-durable-backfill',
+      'https://durable-backfill.example/rss',
+      'Durable Backfill Feed',
+      baseNow,
+      baseNow,
+    );
+    const insertStub = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-durable-backfill', ?, ?, 'Stub teaser', '<p>Stub teaser</p>', 'summary', 0, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 34; i += 1) {
+      const ts = baseNow - i * 100;
+      insertStub.run(
+        `durable-stub-${i}`,
+        `https://durable-backfill.example/post-${i}`,
+        `Durable Stub ${i}`,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    // Initial settings-enable queues the first bounded batch of 25
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-durable-backfill', { now: baseNow }),
+    ).toBe(25);
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url: string) => {
+        if (url.endsWith('/post-1')) {
+          // Unchanged stub -> settles as completed non-upgraded marker that must NOT re-crawl!
+          return { title: 'Unchanged', content: '<p>Stub</p>' };
+        }
+        return {
+          title: 'Expanded Story',
+          content: `<p>Expanded full article body for ${url} with detailed paragraphs exceeding minimum threshold.</p>`,
+        };
+      });
+
+    try {
+      // Drain across bounded batches (simulating worker cycles + restart)
+      await runDueJobs({ now: baseNow + 60_000, maxJobs: 20 });
+      await runDueJobs({ now: baseNow + 120_000, maxJobs: 20 });
+      await runDueJobs({ now: baseNow + 180_000, maxJobs: 20 });
+
+      const upgradedCount = db
+        .prepare(
+          `SELECT COUNT(*) FROM articles
+           WHERE feed_id = 'feed-durable-backfill' AND body_origin = 'crawled'`,
+        )
+        .pluck()
+        .get() as number;
+      expect(upgradedCount).toBe(33);
+
+      // post-1 stayed 'summary' with a settled marker and was NOT re-queued on another cycle
+      await runDueJobs({ now: baseNow + 240_000, maxJobs: 10 });
+      expect(crawlSpy).toHaveBeenCalledTimes(34);
+    } finally {
+      crawlSpy.mockRestore();
     }
   });
 });

@@ -18,6 +18,7 @@ import {
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  getArticleCrawlBatchDelayMs,
   MAX_RETRY_DELAY_MS,
   normalizeCrawlSettings,
   type AiProcessJobPayload,
@@ -471,6 +472,7 @@ export function reconcileResumedFeeds(
               );
             })();
       if (shouldCrawl) {
+        const scheduledAt = now + getArticleCrawlBatchDelayMs(crawlJobsQueued);
         insertQueuedJob.run(
           crypto.randomUUID(),
           ARTICLE_CRAWL_JOB_TYPE,
@@ -479,9 +481,12 @@ export function reconcileResumedFeeds(
             feedId: row.feed_id,
             cssSelector: crawlSettings.cssSelector,
             useProxy: crawlSettings.useProxy,
+            ...(crawlSettings.cssSelector && row.body_origin === 'full'
+              ? { force: true }
+              : {}),
           } satisfies ArticleCrawlJobPayload),
           DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-          now,
+          scheduledAt,
           now,
         );
         crawlJobsQueued += 1;
