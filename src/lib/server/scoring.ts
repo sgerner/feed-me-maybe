@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 
 /**
@@ -51,8 +52,10 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
 }
 
 /** Recompute the active ranking score after either model or user-state data changes. */
-export function refreshCombinedScore(articleId: string): number | null {
-  const db = getDb();
+export function refreshCombinedScore(
+  articleId: string,
+  db: Database.Database = getDb(),
+): number | null {
   const row = db
     .prepare(
       `
