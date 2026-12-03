@@ -663,6 +663,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       added: 0,
       updated: 0,
       unchanged: 2,
+      updatedFeeds: [],
       errors: [],
     });
     expect(
@@ -773,6 +774,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       added: 0,
       updated: 0,
       unchanged: 2,
+      updatedFeeds: [],
       errors: [],
     });
     expect(
@@ -792,6 +794,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       added: 0,
       updated: 0,
       unchanged: 2,
+      updatedFeeds: [],
       errors: [],
     });
     expect(
@@ -815,6 +818,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       added: 0,
       updated: 0,
       unchanged: 1,
+      updatedFeeds: [],
       errors: [],
     });
     expect(

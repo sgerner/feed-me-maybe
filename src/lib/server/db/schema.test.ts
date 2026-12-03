@@ -68,10 +68,19 @@ describe('Drizzle schema parity with runtime migrations', () => {
         drizzleDb.exec(statement);
       }
 
+      const runtimeIndexes = listIndexes(runtimeHandle.db);
       expect(listTablesAndColumns(drizzleDb)).toEqual(
         listTablesAndColumns(runtimeHandle.db),
       );
-      expect(listIndexes(drizzleDb)).toEqual(listIndexes(runtimeHandle.db));
+      expect(listIndexes(drizzleDb)).toEqual(runtimeIndexes);
+      expect(runtimeIndexes).toEqual(
+        expect.arrayContaining([
+          'idx_articles_recovery_uncleared_order',
+          'idx_articles_feed_recovery_uncleared_order',
+          'idx_user_interactions_visibility_active',
+          'idx_user_interactions_visibility_manual',
+        ]),
+      );
     } finally {
       drizzleDb.close();
       runtimeHandle.cleanup();

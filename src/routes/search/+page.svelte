@@ -446,7 +446,8 @@
               (searchFilter === 'saved' && article.saved === true) ||
               (searchFilter === 'read' && article.read === true) ||
               (searchFilter === 'hidden' && article.hidden === true) ||
-              (searchFilter === 'rejected' && article.thumbs_down === true));
+              (searchFilter === 'rejected' &&
+                (article.thumbs_down === true || article.rejected === true)));
           if (!stateMatches) return false;
           if (!term) return true;
           return `${article.title} ${article.summary || ''} ${article.content || ''} ${article.feed_title || ''}`
