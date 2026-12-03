@@ -720,77 +720,239 @@ type ArticleStateMutationInput = {
   expectedStateVersion?: number;
 };
 
+type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
+
+const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
+  {
+    read: ['read', 'unread'],
+    save: ['save', 'unsave'],
+    hide: ['hide', 'unhide', 'unreject', 'restore', 'thumbs_down', 'boost'],
+    thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost', 'thumbs_down'],
+    reject: ['thumbs_down', 'unreject', 'unhide', 'restore', 'boost'],
+  };
+
+function domainsForAction(
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
+): Set<ArticleStateDomain> {
+  switch (action) {
+    case 'read':
+    case 'unread':
+      return new Set(['read']);
+    case 'save':
+    case 'unsave':
+      return new Set(['save']);
+    case 'hide':
+      return new Set(['hide']);
+    case 'unhide':
+    case 'unreject':
+    case 'restore':
+      return new Set(['hide', 'reject']);
+    case 'thumbs_up':
+    case 'unthumbs_up':
+      return new Set(['thumbs_up']);
+    case 'reject':
+    case 'boost':
+      return new Set(['hide', 'thumbs_up', 'reject']);
+    case 'state_change': {
+      const domains = new Set<ArticleStateDomain>();
+      if (patch.read !== undefined) domains.add('read');
+      if (patch.saved !== undefined) domains.add('save');
+      if (patch.hidden !== undefined) domains.add('hide');
+      if (patch.rejected !== undefined) {
+        domains.add('reject');
+        domains.add('thumbs_up');
+      }
+      return domains;
+    }
+  }
+}
+
+function domainsForHistoryRow(row: {
+  action: HistoryAction;
+  before_state: string;
+  after_state: string;
+}): Set<ArticleStateDomain> {
+  if (row.action !== 'state_change') {
+    return domainsForAction(row.action);
+  }
+  const domains = new Set<ArticleStateDomain>();
+  try {
+    const before = parseState(row.before_state);
+    const after = parseState(row.after_state);
+    if (before.read !== after.read) domains.add('read');
+    if (before.saved !== after.saved) domains.add('save');
+    if (before.hidden !== after.hidden) domains.add('hide');
+    if (before.thumbsUp !== after.thumbsUp) domains.add('thumbs_up');
+    if (
+      before.rejected !== after.rejected ||
+      before.thumbsDown !== after.thumbsDown
+    ) {
+      domains.add('reject');
+      domains.add('thumbs_up');
+    }
+  } catch {
+    // Ignore unparseable legacy state_change rows when computing domain overlaps.
+  }
+  return domains;
+}
+
 function latestServerStateMutationMap(
   articleIds: string[],
-  statesById: Map<string, ArticleState>,
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
 ): Map<string, number> {
   const latestById = new Map<string, number>();
-  for (const id of articleIds) {
-    const state = statesById.get(id);
-    if (!state) continue;
-    latestById.set(
-      id,
-      Math.max(
-        0,
-        Number(state.readAt || 0),
-        Number(state.savedAt || 0),
-        Number(state.hiddenAt || 0),
-        Number(state.rejectedAt || 0),
-      ),
-    );
-  }
-  if (!articleIds.length) return latestById;
+  const targetDomains = domainsForAction(action, patch);
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (targetDomains.size === 0 || !uniqueIds.length) return latestById;
+
+  const matchingHistoryActions = ARTICLE_STATE_ACTIONS.filter((candidate) => {
+    for (const domain of domainsForAction(candidate)) {
+      if (targetDomains.has(domain)) return true;
+    }
+    return false;
+  });
+  const actionPlaceholders = matchingHistoryActions.map(() => '?').join(', ');
+  const interactionTypes = [
+    ...new Set(
+      [...targetDomains].flatMap((domain) => DOMAIN_INTERACTION_TYPES[domain]),
+    ),
+  ];
+  const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
 
   const db = getDb();
   for (
     let offset = 0;
-    offset < articleIds.length;
+    offset < uniqueIds.length;
     offset += SELECT_IN_CHUNK_SIZE
   ) {
-    const chunk = articleIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
+    const chunk = uniqueIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
-    const historyRows = db
-      .prepare(
-        `SELECT article_id,
-                MAX(
+
+    if (matchingHistoryActions.length > 0) {
+      const historyRows = db
+        .prepare(
+          `SELECT article_id,
                   MAX(
-                    CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
-                    COALESCE(undone_at, 0)
-                  )
-                ) AS latest
+                    MAX(
+                      CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
+                      COALESCE(undone_at, 0)
+                    )
+                  ) AS latest
+           FROM article_state_history
+           WHERE article_id IN (${placeholders})
+             AND action IN (${actionPlaceholders})
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...matchingHistoryActions) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      for (const row of historyRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
+      }
+    }
+
+    const stateChangeRows = db
+      .prepare(
+        `SELECT article_id, idempotency_key, action, before_state, after_state, created_at, undone_at
          FROM article_state_history
          WHERE article_id IN (${placeholders})
-         GROUP BY article_id`,
+           AND action = 'state_change'`,
       )
-      .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
-    for (const row of historyRows) {
+      .all(...chunk) as Array<{
+      article_id: string;
+      idempotency_key: string;
+      action: HistoryAction;
+      before_state: string;
+      after_state: string;
+      created_at: number;
+      undone_at: number | null;
+    }>;
+    for (const row of stateChangeRows) {
+      const rowDomains = domainsForHistoryRow(row);
+      let overlaps = false;
+      for (const domain of rowDomains) {
+        if (targetDomains.has(domain)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) continue;
+      const createdTimestamp = row.idempotency_key.startsWith('offline:')
+        ? 0
+        : Number(row.created_at || 0);
+      const undoneTimestamp = Number(row.undone_at || 0);
       latestById.set(
         row.article_id,
-        Math.max(latestById.get(row.article_id) || 0, Number(row.latest || 0)),
+        Math.max(
+          latestById.get(row.article_id) || 0,
+          createdTimestamp,
+          undoneTimestamp,
+        ),
       );
     }
 
-    const interactionRows = db
-      .prepare(
-        `SELECT article_id,
-                MAX(
-                  COALESCE(
-                    json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.queued_at'),
-                    timestamp
-                  )
-                ) AS latest
-         FROM user_interactions
-         WHERE article_id IN (${placeholders})
-           AND interaction_type != 'open'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         GROUP BY article_id`,
-      )
-      .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
-    for (const row of interactionRows) {
-      latestById.set(
-        row.article_id,
-        Math.max(latestById.get(row.article_id) || 0, Number(row.latest || 0)),
-      );
+    if (interactionTypes.length > 0) {
+      const interactionRows = db
+        .prepare(
+          `SELECT article_id,
+                  MAX(
+                    COALESCE(
+                      json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.queued_at'),
+                      timestamp
+                    )
+                  ) AS latest
+           FROM user_interactions
+           WHERE article_id IN (${placeholders})
+             AND interaction_type IN (${interactionPlaceholders})
+             AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...interactionTypes) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      for (const row of interactionRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
+      }
+    }
+
+    if (
+      targetDomains.has('read') ||
+      targetDomains.has('hide') ||
+      targetDomains.has('save')
+    ) {
+      const clearedRows = db
+        .prepare(
+          `SELECT id AS article_id, COALESCE(cleared_at, 0) AS latest
+           FROM articles
+           WHERE id IN (${placeholders})
+             AND cleared_at IS NOT NULL`,
+        )
+        .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
+      for (const row of clearedRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
+      }
     }
   }
   return latestById;
@@ -1045,7 +1207,8 @@ export function applyArticleState(
       if (input.queuedAt !== undefined && Number.isFinite(input.queuedAt)) {
         const latestMap = latestServerStateMutationMap(
           articleIds,
-          beforeStates,
+          input.action,
+          input.patch,
         );
         for (const articleId of articleIds) {
           if ((latestMap.get(articleId) || 0) > input.queuedAt) {
