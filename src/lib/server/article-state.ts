@@ -2269,6 +2269,11 @@ export function listRecoveryArticles(
     ];
     const queryParams: Array<string | number> = [...searchClauses.params];
 
+    const globalRecoveryIndexHint =
+      !searchClauses.searchJoin && searchClauses.whereParts.length === 0
+        ? ' INDEXED BY idx_articles_recovery_uncleared_order'
+        : '';
+
     const classifiedFacetCte = `
       WITH classified_query AS MATERIALIZED (
         SELECT a.id, a.feed_id,
@@ -2276,7 +2281,7 @@ export function listRecoveryArticles(
                f.enabled AS feed_enabled,
                a.hidden, a.rejected, a.thumbs_down,
                ${buildRecoveryHideReasonExpression('a')} AS hide_reason
-        FROM articles a
+        FROM articles a${globalRecoveryIndexHint}
         JOIN feeds f ON f.id = a.feed_id
         ${searchClauses.searchJoin}
         WHERE ${queryWhereParts.join(' AND ')}

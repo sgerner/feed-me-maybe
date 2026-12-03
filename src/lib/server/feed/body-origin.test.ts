@@ -27,6 +27,8 @@ describe('article body_origin provenance and crawl eligibility', () => {
 
   it('classifies legacy untagged rows accurately across empty, >500-char teasers, rich media, and full articles', () => {
     expect(inferBodyOriginFromText('', '')).toBe('empty');
+    expect(inferBodyOriginFromText('', 'Short teaser')).toBe('summary');
+    expect(inferBodyOriginFromText('', 'A'.repeat(600))).toBe('full');
     expect(
       inferBodyOriginFromText('Short summary.', '<p>Short summary.</p>'),
     ).toBe('summary');

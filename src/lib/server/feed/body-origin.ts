@@ -42,6 +42,14 @@ export function inferBodyOriginFromText(
     return 'summary';
   }
 
+  if (
+    !summaryPlain.length &&
+    contentPlain.length <= 500 &&
+    !hasRichMediaHtml(rawContent)
+  ) {
+    return 'summary';
+  }
+
   // Legacy/untagged >500-char teasers had `summary` truncated at 500 chars while
   // `content` kept the full <description>/<summary> snippet. Keep moderate-length
   // teasers crawlable without reclassifying multi-thousand-character full articles.

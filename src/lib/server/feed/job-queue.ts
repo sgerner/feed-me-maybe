@@ -1308,7 +1308,10 @@ export function enqueueArticleCrawl(
       const nextScheduledAt =
         requestedAt === null
           ? null
-          : Math.max(requestedAt, retryFloor !== undefined ? Math.round(retryFloor) : 0);
+          : Math.max(
+              requestedAt,
+              retryFloor !== undefined ? Math.round(retryFloor) : 0,
+            );
       const nextResult =
         retryFloor !== undefined
           ? JSON.stringify({
