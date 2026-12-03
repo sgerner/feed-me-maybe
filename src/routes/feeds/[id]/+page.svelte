@@ -22,6 +22,7 @@
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { syncOfflineFeedAction } from '#lib/offline/index.ts';
   import {
@@ -29,6 +30,10 @@
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
   } from '#lib/utils/focus.ts';
+  import {
+    completeFeedStateMutation,
+    emitFeedStateMutation,
+  } from '#lib/utils/sidebar-state.ts';
 
   type FeedArticle = {
     id: string;
@@ -479,6 +484,10 @@
     saveErrorField = null;
     const wasEnabled = Boolean(feed.enabled);
     const previousUrl = String(feed.url ?? '');
+    let savedTitle: string;
+    let savedCategory: string;
+    let savedEnabled: boolean;
+    let savedOpenMode: string | null;
     try {
       const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
@@ -569,17 +578,22 @@
         throw new Error('Failed to save settings');
       }
 
+      savedTitle = String(data.feed.title || '');
+      savedCategory = normalizeCategory(data.feed.category);
+      savedEnabled = !!data.feed.enabled;
+      savedOpenMode = data.feed.open_mode ?? null;
+
       if (!unmounted) {
         urlCandidates = [];
         selectedCandidateUrl = '';
         submittedDiscoveryUrl = '';
         saveSuccess = true;
         feed = data.feed;
-        title = data.feed.title || '';
+        title = savedTitle;
         feedUrl = data.feed.url || '';
-        category = data.feed.category || '';
-        enabled = !!data.feed.enabled;
-        openMode = data.feed.open_mode ?? '';
+        category = savedCategory;
+        enabled = savedEnabled;
+        openMode = savedOpenMode ?? '';
         pollInterval =
           data.feed.poll_interval_mins == null
             ? ''
@@ -589,10 +603,11 @@
         cssSelector = String(data.feed.css_selector ?? '');
         saving = false;
       }
-      const urlChanged = Boolean(feedUrl) && feedUrl !== previousUrl;
-      if ((wasEnabled && !enabled) || urlChanged) {
+      const urlChanged =
+        Boolean(data.feed.url) && data.feed.url !== previousUrl;
+      if ((wasEnabled && !savedEnabled) || urlChanged) {
         cancelActiveClientSync();
-        if (!enabled) {
+        if (!savedEnabled) {
           syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
         } else {
           syncStatusAnnouncement = '';
@@ -603,12 +618,12 @@
         [pageData.feedId],
         {
           type: 'update',
-          enabled,
-          title,
-          category: category.trim(),
-          openMode: openMode || null,
+          enabled: savedEnabled,
+          title: savedTitle,
+          category: savedCategory,
+          openMode: savedOpenMode,
         },
-        { resumed: !wasEnabled && enabled },
+        { resumed: !wasEnabled && savedEnabled },
       ).catch(() => undefined);
     } catch (error) {
       if (unmounted) return;
@@ -626,10 +641,21 @@
       }
     }
 
+    const mutationId = emitFeedStateMutation({
+      type: 'update_feed',
+      feedId: pageData.feedId,
+      title: savedTitle,
+      category: savedCategory,
+      enabled: savedEnabled,
+    });
+    let refreshSucceeded = false;
     try {
       await refreshAll();
+      refreshSucceeded = true;
     } catch {
-      // Isolate post-mutation UI refresh errors from save status.
+      addToast('Settings saved, but failed to refresh the view.', 'warning');
+    } finally {
+      completeFeedStateMutation(mutationId, { refreshSucceeded });
     }
 
     if (!unmounted && focusGuard.shouldRestore()) {
@@ -683,12 +709,17 @@
     deleting = true;
     let deleted = false;
     let deleteFailed = false;
+    let deleteMutationId: number | undefined;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
       if (res.ok) {
         cancelActiveClientSync();
+        deleteMutationId = emitFeedStateMutation({
+          type: 'delete_feeds',
+          feedIds: [pageData.feedId],
+        });
         await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
           type: 'delete',
         }).catch(() => undefined);
@@ -709,11 +740,17 @@
     }
 
     if (deleted) {
+      let refreshSucceeded = false;
       try {
         await goto('/');
         await refreshAll();
+        refreshSucceeded = true;
       } catch {
         // Isolate post-delete navigation/refresh errors.
+      } finally {
+        if (deleteMutationId !== undefined) {
+          completeFeedStateMutation(deleteMutationId, { refreshSucceeded });
+        }
       }
     } else if (deleteFailed) {
       try {

@@ -1,4 +1,6 @@
 import type { RequestHandler } from './$types';
+import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
+import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
 import {
@@ -8,15 +10,25 @@ import {
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/server/search.ts';
 
-type BatchAction = 'enable' | 'disable' | 'set_category' | 'delete';
+type BatchAction =
+  | 'enable'
+  | 'disable'
+  | 'set_category'
+  | 'delete'
+  | 'rename_category'
+  | 'clear_category';
 const VALID_ACTIONS = new Set<BatchAction>([
   'enable',
   'disable',
   'set_category',
   'delete',
+  'rename_category',
+  'clear_category',
 ]);
 const MAX_BATCH_SIZE = 500;
+const MAX_CATEGORY_LENGTH = 120;
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId) {
@@ -26,6 +38,148 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const body = await readJsonObject(request);
   if (!body) {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
+  }
+
+  if (
+    typeof body.action !== 'string' ||
+    !VALID_ACTIONS.has(body.action as BatchAction)
+  ) {
+    return Response.json({ error: 'Invalid batch action' }, { status: 400 });
+  }
+  const action = body.action as BatchAction;
+
+  const db = getDb();
+  const now = Date.now();
+
+  if (action === 'rename_category' || action === 'clear_category') {
+    const rawSource =
+      typeof body.fromCategory === 'string' ? body.fromCategory : body.category;
+    const sourceCategory =
+      typeof rawSource === 'string' ? normalizeCategory(rawSource) : '';
+    if (!sourceCategory) {
+      return Response.json(
+        { error: 'category must be a non-empty string' },
+        { status: 400 },
+      );
+    }
+
+    let targetCategory = '';
+    if (action === 'rename_category') {
+      const rawTarget =
+        typeof body.nextCategory === 'string'
+          ? body.nextCategory
+          : typeof body.toCategory === 'string'
+            ? body.toCategory
+            : typeof body.newCategory === 'string'
+              ? body.newCategory
+              : typeof body.fromCategory === 'string' &&
+                  typeof body.category === 'string'
+                ? body.category
+                : null;
+      targetCategory =
+        typeof rawTarget === 'string' ? normalizeCategory(rawTarget) : '';
+      if (!targetCategory) {
+        return Response.json(
+          { error: 'nextCategory must be a non-empty string' },
+          { status: 400 },
+        );
+      }
+      if (targetCategory.length > MAX_CATEGORY_LENGTH) {
+        return Response.json(
+          {
+            error: `Category name must be ${MAX_CATEGORY_LENGTH} characters or fewer`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+
+    const { updated, feedIds, updatedSavedSearches } = db
+      .transaction(() => {
+        const matchedRows = db
+          .prepare(
+            `SELECT id FROM feeds
+             WHERE category IS NOT NULL AND normalize_category(category) = ?
+             ORDER BY id ASC`,
+          )
+          .all(sourceCategory) as Array<{ id: string }>;
+        const matchedFeedIds = matchedRows.map((row) => row.id);
+
+        const feedChanges = db
+          .prepare(
+            `UPDATE feeds
+             SET category = ?, updated_at = ?
+             WHERE category IS NOT NULL AND normalize_category(category) = ?`,
+          )
+          .run(targetCategory, now, sourceCategory).changes;
+
+        let savedSearchChanges = 0;
+        if (
+          action === 'rename_category' &&
+          feedChanges > 0 &&
+          sourceCategory !== targetCategory
+        ) {
+          const hasAlternateCaseCategory = Boolean(
+            db
+              .prepare(
+                `SELECT 1 FROM feeds
+                 WHERE category IS NOT NULL
+                   AND normalize_category(category) != ''
+                   AND lower_category(category) = ?
+                   AND normalize_category(category) != ?
+                 LIMIT 1`,
+              )
+              .get(normalizeCategoryKey(sourceCategory), targetCategory),
+          );
+          const savedSearchRows = db
+            .prepare('SELECT id, query FROM saved_searches')
+            .all() as Array<{ id: string; query: string }>;
+          const updateSavedSearchStmt = db.prepare(
+            'UPDATE saved_searches SET query = ?, updated_at = ? WHERE id = ?',
+          );
+
+          for (const row of savedSearchRows) {
+            const nextQuery = renameCategoryInSearchQuery(
+              row.query,
+              sourceCategory,
+              targetCategory,
+              { caseInsensitive: !hasAlternateCaseCategory },
+            );
+            if (
+              nextQuery === row.query ||
+              nextQuery.length > MAX_SEARCH_LENGTH
+            ) {
+              continue;
+            }
+            try {
+              parseSearchQuery(nextQuery);
+            } catch {
+              continue;
+            }
+            savedSearchChanges += updateSavedSearchStmt.run(
+              nextQuery,
+              now,
+              row.id,
+            ).changes;
+          }
+        }
+
+        return {
+          updated: feedChanges,
+          feedIds: matchedFeedIds,
+          updatedSavedSearches: savedSearchChanges,
+        };
+      })
+      .immediate();
+
+    return Response.json({
+      success: true,
+      action,
+      updated,
+      category: targetCategory,
+      feedIds,
+      ...(action === 'rename_category' ? { updatedSavedSearches } : {}),
+    });
   }
 
   if (
@@ -48,14 +202,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  if (
-    typeof body.action !== 'string' ||
-    !VALID_ACTIONS.has(body.action as BatchAction)
-  ) {
-    return Response.json({ error: 'Invalid batch action' }, { status: 400 });
-  }
-  const action = body.action as BatchAction;
-
   let nextCategory = '';
   if (action === 'set_category') {
     if (
@@ -69,11 +215,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
     nextCategory =
-      typeof body.category === 'string' ? body.category.trim() : '';
+      typeof body.category === 'string' ? normalizeCategory(body.category) : '';
   }
 
-  const db = getDb();
-  const now = Date.now();
   const placeholders = feedIds.map(() => '?').join(', ');
 
   let shouldWakePoller = false;
