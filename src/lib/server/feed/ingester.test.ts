@@ -394,7 +394,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).run('feed-content-upgrade', 'https://example.com/rss', 'rss', now, now);
 
     const item = {
-      guid: 'stable-guid',
+      guid: '',
       url: 'https://example.com/story',
       title: 'Story',
       summary: 'Short summary',
@@ -786,6 +786,9 @@ describe('feed ingester identity and duplicate handling', () => {
         (await ingestFeed({ feedId: 'feed-lazy-sanitize' })).articlesNew,
       ).toBe(1);
       expect(sanitizeSpy).toHaveBeenCalled();
+      db.prepare(
+        "UPDATE articles SET body_origin = 'crawled' WHERE feed_id = ?",
+      ).run('feed-lazy-sanitize');
 
       // Poll 2: identical item should not run sanitizeHtml at all
       sanitizeSpy.mockClear();
@@ -904,6 +907,174 @@ describe('feed ingester identity and duplicate handling', () => {
       ]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
+  it('staggers crawl batches within a poll and retries transient failed crawls after cooldown while keeping permanent failures blocked', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const {
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-stagger', 'https://example.com/stagger.xml', now, now);
+
+    const items = Array.from({ length: 7 }, (_, index) => ({
+      guid: `stagger-guid-${index}`,
+      url: `https://example.com/stagger/${index}`,
+      title: `Stagger Story ${index}`,
+      summary: 'Short RSS teaser.',
+      content: '<p>Short RSS teaser.</p>',
+      categories: [] as string[],
+    }));
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items,
+    });
+
+    const firstPoll = await ingestFeed({ feedId: 'feed-stagger', force: true });
+    expect(firstPoll.success).toBe(true);
+    expect(firstPoll.articlesNew).toBe(7);
+
+    const scheduledRows = db
+      .prepare(
+        `SELECT scheduled_at, created_at, json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'article_crawl'
+         ORDER BY scheduled_at ASC, rowid ASC`,
+      )
+      .all() as Array<{
+      scheduled_at: number;
+      created_at: number;
+      article_id: string;
+    }>;
+    expect(scheduledRows).toHaveLength(7);
+    const baseScheduled = scheduledRows[0]!.scheduled_at;
+    expect(scheduledRows.map((r) => r.scheduled_at - baseScheduled)).toEqual([
+      0,
+      0,
+      0,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS * 2,
+    ]);
+
+    const transientArticleId = scheduledRows[0]!.article_id;
+    const permanentArticleId = scheduledRows[1]!.article_id;
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+
+    const transientFailedAt = Date.now();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('transient-fail', 'article_crawl', 'failed', ?, ?, 'HTTP error 503', 3, 3, ?, ?),
+              ('permanent-fail', 'article_crawl', 'failed', ?, ?, 'HTTP error 404', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: transientArticleId,
+        feedId: 'feed-stagger',
+      }),
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        httpStatus: 503,
+        cooldownUntil: transientFailedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      }),
+      transientFailedAt,
+      transientFailedAt,
+      JSON.stringify({
+        articleId: permanentArticleId,
+        feedId: 'feed-stagger',
+      }),
+      JSON.stringify({
+        retryable: false,
+        permanent: true,
+        httpStatus: 404,
+      }),
+      transientFailedAt - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 4,
+      transientFailedAt - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 4,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: items.slice(0, 2),
+    });
+    await ingestFeed({ feedId: 'feed-stagger', force: true });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(transientArticleId),
+    ).toEqual([{ status: 'failed' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(permanentArticleId),
+    ).toEqual([{ status: 'failed' }]);
+
+    const expiredAt = Date.now() - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 10_000;
+    db.prepare(
+      `UPDATE jobs SET completed_at = ?, result = ? WHERE id = 'transient-fail'`,
+    ).run(
+      expiredAt,
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        httpStatus: 503,
+        cooldownUntil: expiredAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      }),
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: items.slice(0, 2),
+    });
+    await ingestFeed({ feedId: 'feed-stagger', force: true });
+
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(transientArticleId),
+    ).toEqual([{ status: 'queued' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(permanentArticleId),
+    ).toEqual([{ status: 'failed' }]);
+
+    const pubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Stagger Story 0',
+        content:
+          '<p>Recovered full publisher text after transient 503 cooldown expired during poll reconciliation.</p>',
+        imageUrl: undefined,
+      });
+    try {
+      await runDueJobs({ now: Date.now() + 1_000, maxJobs: 4 });
+      const upgradedContent = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get(transientArticleId) as string;
+      expect(upgradedContent).toContain('Recovered full publisher text');
+    } finally {
+      pubSpy.mockRestore();
     }
   });
 
@@ -1832,6 +2003,120 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
+  });
+
+  it('applies GUID-matched publisher edits to feed-delivered bodies without overwriting crawled full text', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-guid-edits',
+      'https://guid-edits.example/rss',
+      'GUID Edits Feed',
+      now,
+      now,
+    );
+
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      startedAt: now,
+      fetchResult: {
+        success: true,
+        title: 'GUID Edits Feed',
+        items: [
+          {
+            guid: 'guid-full-1',
+            url: 'https://guid-edits.example/posts/1',
+            title: 'Draft Title v1',
+            author: 'Alice',
+            summary: 'Initial summary v1',
+            content:
+              '<p>Initial longer draft body with redundant paragraph that the author later tightens in v2.</p>',
+            bodyOrigin: 'full',
+            categories: ['draft'],
+          },
+          {
+            guid: 'guid-crawled-2',
+            url: 'https://guid-edits.example/posts/2',
+            title: 'Teaser Post v1',
+            author: 'Bob',
+            summary: 'Short RSS teaser.',
+            content: '<p>Short RSS teaser.</p>',
+            bodyOrigin: 'summary',
+            categories: ['news'],
+          },
+        ],
+      },
+    });
+
+    const crawledBody =
+      '<article><p>Complete publisher-crawled article body with comprehensive investigation details that must survive subsequent RSS polls.</p></article>';
+    db.prepare(
+      `UPDATE articles
+       SET content = ?, body_origin = 'crawled', updated_at = ?
+       WHERE guid = 'guid-crawled-2'`,
+    ).run(crawledBody, now + 10);
+
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      startedAt: now + 1_000,
+      fetchResult: {
+        success: true,
+        title: 'GUID Edits Feed',
+        items: [
+          {
+            guid: 'guid-full-1',
+            url: 'https://guid-edits.example/posts/1',
+            title: 'Published Title v2',
+            author: 'Alice Chen',
+            summary: 'Updated summary v2',
+            content: '<p>Tightened corrected v2 body.</p>',
+            bodyOrigin: 'full',
+            categories: ['published'],
+          },
+          {
+            guid: 'guid-crawled-2',
+            url: 'https://guid-edits.example/posts/2',
+            title: 'Teaser Post v2',
+            author: 'Bob',
+            summary: 'Slightly edited short RSS teaser.',
+            content: '<p>Slightly edited short RSS teaser.</p>',
+            bodyOrigin: 'summary',
+            categories: ['news'],
+          },
+        ],
+      },
+    });
+
+    const fullRow = db
+      .prepare(
+        'SELECT title, author, summary, content, body_origin, categories FROM articles WHERE guid = ?',
+      )
+      .get('guid-full-1');
+    expect(fullRow).toEqual({
+      title: 'Published Title v2',
+      author: 'Alice Chen',
+      summary: 'Updated summary v2',
+      content: '<p>Tightened corrected v2 body.</p>',
+      body_origin: 'full',
+      categories: '["published"]',
+    });
+
+    const crawledRow = db
+      .prepare(
+        'SELECT title, summary, content, body_origin FROM articles WHERE guid = ?',
+      )
+      .get('guid-crawled-2');
+    expect(crawledRow).toEqual({
+      title: 'Teaser Post v2',
+      summary: 'Slightly edited short RSS teaser.',
+      content: crawledBody,
+      body_origin: 'crawled',
+    });
   });
 
   it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {

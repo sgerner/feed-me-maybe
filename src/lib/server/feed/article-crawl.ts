@@ -1,6 +1,9 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
 import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -61,6 +64,7 @@ export type ArticleCrawlRow = {
   external_url: string | null;
   summary: string | null;
   content: string | null;
+  body_origin?: string | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -74,25 +78,29 @@ export type ArticleCrawlRow = {
   feed_css_selector: string | null;
 };
 
-const ARTICLE_CRAWL_SELECT_SQL = `
-  SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
-         a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-         a.cleared_at,
-         f.enabled AS feed_enabled,
-         f.use_proxy AS feed_use_proxy,
-         f.fetch_full_text AS feed_fetch_full_text,
-         f.css_selector AS feed_css_selector
-  FROM articles a
-  JOIN feeds f ON f.id = a.feed_id
-  WHERE a.id = ?
-`;
+function buildArticleCrawlSelectSql(includeBodyOrigin: boolean): string {
+  return `
+    SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+           ${includeBodyOrigin ? 'a.body_origin,' : ''}
+           a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
+           a.cleared_at,
+           f.enabled AS feed_enabled,
+           f.use_proxy AS feed_use_proxy,
+           f.fetch_full_text AS feed_fetch_full_text,
+           f.css_selector AS feed_css_selector
+    FROM articles a
+    JOIN feeds f ON f.id = a.feed_id
+    WHERE a.id = ?
+  `;
+}
 
 export function getArticleCrawlRow(
   articleId: string,
   db = getDb(),
 ): ArticleCrawlRow | undefined {
-  return db.prepare(ARTICLE_CRAWL_SELECT_SQL).get(articleId) as
-    ArticleCrawlRow | undefined;
+  return db
+    .prepare(buildArticleCrawlSelectSql(hasBodyOriginColumn(db)))
+    .get(articleId) as ArticleCrawlRow | undefined;
 }
 
 function hasBodyOriginColumn(db: ReturnType<typeof getDb>): boolean {
@@ -120,11 +128,7 @@ function getCrawlSkipOutcome(
   if (!row) {
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
-  if (
-    !options.force &&
-    row.saved &&
-    stripHtml(row.content || '').length > 0
-  ) {
+  if (!options.force && row.saved && stripHtml(row.content || '').length > 0) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
   if (!options.interactive) {
@@ -234,7 +238,7 @@ export function updateArticleExtractedContent(
       `
         DELETE FROM jobs
         WHERE type = 'jev_process'
-          AND status IN ('completed', 'failed')
+          AND status != 'processing'
           AND json_valid(payload) = 1
           AND json_extract(payload, '$.articleId') = ?
       `,
@@ -290,7 +294,9 @@ function classifyThrownCrawlError(err: unknown): {
       ...(typeof pubErr.httpStatus === 'number'
         ? { httpStatus: pubErr.httpStatus }
         : {}),
-      ...(typeof pubErr.retryAt === 'number' ? { retryAt: pubErr.retryAt } : {}),
+      ...(typeof pubErr.retryAt === 'number'
+        ? { retryAt: pubErr.retryAt }
+        : {}),
       ...(pubErr.ssrfBlocked ? { ssrfBlocked: true } : {}),
     };
   }
@@ -361,7 +367,8 @@ export async function crawlAndSaveArticleFullText(
 
   const retriesRemaining = (options.attempt ?? 1) < (options.maxAttempts ?? 1);
 
-  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>> = null;
+  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>> =
+    null;
   let capturedFailure: archiveModule.PublisherFetchFailure | null = null;
   try {
     if (
@@ -434,7 +441,8 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  const extractedPlainLength = stripHtml(extracted.content).length;
+  const extractedPlainText = stripHtml(extracted.content);
+  const extractedPlainLength = extractedPlainText.length;
   const queueAi = isAiProcessingConfigured();
   const commitNow = options.now ?? Date.now();
 
@@ -456,18 +464,23 @@ export async function crawlAndSaveArticleFullText(
       }
 
       const freshCssSelector = fresh.feed_css_selector?.trim() || '';
-      const selectorMatched =
-        extracted.selectorMatched ?? Boolean(freshCssSelector);
-      const allowShorterForcedSelector = Boolean(
-        options.force && selectorMatched && extractedPlainLength > 0,
-      );
+      const previousPlainText = stripHtml(fresh.content || '');
+      const summaryPlainLength = stripHtml(fresh.summary || '').length;
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
       );
+      const shouldReplaceShorter = Boolean(
+        (extracted.selectorMatched &&
+          extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
+          (options.force || extractedPlainText !== previousPlainText)) ||
+        (options.force &&
+          extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
+          extractedPlainLength > summaryPlainLength &&
+          extractedPlainText !== previousPlainText),
+      );
       if (
-        (extractedPlainLength <= previousLength &&
-          !allowShorterForcedSelector) ||
+        (extractedPlainLength <= previousLength && !shouldReplaceShorter) ||
         extracted.content === (fresh.content || '')
       ) {
         return {
@@ -486,7 +499,9 @@ export async function crawlAndSaveArticleFullText(
       }
 
       if (
-        !selectorMatched &&
+        !extracted.selectorMatched &&
+        !shouldReplaceShorter &&
+        !freshCssSelector &&
         extractedPlainLength < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH
       ) {
         return {

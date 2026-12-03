@@ -433,4 +433,77 @@ describe('POST /api/articles/[id]/content', () => {
       unsubscribe();
     }
   });
+
+  it('replaces bloated Readability content with shorter cleaner CSS selector or forced extraction, marks body_origin crawled, and maps retryable PublisherFetchError to 502', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PublisherFetchError, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, css_selector, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-shorter-selector',
+      'https://example.com/selector-rss',
+      'Selector Feed',
+      'article.clean-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+    ).run(
+      'art-shorter-selector',
+      'feed-shorter-selector',
+      'https://example.com/bloated',
+      'Cleanable Story',
+      'Brief teaser.',
+      '<article><p>Clean body paragraph with the actual reporting.</p><aside>Huge newsletter signup boilerplate, related links, navigation chrome, cookie banners, and footer noise that inflated the previous extraction length.</aside></article>',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      new PublisherFetchError('Publisher returned HTTP 503', true, 503),
+    );
+    const err502 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-selector' },
+    } as Parameters<typeof POST>[0]);
+    expect(err502.status).toBe(502);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Cleanable Story',
+      content:
+        '<article class="clean-body"><p>Clean body paragraph with the actual reporting.</p></article>',
+      selectorMatched: true,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-selector' },
+      request: new Request(
+        'http://localhost/api/articles/art-shorter-selector/content',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-shorter-selector'),
+    ).toEqual({
+      content:
+        '<article class="clean-body"><p>Clean body paragraph with the actual reporting.</p></article>',
+      body_origin: 'crawled',
+    });
+  });
 });

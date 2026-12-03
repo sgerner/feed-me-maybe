@@ -108,9 +108,7 @@ export class PublisherFetchError extends Error {
     cause?: unknown,
   ) {
     const resolvedCause =
-      typeof retryableOrOptions === 'object'
-        ? retryableOrOptions.cause
-        : cause;
+      typeof retryableOrOptions === 'object' ? retryableOrOptions.cause : cause;
     super(
       message,
       resolvedCause !== undefined ? { cause: resolvedCause } : undefined,
@@ -1548,7 +1546,9 @@ function isExcludedSelectorChromeNode(node: SelectorDomElement): boolean {
   return false;
 }
 
-function isInsideOrMatchesExcludedChrome(candidate: SelectorDomElement): boolean {
+function isInsideOrMatchesExcludedChrome(
+  candidate: SelectorDomElement,
+): boolean {
   if (isExcludedSelectorChromeNode(candidate)) return true;
   let ancestor = candidate.parentNode as SelectorDomElement | null;
   while (ancestor && typeof ancestor === 'object') {

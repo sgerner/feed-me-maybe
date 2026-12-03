@@ -974,11 +974,16 @@ export function commitFetchedFeedResult(options: {
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
+      const normalizeComparableAuthor = (
+        value: string | null | undefined,
+      ): string => (value || '').trim().replace(/^\/(?=u\/)/i, '');
       if (
         (!existing.author && boundedAuthor) ||
         (isPopulatedGuidMatch &&
           boundedAuthor &&
-          boundedAuthor !== existing.author) ||
+          boundedAuthor !== existing.author &&
+          normalizeComparableAuthor(boundedAuthor) !==
+            normalizeComparableAuthor(existing.author)) ||
         (upgradedLegacyRedditGuid &&
           !boundedAuthor &&
           (existing.author === 'u/[deleted]' ||
@@ -1004,7 +1009,12 @@ export function commitFetchedFeedResult(options: {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
         } else {
-          if (isPopulatedGuidMatch && !existing.is_crawled_body) {
+          if (
+            isPopulatedGuidMatch &&
+            !existing.is_crawled_body &&
+            (item.bodyOrigin === 'full' ||
+              Number(existing.content_length_lower || 0) < 600)
+          ) {
             const existingContent = getStoredContent() || '';
             if (!rawBodies || rawBodies.rawContent !== existingContent) {
               const newContent = item.content || '';
@@ -1045,6 +1055,27 @@ export function commitFetchedFeedResult(options: {
                 const newTextLen = stripHtml(newContent).length;
                 shouldUpgradeContent =
                   newTextLen > existingTextLen || existingTextLen === 0;
+              }
+            }
+
+            if (
+              !shouldUpgradeContent &&
+              upgradedLegacyRedditGuid &&
+              !existing.is_crawled_body
+            ) {
+              const newContent = item.content || '';
+              const stored = getStoredContent() || '';
+              if (newContent && newContent !== stored) {
+                const existingTextLen = stripHtml(stored).length;
+                const newTextLen = stripHtml(newContent).length;
+                const upgradesUnformattedMarkdown =
+                  newTextLen >= existingTextLen &&
+                  !/<[a-z][\s\S]*>/i.test(stored) &&
+                  /<[a-z][\s\S]*>/i.test(newContent);
+                shouldUpgradeContent =
+                  newTextLen > existingTextLen ||
+                  existingTextLen === 0 ||
+                  upgradesUnformattedMarkdown;
               }
             }
 
@@ -1121,7 +1152,8 @@ export function commitFetchedFeedResult(options: {
         const serializedCategories = JSON.stringify(item.categories);
         if (
           !hasExistingCategories ||
-          (isPopulatedGuidMatch &&
+          ((upgradedLegacyRedditGuid ||
+            (isPopulatedGuidMatch && !getRedditCanonicalIdSuffix(guid))) &&
             serializedCategories !== (existing.categories || ''))
         ) {
           articleUpdates.push('categories = ?');
@@ -1582,12 +1614,16 @@ export function commitFetchedFeedResult(options: {
       }
     }
 
-    for (const id of crawlQueuedArticleIds) {
+    const reconciledCrawlIds = new Set(
+      [...crawlQueuedArticleIds].filter((id) => !newArticleIdSet.has(id)),
+    );
+    for (const id of reconciledCrawlIds) {
       aiQueuedArticleIds.delete(id);
+      rankingArticleIds.delete(id);
     }
 
     const eligibleAiIds = [
-      ...new Set(aiCandidateIds.filter((id) => !crawlQueuedArticleIds.has(id))),
+      ...new Set(aiCandidateIds.filter((id) => !reconciledCrawlIds.has(id))),
     ];
     if (eligibleAiIds.length > 0) {
       enqueueAiProcessBatch(eligibleAiIds, { feedId });
@@ -1681,10 +1717,7 @@ export function commitFetchedFeedResult(options: {
 
   const jevArticleIds: string[] = [];
   for (const articleId of rankingArticleIds) {
-    if (
-      !aiQueuedArticleIds.has(articleId) &&
-      !crawlQueuedArticleIds.has(articleId)
-    ) {
+    if (!aiQueuedArticleIds.has(articleId)) {
       jevArticleIds.push(articleId);
     }
   }

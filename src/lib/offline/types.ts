@@ -45,6 +45,7 @@ export interface OfflineArticle {
   author?: string | null;
   summary?: string | null;
   content?: string | null;
+  body_origin?: string | null;
   image_url?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;

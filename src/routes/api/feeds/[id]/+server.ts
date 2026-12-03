@@ -22,11 +22,11 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  clearFailedCrawlWorkForFeed,
   deleteJobsForFeeds,
   enqueueFeedFetch,
-  enqueueFeedUnreadTeaserCrawls,
+  enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
-  resetFeedCrawlTombstones,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -98,6 +98,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
   let useProxyChanged = false;
+  let fetchFullTextChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
@@ -174,6 +175,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextFetchFullText = body.fetch_full_text;
+    fetchFullTextChanged =
+      Boolean(existing.fetch_full_text) !== body.fetch_full_text;
     fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
@@ -464,9 +467,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
-  const fullTextSettingsChanged =
-    fullTextEnabledNow ||
-    (nextFetchFullText && (cssSelectorChanged || useProxyChanged));
+  const crawlSettingsTriggeredRefresh =
+    (cssSelectorChanged || fullTextEnabledNow) && nextFetchFullText;
   let queuedCrawlCount = 0;
   updates.push('updated_at = ?');
   values.push(now);
@@ -486,14 +488,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
-        } else if (cssSelectorChanged || fullTextSettingsChanged) {
-          resetFeedCrawlTombstones(params.id, db, now);
-          if (nextEnabled && nextFetchFullText && !urlChanged) {
-            queuedCrawlCount = enqueueFeedUnreadTeaserCrawls(params.id, {
-              now,
-              db,
-            });
-          }
+        }
+
+        if (useProxyChanged || cssSelectorChanged || fetchFullTextChanged) {
+          clearFailedCrawlWorkForFeed(params.id, db);
         }
 
         if (urlChanged) {
@@ -521,7 +519,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         } else if (reEnabled && nextEnabled) {
           reconcileResumedFeeds([params.id], { now, db });
-        } else if (useProxyChanged && nextEnabled) {
+        } else if (
+          (useProxyChanged || crawlSettingsTriggeredRefresh) &&
+          nextEnabled
+        ) {
+          if (nextFetchFullText) {
+            queuedCrawlCount = enqueueUnreadStubCrawlsForFeed(params.id, {
+              force: cssSelectorChanged,
+              fullTextEnabledNow,
+              now,
+              db,
+            });
+          }
           enqueueFeedFetch(params.id, { force: true, now });
         }
         return result.changes;
@@ -564,7 +573,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     (urlChanged ||
       useProxyChanged ||
       reEnabled ||
-      fullTextSettingsChanged ||
+      crawlSettingsTriggeredRefresh ||
       queuedCrawlCount > 0) &&
     nextEnabled
   ) {

@@ -41,11 +41,15 @@ export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
   return err instanceof SafeFetchError && err.code !== 'dns_failure';
 }
 
-export function retryAtFromHeader(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
+export function retryAtFromHeader(
+  value: string | null,
+  now = Date.now(),
+): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? now + Number(trimmed) * 1000
+    : Date.parse(trimmed);
   return Number.isSafeInteger(time) && time > 0 ? time : undefined;
 }
 

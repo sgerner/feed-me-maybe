@@ -759,7 +759,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       now,
     );
 
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 30; i++) {
       const ts = now + i * 1000;
       db.prepare(
         `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
@@ -803,10 +803,10 @@ describe('feed settings, refresh, and batch APIs', () => {
     // Failed crawl tombstone on a recent unread teaser must be cleared so it can be retried
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('failed-tombstone-17', 'article_crawl', 'failed', ?, 2, 2, ?)`,
+       VALUES ('failed-tombstone-29', 'article_crawl', 'failed', ?, 3, 3, ?)`,
     ).run(
       JSON.stringify({
-        articleId: 'art-unread-17',
+        articleId: 'art-unread-29',
         feedId: 'feed-backfill',
       }),
       now,
@@ -819,7 +819,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(enableRes.status).toBe(200);
     expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
     expect(
-      db.prepare("SELECT id FROM jobs WHERE id = 'failed-tombstone-17'").get(),
+      db.prepare("SELECT id FROM jobs WHERE id = 'failed-tombstone-29'").get(),
     ).toBeUndefined();
 
     const queuedIds = (
@@ -831,7 +831,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).map((row) => row.article_id);
 
     expect(queuedIds).toHaveLength(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
-    expect(queuedIds).toContain('art-unread-17');
+    expect(queuedIds).toContain('art-unread-29');
     expect(queuedIds).not.toContain('art-unread-0');
     expect(queuedIds).not.toContain('art-read-skip');
     expect(queuedIds).not.toContain('art-hidden-skip');
@@ -839,7 +839,7 @@ describe('feed settings, refresh, and batch APIs', () => {
 
     // Simulate one job failing under old selector, then update css_selector
     db.prepare(
-      "UPDATE jobs SET status = 'failed', attempts = 2 WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-17'",
+      "UPDATE jobs SET status = 'failed', attempts = 3 WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-29'",
     ).run();
     pollerMocks.wakePoller.mockClear();
 
@@ -855,10 +855,163 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(
       db
         .prepare(
-          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-17'",
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-29'",
         )
         .get(),
     ).toEqual({ status: 'queued' });
+  });
+
+  it('caps POST /api/feeds/crawl-retry and POST /api/feeds/[id]/refresh retryCrawls at 25 active articles, staggers batches, and enforces auth and CSRF', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: crawlRetryPost } = await import('./crawl-retry/+server');
+    const { POST: feedRefreshPost } = await import('./[id]/refresh/+server');
+    const { isValidMutationCsrf } = await import('#lib/server/auth/csrf.ts');
+    const { retryFailedCrawls } = await import('#lib/feeds.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const unauthRes = await crawlRetryPost({
+      request: new Request('http://localhost/api/feeds/crawl-retry', {
+        method: 'POST',
+      }),
+      locals: { sessionId: null },
+    } as unknown as Parameters<typeof crawlRetryPost>[0]);
+    expect(unauthRes.status).toBe(401);
+
+    const badLimitRes = await crawlRetryPost(
+      requestEvent('POST', { limit: 0 }) as unknown as Parameters<
+        typeof crawlRetryPost
+      >[0],
+    );
+    expect(badLimitRes.status).toBe(400);
+
+    const crossSiteReq = new Request('http://localhost/api/feeds/crawl-retry', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    expect(
+      isValidMutationCsrf(crossSiteReq, 'http://localhost', 'csrf-token-123'),
+    ).toBe(false);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-retry-active', 'https://retry-active.example/rss', 'Active Full Text', 1, 1, ?, ?),
+              ('feed-retry-disabled', 'https://retry-disabled.example/rss', 'Disabled Feed', 0, 1, ?, ?),
+              ('feed-retry-teaser', 'https://retry-teaser.example/rss', 'Teaser Only Feed', 1, 0, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    for (let i = 0; i < 30; i += 1) {
+      const artId = `art-retry-${String(i).padStart(2, '0')}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-retry-active', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://retry-active.example/${i}`,
+        `Story ${i}`,
+        now + i,
+        now + i,
+        now + i,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP error 429', 3, 3, ?, ?)`,
+      ).run(
+        `job-fail-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'feed-retry-active' }),
+        now + i,
+        now + i,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('art-disabled', 'feed-retry-disabled', 'https://retry-disabled.example/1', 'Disabled', ?, ?, ?),
+              ('art-no-ft', 'feed-retry-teaser', 'https://retry-teaser.example/1', 'No FT', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-fail-disabled', 'article_crawl', 'failed', '{"articleId":"art-disabled","feedId":"feed-retry-disabled"}', 'HTTP error 503', 3, 3, ?, ?),
+              ('job-fail-no-ft', 'article_crawl', 'failed', '{"articleId":"art-no-ft","feedId":"feed-retry-teaser"}', 'HTTP error 503', 3, 3, ?, ?)`,
+    ).run(now + 100, now + 100, now + 100, now + 100);
+
+    const prevDoc = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: { cookie: 'feed-me-maybe-csrf=csrf-token-123' },
+      configurable: true,
+    });
+    let capturedCsrfHeader: string | null = null;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const req = new Request(
+          typeof input === 'string'
+            ? `http://localhost${input}`
+            : input.toString(),
+          init,
+        );
+        capturedCsrfHeader = req.headers.get('x-csrf-token');
+        expect(
+          isValidMutationCsrf(req, 'http://localhost', 'csrf-token-123'),
+        ).toBe(true);
+        return crawlRetryPost({
+          request: req,
+          locals: { sessionId: 'test-session' },
+        } as unknown as Parameters<typeof crawlRetryPost>[0]);
+      });
+
+    try {
+      pollerMocks.wakePoller.mockClear();
+      const res = await retryFailedCrawls();
+      expect(capturedCsrfHeader).toBe('csrf-token-123');
+      expect(res).toEqual({ queued: 25, limit: 25 });
+      expect(pollerMocks.wakePoller).toHaveBeenCalledOnce();
+
+      const queuedJobs = db
+        .prepare(
+          "SELECT scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
+        )
+        .all() as Array<{ scheduled_at: number }>;
+      expect(queuedJobs).toHaveLength(25);
+      expect(queuedJobs[3]!.scheduled_at - queuedJobs[0]!.scheduled_at).toBe(
+        2_000,
+      );
+      expect(queuedJobs[24]!.scheduled_at - queuedJobs[0]!.scheduled_at).toBe(
+        16_000,
+      );
+
+      // Per-feed refresh with { retryCrawls: true } queues the remaining 5 active-feed failed crawls
+      const feedRetryRes = await feedRefreshPost(
+        requestEvent(
+          'POST',
+          { retryCrawls: true },
+          { id: 'feed-retry-active' },
+        ) as unknown as Parameters<typeof feedRefreshPost>[0],
+      );
+      expect(feedRetryRes.status).toBe(202);
+      expect(await feedRetryRes.json()).toMatchObject({
+        success: true,
+        queued: 5,
+        limit: 25,
+      });
+
+      const remainingFailed = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'failed'",
+        )
+        .pluck()
+        .get();
+      expect(remainingFailed).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+      Object.defineProperty(globalThis, 'document', {
+        value: prevDoc,
+        configurable: true,
+      });
+    }
   });
 
   it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {

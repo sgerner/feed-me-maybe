@@ -6,6 +6,7 @@
     fetchWithCsrf,
   } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     formatDisplaySiteUrl,
     formatPreviewPostDate,
@@ -87,10 +88,13 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -239,12 +243,15 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -385,12 +392,18 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     let createdFeeds: Array<Record<string, unknown>>;
     let keepOpen: boolean;
 
     try {
       const trimmedTitle = feedTitle.trim();
+      const trimmedSelector = cssSelector.trim();
+      const crawlFields = {
+        ...(fetchFullText ? { fetch_full_text: true } : {}),
+        ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+      };
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -401,6 +414,7 @@
           title: trimmedTitle,
           category: feedCategory.trim(),
           discover: false,
+          ...crawlFields,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
           (matchedCandidate.hasStreamTitle || isMultiStream)
@@ -419,6 +433,7 @@
           urls: targetUrls,
           category: feedCategory.trim(),
           discover: false,
+          ...crawlFields,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }
             : {}),
@@ -450,6 +465,7 @@
       if (!response.ok) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
+          cssSelectorInvalid = payload?.field === 'css_selector';
         }
         return;
       }
@@ -501,6 +517,9 @@
         feedUrl = '';
         feedTitle = '';
         feedCategory = '';
+        fetchFullText = false;
+        cssSelector = '';
+        cssSelectorInvalid = false;
         candidates = [];
         selectedCandidateUrls = [];
         submittedSiteUrl = '';
@@ -915,6 +934,46 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="space-y-3 border-t border-white/10 pt-3">
+    <ToggleButton
+      id="{idPrefix}-fetch-full-text"
+      pressed={fetchFullText}
+      label="Fetch full text automatically"
+      disabled={formDisabled}
+      class="btn btn-sm justify-start gap-2 px-3 py-2 text-sm"
+      pressedClass="preset-filled-primary-500"
+      unpressedClass="preset-tonal text-surface-200"
+      onclick={() => {
+        fetchFullText = !fetchFullText;
+      }}
+    />
+
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        CSS selector rules
+        <span class="font-normal text-surface-300">(optional)</span>
+      </span>
+      <input
+        id="{idPrefix}-css-selector"
+        name="cssSelector"
+        type="text"
+        bind:value={cssSelector}
+        oninput={() => {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }}
+        placeholder="e.g. article .post-body, [itemprop=&quot;articleBody&quot;]"
+        autocomplete="off"
+        class="input glass-input w-full font-mono text-sm"
+        aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+        disabled={formDisabled}
+      />
+      <span class="mt-1 block text-xs text-surface-300">
+        Tried before Readability when extracting publisher pages.
+      </span>
+    </label>
+  </div>
 
   {#if allowAddAnother}
     <label

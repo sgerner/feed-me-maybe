@@ -468,3 +468,84 @@ export async function syncFeed(
     return false;
   }
 }
+
+export async function retryFailedCrawls(): Promise<
+  { queued: number; limit: number } | false
+> {
+  if (isOffline()) return false;
+  try {
+    const res = await fetchWithCsrf('/api/feeds/crawl-retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+      timeoutMs: null,
+    });
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      queued?: number;
+      limit?: number;
+      error?: string;
+    };
+    if (!res.ok) {
+      addToast(data.error || 'Failed to retry article crawls', 'error');
+      return false;
+    }
+    const queued = Number(data.queued ?? 0);
+    const limit = Number(data.limit ?? 25);
+    addToast(
+      queued > 0
+        ? `Queued ${queued} failed article ${queued === 1 ? 'crawl' : 'crawls'} for retry`
+        : 'No failed article crawls available to retry',
+      queued > 0 ? 'success' : 'info',
+    );
+    return { queued, limit };
+  } catch {
+    addToast('Failed to retry article crawls', 'error');
+    return false;
+  }
+}
+
+export async function retryFeedCrawls(
+  feedId: string,
+): Promise<{ queued: number; limit: number } | false> {
+  if (isOffline()) return false;
+  try {
+    const res = await fetchWithCsrf(
+      `/api/feeds/${encodeURIComponent(feedId)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryCrawls: true }),
+        timeoutMs: null,
+      },
+    );
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      queued?: number;
+      limit?: number;
+      error?: string;
+    };
+    if (!res.ok) {
+      addToast(data.error || 'Failed to retry article crawls', 'error');
+      return false;
+    }
+    const queued = Number(data.queued ?? 0);
+    const limit = Number(data.limit ?? 25);
+    addToast(
+      queued > 0
+        ? `Queued ${queued} failed article ${queued === 1 ? 'crawl' : 'crawls'} for retry`
+        : 'No failed article crawls available to retry',
+      queued > 0 ? 'success' : 'info',
+    );
+    return { queued, limit };
+  } catch {
+    addToast('Failed to retry article crawls', 'error');
+    return false;
+  }
+}

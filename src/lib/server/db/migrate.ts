@@ -781,10 +781,39 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 16,
+    version: 138,
+    name: 'rebuild_fts_preserved_escaped_code',
+    apply: (db) => {
+      const hasFts = db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
+        )
+        .get();
+      if (!hasFts) return;
+      db.exec(`
+        DELETE FROM article_search;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a JOIN feeds f ON f.id = a.feed_id;
+      `);
+    },
+  },
+  {
+    version: 160,
     name: 'article_body_origin_provenance',
     apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+      const hasLegacyExtractedFlag = hasColumn(
+        db,
+        'articles',
+        'content_extracted',
+      );
+      const legacyCrawledCheck = hasLegacyExtractedFlag
+        ? 'COALESCE(content_extracted, 0) = 1 OR '
+        : '';
       db.exec(`
         UPDATE articles
         SET body_origin = CASE
@@ -792,7 +821,7 @@ const migrations: Migration[] = [
            AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
            AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
           THEN 'empty'
-          WHEN EXISTS (
+          WHEN ${legacyCrawledCheck}EXISTS (
             SELECT 1 FROM jobs j
             WHERE j.type = 'article_crawl'
               AND j.status = 'completed'
@@ -817,27 +846,6 @@ const migrations: Migration[] = [
           ELSE 'full'
         END
         WHERE COALESCE(body_origin, '') = '';
-      `);
-    },
-  },
-  {
-    version: 17,
-    name: 'rebuild_fts_preserved_escaped_code',
-    apply: (db) => {
-      const hasFts = db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
-        )
-        .get();
-      if (!hasFts) return;
-      db.exec(`
-        DELETE FROM article_search;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a JOIN feeds f ON f.id = a.feed_id;
       `);
     },
   },

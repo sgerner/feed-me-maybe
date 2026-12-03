@@ -785,6 +785,7 @@
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
+    let hasConnectedOnce = false;
     let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
@@ -886,10 +887,18 @@
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         reconnectAttempt = 0;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
           void refreshOfflineStatus(userId);
+        }
+        if (isReconnect) {
+          scheduleOfflineArticleBodyRefresh(userId);
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:sse-reconnected'),
+          );
         }
       };
 

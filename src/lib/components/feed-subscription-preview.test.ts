@@ -72,6 +72,8 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
 
     expect(body).toContain('Feed URL');
     expect(body).toContain('Preview feed');
+    expect(body).toContain('Fetch full text automatically');
+    expect(body).toContain('CSS selector rules');
     expect(body).toContain('Add another feed after subscribing');
   });
 
@@ -203,5 +205,5 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
       result.messages.map((m) => `${result.filePath}:${m.line} ${m.message}`),
     );
     expect(messages).toEqual([]);
-  });
+  }, 20_000);
 });

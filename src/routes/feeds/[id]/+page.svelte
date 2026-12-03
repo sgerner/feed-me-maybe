@@ -7,7 +7,7 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
-  import { syncFeed } from '#lib/feeds.ts';
+  import { retryFeedCrawls, syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -57,6 +57,11 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      health?: {
+        crawlFailureCount?: number;
+        crawlPendingCount?: number;
+        lastCrawlError?: string;
+      } | null;
       feedId: string;
       page: number;
       totalPages: number;
@@ -76,8 +81,8 @@
     { value: 'oldest', label: 'Oldest' },
   ];
 
-  let articles = $state<FeedArticle[]>([]);
-  let feed = $state<FeedData>({ error_count: 0 });
+  let articles = $state<FeedArticle[]>(untrack(() => pageData.articles));
+  let feed = $state<FeedData>(untrack(() => pageData.feed));
   let showSettings = $state(false);
   let saving = $state(false);
   let deleting = $state(false);
@@ -85,16 +90,26 @@
   let saveSuccess = $state(false);
 
   // Settings form state
-  let title = $state('');
-  let feedUrl = $state('');
+  let title = $state(untrack(() => String(pageData.feed.title ?? '')));
+  let feedUrl = $state(untrack(() => pageData.feed.url ?? ''));
   let saveError = $state('');
-  let category = $state('');
-  let enabled = $state(true);
-  let openMode = $state('');
-  let pollInterval = $state('');
-  let useProxy = $state(false);
-  let fetchFullText = $state(false);
-  let cssSelector = $state('');
+  let category = $state(untrack(() => String(pageData.feed.category ?? '')));
+  let enabled = $state(untrack(() => Boolean(pageData.feed.enabled)));
+  let openMode = $state(untrack(() => pageData.feed.open_mode ?? ''));
+  let pollInterval = $state(
+    untrack(() =>
+      pageData.feed.poll_interval_mins == null
+        ? ''
+        : String(pageData.feed.poll_interval_mins),
+    ),
+  );
+  let useProxy = $state(untrack(() => Boolean(pageData.feed.use_proxy)));
+  let fetchFullText = $state(
+    untrack(() => Boolean(pageData.feed.fetch_full_text)),
+  );
+  let cssSelector = $state(
+    untrack(() => String(pageData.feed.css_selector ?? '')),
+  );
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
@@ -136,6 +151,20 @@
   }
 
   let syncing = $state(false);
+  let retryingCrawls = $state(false);
+
+  async function handleRetryCrawls() {
+    if (retryingCrawls || syncing) return;
+    retryingCrawls = true;
+    try {
+      const result = await retryFeedCrawls(pageData.feedId);
+      if (result) {
+        await refreshAll();
+      }
+    } finally {
+      retryingCrawls = false;
+    }
+  }
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
@@ -556,6 +585,27 @@
             : 'attempts'}
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
+      {/if}
+
+      {#if Number(pageData.health?.crawlFailureCount || 0) > 0}
+        <div class="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-warning-300">
+            {pageData.health?.crawlFailureCount} failed full-text {pageData
+              .health?.crawlFailureCount === 1
+              ? 'crawl'
+              : 'crawls'}{pageData.health?.lastCrawlError
+              ? ` · ${pageData.health.lastCrawlError}`
+              : ''}
+          </span>
+          <button
+            type="button"
+            class="btn preset-filled-surface-200-800 btn-sm px-2.5 py-1 text-xs"
+            disabled={retryingCrawls || syncing}
+            onclick={handleRetryCrawls}
+          >
+            {retryingCrawls ? 'Queuing…' : 'Retry crawls'}
+          </button>
+        </div>
       {/if}
     {/snippet}
 

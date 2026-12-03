@@ -430,11 +430,16 @@ export function reconcileResumedFeeds(
     }
 
     if (row.allow_enrichment === 1) {
+      const hasProtectedSavedBody =
+        row.saved === 1 &&
+        (row.body_origin === 'crawled' ||
+          stripHtml(row.content || '').length >
+            stripHtml(row.summary || '').length);
       if (
         enqueueCrawl &&
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0 &&
-        !(row.saved === 1 && stripHtml(row.content || '').length > 0)
+        !hasProtectedSavedBody
       ) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
