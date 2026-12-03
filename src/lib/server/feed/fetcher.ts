@@ -1,20 +1,22 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
-import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
 import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
   fetchSafe,
   isPermanentSafeFetchError,
   readResponseText,
-  retryAtFromHeader as readRetryAt,
+  retryAtFromHeader,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 
@@ -110,10 +112,7 @@ export function attachLazySanitizedBodies(
           summaryComputed = true;
           if (bodies.rawSummary) {
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
-            const bounded =
-              clean.length > 500
-                ? stripHtml(clean).slice(0, 500).trim()
-                : clean;
+            const bounded = clean.length > 500 ? truncateSummary(clean) : clean;
             sanitizedSummary = bounded || undefined;
           }
         }
@@ -421,6 +420,15 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
+export function readRetryAt(
+  value: string | null | undefined,
+  now = Date.now(),
+  maxDelayMs?: number,
+): number | undefined {
+  const parsed = retryAtFromHeader(value, now, maxDelayMs);
+  return parsed !== undefined && parsed > now ? parsed : undefined;
+}
+
 function safeCommentsHttpUrl(value: unknown, baseUrl: string): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -703,8 +711,6 @@ export function populateRedditAtomLinks(items: FetchedItem[]): void {
     }
   }
 }
-
-export { readRetryAt };
 
 export async function buildHttpErrorFetchResult(
   response: Response,
@@ -1333,6 +1339,14 @@ function parseAtom(
     }
     return undefined;
   };
+  const entityOnlyHtmlTagRe =
+    /<!--[\s\S]*?-->|<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|h[1-6]|i|ins|kbd|mark|p|q|s|samp|script|small|span|strong|style|sub|sup|time|u|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlyHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlyHtmlTagRe.test(decoded);
+  };
   const atomPlainText = (index: ElementIndex, name: string) => {
     const element = index.atom.get(name)?.[0];
     if (!element) return undefined;
@@ -1344,9 +1358,23 @@ function parseAtom(
     const content = element.textContent?.trim() || '';
     if (!content) return undefined;
     if (type === 'html' || type === 'text/html') {
-      return stripHtml(content) || undefined;
+      const htmlContent = isEntityOnlyHtml(content)
+        ? decodeHtmlEntities(content)
+        : content;
+      return stripHtml(htmlContent) || undefined;
+    }
+    if (!type && isEntityOnlyHtml(content)) {
+      return stripHtml(decodeHtmlEntities(content)) || undefined;
     }
     return content;
+  };
+  const entityOnlySafeContainerRe =
+    /<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|article|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|figure|h[1-6]|i|ins|kbd|li|mark|ol|p|pre|q|s|samp|section|small|span|strong|sub|sup|table|time|u|ul|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlySafeHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlySafeContainerRe.test(decoded);
   };
   const atomText = (
     index: ElementIndex,
@@ -1368,7 +1396,9 @@ function parseAtom(
     return {
       value:
         type === 'html' || type === 'text/html'
-          ? content
+          ? isEntityOnlySafeHtml(content)
+            ? decodeHtmlEntities(content)
+            : content
           : escapeTextForHtml(content),
       base: declaredBase,
     };

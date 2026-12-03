@@ -420,6 +420,33 @@ describe('parseRedditPost', () => {
     );
   });
 
+  it('unwraps one entity layer on selftext_html and body_html into sanitized HTML while stripping scripts and keeping double-escaped generics intact in capped summaries', async () => {
+    const { formatContent } = await import('#lib/utils/format.ts');
+
+    const longComment = parseRedditPost(
+      {
+        id: 'com_html1',
+        author: 'dave',
+        subreddit: 'typescript',
+        link_title: 'Type Helpers',
+        permalink: '/r/typescript/comments/abc/type_helpers/com_html1/',
+        body: '',
+        body_html:
+          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
+          'w'.repeat(560) +
+          '&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(longComment.content).toContain('<code>Promise&lt;Result&gt;</code>');
+    expect(longComment.content).not.toContain('script');
+    expect(longComment.summary).toContain('Promise&lt;Result&gt;');
+    expect(longComment.summary).not.toContain('<div');
+    expect(formatContent(longComment.summary)).toContain(
+      'Promise&lt;Result&gt;',
+    );
+  });
+
   it('populates commentsUrl on posts and omits externalUrl when URL matches thread permalink', () => {
     const linkPost = parseRedditPost({
       id: 'lp1',

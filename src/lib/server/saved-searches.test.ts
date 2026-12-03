@@ -427,14 +427,14 @@ describe('saved searches service, counts, and migration', () => {
     ]);
   });
 
-  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v17 without extra saved-search schema changes', () => {
+  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v19 without extra saved-search schema changes', () => {
     const db = getDb();
     const now = Date.now();
 
     const maxMigration = db
       .prepare('SELECT MAX(version) AS version FROM schema_migrations')
       .get() as { version: number };
-    expect(maxMigration.version).toBe(17);
+    expect(maxMigration.version).toBe(19);
 
     insertTestFeed(db, {
       id: 'feed-noise',

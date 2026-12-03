@@ -9,6 +9,7 @@ import {
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 import {
+  EMPTY_SEARCH_QUERY_MESSAGE,
   extractStandaloneNegation,
   hasPositiveSearchTerms,
   MAX_SEARCH_LENGTH,
@@ -24,6 +25,8 @@ import {
 } from '#lib/search-query.ts';
 
 export {
+  EMPTY_SEARCH_QUERY_MESSAGE,
+  extractStandaloneNegation,
   MAX_SEARCH_LENGTH,
   normalizeFtsSearchQuery,
   parseDate,
@@ -268,6 +271,13 @@ type QueryParts = {
   hasPositiveFts: boolean;
 };
 
+export type SearchFilterClauses = {
+  searchJoin: string;
+  whereParts: string[];
+  params: Array<string | number>;
+  hasPositiveFts: boolean;
+};
+
 function resolveStandaloneNegation(parsed: ParsedSearchQuery): string | null {
   if (parsed.standaloneNegation !== undefined) {
     return parsed.standaloneNegation;
@@ -275,64 +285,97 @@ function resolveStandaloneNegation(parsed: ParsedSearchQuery): string | null {
   return parsed.text ? extractStandaloneNegation(parsed.text) : null;
 }
 
-function buildQueryParts(
+export function appendSearchFilterClauses(
   parsed: ParsedSearchQuery,
-  includeUnreadArticleId?: string,
-): QueryParts {
+  options: {
+    includeUnreadArticleId?: string;
+    constrainToVisibleStream?: boolean;
+  } = {},
+): SearchFilterClauses {
+  const { includeUnreadArticleId, constrainToVisibleStream = false } = options;
   const { filters } = parsed;
   const params: Array<string | number> = [];
-  const where: string[] = ['1 = 1'];
+  const whereParts: string[] = [];
   const standaloneNegation = resolveStandaloneNegation(parsed);
-  const positiveFts = hasPositiveSearchTerms(parsed);
-  const from = positiveFts
-    ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id'
-    : 'FROM articles a JOIN feeds f ON f.id = a.feed_id';
+  const hasPositiveFts = hasPositiveSearchTerms(parsed);
+  const searchJoin = hasPositiveFts
+    ? 'JOIN article_search ON article_search.article_id = a.id'
+    : '';
 
-  if (positiveFts) {
-    where.push('article_search MATCH ?');
+  if (hasPositiveFts) {
+    whereParts.push('article_search MATCH ?');
     params.push(parsed.text);
   } else if (standaloneNegation) {
-    where.push(
+    whereParts.push(
       'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.article_id = a.id AND article_search MATCH ?)',
     );
     params.push(standaloneNegation);
   }
 
-  appendStructuredFilterPredicates(where, params, filters);
+  appendStructuredFilterPredicates(whereParts, params, filters);
 
   if (filters.unread) {
     if (includeUnreadArticleId && !filters.read) {
-      where.push('(a.read = 0 OR a.id = ?)');
+      whereParts.push('(a.read = 0 OR a.id = ?)');
       params.push(includeUnreadArticleId);
     } else {
-      where.push('a.read = 0');
+      whereParts.push('a.read = 0');
     }
   }
-  if (filters.read) where.push('a.read = 1');
-  if (filters.saved) where.push('a.saved = 1');
-
-  if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
-    where.push('f.enabled = 1');
-  }
-  // Hidden articles are discoverable through an explicit state filter,
-  // saved bookmarks remain findable under is:saved even if previously hidden,
-  // and read stories hidden solely via automatic hide_on_open remain searchable
-  // in default keyword and is:read queries.
+  if (filters.read) whereParts.push('a.read = 1');
+  if (filters.saved) whereParts.push('a.saved = 1');
   if (filters.excludeHidden) {
-    where.push('a.hidden = 0');
-  } else if (!filters.hidden && !filters.rejected && !filters.saved) {
-    where.push(
-      `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
-    );
+    whereParts.push('a.hidden = 0');
   }
-  if (filters.hidden) where.push('a.hidden = 1');
-  if (filters.rejected) where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+  if (constrainToVisibleStream) {
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !filters.hidden &&
+      !filters.rejected
+    ) {
+      whereParts.push('f.enabled = 1');
+    }
+    // Hidden articles are discoverable through an explicit state filter,
+    // saved bookmarks remain findable under is:saved even if previously hidden,
+    // and read stories hidden solely via automatic hide_on_open remain searchable
+    // in default keyword and is:read queries.
+    if (
+      !filters.excludeHidden &&
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved
+    ) {
+      whereParts.push(
+        `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+      );
+    }
+  }
+  if (filters.hidden) whereParts.push('a.hidden = 1');
+  if (filters.rejected) {
+    whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+  }
+
+  return { searchJoin, whereParts, params, hasPositiveFts };
+}
+
+function buildQueryParts(
+  parsed: ParsedSearchQuery,
+  includeUnreadArticleId?: string,
+): QueryParts {
+  const clauses = appendSearchFilterClauses(parsed, {
+    includeUnreadArticleId,
+    constrainToVisibleStream: true,
+  });
+  const from = clauses.searchJoin
+    ? `FROM articles a JOIN feeds f ON f.id = a.feed_id ${clauses.searchJoin}`
+    : 'FROM articles a JOIN feeds f ON f.id = a.feed_id';
 
   return {
     from,
-    where: where.join(' AND '),
-    params,
-    hasPositiveFts: positiveFts,
+    where: ['1 = 1', ...clauses.whereParts].join(' AND '),
+    params: clauses.params,
+    hasPositiveFts: clauses.hasPositiveFts,
   };
 }
 

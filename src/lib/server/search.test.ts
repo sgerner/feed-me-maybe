@@ -1729,11 +1729,11 @@ describe('personal search engine', () => {
     }
   });
 
-  it('migrates legacy pre-v16/v17 rows cleanly and preserves FTS integrity and read-scope ordering across rowid churn', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
+  it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
+    const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
     const { searchArticles } = await import('./search');
-    const db = getDb();
+    let db = getDb();
 
     db.prepare(
       `INSERT INTO articles
@@ -1755,6 +1755,51 @@ describe('personal search engine', () => {
       now - 20_000,
       now - 100,
     );
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         (?, 'feed-science', 'https://example.com/legacy-escaped', 'Escaped HTML note', 'Barbara Liskov',
+          '&lt;p&gt;Truncated legacy summary with &amp;lt;Pin&amp;gt; notes...',
+          '&lt;div&gt;&lt;script&gt;window.__LEAK__ = "forbiddenpayload";&lt;/script&gt;&lt;p&gt;Unwrapped legacy story about &amp;lt;Pin&amp;gt; semantics&lt;/p&gt;&lt;/div&gt;',
+          '["systems"]', ?, ?, 0, 0, 0, 0, 72, 72, ?, ?),
+         (?, 'feed-science', 'https://example.com/raw-generics', 'Raw HTML generics', 'Graydon Hoare',
+          '<p>Summary with <code>Vec&lt;String&gt;</code></p>',
+          '<p>Rust <code>Vec&lt;String&gt;</code> ownership guide</p>',
+          '["rust"]', ?, ?, 0, 0, 0, 0, 75, 75, ?, ?),
+         (?, 'feed-science', 'https://example.com/hidden-escaped', 'Hidden escaped item', 'Hidden Author',
+          '&lt;p&gt;Hidden summary&lt;/p&gt;',
+          '&lt;div&gt;&lt;p&gt;Hidden escaped body&lt;/p&gt;&lt;/div&gt;',
+          '["systems"]', ?, ?, 0, 0, 1, 0, 40, 40, ?, ?)`,
+    ).run(
+      'article-legacy-escaped',
+      now - 5_000,
+      now - 5_000,
+      now - 5_000,
+      now - 5_000,
+      'article-raw-generics',
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      'article-hidden-escaped',
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+        (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES
+         ('ai-legacy-escaped', 'article-legacy-escaped', 'completed', '', ?, ?),
+         ('ai-raw-generics', 'article-raw-generics', 'completed', '', ?, ?),
+         ('ai-hidden-escaped', 'article-hidden-escaped', 'completed', '', ?, ?),
+         ('ai-quantum', 'article-quantum', 'completed', '', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
     db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
       now - 2_000,
       'article-climate',
@@ -1770,24 +1815,141 @@ describe('personal search engine', () => {
       DROP INDEX IF EXISTS idx_articles_read_order;
       DROP INDEX IF EXISTS idx_articles_search_counts;
       CREATE VIRTUAL TABLE article_search USING fts5(
+        article_id UNINDEXED,
         title, author, summary, content, feed_title, category,
-        content='articles', content_rowid='rowid',
         tokenize='unicode61 remove_diacritics 2'
       );
-      DELETE FROM schema_migrations WHERE version IN (16, 17);
+      DELETE FROM schema_migrations WHERE version IN (18, 19);
+      INSERT OR REPLACE INTO schema_migrations (version, name, applied_at)
+      VALUES (17, 'article_body_origin_provenance', ${now - 1_000});
     `);
 
+    // First startup on populated v16 + v17 database -> migrates v18 and v19
     initializeDatabase();
 
     const versions = db
       .prepare(
-        'SELECT version, name FROM schema_migrations WHERE version IN (16, 17) ORDER BY version ASC',
+        'SELECT version, name FROM schema_migrations WHERE version >= 16 ORDER BY version ASC',
       )
       .all();
     expect(versions).toEqual([
-      { version: 16, name: 'decouple_fts_keys_and_triggers' },
-      { version: 17, name: 'articles_read_order_index' },
+      { version: 16, name: 'recovery_visibility_and_uncleared_indexes' },
+      { version: 17, name: 'article_body_origin_provenance' },
+      { version: 18, name: 'unwrap_escaped_html_and_decouple_fts_keys' },
+      { version: 19, name: 'articles_read_order_index' },
     ]);
+
+    // Legacy entity-wrapped HTML was unwrapped & sanitized BEFORE the single FTS rebuild,
+    // while normal raw HTML with escaped generics was preserved verbatim.
+    const upgradedEscaped = db
+      .prepare('SELECT summary, content FROM articles WHERE id = ?')
+      .get('article-legacy-escaped') as { summary: string; content: string };
+    expect(upgradedEscaped.content).toContain(
+      '<p>Unwrapped legacy story about &lt;Pin&gt; semantics</p>',
+    );
+    expect(upgradedEscaped.content).not.toContain('<script');
+    expect(upgradedEscaped.content).not.toContain('forbiddenpayload');
+    expect(upgradedEscaped.summary).toBe(
+      'Truncated legacy summary with &lt;Pin&gt; notes...',
+    );
+
+    const preservedRaw = db
+      .prepare('SELECT summary, content FROM articles WHERE id = ?')
+      .get('article-raw-generics') as { summary: string; content: string };
+    expect(preservedRaw.content).toBe(
+      '<p>Rust <code>Vec&lt;String&gt;</code> ownership guide</p>',
+    );
+
+    expect(
+      searchArticles({ query: 'Pin', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-legacy-escaped']);
+    expect(
+      searchArticles({
+        query: 'forbiddenpayload',
+        sort: 'relevance',
+      }).articles,
+    ).toEqual([]);
+    expect(
+      searchArticles({ query: 'Vec String', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-raw-generics']);
+
+    // Affected rows marked AI metadata pending; only active visible rows queued for ranking refresh
+    const aiStatuses = db
+      .prepare(
+        'SELECT article_id, analysis_status FROM article_ai_metadata ORDER BY article_id ASC',
+      )
+      .all();
+    expect(aiStatuses).toEqual([
+      { article_id: 'article-hidden-escaped', analysis_status: 'pending' },
+      { article_id: 'article-legacy-escaped', analysis_status: 'pending' },
+      { article_id: 'article-quantum', analysis_status: 'completed' },
+      { article_id: 'article-raw-generics', analysis_status: 'pending' },
+    ]);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id ASC',
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['article-legacy-escaped', 'article-raw-generics']);
+
+    // Simulate worker processing, then close and reopen DB for second startup verification
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'completed', processed_at = ?",
+    ).run(now);
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    const mapBeforeRestart = db
+      .prepare(
+        'SELECT fts_rowid, article_id FROM article_search_map ORDER BY fts_rowid ASC',
+      )
+      .all();
+    const appliedAtBeforeRestart = db
+      .prepare(
+        'SELECT version, applied_at FROM schema_migrations ORDER BY version ASC',
+      )
+      .all();
+
+    closeDb();
+    initializeDatabase();
+    db = getDb();
+
+    expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT version, applied_at FROM schema_migrations ORDER BY version ASC',
+        )
+        .all(),
+    ).toEqual(appliedAtBeforeRestart);
+    expect(
+      db
+        .prepare(
+          'SELECT fts_rowid, article_id FROM article_search_map ORDER BY fts_rowid ASC',
+        )
+        .all(),
+    ).toEqual(mapBeforeRestart);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE analysis_status != 'completed'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+    ).toBe(0);
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
+    db.prepare('DELETE FROM articles WHERE id IN (?, ?, ?)').run(
+      'article-legacy-escaped',
+      'article-raw-generics',
+      'article-hidden-escaped',
+    );
 
     // Trigger rowid churn via DELETE + INSERT OR REPLACE + VACUUM
     db.prepare('DELETE FROM articles WHERE id = ?').run('article-rejected');

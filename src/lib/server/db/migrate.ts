@@ -1,14 +1,17 @@
 import { getDb, registerDbFunctions } from './index';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   parseJsonTextArray,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import {
   parseSearchQuery,
   resolveSearchSort,
   type SearchSort,
 } from '#lib/search-query.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
 
 type Database = ReturnType<typeof getDb>;
 
@@ -34,6 +37,39 @@ function ensureColumn(
   if (!hasColumn(db, table, column)) {
     db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
   }
+}
+
+function unwrapLegacyEscapedHtml(
+  value: string | null | undefined,
+  articleUrl: string | null | undefined,
+  isSummary: boolean,
+): string | null {
+  if (!value) return null;
+  if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return null;
+
+  const leadingBlockRe =
+    /^\s*(?:&lt;!--[\s\S]*?--&gt;\s*)*&lt;(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])(?:\s(?:[^&]|&(?!gt;))*?)?&gt;/i;
+  if (!leadingBlockRe.test(value)) return null;
+
+  const trailingBlockRe =
+    /&lt;\/(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])\s*&gt;(?:\s*&lt;!--[\s\S]*?--&gt;)*\s*$/i;
+  const hasClosingBlock = trailingBlockRe.test(value);
+  const isTruncatedSummary =
+    isSummary &&
+    !hasClosingBlock &&
+    (value.endsWith('...') || value.endsWith('…'));
+  if (!hasClosingBlock && !isTruncatedSummary) return null;
+
+  const decoded = decodeHtmlEntities(value).trim();
+  if (!decoded) return null;
+
+  if (isSummary && (decoded.length > 500 || isTruncatedSummary)) {
+    const truncated = truncateSummary(decoded);
+    return truncated && truncated !== value ? truncated : null;
+  }
+
+  const sanitized = sanitizeHtml(decoded, articleUrl || undefined).trim();
+  return sanitized && sanitized !== value ? sanitized : null;
 }
 
 const migrations: Migration[] = [
@@ -629,6 +665,33 @@ const migrations: Migration[] = [
     version: 11,
     name: 'strip_html_fts_index_and_triggers',
     apply: (db) => {
+      const hasSearchMap = Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search_map'",
+          )
+          .get(),
+      );
+      if (hasSearchMap) {
+        db.exec(`
+          DELETE FROM article_search;
+          DELETE FROM article_search_map;
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          ORDER BY a.rowid;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          JOIN article_search_map m ON m.article_id = a.id;
+        `);
+        return;
+      }
       db.exec(`
         DROP TRIGGER IF EXISTS articles_search_after_insert;
         DROP TRIGGER IF EXISTS articles_search_after_update;
@@ -782,14 +845,158 @@ const migrations: Migration[] = [
   },
   {
     version: 16,
-    name: 'decouple_fts_keys_and_triggers',
+    name: 'recovery_visibility_and_uncleared_indexes',
     apply: (db) => {
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND (
+              interaction_type != 'hide'
+              OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+            )
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
+          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+      `);
+    },
+  },
+  // Version 17 is reserved in the coordinated migration ledger for
+  // article_body_origin_provenance (#188 / #215).
+  {
+    version: 18,
+    name: 'unwrap_escaped_html_and_decouple_fts_keys',
+    apply: (db) => {
+      const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
+      const now = Date.now();
+      const revisionRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'ranking_feedback_revision'",
+        )
+        .get() as { value: string | null } | undefined;
+      const parsedRevision = Number(revisionRow?.value || 0);
+      const revision =
+        Number.isSafeInteger(parsedRevision) && parsedRevision >= 0
+          ? parsedRevision
+          : 0;
+
+      // 1. Drop legacy rowid-coupled FTS5 triggers before repairing articles or rebuilding FTS.
       db.exec(`
         DROP TRIGGER IF EXISTS articles_search_after_insert;
         DROP TRIGGER IF EXISTS articles_search_after_update;
         DROP TRIGGER IF EXISTS articles_search_after_delete;
         DROP TRIGGER IF EXISTS feeds_search_after_update;
+      `);
 
+      // 2. Repair legacy entity-wrapped HTML bodies/summaries ahead of the single final FTS rebuild.
+      const candidateRows = db
+        .prepare(
+          `
+            SELECT a.id,
+                   a.url,
+                   a.summary,
+                   a.content,
+                   a.cleared_at,
+                   a.hidden,
+                   a.rejected,
+                   a.thumbs_down,
+                   f.enabled AS feed_enabled
+            FROM articles a
+            JOIN feeds f ON f.id = a.feed_id
+            WHERE INSTR(COALESCE(a.summary, ''), '&') > 0
+               OR INSTR(COALESCE(a.content, ''), '&') > 0
+          `,
+        )
+        .all() as Array<{
+        id: string;
+        url: string | null;
+        summary: string | null;
+        content: string | null;
+        cleared_at: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        feed_enabled: number | null;
+      }>;
+
+      const updateLegacyHtml = db.prepare(
+        'UPDATE articles SET summary = ?, content = ? WHERE id = ?',
+      );
+      const affectedRows: typeof candidateRows = [];
+
+      for (const row of candidateRows) {
+        const hadEscapedAngle =
+          escapedAngleEntityRe.test(row.summary || '') ||
+          escapedAngleEntityRe.test(row.content || '');
+        if (!hadEscapedAngle) continue;
+
+        const unwrappedSummary = unwrapLegacyEscapedHtml(
+          row.summary,
+          row.url,
+          true,
+        );
+        const unwrappedContent = unwrapLegacyEscapedHtml(
+          row.content,
+          row.url,
+          false,
+        );
+        if (unwrappedSummary !== null || unwrappedContent !== null) {
+          updateLegacyHtml.run(
+            unwrappedSummary ?? (row.summary || ''),
+            unwrappedContent ?? (row.content || ''),
+            row.id,
+          );
+        }
+        affectedRows.push(row);
+      }
+
+      const queueRankingRefresh = db.prepare(
+        `
+          INSERT INTO ranking_refresh_queue
+            (article_id, requested_revision, heuristic_revision, not_before, created_at)
+          VALUES (?, ?, NULL, ?, ?)
+          ON CONFLICT(article_id) DO UPDATE SET
+            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+            heuristic_revision = NULL,
+            not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
+        `,
+      );
+      const markAiMetadataPending = db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+        `,
+      );
+
+      for (const row of affectedRows) {
+        markAiMetadataPending.run(row.id);
+
+        if (
+          row.feed_enabled &&
+          row.cleared_at == null &&
+          !row.hidden &&
+          !row.rejected &&
+          !row.thumbs_down
+        ) {
+          queueRankingRefresh.run(row.id, revision, now, now);
+        }
+      }
+
+      // 3. Settle article_search_map + triggers and run one single final FTS rebuild.
+      db.exec(`
         CREATE TABLE IF NOT EXISTS article_search_map (
           fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
           article_id TEXT NOT NULL UNIQUE
@@ -811,7 +1018,8 @@ const migrations: Migration[] = [
         INSERT INTO article_search_map(article_id)
         SELECT a.id
         FROM articles a
-        JOIN feeds f ON f.id = a.feed_id;
+        JOIN feeds f ON f.id = a.feed_id
+        ORDER BY a.rowid;
 
         INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
         SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
@@ -901,7 +1109,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 17,
+    version: 19,
     name: 'articles_read_order_index',
     apply: (db) => {
       db.exec(`
@@ -1106,6 +1314,30 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_user_interactions_type_article ON user_interactions(interaction_type, article_id)',
+  ).run();
+  const safeInteractionMeta =
+    "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeInteractionMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',
