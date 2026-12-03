@@ -1,5 +1,6 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -67,7 +68,7 @@ function feedHasStoredSensitiveCredentials(
   return presentCols.some((col) => Boolean(String(row[col] ?? '').trim()));
 }
 
-function cancelNonForcedFeedFetchJobs(feedId: string): void {
+function cancelNonForcedFeedFetchJobs(feedId: string, now = Date.now()): void {
   getDb()
     .prepare(
       `DELETE FROM jobs
@@ -76,9 +77,11 @@ function cancelNonForcedFeedFetchJobs(feedId: string): void {
          AND CASE WHEN json_valid(payload) = 1
                   THEN json_extract(payload, '$.feedId') END = ?
          AND COALESCE(CASE WHEN json_valid(payload) = 1
-                           THEN json_extract(payload, '$.force') END, 0) != 1`,
+                           THEN json_extract(payload, '$.force') END, 0) != 1
+         AND COALESCE(CASE WHEN json_valid(result) = 1
+                           THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END, 0) <= ?`,
     )
-    .run(FEED_FETCH_JOB_TYPE, feedId);
+    .run(FEED_FETCH_JOB_TYPE, feedId, now);
 }
 
 const MAX_AUTHOR_LENGTH = 512;
@@ -407,10 +410,13 @@ export async function ingestFeed(
             ? 'error_limit'
             : feedRecord.poll_suspended_reason || null;
       const now = Date.now();
+      const safeFetchError = redactSecrets(
+        fetchResult.error || 'Unknown error',
+      );
 
       db.prepare(
         'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-      ).run('error', fetchResult.error || 'Unknown error', now, logId);
+      ).run('error', safeFetchError, now, logId);
       db.prepare(
         `UPDATE feeds
          SET last_fetch_status = 'error',
@@ -421,7 +427,7 @@ export async function ingestFeed(
              updated_at = ?
          WHERE id = ?`,
       ).run(
-        fetchResult.error || 'Unknown error',
+        safeFetchError,
         nextErrorCount,
         httpStatus,
         nextSuspendedReason,
@@ -429,17 +435,22 @@ export async function ingestFeed(
         feedId,
       );
       if (nextSuspendedReason) {
-        cancelNonForcedFeedFetchJobs(feedId);
+        cancelNonForcedFeedFetchJobs(feedId, now);
       }
+      const hasActivePublisherRetryDeadline =
+        fetchResult.retryAt !== undefined &&
+        fetchResult.retryAt > now &&
+        !fetchResult.permanentFailure &&
+        httpStatus !== 410;
       recordAppError({
         source: 'feed.ingester.fetch',
-        error: fetchResult.error || 'Unknown error',
+        error: safeFetchError,
         details: {
           feedId,
           sourceType,
           proxyEnabled,
           proxyConfigured: Boolean(proxyBaseUrl),
-          canonicalUrl,
+          canonicalUrl: redactSecrets(canonicalUrl),
           httpStatus,
           pollSuspendedReason: nextSuspendedReason,
         },
@@ -448,18 +459,20 @@ export async function ingestFeed(
         success: false,
         articlesFound: 0,
         articlesNew: 0,
-        error: fetchResult.error,
+        error: safeFetchError,
         retryAt: fetchResult.retryAt,
         permanentFailure: Boolean(
           fetchResult.permanentFailure ||
           httpStatus === 410 ||
-          nextSuspendedReason,
+          (nextSuspendedReason && !hasActivePublisherRetryDeadline),
         ),
       };
     }
 
     const suspendDuplicateRedirect = (targetUrl: string): IngestResult => {
-      const collisionError = `Feed permanently redirects to existing subscription (${targetUrl})`;
+      const collisionError = redactSecrets(
+        `Feed permanently redirects to existing subscription (${targetUrl})`,
+      );
       const increment = options.countFailure === false ? 0 : 1;
       const nextErrorCount =
         Math.max(0, Number(feedRecord.error_count || 0)) + increment;
@@ -483,7 +496,7 @@ export async function ingestFeed(
         now,
         feedId,
       );
-      cancelNonForcedFeedFetchJobs(feedId);
+      cancelNonForcedFeedFetchJobs(feedId, now);
       return {
         success: false,
         articlesFound: 0,
@@ -496,7 +509,9 @@ export async function ingestFeed(
     const suspendCrossOriginAuthRedirect = (
       targetUrl: string,
     ): IngestResult => {
-      const authRedirectError = `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`;
+      const authRedirectError = redactSecrets(
+        `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`,
+      );
       const increment = options.countFailure === false ? 0 : 1;
       const nextErrorCount =
         Math.max(0, Number(feedRecord.error_count || 0)) + increment;
@@ -520,7 +535,7 @@ export async function ingestFeed(
         now,
         feedId,
       );
-      cancelNonForcedFeedFetchJobs(feedId);
+      cancelNonForcedFeedFetchJobs(feedId, now);
       return {
         success: false,
         articlesFound: 0,
@@ -530,8 +545,10 @@ export async function ingestFeed(
       };
     };
 
-    let migratedRedirect: { url: string; redirectedFromUrl: string } | null =
-      null;
+    let migratedRedirect: {
+      url: string;
+      redirectedFromUrl: string | null;
+    } | null = null;
 
     if (sourceType === 'reddit') {
       const normalizedUrl = normalizeRedditUrl(canonicalUrl).normalizedUrl;
@@ -541,8 +558,8 @@ export async function ingestFeed(
           .get(normalizedUrl, feedId) as { id: string } | undefined;
         if (!duplicateFeed) {
           db.prepare(
-            'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?',
-          ).run(normalizedUrl, Date.now(), feedId);
+            'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ? AND url = ?',
+          ).run(normalizedUrl, Date.now(), feedId, feedRecord.url);
         }
       }
     } else {
@@ -569,9 +586,15 @@ export async function ingestFeed(
         if (crossesOrigin && feedHasStoredSensitiveCredentials(db, feedId)) {
           return suspendCrossOriginAuthRedirect(targetUrl);
         }
+        const priorOriginUrl = feedRecord.redirected_from_url
+          ? normalizeFeedUrl(feedRecord.redirected_from_url)
+          : null;
         migratedRedirect = {
           url: targetUrl,
-          redirectedFromUrl: feedRecord.url,
+          redirectedFromUrl:
+            priorOriginUrl && priorOriginUrl === targetUrl
+              ? null
+              : priorOriginUrl || feedRecord.url,
         };
       } else if (feedRecord.url !== canonicalUrl) {
         const duplicateFeed = db
@@ -579,8 +602,8 @@ export async function ingestFeed(
           .get(canonicalUrl, feedId) as { id: string } | undefined;
         if (!duplicateFeed) {
           db.prepare(
-            'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?',
-          ).run(canonicalUrl, Date.now(), feedId);
+            'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ? AND url = ?',
+          ).run(canonicalUrl, Date.now(), feedId, feedRecord.url);
         }
       }
     }
@@ -602,7 +625,7 @@ export async function ingestFeed(
                  last_error = '',
                  fetch_count_since_change = ?,
                  updated_at = ?
-             WHERE id = ?`,
+             WHERE id = ? AND url = ?`,
           ).run(
             migratedRedirect.url,
             migratedRedirect.redirectedFromUrl,
@@ -611,6 +634,7 @@ export async function ingestFeed(
             (feedRecord?.fetch_count_since_change || 0) + 1,
             now,
             feedId,
+            feedRecord.url,
           );
         } else {
           db.prepare(
@@ -624,13 +648,14 @@ export async function ingestFeed(
                  last_error = '',
                  fetch_count_since_change = ?,
                  updated_at = ?
-             WHERE id = ?`,
+             WHERE id = ? AND url = ?`,
           ).run(
             fetchResult.etag ?? null,
             fetchResult.lastModified ?? null,
             (feedRecord?.fetch_count_since_change || 0) + 1,
             now,
             feedId,
+            feedRecord.url,
           );
         }
       } catch (err) {
@@ -663,6 +688,7 @@ export async function ingestFeed(
         fetchCountSinceChange: feedRecord?.fetch_count_since_change || 0,
         migratedRedirect: migratedRedirect ?? undefined,
         recordHttpStatus: fetchResult.httpStatus ?? 200,
+        expectedUrl: feedRecord.url,
       });
     } catch (err) {
       if (
@@ -676,8 +702,9 @@ export async function ingestFeed(
       throw err;
     }
   } catch (err) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Feed ingestion failed';
+    const errorMessage = redactSecrets(
+      err instanceof Error ? err.message : 'Feed ingestion failed',
+    );
     const increment = options.countFailure === false ? 0 : 1;
     const nextErrorCount =
       Math.max(0, Number(feedRecord.error_count || 0)) + increment;
@@ -699,11 +726,11 @@ export async function ingestFeed(
        WHERE id = ?`,
     ).run(errorMessage, nextErrorCount, nextSuspendedReason, now, feedId);
     if (nextSuspendedReason) {
-      cancelNonForcedFeedFetchJobs(feedId);
+      cancelNonForcedFeedFetchJobs(feedId, now);
     }
     recordAppError({
       source: 'feed.ingester.transaction',
-      error: err,
+      error: errorMessage,
       details: { feedId, sourceType, pollSuspendedReason: nextSuspendedReason },
     });
     return {
@@ -725,8 +752,9 @@ export function commitFetchedFeedResult(options: {
   startedAt?: number;
   customTitle?: boolean;
   fetchCountSinceChange?: number;
-  migratedRedirect?: { url: string; redirectedFromUrl: string };
+  migratedRedirect?: { url: string; redirectedFromUrl: string | null };
   recordHttpStatus?: number | null;
+  expectedUrl?: string;
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
@@ -795,8 +823,29 @@ export function commitFetchedFeedResult(options: {
     feedCrawlConfig?.fetch_full_text,
   );
 
+  let abortedForConcurrentChange = false;
+  let skippedDisabledInTx = false;
   const ingestTx = db.transaction(() => {
     const logId = options.logId ?? crypto.randomUUID();
+    if (options.expectedUrl !== undefined) {
+      const liveFeed = db
+        .prepare('SELECT url, enabled FROM feeds WHERE id = ?')
+        .get(feedId) as { url: string; enabled: number | null } | undefined;
+      if (
+        !liveFeed ||
+        !liveFeed.enabled ||
+        liveFeed.url !== options.expectedUrl
+      ) {
+        abortedForConcurrentChange = true;
+        skippedDisabledInTx = Boolean(liveFeed && !liveFeed.enabled);
+        if (options.logId) {
+          db.prepare(
+            'UPDATE feed_fetch_logs SET status = ?, completed_at = ? WHERE id = ?',
+          ).run('success', Date.now(), logId);
+        }
+        return 0;
+      }
+    }
     if (!options.logId) {
       db.prepare(
         'INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -1825,6 +1874,15 @@ export function commitFetchedFeedResult(options: {
   });
 
   const articlesNew = ingestTx();
+  if (abortedForConcurrentChange) {
+    return {
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+      ...(skippedDisabledInTx ? { skipped: true } : {}),
+      status: 'completed',
+    };
+  }
 
   for (const article of webhookArticles) {
     void dispatchWebhookEvent({

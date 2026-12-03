@@ -2095,6 +2095,31 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.link).toBeUndefined();
   });
 
+  it('normalizes decimal, HTTP-date, and multi-hour publisher Retry-After headers without capping to 1 hour', async () => {
+    const { readRetryAt } = await import('./fetcher');
+    const { DEFAULT_MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/ai/provider-error.ts');
+    const now = Date.parse('2026-11-22T19:27:49.000Z');
+
+    expect(readRetryAt('45.5', now)).toBe(now + 45_500);
+    expect(readRetryAt('Sun, 22 Nov 2026 19:28:49 GMT', now)).toBe(
+      now + 60_000,
+    );
+    expect(readRetryAt('21600', now)).toBe(now + 21_600_000);
+    expect(readRetryAt('86400', now)).toBe(now + 86_400_000);
+    expect(readRetryAt('Mon, 23 Nov 2026 19:27:49 GMT', now)).toBe(
+      now + 86_400_000,
+    );
+    expect(readRetryAt('1795375759', now)).toBe(now + 1_795_375_759_000);
+    expect(readRetryAt('86400', now, DEFAULT_MAX_RETRY_DELAY_MS)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(readRetryAt('0', now)).toBeUndefined();
+    expect(readRetryAt('-10', now)).toBeUndefined();
+    expect(readRetryAt('Sun, 22 Nov 2026 19:26:49 GMT', now)).toBeUndefined();
+    expect(readRetryAt('9007199254741', now)).toBeUndefined();
+  });
+
   it('extracts Reddit Atom [link] and [comments] anchors after <!-- SC_ON --> while suppressing spoofed body links and self-post externalUrl', async () => {
     const atom = `<?xml version="1.0" encoding="UTF-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">

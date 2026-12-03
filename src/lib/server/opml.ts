@@ -53,14 +53,15 @@ type ExistingOpmlFeedRow = {
   open_mode: string | null;
   poll_interval_mins: number | null;
   poll_suspended_reason: string | null;
+  updated_at: number | null;
 };
 
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
-  const title = feed.title || xmlUrl;
-  const exportTitle = parseHttpXmlUrl(title)
-    ? redactUrlCredentials(title)
-    : title;
+  const rawTitle = feed.title?.trim() ? feed.title : xmlUrl;
+  const exportTitle = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTitle.trim())
+    ? redactUrlCredentials(rawTitle.trim())
+    : rawTitle;
   const attrs: string[] = [
     `text="${escapeXml(exportTitle)}"`,
     'type="rss"',
@@ -75,8 +76,11 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (feed.description) {
     attrs.push(`description="${escapeXml(feed.description)}"`);
   }
-  if (feed.icon_url && safeHttpUrl(feed.icon_url)) {
-    attrs.push(`fmmIconUrl="${escapeXml(feed.icon_url.trim())}"`);
+  if (feed.icon_url) {
+    const cleanIconUrl = redactUrlCredentials(feed.icon_url.trim());
+    if (safeHttpUrl(cleanIconUrl)) {
+      attrs.push(`fmmIconUrl="${escapeXml(cleanIconUrl)}"`);
+    }
   }
   if (feed.enabled !== undefined && feed.enabled !== null) {
     attrs.push(`fmmEnabled="${Number(feed.enabled) ? 'true' : 'false'}"`);
@@ -197,6 +201,7 @@ export type UpdatedOpmlFeedSummary = {
   id: string;
   enabled: boolean;
   title: string | null;
+  category: string;
   openMode: string | null;
 };
 
@@ -206,9 +211,6 @@ export type OpmlImportSummary = {
   updated: number;
   unchanged: number;
   errors: string[];
-};
-
-export type OpmlDetailedImportSummary = OpmlImportSummary & {
   updatedFeeds: UpdatedOpmlFeedSummary[];
 };
 
@@ -749,7 +751,7 @@ export function redactUrlCredentials(rawUrl: string): string {
     parsed.password = '';
     return parsed.href;
   } catch {
-    return rawUrl.replace(/\/\/[^/@]+@/g, '//');
+    return rawUrl.replace(/\/\/[^/\s?#]+@/g, '//');
   }
 }
 
@@ -817,29 +819,44 @@ function resolveUpdatedHttpUrl(
   return trimmed === existingUrl ? existingUrl : safe;
 }
 
-export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
+export function importOpml(xml: string): OpmlImportSummary {
   const db = getDb();
   const outlines = parseOpml(xml);
   const addedFeedIds = new Set<string>();
   const updatedFeedIds = new Set<string>();
   const unchangedFeedIds = new Set<string>();
+  const initialExistingFeeds = new Map<string, ExistingOpmlFeedRow>();
+  const sawDisableTransition = new Set<string>();
+  const lastExplicitEnabledByFeed = new Map<string, boolean>();
   const needsResumeReconcile = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
   const errors: string[] = [];
 
   type OutlineOutcome =
-    | { status: 'skipped'; wakePoller: false }
-    | { status: 'added'; feedId: string; wakePoller: boolean }
+    | { status: 'skipped' }
+    | { status: 'added'; feedId: string }
     | {
         status: 'updated';
         feedId: string;
-        wakePoller: boolean;
-        reEnabled: boolean;
-        disabledNow: boolean;
-        updatedFeed: UpdatedOpmlFeedSummary;
+        initialRow: ExistingOpmlFeedRow;
+        disabledStep: boolean;
+        explicitEnabled?: boolean;
       }
-    | { status: 'unchanged'; feedId: string; wakePoller: false };
+    | {
+        status: 'unchanged';
+        feedId: string;
+        initialRow: ExistingOpmlFeedRow;
+        explicitEnabled?: boolean;
+      };
+
+  const selectExistingFeed = db.prepare(
+    `SELECT id, url, title, custom_title, description, site_url, icon_url,
+            category, enabled, use_proxy, fetch_full_text, css_selector,
+            open_mode, poll_interval_mins, poll_suspended_reason, updated_at
+     FROM feeds
+     WHERE id = ?`,
+  );
 
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
@@ -880,17 +897,10 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
 
           const now = Date.now();
           if (existingId) {
-            const existing = db
-              .prepare(
-                `SELECT id, url, title, custom_title, description, site_url, icon_url,
-                        category, enabled, use_proxy, fetch_full_text, css_selector,
-                        open_mode, poll_interval_mins, poll_suspended_reason
-                 FROM feeds
-                 WHERE id = ?`,
-              )
-              .get(existingId) as ExistingOpmlFeedRow | undefined;
+            const existing = selectExistingFeed.get(existingId) as
+              ExistingOpmlFeedRow | undefined;
             if (!existing) {
-              return { status: 'skipped', wakePoller: false };
+              return { status: 'skipped' };
             }
 
             const isFullFmmOutline =
@@ -1096,34 +1106,21 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               values.push(nextPollIntervalMins);
             }
 
-            const reEnabled = !existingEnabled && Boolean(nextEnabled);
-            const resumedSuspended =
-              Boolean(existing.poll_suspended_reason?.trim()) &&
-              outline.fmmEnabled !== undefined &&
-              Boolean(nextEnabled);
-            const disabledNow = Boolean(existingEnabled) && !nextEnabled;
-            const useProxyChanged = nextUseProxy !== existingUseProxy;
-            const fullTextDisabledNow =
-              Boolean(existingFetchFullText) && !nextFetchFullText;
-
-            if (useProxyChanged || reEnabled || resumedSuspended) {
-              updates.push(
-                'error_count = 0',
-                'last_error = NULL',
-                'poll_suspended_reason = NULL',
-                'last_http_status = NULL',
-                "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
-              );
-            }
+            const explicitEnabled =
+              outline.fmmEnabled !== undefined
+                ? Boolean(nextEnabled)
+                : undefined;
 
             if (updates.length === 0) {
               return {
                 status: 'unchanged',
                 feedId: existing.id,
-                wakePoller: false,
+                initialRow: existing,
+                explicitEnabled,
               };
             }
 
+            const disabledStep = Boolean(existingEnabled) && !nextEnabled;
             updates.push('updated_at = ?');
             values.push(now, existing.id);
 
@@ -1134,40 +1131,17 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               return {
                 status: 'unchanged',
                 feedId: existing.id,
-                wakePoller: false,
+                initialRow: existing,
+                explicitEnabled,
               };
-            }
-
-            if (disabledNow) {
-              needsResumeReconcile.delete(existing.id);
-              cancelQueuedArticleWorkForFeeds([existing.id], db);
-            } else if (fullTextDisabledNow) {
-              cancelQueuedCrawlWorkForFeeds([existing.id], db);
-            }
-
-            const needsPollerWake =
-              (useProxyChanged || reEnabled || resumedSuspended) &&
-              Boolean(nextEnabled);
-            if (
-              (useProxyChanged || resumedSuspended) &&
-              !reEnabled &&
-              Boolean(nextEnabled)
-            ) {
-              enqueueFeedFetch(existing.id, { force: true, now });
             }
 
             return {
               status: 'updated',
               feedId: existing.id,
-              wakePoller: needsPollerWake,
-              reEnabled,
-              disabledNow,
-              updatedFeed: {
-                id: existing.id,
-                enabled: Boolean(nextEnabled),
-                title: nextTitle || null,
-                openMode: nextOpenMode,
-              },
+              initialRow: existing,
+              disabledStep,
+              explicitEnabled,
             };
           }
 
@@ -1240,37 +1214,32 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             now,
             now,
           );
-          if (enabled) {
-            enqueueFeedFetch(id, { now });
-          }
           return {
             status: 'added',
             feedId: id,
-            wakePoller: Boolean(enabled),
           };
         })();
 
         if (outcome.status === 'added') {
           addedFeedIds.add(outcome.feedId);
-          if (outcome.wakePoller) shouldWakePoller = true;
-        } else if (outcome.status === 'updated') {
-          if (!addedFeedIds.has(outcome.feedId)) {
-            updatedFeedIds.add(outcome.feedId);
-            unchangedFeedIds.delete(outcome.feedId);
-            updatedFeedMap.set(outcome.feedId, outcome.updatedFeed);
-          }
-          if (outcome.disabledNow) {
-            needsResumeReconcile.delete(outcome.feedId);
-          } else if (outcome.reEnabled) {
-            needsResumeReconcile.add(outcome.feedId);
-          }
-          if (outcome.wakePoller) shouldWakePoller = true;
-        } else if (outcome.status === 'unchanged') {
+        } else if (
+          outcome.status === 'updated' ||
+          outcome.status === 'unchanged'
+        ) {
           if (
             !addedFeedIds.has(outcome.feedId) &&
-            !updatedFeedIds.has(outcome.feedId)
+            !initialExistingFeeds.has(outcome.feedId)
           ) {
-            unchangedFeedIds.add(outcome.feedId);
+            initialExistingFeeds.set(outcome.feedId, outcome.initialRow);
+          }
+          if (outcome.status === 'updated' && outcome.disabledStep) {
+            sawDisableTransition.add(outcome.feedId);
+          }
+          if (outcome.explicitEnabled !== undefined) {
+            lastExplicitEnabledByFeed.set(
+              outcome.feedId,
+              outcome.explicitEnabled,
+            );
           }
         }
       } catch (err: unknown) {
@@ -1279,8 +1248,111 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
       }
     }
 
+    const reconcileNow = Date.now();
+    for (const addedId of addedFeedIds) {
+      const finalAdded = selectExistingFeed.get(addedId) as
+        ExistingOpmlFeedRow | undefined;
+      if (!finalAdded) continue;
+      if (finalAdded.enabled) {
+        enqueueFeedFetch(addedId, { now: reconcileNow });
+        shouldWakePoller = true;
+      } else if (sawDisableTransition.has(addedId)) {
+        cancelQueuedArticleWorkForFeeds([addedId], db);
+      }
+    }
+
+    for (const [feedId, initial] of initialExistingFeeds) {
+      const final = selectExistingFeed.get(feedId) as
+        ExistingOpmlFeedRow | undefined;
+      if (!final) continue;
+
+      const wasEnabled = Boolean(initial.enabled);
+      const isEnabled = Boolean(final.enabled);
+      const netResumedSuspended =
+        Boolean(initial.poll_suspended_reason?.trim()) &&
+        isEnabled &&
+        lastExplicitEnabledByFeed.get(feedId) === true;
+
+      const hasNetChange =
+        netResumedSuspended ||
+        (final.title ?? '') !== (initial.title ?? '') ||
+        (final.custom_title ? 1 : 0) !== (initial.custom_title ? 1 : 0) ||
+        (final.description ?? '') !== (initial.description ?? '') ||
+        (final.site_url ?? '') !== (initial.site_url ?? '') ||
+        (final.icon_url ?? '') !== (initial.icon_url ?? '') ||
+        (final.category ?? '') !== (initial.category ?? '') ||
+        (final.enabled ? 1 : 0) !== (initial.enabled ? 1 : 0) ||
+        (final.use_proxy ? 1 : 0) !== (initial.use_proxy ? 1 : 0) ||
+        (final.fetch_full_text ? 1 : 0) !== (initial.fetch_full_text ? 1 : 0) ||
+        (final.css_selector ?? '') !== (initial.css_selector ?? '') ||
+        (final.open_mode ?? null) !== (initial.open_mode ?? null) ||
+        (final.poll_interval_mins ?? null) !==
+          (initial.poll_interval_mins ?? null);
+
+      if (!hasNetChange) {
+        if (final.updated_at !== initial.updated_at) {
+          db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(
+            initial.updated_at,
+            feedId,
+          );
+        }
+        unchangedFeedIds.add(feedId);
+        continue;
+      }
+
+      const netReEnabled = !wasEnabled && isEnabled;
+      const netDisabledNow = wasEnabled && !isEnabled;
+      const netUseProxyChanged =
+        Boolean(final.use_proxy) !== Boolean(initial.use_proxy);
+      const netFullTextDisabledNow =
+        Boolean(initial.fetch_full_text) && !final.fetch_full_text;
+
+      if (netUseProxyChanged || netReEnabled || netResumedSuspended) {
+        db.prepare(
+          `UPDATE feeds
+           SET error_count = 0,
+               last_error = NULL,
+               poll_suspended_reason = NULL,
+               last_http_status = NULL,
+               last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          final.updated_at !== initial.updated_at
+            ? final.updated_at
+            : reconcileNow,
+          feedId,
+        );
+      }
+
+      if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
+        cancelQueuedArticleWorkForFeeds([feedId], db);
+      } else if (netFullTextDisabledNow) {
+        cancelQueuedCrawlWorkForFeeds([feedId], db);
+      }
+
+      if (netReEnabled) {
+        needsResumeReconcile.add(feedId);
+      } else if ((netUseProxyChanged || netResumedSuspended) && isEnabled) {
+        enqueueFeedFetch(feedId, { force: true, now: reconcileNow });
+        shouldWakePoller = true;
+      }
+
+      updatedFeedIds.add(feedId);
+      updatedFeedMap.set(feedId, {
+        id: feedId,
+        enabled: isEnabled,
+        title: final.title || null,
+        category: final.category ?? '',
+        openMode: final.open_mode ?? null,
+      });
+    }
+
     if (needsResumeReconcile.size > 0) {
-      reconcileResumedFeeds([...needsResumeReconcile], { now: Date.now(), db });
+      reconcileResumedFeeds([...needsResumeReconcile], {
+        now: reconcileNow,
+        db,
+      });
       shouldWakePoller = true;
     }
   });
@@ -1299,12 +1371,6 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
     errors,
     updatedFeeds: [...updatedFeedMap.values()],
   };
-}
-
-export function importOpml(xml: string): OpmlImportSummary {
-  const { imported, added, updated, unchanged, errors } =
-    importOpmlDetailed(xml);
-  return { imported, added, updated, unchanged, errors };
 }
 
 function safeHttpUrl(value: unknown): string | null {

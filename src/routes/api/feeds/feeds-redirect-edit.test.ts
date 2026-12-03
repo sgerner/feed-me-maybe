@@ -1,0 +1,454 @@
+import dns from 'node:dns/promises';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+const pollerMocks = vi.hoisted(() => ({
+  wakePoller: vi.fn(),
+  scheduleNextPoll: vi.fn(),
+}));
+
+vi.mock('#lib/server/poller.ts', () => pollerMocks);
+
+const SAMPLE_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Canonical Publisher Feed</title>
+    <link>https://canonical.example</link>
+    <description>Updated stream</description>
+    <item>
+      <guid>post-1</guid>
+      <title>First Canonical Story</title>
+      <link>https://canonical.example/posts/1</link>
+    </item>
+  </channel>
+</rss>`;
+
+describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling and distinct suspension state', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-redirect-edit-');
+  });
+
+  beforeEach(async () => {
+    testDb.reset();
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    clearFeedPreviewCache();
+    pollerMocks.wakePoller.mockReset();
+    pollerMocks.scheduleNextPoll.mockReset();
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  function patchEvent(id: string, body: unknown) {
+    return {
+      request: new Request(`http://localhost/api/feeds/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      locals: { sessionId: 'session-1' },
+      params: { id },
+    } as never;
+  }
+
+  it('aborts live 301/308 redirect loops during normal Feed Settings PATCH without mutating feed state or credentials', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const existingCols = new Set(
+      (
+        db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+      ).map((col) => col.name),
+    );
+    for (const col of ['auth_username', 'auth_password', 'cookie_header']) {
+      if (!existingCols.has(col)) {
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${col} TEXT DEFAULT ''`);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, category, enabled, error_count, poll_suspended_reason,
+         last_http_status, last_error, last_fetch_status,
+         auth_username, auth_password, cookie_header, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 1, 1, 'auth_redirect', 200, 'Interrupted auth redirect', 'error', 'alice', 'enc-pw', 'sid=1', ?, ?)`,
+    ).run(
+      'feed-loop-edit',
+      'https://origin-a.example/rss.xml',
+      'Loop Candidate',
+      'Security',
+      now,
+      now,
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://loop-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://loop-a.example/feed.xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await PATCH(
+      patchEvent('feed-loop-edit', {
+        url: 'https://loop-a.example/feed.xml',
+        category: 'Security',
+        enabled: true,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({ error: 'Redirect loop detected' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          'SELECT url, enabled, poll_suspended_reason, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-loop-edit'),
+    ).toEqual({
+      url: 'https://origin-a.example/rss.xml',
+      enabled: 1,
+      poll_suspended_reason: 'auth_redirect',
+      auth_username: 'alice',
+      auth_password: 'enc-pw',
+      cookie_header: 'sid=1',
+    });
+  });
+
+  it('completes interrupted multi-hop auth_redirect and duplicate_redirect migrations through the real fetchSafe/fetchFeed PATCH path', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH, DELETE } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const existingCols = new Set(
+      (
+        db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+      ).map((col) => col.name),
+    );
+    for (const col of ['auth_username', 'auth_password', 'cookie_header']) {
+      if (!existingCols.has(col)) {
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${col} TEXT DEFAULT ''`);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, redirected_from_url, title, category, enabled, error_count,
+         poll_suspended_reason, last_http_status, last_error, last_fetch_status,
+         auth_username, auth_password, cookie_header, created_at, updated_at
+       ) VALUES
+         ('auth-hop', 'https://hop-b.example/rss.xml', 'https://hop-a.example/rss.xml', 'Hop B Feed', 'Tech', 1, 1, 'auth_redirect', 200, 'Cross-origin redirect', 'error', 'bob', 'enc-secret', 'c=1', ?, ?),
+         ('dup-owner', 'https://canonical.example/feed.xml', NULL, 'Canonical Owner', 'Tech', 1, 0, NULL, 200, '', 'success', '', '', '', ?, ?),
+         ('dup-interrupted', 'https://legacy-alias.example/rss.xml', NULL, 'Legacy Alias', 'Tech', 1, 1, 'duplicate_redirect', 200, 'Duplicate redirect', 'error', '', '', '', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // 1. Interrupted multi-hop auth_redirect completes hop-b -> hop-c migration, keeps original hop-a provenance, clears old-origin credentials, and ingests items
+    const authFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://hop-c.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(SAMPLE_RSS, {
+          status: 200,
+          headers: {
+            'content-type': 'application/rss+xml; charset=utf-8',
+            etag: '"hop-c-v1"',
+          },
+        }),
+      );
+    vi.stubGlobal('fetch', authFetch);
+
+    const authRes = await PATCH(
+      patchEvent('auth-hop', {
+        url: 'https://hop-b.example/rss.xml',
+        category: 'Tech',
+        enabled: true,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+    expect(authRes.status).toBe(200);
+    const authBody = await authRes.json();
+    expect(authBody.feed).toMatchObject({
+      url: 'https://hop-c.example/feed.xml',
+      redirected_from_url: 'https://hop-a.example/rss.xml',
+      poll_suspended_reason: null,
+      last_http_status: null,
+      last_fetch_status: 'success',
+      error_count: 0,
+      enabled: 1,
+    });
+    expect(authBody.health.status).toBe('healthy');
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('auth-hop'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('auth-hop'),
+    ).toBe(1);
+
+    // 2. Interrupted duplicate_redirect returns 409 while colliding owner exists, then migrates cleanly after owner deletion
+    const dupFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://canonical.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(SAMPLE_RSS, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://canonical.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(SAMPLE_RSS, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', dupFetch);
+
+    const conflictRes = await PATCH(
+      patchEvent('dup-interrupted', {
+        url: 'https://legacy-alias.example/rss.xml',
+        category: 'Tech',
+        enabled: true,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+    expect(conflictRes.status).toBe(409);
+
+    const deleteOwnerRes = await DELETE({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'dup-owner' },
+    } as never);
+    expect(deleteOwnerRes.status).toBe(200);
+
+    const resolvedRes = await PATCH(
+      patchEvent('dup-interrupted', {
+        url: 'https://legacy-alias.example/rss.xml',
+        category: 'Tech',
+        enabled: true,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+    expect(resolvedRes.status).toBe(200);
+    const resolvedBody = await resolvedRes.json();
+    expect(resolvedBody.feed).toMatchObject({
+      url: 'https://canonical.example/feed.xml',
+      redirected_from_url: 'https://legacy-alias.example/rss.xml',
+      poll_suspended_reason: null,
+      last_http_status: null,
+      last_fetch_status: 'success',
+      error_count: 0,
+      enabled: 1,
+    });
+
+    // 3. Interrupted auth_redirect where publisher rolled back the redirect on the existing URL clears suspension while keeping same-origin credentials intact
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, category, enabled, error_count,
+         poll_suspended_reason, last_http_status, last_error, last_fetch_status,
+         auth_username, auth_password, cookie_header, created_at, updated_at
+       ) VALUES ('auth-rolled-back', 'https://same-origin.example/rss.xml', 'Rolled Back Feed', 'Tech', 1, 1, 'auth_redirect', 200, 'Cross-origin redirect', 'error', 'carol', 'enc-carol', 'sid=2', ?, ?)`,
+    ).run(now, now);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(SAMPLE_RSS, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+
+    const rolledBackRes = await PATCH(
+      patchEvent('auth-rolled-back', {
+        url: 'https://same-origin.example/rss.xml',
+        category: 'Tech',
+        enabled: true,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+    expect(rolledBackRes.status).toBe(200);
+    const rolledBackBody = await rolledBackRes.json();
+    expect(rolledBackBody.feed).toMatchObject({
+      url: 'https://same-origin.example/rss.xml',
+      poll_suspended_reason: null,
+      last_fetch_status: 'success',
+      error_count: 0,
+      enabled: 1,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('auth-rolled-back'),
+    ).toEqual({
+      auth_username: 'carol',
+      auth_password: 'enc-carol',
+      cookie_header: 'sid=2',
+    });
+  });
+
+  it('keeps suspended state distinct from disabled feeds during normal Feed Settings metadata edits and batch enable with #196 Retry-After deadlines', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getJob } = await import('#lib/server/feed/job-queue.ts');
+    const resumeMod = await import('#lib/server/feed/resume.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const publisherDeadline = now + 5 * 3_600_000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, category, enabled, error_count,
+         poll_suspended_reason, last_http_status, last_error, last_fetch_status,
+         created_at, updated_at
+       ) VALUES
+         ('susp-410-meta', 'https://retired.example/rss.xml', 'Retired Blog', 'Tech', 1, 1, 'gone_410', 410, 'HTTP error 410 (Gone)', 'error', ?, ?),
+         ('susp-err-batch', 'https://throttled.example/rss.xml', 'Throttled Feed', 'News', 1, 10, 'error_limit', 429, 'HTTP 429', 'error', ?, ?),
+         ('disabled-batch', 'https://paused.example/rss.xml', 'Paused Feed', 'News', 0, 2, NULL, 500, 'HTTP 500', 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('susp-batch-retry-job', 'feed_fetch', 'queued', ?, ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'susp-err-batch', force: false }),
+      JSON.stringify({ retryAt: publisherDeadline }),
+      publisherDeadline,
+      now,
+    );
+
+    const resumeSpy = vi.spyOn(resumeMod, 'reconcileResumedFeeds');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Saving normal Feed Settings form with unchanged URL & enabled: true on a gone_410 feed updates metadata WITHOUT clearing suspension or running reconcileResumedFeeds
+    const metaPatchRes = await PATCH(
+      patchEvent('susp-410-meta', {
+        url: 'https://retired.example/rss.xml',
+        title: 'Retired Blog (Archived)',
+        category: 'Archive',
+        enabled: true,
+        open_mode: 'tab',
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: 'article.main',
+        poll_interval_mins: 120,
+      }),
+    );
+    expect(metaPatchRes.status).toBe(200);
+    const metaBody = await metaPatchRes.json();
+    expect(metaBody.feed).toMatchObject({
+      title: 'Retired Blog (Archived)',
+      category: 'Archive',
+      open_mode: 'tab',
+      css_selector: 'article.main',
+      poll_interval_mins: 120,
+      enabled: 1,
+      poll_suspended_reason: 'gone_410',
+      last_http_status: 410,
+      error_count: 1,
+      last_error: 'HTTP error 410 (Gone)',
+    });
+    expect(metaBody.health.status).toBe('suspended');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(resumeSpy).not.toHaveBeenCalled();
+
+    // 2. Batch enable reconciles only truly disabled feeds (enabled = 0 -> 1), while queuing a forced fetch for already-enabled suspended feeds and honoring #196 retryAt
+    const batchRes = await batchPost({
+      request: new Request('http://localhost/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          feedIds: ['susp-err-batch', 'disabled-batch'],
+          action: 'enable',
+        }),
+      }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(batchRes.status).toBe(200);
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(resumeSpy.mock.calls[0]?.[0]).toEqual(['disabled-batch']);
+    expect(getJob('susp-batch-retry-job')).toMatchObject({
+      status: 'queued',
+      scheduledAt: publisherDeadline,
+      payload: { feedId: 'susp-err-batch', force: true },
+      result: { retryAt: publisherDeadline },
+    });
+  });
+});

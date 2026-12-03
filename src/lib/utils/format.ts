@@ -356,11 +356,19 @@ const NAMED_ENTITIES: Record<string, string> = {
   '&colon;': ':',
   '&tab;': '\t',
   '&newline;': '\n',
+  '&hellip;': '…',
+  '&ldquo;': '“',
+  '&lsquo;': '‘',
+  '&mdash;': '—',
+  '&ndash;': '–',
+  '&rdquo;': '”',
+  '&rsquo;': '’',
 };
 
 export function decodeHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
   return text.replace(
-    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
+    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|hellip|ldquo|lsquo|mdash|ndash|rdquo|rsquo|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
     (match, dec, hex) => {
       if (dec !== undefined) {
         const code = Number.parseInt(dec, 10);
@@ -497,9 +505,9 @@ export function parseSrcsetCandidates(
   return entries;
 }
 
-function serializeSrcsetCandidates(
+export function serializeSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
+  resolveUrl?: (value: string | undefined) => string | undefined,
 ): string | undefined {
   const entries = parseSrcsetCandidates(raw, resolveUrl);
   if (!entries.length) return undefined;
@@ -537,6 +545,7 @@ function findTagEnd(html: string, startIndex: number): number {
 }
 
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
+  if (!/<a\b/i.test(sanitizedHtml)) return sanitizedHtml;
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
     (fullMatch, rawAttrs: string, innerHtml: string) => {
@@ -557,6 +566,11 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
 
       const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
+      if (!hrefText) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
       const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
         innerHtml,
       );
@@ -1166,7 +1180,7 @@ export function resolveReaderAnchorFocusTarget(
   }
 
   if (
-    focusEl.tabIndex < 0 &&
+    (focusEl.tabIndex < 0 || focusEl.tagName.toLowerCase() === 'a') &&
     !focusEl.hasAttribute('tabindex') &&
     !hasNativeFocus(focusEl)
   ) {

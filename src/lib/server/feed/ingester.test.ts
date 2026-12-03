@@ -1226,6 +1226,137 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
+  it('preserves original redirected_from_url across multi-hop/rollback redirects, guards against concurrent URL edits, and preserves #196 Retry-After deadlines with redacted errors', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Multi-stage 301 A -> B -> C keeps original A; rollback C -> A clears redirected_from_url to null
+    db.prepare(
+      'INSERT INTO feeds (id, url, redirected_from_url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-chain',
+      'https://hop-b.example/rss.xml',
+      'https://hop-a.example/rss.xml',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://hop-c.example/rss.xml',
+      items: [],
+    });
+    await ingestFeed({ feedId: 'feed-chain' });
+    expect(
+      db
+        .prepare('SELECT url, redirected_from_url FROM feeds WHERE id = ?')
+        .get('feed-chain'),
+    ).toEqual({
+      url: 'https://hop-c.example/rss.xml',
+      redirected_from_url: 'https://hop-a.example/rss.xml',
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://hop-a.example/rss.xml',
+      items: [],
+    });
+    await ingestFeed({ feedId: 'feed-chain' });
+    expect(
+      db
+        .prepare('SELECT url, redirected_from_url FROM feeds WHERE id = ?')
+        .get('feed-chain'),
+    ).toEqual({
+      url: 'https://hop-a.example/rss.xml',
+      redirected_from_url: null,
+    });
+
+    // 2. Concurrent URL edit before commitFetchedFeedResult transaction aborts stale 301 migration cleanly
+    db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
+      'https://user-edited.example/feed.xml',
+      'feed-chain',
+    );
+    const racedCommit = commitFetchedFeedResult({
+      feedId: 'feed-chain',
+      expectedUrl: 'https://hop-a.example/rss.xml',
+      migratedRedirect: {
+        url: 'https://stale-redirect.example/rss.xml',
+        redirectedFromUrl: 'https://hop-a.example/rss.xml',
+      },
+      fetchResult: {
+        success: true,
+        httpStatus: 200,
+        items: [
+          {
+            guid: 'stale-1',
+            url: 'https://stale-redirect.example/1',
+            title: 'Stale Item',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(racedCommit.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare('SELECT url FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-chain'),
+    ).toBe('https://user-edited.example/feed.xml');
+
+    // 3. Hitting error_limit on HTTP 429 with Retry-After preserves retryAt (permanentFailure: false) and redacts secrets in last_error
+    const retryDeadline = now + 4 * 3_600_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 9, ?, ?)',
+    ).run(
+      'feed-429-susp',
+      'https://rate.example/rss.xml?token=super-secret-feed-tok',
+      now,
+      now,
+    );
+    const bearerTok = ['Bearer', 'eyJhbGciOiJIUzI1NiJ9.secret'].join(' ');
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: retryDeadline,
+      error: `HTTP 429 for https://rate.example/rss.xml?token=super-secret-feed-tok (${bearerTok})`,
+    });
+    const rateRes = await ingestFeed({ feedId: 'feed-429-susp' });
+    expect(rateRes).toMatchObject({
+      success: false,
+      permanentFailure: false,
+      retryAt: retryDeadline,
+    });
+    const suspRow = db
+      .prepare(
+        'SELECT enabled, error_count, poll_suspended_reason, last_http_status, last_error FROM feeds WHERE id = ?',
+      )
+      .get('feed-429-susp') as {
+      enabled: number;
+      error_count: number;
+      poll_suspended_reason: string | null;
+      last_http_status: number | null;
+      last_error: string;
+    };
+    expect(suspRow).toMatchObject({
+      enabled: 1,
+      error_count: 10,
+      poll_suspended_reason: 'error_limit',
+      last_http_status: 429,
+    });
+    expect(suspRow.last_error).not.toContain('super-secret-feed-tok');
+    expect(suspRow.last_error).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(suspRow.last_error).toContain('[REDACTED]');
+  });
+
   it('caps articles.author to 512 characters on insert and author reconciliation', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { getDb } = await import('#lib/server/db/index.ts');

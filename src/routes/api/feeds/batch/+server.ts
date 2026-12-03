@@ -3,6 +3,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueFeedFetch,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -79,13 +80,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
-        const disabledRows = db
+        const candidateRows = db
           .prepare(
-            `SELECT id FROM feeds
+            `SELECT id, enabled FROM feeds
              WHERE id IN (${placeholders})
                AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
-          .all(...feedIds) as Array<{ id: string }>;
+          .all(...feedIds) as Array<{ id: string; enabled: number | null }>;
         const result = db
           .prepare(
             `
@@ -101,9 +102,19 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
-        const resumedFeedIds = disabledRows.map((row) => row.id);
-        reconcileResumedFeeds(resumedFeedIds, { now, db });
-        shouldWakePoller = resumedFeedIds.length > 0;
+        const resumedDisabledIds = candidateRows
+          .filter((row) => !row.enabled)
+          .map((row) => row.id);
+        const resumedSuspendedIds = candidateRows
+          .filter((row) => Boolean(row.enabled))
+          .map((row) => row.id);
+        if (resumedDisabledIds.length > 0) {
+          reconcileResumedFeeds(resumedDisabledIds, { now, db });
+        }
+        for (const suspendedId of resumedSuspendedIds) {
+          enqueueFeedFetch(suspendedId, { force: true, now });
+        }
+        shouldWakePoller = candidateRows.length > 0;
         return result.changes;
       }
 

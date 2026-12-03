@@ -511,4 +511,39 @@ describe('safe server-side networking', () => {
     ).toBe(true);
     expect(isPermanentSafeFetchError(new Error('Generic error'))).toBe(false);
   });
+
+  it('aborts 301/308 redirect loops immediately on the cycle hop with permanent too_many_redirects', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const loopFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://loop-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://loop-a.example/feed.xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', loopFetch);
+
+    await expect(
+      fetchSafe('https://loop-a.example/feed.xml', {}, { maxRedirects: 4 }),
+    ).rejects.toMatchObject({
+      code: 'too_many_redirects',
+      message: 'Redirect loop detected',
+    });
+    expect(loopFetch).toHaveBeenCalledTimes(2);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Redirect loop detected', 'too_many_redirects'),
+      ),
+    ).toBe(true);
+  });
 });

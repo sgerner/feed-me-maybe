@@ -1,5 +1,4 @@
 import type { RequestHandler } from './$types';
-import { getDb } from '#lib/server/db/index.ts';
 import {
   FEED_FETCH_JOB_TYPE,
   getJob,
@@ -57,28 +56,12 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const db = getDb();
-  const feed = db
-    .prepare('SELECT id, poll_suspended_reason FROM feeds WHERE id = ?')
-    .get(params.id) as
-    { id: string; poll_suspended_reason: string | null } | undefined;
+  const feed = getFeedExists(params.id);
   if (!feed) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
 
   const force = await parseRefreshForceFlag(request);
-  if (force && feed.poll_suspended_reason) {
-    // Allow manual retries on suspended feeds to probe immediately even if a
-    // prior queued job carried a deferred retry schedule.
-    db.prepare(
-      `UPDATE jobs
-       SET scheduled_at = ?, result = '{}'
-       WHERE type = ?
-         AND status = 'queued'
-         AND CASE WHEN json_valid(payload) = 1
-                  THEN json_extract(payload, '$.feedId') END = ?`,
-    ).run(Date.now(), FEED_FETCH_JOB_TYPE, feed.id);
-  }
 
   return Response.json(
     dispatchFeedRefresh(feed.id, {
