@@ -287,6 +287,24 @@ describe('extractBestRedditImage', () => {
       'https://example.com/gallery.jpg',
     );
   });
+
+  it('decodes preview and gallery image URL entities in a single pass', () => {
+    expect(
+      extractBestRedditImage({
+        preview: {
+          images: [
+            {
+              source: {
+                url: 'https://preview.redd.it/pic.jpg?width=1080&amp;crop=smart&#38;auto=webp&amp;amp;raw=1',
+              },
+            },
+          ],
+        },
+      }),
+    ).toBe(
+      'https://preview.redd.it/pic.jpg?width=1080&crop=smart&auto=webp&amp;raw=1',
+    );
+  });
 });
 
 describe('parseRedditPost', () => {
@@ -917,6 +935,91 @@ describe('fetchRedditSource', () => {
 
     expect(result.success).toBe(false);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('attaches lazy sanitized bodies for 500-char summary checks on posts and live comments', async () => {
+    const { getRawFetchedItemBodies } =
+      await import('#lib/server/feed/fetcher.ts');
+    const formatMod = await import('#lib/utils/format.ts');
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+
+    try {
+      const longSelftext = `<p>${'Reddit self post lead sentence. '.repeat(20)}</p>`;
+      const postItem = parseRedditPost({
+        id: 'lazy1',
+        title: 'Lazy Reddit Post',
+        permalink: '/r/test/comments/lazy1/lazy_reddit_post/',
+        author: 'alice',
+        selftext: longSelftext,
+        is_self: true,
+        subreddit: 'test',
+      });
+
+      // Parsing attaches raw bodies without eagerly invoking sanitizeHtml
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+      const rawPostBodies = getRawFetchedItemBodies(postItem);
+      expect(rawPostBodies?.rawContent).toBe(longSelftext);
+      expect(rawPostBodies?.rawSummary).toBe(longSelftext);
+      expect(postItem.summary?.length).toBeLessThanOrEqual(500);
+      expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+
+      // Comments endpoint composes Top comments lazily and caps summary at 500 chars
+      sanitizeSpy.mockClear();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify([
+            {
+              data: {
+                children: [
+                  {
+                    data: {
+                      id: 'c500',
+                      title: 'Long OP With Comments',
+                      permalink: '/r/test/comments/c500/long_op/',
+                      author: 'alice',
+                      selftext: 'A'.repeat(540),
+                      is_self: true,
+                      subreddit: 'test',
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              data: {
+                children: [
+                  {
+                    data: {
+                      id: 'top1',
+                      author: 'bob',
+                      body: 'Live top comment that changes score every minute',
+                      score: 99,
+                    },
+                  },
+                ],
+              },
+            },
+          ]),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const source = normalizeRedditUrl(
+        'https://reddit.com/r/test/comments/c500/long_op',
+      );
+      const res = await fetchRedditSource(source);
+      expect(res.success).toBe(true);
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      const commentsBodies = getRawFetchedItemBodies(res.items[0]);
+      expect(commentsBodies?.rawSummary).toContain('Top comments:');
+      expect(commentsBodies?.rawContent).toBe('A'.repeat(540));
+      expect(res.items[0].summary).toBe('A'.repeat(500));
+    } finally {
+      sanitizeSpy.mockRestore();
+    }
   });
 
   it('requests raw_json=1, sends conditional headers, handles HTTP 304, and preserves cached validators on JSON fallback', async () => {
