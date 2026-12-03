@@ -24,6 +24,10 @@
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
+    focusFirstAvailable,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
+  import {
     createShortcutDispatcher,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
@@ -65,8 +69,10 @@
   let syncNeedsSignIn = $state(false);
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addingFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
+  let suppressAddFeedCleanupFocus = false;
   const toasts = getToasts();
   const sidebarFeedGroups = $derived.by(() => {
     type SidebarFeed = NonNullable<typeof data.feeds>[number];
@@ -133,7 +139,11 @@
 
   afterNavigate(() => {
     shortcutDispatcher.reset();
+    if (showAddFeedModal) {
+      suppressAddFeedCleanupFocus = true;
+    }
     showAddFeedModal = false;
+    addingFeedBusy = false;
     showShortcuts = false;
     if (cachedReader?.open) {
       cachedReader.close();
@@ -210,6 +220,8 @@
   }
 
   function openAddFeedModal() {
+    suppressAddFeedCleanupFocus = false;
+    addingFeedBusy = false;
     addFeedPreviouslyFocused =
       isMobileViewport && sidebarOpen
         ? mobileMoreButtonEl
@@ -335,17 +347,44 @@
     meta?: FeedSubscriptionSuccessMeta,
   ) {
     const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
-    if (!meta?.addAnother) {
-      showAddFeedModal = false;
-    }
+    const keepOpen = Boolean(meta?.addAnother);
+
     addToast(
       addedCount > 1
         ? `${addedCount} feeds added successfully`
         : 'Feed added successfully',
       'success',
     );
-    // Refresh the page to show the new feed(s) in the sidebar
-    await refreshAll();
+
+    if (keepOpen) {
+      try {
+        await refreshAll();
+      } catch (error) {
+        console.error('Failed to refresh feed state after adding feed', error);
+      }
+      return;
+    }
+
+    const opener = addFeedPreviouslyFocused;
+    await runWithFocusHandoff(
+      async () => {
+        try {
+          await refreshAll();
+        } catch (error) {
+          console.error(
+            'Failed to refresh feed state after adding feed',
+            error,
+          );
+        }
+        await tick();
+        suppressAddFeedCleanupFocus = true;
+        addFeedPreviouslyFocused = null;
+        addingFeedBusy = false;
+        showAddFeedModal = false;
+      },
+      [opener, () => mainContentEl],
+      { flush: tick },
+    );
   }
 
   async function logout() {
@@ -424,18 +463,31 @@
   $effect(() => {
     if (!showAddFeedModal) return;
 
-    const opener = addFeedPreviouslyFocused;
-    addFeedPreviouslyFocused = null;
-    return attachFocusTrap({
+    const detachFocusTrap = attachFocusTrap({
       container: () => addFeedDialogEl,
       initialFocus: 'container',
       initialFocusTiming: 'raf',
-      previouslyFocused: opener,
-      fallbackFocus: () => mainContentEl,
+      restoreFocus: false,
       onEscape: () => {
-        showAddFeedModal = false;
+        if (!addingFeedBusy) {
+          showAddFeedModal = false;
+        }
       },
     });
+
+    return () => {
+      detachFocusTrap();
+      const opener = addFeedPreviouslyFocused;
+      const suppressRestore = suppressAddFeedCleanupFocus;
+      suppressAddFeedCleanupFocus = false;
+      addFeedPreviouslyFocused = null;
+      addingFeedBusy = false;
+      if (!suppressRestore) {
+        focusFirstAvailable([opener, () => mainContentEl], {
+          preventScroll: true,
+        });
+      }
+    };
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -1721,7 +1773,9 @@
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget) showAddFeedModal = false;
+          if (!addingFeedBusy && event.target === event.currentTarget) {
+            showAddFeedModal = false;
+          }
         }}
         role="presentation"
       >
@@ -1737,7 +1791,10 @@
           <ModalHeader
             id="add-feed-title"
             title="Add New Feed"
-            onClose={() => (showAddFeedModal = false)}
+            closeDisabled={addingFeedBusy}
+            onClose={() => {
+              if (!addingFeedBusy) showAddFeedModal = false;
+            }}
           />
 
           <FeedSubscriptionForm
@@ -1746,7 +1803,12 @@
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
-            onCancel={() => (showAddFeedModal = false)}
+            onBusyChange={(busy) => {
+              addingFeedBusy = busy;
+            }}
+            onCancel={() => {
+              if (!addingFeedBusy) showAddFeedModal = false;
+            }}
             onSuccess={handleFeedSubscribed}
           />
         </div>

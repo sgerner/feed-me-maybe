@@ -4,9 +4,16 @@ export type FocusableElement = {
   closest?: (selector: string) => unknown;
   isConnected?: boolean;
   disabled?: boolean;
+  inert?: boolean;
   hidden?: boolean | string;
   tagName?: string;
   getAttribute?: (name: string) => string | null;
+};
+
+export type FocusTarget = FocusableElement;
+
+export type FocusContainerLike = {
+  contains?: (other: Node | null) => boolean;
 };
 
 export type QueryableElement = FocusableElement & {
@@ -25,6 +32,8 @@ export type FocusTargetResolver =
   | null
   | undefined
   | (() => FocusableElement | null | undefined);
+
+export type FocusCandidate = FocusTargetResolver;
 
 export type FocusOrigin =
   unknown | (() => unknown) | ReadonlyArray<unknown | (() => unknown)>;
@@ -63,7 +72,30 @@ export type ClickGuardEventLike = {
   currentTarget?: unknown;
   preventDefault: () => void;
   stopPropagation?: () => void;
+  stopImmediatePropagation?: () => void;
 };
+
+export type KeydownGuardEventLike = {
+  key: string;
+  currentTarget?: unknown;
+  defaultPrevented?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  preventDefault: () => void;
+  stopPropagation?: () => void;
+  stopImmediatePropagation?: () => void;
+};
+
+export type FocusHandoffOptions = FocusOptions & {
+  flush?: () => void | Promise<unknown>;
+  preserveWithin?: FocusOrigin | null;
+  doc?: FocusDocumentLike | null;
+};
+
+export type HandoffFocusOptions = FocusHandoffOptions;
 
 export interface FocusGuard {
   readonly hadFocus: boolean;
@@ -111,12 +143,16 @@ function isElementUnavailable(value: unknown): boolean {
   const node = value as {
     isConnected?: unknown;
     disabled?: unknown;
+    inert?: unknown;
     hidden?: unknown;
     getAttribute?: (name: string) => string | null;
     closest?: (selector: string) => unknown;
   };
   if (node.isConnected === false) return true;
   if (node.disabled === true || hasBooleanAttribute(node, 'disabled')) {
+    return true;
+  }
+  if (node.inert === true || hasBooleanAttribute(node, 'inert')) {
     return true;
   }
   if (
@@ -126,7 +162,10 @@ function isElementUnavailable(value: unknown): boolean {
   ) {
     return true;
   }
-  if (typeof node.closest === 'function' && Boolean(node.closest('[hidden]'))) {
+  if (
+    typeof node.closest === 'function' &&
+    Boolean(node.closest('[hidden]') || node.closest('[inert]'))
+  ) {
     return true;
   }
   return false;
@@ -136,6 +175,16 @@ function resolveTarget(target: FocusTargetResolver): FocusableElement | null {
   const candidate = typeof target === 'function' ? target() : target;
   if (!candidate || isElementUnavailable(candidate)) return null;
   return asFocusableElement(candidate);
+}
+
+export function isConnectedFocusable(
+  candidate: unknown,
+): candidate is FocusableElement {
+  return Boolean(
+    candidate &&
+    !isElementUnavailable(candidate) &&
+    asFocusableElement(candidate),
+  );
 }
 
 export function isAriaDisabled(target: unknown): boolean {
@@ -158,6 +207,46 @@ export function guardAriaDisabledClick(
   }
   event.preventDefault();
   event.stopPropagation?.();
+  event.stopImmediatePropagation?.();
+  return true;
+}
+
+export const guardAriaDisabled = guardAriaDisabledClick;
+
+const DEFAULT_ACTIVATION_KEYS: ReadonlyArray<string> = [
+  'Enter',
+  ' ',
+  'Spacebar',
+];
+
+export function isActivationKey(
+  event: Pick<
+    KeydownGuardEventLike,
+    'key' | 'altKey' | 'ctrlKey' | 'metaKey' | 'isComposing'
+  >,
+  keys: ReadonlyArray<string> = DEFAULT_ACTIVATION_KEYS,
+): boolean {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+    return false;
+  }
+  return keys.includes(event.key);
+}
+
+export function guardAriaDisabledKeydown(
+  event: KeydownGuardEventLike,
+  inactive = false,
+  options: { keys?: ReadonlyArray<string> } = {},
+): boolean {
+  if (!inactive && !isAriaDisabled(event.currentTarget)) {
+    return false;
+  }
+  const keys = options.keys ?? DEFAULT_ACTIVATION_KEYS;
+  if (!isActivationKey(event, keys)) {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation?.();
+  event.stopImmediatePropagation?.();
   return true;
 }
 
@@ -285,6 +374,72 @@ export function focusFirstAvailable(
     }
   }
   return false;
+}
+
+export function focusFirstConnected(
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusOptions = { preventScroll: true },
+): FocusableElement | null {
+  for (const target of targets) {
+    const resolved = resolveTarget(target);
+    if (resolved) {
+      resolved.focus(options);
+      return resolved;
+    }
+  }
+  return null;
+}
+
+export async function handoffFocus(
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusHandoffOptions = {},
+): Promise<FocusableElement | null> {
+  const { flush, preserveWithin, doc, ...restFocusOptions } = options;
+  const resolvedDoc = getDefaultDocument(doc);
+  if (flush) {
+    await flush();
+  } else {
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  if (
+    preserveWithin !== undefined &&
+    preserveWithin !== null &&
+    resolvedDoc &&
+    !isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) &&
+    !isFocusWithin(preserveWithin, resolvedDoc)
+  ) {
+    return asFocusableElement(resolvedDoc.activeElement);
+  }
+  const focusOptions: FocusOptions =
+    Object.keys(restFocusOptions).length > 0
+      ? restFocusOptions
+      : { preventScroll: true };
+  return focusFirstConnected(targets, focusOptions);
+}
+
+export async function runWithFocusHandoff<T>(
+  action: () => T | Promise<T>,
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusHandoffOptions = {},
+): Promise<T> {
+  const { preserveWithin, doc, ...restOptions } = options;
+  const resolvedDoc = getDefaultDocument(doc);
+  const shouldHandoff =
+    preserveWithin === undefined ||
+    preserveWithin === null ||
+    !resolvedDoc ||
+    isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) ||
+    isFocusWithin(preserveWithin, resolvedDoc);
+  const result = await action();
+  if (shouldHandoff) {
+    await handoffFocus(targets, {
+      ...restOptions,
+      preserveWithin,
+      doc: resolvedDoc,
+    });
+  }
+  return result;
 }
 
 function toTargetResolvers(

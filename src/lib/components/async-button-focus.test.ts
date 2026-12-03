@@ -41,6 +41,7 @@ type TestMocks = {
   afterNavigate: ReturnType<typeof vi.fn>;
   syncFeed: ReturnType<typeof vi.fn>;
   syncFeeds: ReturnType<typeof vi.fn>;
+  openOpmlImportPicker: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
@@ -65,6 +66,10 @@ const repoRoot = process.cwd();
 let tempDir = '';
 let svelteClient: typeof import('svelte');
 let SpinnerButtonClient: Parameters<typeof import('svelte').mount>[0];
+let PaginationControlClient: Parameters<typeof import('svelte').mount>[0];
+let ToggleButtonClient: Parameters<typeof import('svelte').mount>[0];
+let ModalHeaderClient: Parameters<typeof import('svelte').mount>[0];
+let FeedSubscriptionFormClient: Parameters<typeof import('svelte').mount>[0];
 let OnboardingPageClient: Parameters<typeof import('svelte').mount>[0];
 let ArticleListClient: Parameters<typeof import('svelte').mount>[0];
 let FeedDetailPageClient: Parameters<typeof import('svelte').mount>[0];
@@ -427,7 +432,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const navigating = new Proxy({}, { get: (_t, prop) => globalThis.__asyncButtonFocusMocks.navigating[prop] });',
         'export const syncFeed = (...args) => globalThis.__asyncButtonFocusMocks.syncFeed(...args);',
         'export const syncFeeds = (...args) => globalThis.__asyncButtonFocusMocks.syncFeeds(...args);',
-        'export const openOpmlImportPicker = () => undefined;',
+        'export const openOpmlImportPicker = (...args) => globalThis.__asyncButtonFocusMocks.openOpmlImportPicker(...args);',
         'export const importOpmlWithToasts = () => undefined;',
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
@@ -577,6 +582,18 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
     SpinnerButtonClient = await loadClientComponent(
       'src/lib/components/SpinnerButton.svelte',
     );
+    PaginationControlClient = await loadClientComponent(
+      'src/lib/components/PaginationControl.svelte',
+    );
+    ToggleButtonClient = await loadClientComponent(
+      'src/lib/components/ToggleButton.svelte',
+    );
+    ModalHeaderClient = await loadClientComponent(
+      'src/lib/components/ModalHeader.svelte',
+    );
+    FeedSubscriptionFormClient = await loadClientComponent(
+      'src/lib/components/FeedSubscriptionForm.svelte',
+    );
     OnboardingPageClient = await loadClientComponent(
       'src/routes/onboarding/+page.svelte',
     );
@@ -616,6 +633,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       afterNavigate: vi.fn(),
       syncFeed: vi.fn().mockResolvedValue('completed'),
       syncFeeds: vi.fn().mockResolvedValue(true),
+      openOpmlImportPicker: vi.fn(),
       fetchWithCsrf: vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
@@ -1297,6 +1315,939 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       secondSyncDeferred.resolve(true);
       await flushUi();
       expect(document.activeElement).toBe(readerControl);
+    });
+  });
+
+  function pressKey(
+    target: HTMLElement,
+    key: string,
+    options: {
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      metaKey?: boolean;
+      shiftKey?: boolean;
+      isComposing?: boolean;
+    } = {},
+  ) {
+    const keydownEvent = new Event('keydown', {
+      bubbles: true,
+      cancelable: true,
+    }) as KeyboardEvent;
+    Object.assign(keydownEvent, {
+      key,
+      ctrlKey: options.ctrlKey ?? false,
+      altKey: options.altKey ?? false,
+      metaKey: options.metaKey ?? false,
+      shiftKey: options.shiftKey ?? false,
+      isComposing: options.isComposing ?? false,
+      repeat: false,
+    });
+    const notCancelled = target.dispatchEvent(keydownEvent);
+
+    // Mirror browser native activation when Enter or Space is pressed on an
+    // active <button> or <input type="checkbox"> and keydown is not cancelled.
+    const tag = target.tagName.toUpperCase();
+    const isCheckbox =
+      tag === 'INPUT' &&
+      (target as HTMLInputElement).getAttribute('type') === 'checkbox';
+    if (
+      notCancelled &&
+      !keydownEvent.defaultPrevented &&
+      !options.ctrlKey &&
+      !options.altKey &&
+      !options.metaKey &&
+      !options.isComposing &&
+      ((tag === 'BUTTON' && (key === 'Enter' || key === ' ')) ||
+        (isCheckbox && (key === ' ' || key === 'Enter')))
+    ) {
+      target.click();
+    }
+
+    return keydownEvent;
+  }
+
+  function setInputValue(input: HTMLInputElement, value: string) {
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  describe('Pointer and keyboard activation guards on focusable shared aria-disabled controls', () => {
+    it('guards pointer click, Enter, and Space while keeping SpinnerButton, PaginationControl, ToggleButton, and ModalHeader focusable and Tab/Escape unblocked', async () => {
+      const target = document.getElementById('app') as HTMLElement;
+
+      // 1. SpinnerButton
+      const onSpinnerClick = vi.fn();
+      const spinnerProps = {
+        busy: true,
+        label: 'Save',
+        busyLabel: 'Saving...',
+      };
+      // Use direct props object with reactive rerender via sub-containers
+      const spinnerHost = document.createElement('div');
+      const paginationHost = document.createElement('div');
+      const toggleHost = document.createElement('div');
+      const modalHeaderHost = document.createElement('div');
+      target.append(spinnerHost, paginationHost, toggleHost, modalHeaderHost);
+
+      mountComponent(
+        SpinnerButtonClient,
+        {
+          busy: spinnerProps.busy,
+          label: spinnerProps.label,
+          busyLabel: spinnerProps.busyLabel,
+          onclick: onSpinnerClick,
+        },
+        spinnerHost,
+      );
+
+      const onPaginate = vi.fn();
+      mountComponent(
+        PaginationControlClient,
+        {
+          label: 'Load more',
+          busyLabel: 'Loading…',
+          summary: 'Showing 25 of 60 stories',
+          busy: true,
+          onActivate: onPaginate,
+        },
+        paginationHost,
+      );
+
+      const onToggle = vi.fn();
+      mountComponent(
+        ToggleButtonClient,
+        {
+          pressed: false,
+          label: 'Pin',
+          accessibleLabel: 'Pin saved search Systems',
+          busy: true,
+          onclick: onToggle,
+        },
+        toggleHost,
+      );
+
+      const onCloseModal = vi.fn();
+      mountComponent(
+        ModalHeaderClient,
+        {
+          id: 'test-modal-title',
+          title: 'Add New Feed',
+          closeDisabled: true,
+          onClose: onCloseModal,
+        },
+        modalHeaderHost,
+      );
+      await flushUi();
+
+      expect(paginationHost.textContent).toContain('Showing 25 of 60 stories');
+
+      const controls = [
+        spinnerHost.querySelector('button') as HTMLButtonElement,
+        paginationHost.querySelector('button') as HTMLButtonElement,
+        toggleHost.querySelector('button') as HTMLButtonElement,
+        modalHeaderHost.querySelector('button') as HTMLButtonElement,
+      ];
+
+      for (const btn of controls) {
+        expect(btn.hasAttribute('disabled')).toBe(false);
+        expect(btn.getAttribute('aria-disabled')).toBe('true');
+
+        btn.focus();
+        expect(document.activeElement).toBe(btn);
+
+        // Pointer activation blocked while focused
+        btn.click();
+        expect(document.activeElement).toBe(btn);
+
+        // Keyboard Enter and Space activations blocked while focused
+        const enterEvt = pressKey(btn, 'Enter');
+        expect(enterEvt.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(btn);
+
+        const spaceEvt = pressKey(btn, ' ');
+        expect(spaceEvt.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(btn);
+
+        // Tab and Escape must NEVER be swallowed by aria-disabled guards
+        const tabEvt = pressKey(btn, 'Tab');
+        expect(tabEvt.defaultPrevented).toBe(false);
+
+        const escEvt = pressKey(btn, 'Escape');
+        expect(escEvt.defaultPrevented).toBe(false);
+      }
+
+      expect(onSpinnerClick).not.toHaveBeenCalled();
+      expect(onPaginate).not.toHaveBeenCalled();
+      expect(onToggle).not.toHaveBeenCalled();
+      expect(onCloseModal).not.toHaveBeenCalled();
+
+      // Verify active controls respond to keyboard Enter & Space normally
+      const activeToggleHost = document.createElement('div');
+      target.appendChild(activeToggleHost);
+      const onActiveToggle = vi.fn();
+      mountComponent(
+        ToggleButtonClient,
+        {
+          pressed: true,
+          label: 'Pin',
+          accessibleLabel: 'Pin saved search Rust',
+          busy: false,
+          onclick: onActiveToggle,
+        },
+        activeToggleHost,
+      );
+      await flushUi();
+
+      const activeToggleBtn = activeToggleHost.querySelector(
+        'button',
+      ) as HTMLButtonElement;
+      activeToggleBtn.focus();
+      const activeEnter = pressKey(activeToggleBtn, 'Enter');
+      expect(activeEnter.defaultPrevented).toBe(false);
+      expect(onActiveToggle).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('/saved (savedOnly) pagination coordination with PaginationControl', () => {
+    it('keeps Retry focusable and guarded against duplicate pointer/keyboard activations on /saved and focuses the first appended saved story', async () => {
+      mocks.page.url = new URL('http://localhost/saved');
+      const scrollMain = document.getElementById('main-content') as HTMLElement;
+      Object.defineProperty(scrollMain, 'scrollTop', {
+        value: 800,
+        configurable: true,
+      });
+      Object.defineProperty(scrollMain, 'clientHeight', {
+        value: 600,
+        configurable: true,
+      });
+      Object.defineProperty(scrollMain, 'scrollHeight', {
+        value: 1500,
+        configurable: true,
+      });
+
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({}),
+      });
+
+      const target = mountComponent(ArticleListClient, {
+        articles: [
+          {
+            id: 'bm-1',
+            url: 'https://example.com/bm-1',
+            title: 'Saved Story One',
+            saved: true,
+          },
+        ],
+        totalPages: 2,
+        savedOnly: true,
+        showInfiniteScroll: true,
+        loadMoreSearchParams: { saved: '1', snapshotAt: '1700000000000' },
+      });
+      await flushUi();
+
+      for (const obs of intersectionObservers) {
+        for (const el of obs.targets) {
+          obs.callback([{ isIntersecting: true, target: el }]);
+        }
+      }
+      await flushUi();
+
+      const retryBtn = findButtonByText(target, 'Retry');
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+
+      const retryDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      fetchMock.mockReturnValueOnce(retryDeferred.promise);
+
+      // Activate Retry with keyboard Enter
+      pressKey(retryBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryBtn);
+      expect(retryBtn.getAttribute('aria-busy')).toBe('true');
+      expect(retryBtn.getAttribute('aria-disabled')).toBe('true');
+
+      // Duplicate pointer and keyboard presses while busy are blocked
+      retryBtn.click();
+      const blockedEnter = pressKey(retryBtn, 'Enter');
+      const blockedSpace = pressKey(retryBtn, ' ');
+      expect(blockedEnter.defaultPrevented).toBe(true);
+      expect(blockedSpace.defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      retryDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          articles: [
+            {
+              id: 'bm-2',
+              url: 'https://example.com/bm-2',
+              title: 'Saved Story Two',
+              saved: true,
+            },
+          ],
+        }),
+      });
+      await flushUi();
+
+      const appendedSavedLink = target.querySelector(
+        '#article-bm-2 .article-card-link',
+      ) as HTMLAnchorElement;
+      expect(appendedSavedLink).not.toBeNull();
+      expect(document.activeElement).toBe(appendedSavedLink);
+    });
+  });
+
+  describe('Add New Feed modal lifecycle and post-create refresh callback failure', () => {
+    const sampleCandidate = {
+      url: 'https://blog.example.com/feed.xml',
+      title: 'Example Engineering Blog',
+      description: 'Systems articles.',
+      siteUrl: 'https://blog.example.com',
+      format: 'rss',
+      type: 'rss',
+      alreadySubscribed: false,
+      totalItems: 10,
+      latestPostAt: Date.now() - 86_400_000,
+      recentPostCount30d: 4,
+      postsPerWeek: 0.9,
+      hasPublishDates: true,
+      isDormant: false,
+      sampleItems: [],
+    };
+
+    function mountLayoutWithOpener(
+      options: { unmountOpenerOnRefresh?: boolean } = {},
+    ) {
+      let removeOpenerOnRefresh = false;
+      const childrenSnippet = svelteClient.createRawSnippet(() => ({
+        render: () =>
+          '<div><button type="button" id="open-add-feed-cta">Add a feed</button></div>',
+      }));
+
+      const target = mountComponent(LayoutClient, {
+        data: {
+          sessionId: 'test-session',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+        },
+        children: childrenSnippet,
+      });
+
+      const openerBtn = target.querySelector(
+        '#open-add-feed-cta',
+      ) as HTMLButtonElement;
+      // Wire opener button to open the Add New Feed modal via global '+' shortcut while focused on opener
+      openerBtn.addEventListener('click', () => {
+        openerBtn.focus();
+        const addShortcut = new Event('keydown', {
+          bubbles: true,
+          cancelable: true,
+        }) as KeyboardEvent;
+        Object.assign(addShortcut, {
+          key: '+',
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          shiftKey: true,
+          isComposing: false,
+          repeat: false,
+        });
+        openerBtn.dispatchEvent(addShortcut);
+      });
+
+      if (options.unmountOpenerOnRefresh) {
+        removeOpenerOnRefresh = true;
+      }
+
+      return {
+        target,
+        openerBtn,
+        maybeUnmountOpener: () => {
+          if (removeOpenerOnRefresh && openerBtn.isConnected) {
+            openerBtn.remove();
+          }
+        },
+      };
+    }
+
+    it('blocks modal dismissal and duplicate pointer/keyboard submissions while busy and keeps controls focusable', async () => {
+      const { target, openerBtn } = mountLayoutWithOpener();
+      await flushUi();
+
+      openerBtn.focus();
+      openerBtn.click();
+      await flushUi();
+
+      const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
+      expect(dialog).not.toBeNull();
+
+      const urlInput = dialog.querySelector(
+        '#modal-feed-url',
+      ) as HTMLInputElement;
+      urlInput.focus();
+      setInputValue(urlInput, 'https://blog.example.com');
+      await flushUi();
+
+      const previewDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(previewDeferred.promise);
+
+      const submitBtn = dialog.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      submitBtn.focus();
+      pressKey(submitBtn, 'Enter');
+      await flushUi();
+
+      // Focus stays on submit button while preview request is in flight
+      expect(document.activeElement).toBe(submitBtn);
+      expect(submitBtn.getAttribute('aria-busy')).toBe('true');
+      expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(urlInput.hasAttribute('disabled')).toBe(false);
+      expect(urlInput.readOnly).toBe(true);
+      expect(urlInput.getAttribute('aria-disabled')).toBe('true');
+
+      // Duplicate pointer and keyboard activations are blocked
+      submitBtn.click();
+      expect(pressKey(submitBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(pressKey(submitBtn, ' ').defaultPrevented).toBe(true);
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      // Modal Close button, Cancel button, Escape key, and backdrop click are all guarded while busy
+      const closeBtn = dialog.querySelector(
+        'button[aria-label="Close"]',
+      ) as HTMLButtonElement;
+      const cancelBtn = findButtonByText(dialog, 'Cancel');
+      expect(closeBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(cancelBtn.getAttribute('aria-disabled')).toBe('true');
+
+      closeBtn.focus();
+      expect(document.activeElement).toBe(closeBtn);
+      closeBtn.click();
+      expect(pressKey(closeBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+
+      cancelBtn.focus();
+      expect(document.activeElement).toBe(cancelBtn);
+      cancelBtn.click();
+      expect(pressKey(cancelBtn, ' ').defaultPrevented).toBe(true);
+      expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+
+      pressKey(dialog, 'Escape');
+      const backdrop = dialog.parentElement as HTMLElement;
+      backdrop.dispatchEvent(
+        new Event('click', { bubbles: true, cancelable: true }),
+      );
+      await flushUi();
+      expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+
+      // Resolve preview with 400 validation error -> focuses #modal-feed-url with aria-invalid="true"
+      previewDeferred.resolve({
+        ok: false,
+        status: 400,
+        json: async () => ({ error: 'Invalid feed URL', field: 'url' }),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(urlInput);
+      expect(urlInput.getAttribute('aria-invalid')).toBe('true');
+      expect(dialog.querySelector('#modal-feed-error')?.textContent).toContain(
+        'Invalid feed URL',
+      );
+    });
+
+    it('keeps a created subscription successful, closes the modal, and restores keyboard focus when post-create refreshAll() fails', async () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      const { target, openerBtn } = mountLayoutWithOpener();
+      await flushUi();
+
+      openerBtn.focus();
+      openerBtn.click();
+      await flushUi();
+
+      const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
+      const urlInput = dialog.querySelector(
+        '#modal-feed-url',
+      ) as HTMLInputElement;
+      urlInput.focus();
+      setInputValue(urlInput, 'https://blog.example.com');
+      await flushUi();
+
+      // Step 1: Preview succeeds
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestedUrl: 'https://blog.example.com',
+          candidates: [sampleCandidate],
+        }),
+      });
+
+      const submitBtn = dialog.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      submitBtn.focus();
+      submitBtn.click();
+      await flushUi();
+
+      // Single-stream subscribable preview focuses Add Feed button
+      expect(document.activeElement).toBe(submitBtn);
+      expect(submitBtn.textContent?.trim()).toBe('Add Feed');
+
+      // Step 2: POST /api/feeds succeeds (201), but post-create refreshAll() REJECTS!
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({
+          feed: {
+            id: 'feed-new-1',
+            title: 'Example Engineering Blog',
+            url: sampleCandidate.url,
+          },
+        }),
+      });
+      mocks.refreshAll.mockRejectedValueOnce(
+        new Error('Transient post-create refresh failure'),
+      );
+
+      pressKey(submitBtn, 'Enter');
+      await flushUi();
+
+      // Subscription MUST stay successful: success toast fired, modal closed, no error alert, and focus restored to opener!
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Feed added successfully',
+        'success',
+      );
+      expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+      expect(target.querySelector('[role="dialog"]')).toBeNull();
+      expect(target.querySelector('#modal-feed-error')).toBeNull();
+      expect(document.activeElement).toBe(openerBtn);
+
+      // Also verify fallback to #main-content when opener disconnected AND refreshAll() rejects!
+      openerBtn.focus();
+      openerBtn.click();
+      await flushUi();
+
+      const secondDialog = target.querySelector(
+        '[role="dialog"]',
+      ) as HTMLElement;
+      const secondUrlInput = secondDialog.querySelector(
+        '#modal-feed-url',
+      ) as HTMLInputElement;
+      secondUrlInput.focus();
+      setInputValue(secondUrlInput, 'https://blog.example.com');
+      await flushUi();
+
+      mocks.fetchWithCsrf
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            requestedUrl: 'https://blog.example.com',
+            candidates: [sampleCandidate],
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 201,
+          json: async () => ({
+            feed: {
+              id: 'feed-new-2',
+              title: 'Example Engineering Blog',
+              url: sampleCandidate.url,
+            },
+          }),
+        });
+
+      const secondSubmit = secondDialog.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      secondSubmit.click();
+      await flushUi();
+
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        openerBtn.remove();
+        throw new Error('Refresh failed after unmounting empty-state opener');
+      });
+
+      secondSubmit.click();
+      await flushUi();
+
+      expect(target.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(
+        target.querySelector('#main-content'),
+      );
+      consoleErrorSpy.mockRestore();
+    });
+
+    it('keeps a created subscription successful, keeps modal open, and focuses #modal-feed-url when addAnother is checked and post-create refreshAll() fails', async () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      const { target, openerBtn } = mountLayoutWithOpener();
+      await flushUi();
+
+      openerBtn.focus();
+      openerBtn.click();
+      await flushUi();
+
+      const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
+      const urlInput = dialog.querySelector(
+        '#modal-feed-url',
+      ) as HTMLInputElement;
+      const addAnotherCheckbox = dialog.querySelector(
+        '#modal-feed-add-another',
+      ) as HTMLInputElement;
+
+      addAnotherCheckbox.checked = true;
+      addAnotherCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+      urlInput.focus();
+      setInputValue(urlInput, 'https://blog.example.com');
+      await flushUi();
+
+      mocks.fetchWithCsrf
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            requestedUrl: 'https://blog.example.com',
+            candidates: [sampleCandidate],
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 201,
+          json: async () => ({
+            feed: {
+              id: 'feed-new-3',
+              title: 'Example Engineering Blog',
+              url: sampleCandidate.url,
+            },
+          }),
+        });
+      mocks.refreshAll.mockRejectedValueOnce(
+        new Error('Sidebar refresh failed'),
+      );
+
+      const submitBtn = dialog.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      submitBtn.focus();
+      submitBtn.click();
+      await flushUi();
+
+      submitBtn.click();
+      await flushUi();
+
+      // Subscription stays successful: no #modal-feed-error, session count incremented, modal stays open, and #modal-feed-url has focus!
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Feed added successfully',
+        'success',
+      );
+      expect(target.querySelector('[role="dialog"]')).toBe(dialog);
+      expect(dialog.querySelector('#modal-feed-error')).toBeNull();
+      expect(dialog.textContent).toContain('Added 1 feed in this session.');
+      expect(findButtonByText(dialog, 'Done')).not.toBeNull();
+
+      const nextUrlInput = dialog.querySelector(
+        '#modal-feed-url',
+      ) as HTMLInputElement;
+      expect(nextUrlInput).not.toBeNull();
+      expect(nextUrlInput.value).toBe('');
+      expect(document.activeElement).toBe(nextUrlInput);
+
+      // Also verify standalone FeedSubscriptionForm directly when onSuccess rejects
+      const standaloneHost = document.createElement('div');
+      target.appendChild(standaloneHost);
+      const failingOnSuccess = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Refresh callback boom'));
+      mountComponent(
+        FeedSubscriptionFormClient,
+        {
+          idPrefix: 'standalone-feed',
+          initialPreviewUrl: 'https://blog.example.com',
+          initialPreviewCandidates: [sampleCandidate],
+          onSuccess: failingOnSuccess,
+        },
+        standaloneHost,
+      );
+      await flushUi();
+
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({
+          feed: { id: 'feed-standalone-1', title: 'Example Engineering Blog' },
+        }),
+      });
+
+      const standaloneSubmit = standaloneHost.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      standaloneSubmit.focus();
+      standaloneSubmit.click();
+      await flushUi();
+
+      expect(failingOnSuccess).toHaveBeenCalledOnce();
+      expect(standaloneHost.querySelector('#standalone-feed-error')).toBeNull();
+      expect(document.activeElement).toBe(
+        standaloneHost.querySelector('#standalone-feed-url'),
+      );
+
+      // Also verify preview where all candidates are already subscribed surfaces alert and focuses #standalone-feed-change-url
+      const standaloneUrl = standaloneHost.querySelector(
+        '#standalone-feed-url',
+      ) as HTMLInputElement;
+      setInputValue(standaloneUrl, 'https://blog.example.com');
+      await flushUi();
+
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestedUrl: 'https://blog.example.com',
+          candidates: [{ ...sampleCandidate, alreadySubscribed: true }],
+        }),
+      });
+
+      const nextStandaloneSubmit = standaloneHost.querySelector(
+        '#standalone-feed-submit',
+      ) as HTMLButtonElement;
+      nextStandaloneSubmit.focus();
+      nextStandaloneSubmit.click();
+      await flushUi();
+
+      expect(
+        standaloneHost.querySelector('#standalone-feed-error')?.textContent,
+      ).toContain('You already follow this feed.');
+      expect(document.activeElement).toBe(
+        standaloneHost.querySelector('#standalone-feed-change-url'),
+      );
+      consoleErrorSpy.mockRestore();
+    });
+  });
+
+  describe('Onboarding and per-feed settings focusable async controls', () => {
+    it('guards onboarding Step 1 and Step 2 controls while busy and hands off keyboard focus cleanly across steps and errors', async () => {
+      mocks.page.url = new URL('http://localhost/onboarding');
+      mocks.page.data = {
+        ...mocks.page.data,
+        feeds: [
+          { id: 'f1', title: 'Existing Feed', url: 'https://ex.com/rss' },
+        ],
+        feedCategories: ['Tech'],
+      };
+
+      const target = mountComponent(OnboardingPageClient, {});
+      await flushUi();
+
+      const urlInput = target.querySelector(
+        '#onboarding-feed-url',
+      ) as HTMLInputElement;
+      const importBtn = findButtonByText(target, 'Import OPML');
+      const continueBtn = findButtonByText(target, 'Continue (1)');
+      expect(importBtn.hasAttribute('disabled')).toBe(false);
+      expect(continueBtn.hasAttribute('disabled')).toBe(false);
+
+      // Start preview so Step 1 becomes busy -> Import OPML and Continue (1) stay focusable with aria-disabled="true"
+      urlInput.focus();
+      setInputValue(urlInput, 'https://example.org/rss');
+      await flushUi();
+
+      const previewDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(previewDeferred.promise);
+
+      const addFeedSubmit = target.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      addFeedSubmit.click();
+      await flushUi();
+
+      expect(importBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(continueBtn.getAttribute('aria-disabled')).toBe('true');
+      continueBtn.focus();
+      expect(document.activeElement).toBe(continueBtn);
+      continueBtn.click();
+      expect(pressKey(continueBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(target.textContent).toContain('Step 1 of 2');
+
+      previewDeferred.resolve({
+        ok: false,
+        status: 422,
+        json: async () => ({ error: 'Unreadable feed', field: 'url' }),
+      });
+      await flushUi();
+
+      // Advance to Step 2 -> focuses Start reading
+      continueBtn.focus();
+      pressKey(continueBtn, 'Enter');
+      await flushUi();
+
+      expect(target.textContent).toContain('Step 2 of 2');
+      const startReadingBtn = findButtonByText(target, 'Start reading');
+      expect(document.activeElement).toBe(startReadingBtn);
+
+      // Step 2 setup failure retains focus on Start reading and guards Back / Configure AI while in flight
+      const setupDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(setupDeferred.promise);
+
+      startReadingBtn.click();
+      await flushUi();
+
+      const backBtn = findButtonByText(target, 'Back');
+      const configAiBtn = findButtonByText(target, 'Configure AI');
+      expect(document.activeElement).toBe(startReadingBtn);
+      expect(startReadingBtn.getAttribute('aria-busy')).toBe('true');
+      expect(backBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(configAiBtn.getAttribute('aria-disabled')).toBe('true');
+
+      expect(pressKey(backBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+
+      setupDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({}),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(startReadingBtn);
+      expect(target.querySelector('#setup-error')?.textContent).toContain(
+        'Could not finish setup.',
+      );
+
+      // Back returns to Step 1 and focuses #onboarding-feed-url
+      backBtn.focus();
+      pressKey(backBtn, 'Enter');
+      await flushUi();
+
+      expect(target.textContent).toContain('Step 1 of 2');
+      expect(document.activeElement).toBe(
+        target.querySelector('#onboarding-feed-url'),
+      );
+    });
+
+    it('keeps Save Changes focused in /feeds/[id] settings across 400 field errors and post-save refresh failures', async () => {
+      mocks.page.url = new URL('http://localhost/feeds/f1');
+      const target = mountComponent(FeedDetailPageClient, {
+        data: {
+          articles: [],
+          feed: {
+            id: 'f1',
+            title: 'Systems Feed',
+            url: 'https://example.com/rss',
+            enabled: true,
+            error_count: 0,
+          },
+          feedId: 'f1',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: true,
+        },
+      });
+      await flushUi();
+
+      const settingsBtn = target.querySelector(
+        'button[aria-label="Settings"]',
+      ) as HTMLButtonElement;
+      settingsBtn.click();
+      await flushUi();
+
+      // No empty role="alert" rendered before errors occur
+      expect(target.querySelector('#feed-settings-error')).toBeNull();
+
+      const saveBtn = findButtonByText(target, 'Save Changes');
+      const selectEl = target.querySelector('select') as HTMLSelectElement;
+      saveBtn.focus();
+
+      const patchDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(patchDeferred.promise);
+
+      pressKey(saveBtn, 'Enter');
+      await flushUi();
+
+      // Save Changes stays focused with aria-busy="true", select & inputs are guarded
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(saveBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(pressKey(selectEl, 'ArrowDown').defaultPrevented).toBe(true);
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      // 400 error on css_selector wires aria-invalid and aria-describedby while keeping focus on Save Changes
+      patchDeferred.resolve({
+        ok: false,
+        status: 400,
+        json: async () => ({
+          error: 'Invalid CSS selector syntax',
+          field: 'css_selector',
+        }),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveBtn);
+      expect(
+        target.querySelector('#feed-settings-error')?.textContent,
+      ).toContain('Invalid CSS selector syntax');
+      const cssInput = target.querySelector(
+        'input.font-mono',
+      ) as HTMLInputElement;
+      expect(cssInput.getAttribute('aria-invalid')).toBe('true');
+      expect(cssInput.getAttribute('aria-describedby')).toContain(
+        'feed-settings-error',
+      );
+
+      // 200 save succeeds and stays successful even if post-save refreshAll() rejects
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          feed: {
+            id: 'f1',
+            title: 'Systems Feed',
+            url: 'https://example.com/rss',
+            enabled: true,
+            error_count: 0,
+          },
+        }),
+      });
+      mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+
+      saveBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveBtn);
+      expect(target.querySelector('#feed-settings-error')).toBeNull();
+      expect(target.textContent).toContain('Settings saved!');
     });
   });
 });

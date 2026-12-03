@@ -223,6 +223,29 @@ describe('toggle-button accessible label contract', () => {
     expect(readerListenPressed.getAttribute('aria-label')).toBe(
       'Listen to article',
     );
+    expect(readerListenPressed.getAttribute('aria-busy')).toBe('false');
+    expect(readerListenPressed.getAttribute('aria-disabled')).toBe('false');
+    expect(readerListenPressed.hasAttribute('disabled')).toBe(false);
     expect(readerListenPressed.textContent?.trim()).toBe('Listen');
+
+    const busyToggle = renderToggleElement({
+      pressed: false,
+      label: 'Pin',
+      accessibleLabel: 'Pin saved search Systems',
+      busy: true,
+    });
+    expect(busyToggle.getAttribute('aria-busy')).toBe('true');
+    expect(busyToggle.getAttribute('aria-disabled')).toBe('true');
+    expect(busyToggle.hasAttribute('disabled')).toBe(false);
+
+    const disabledToggle = renderToggleElement({
+      pressed: true,
+      label: 'Save',
+      accessibleLabel: 'Save Story',
+      disabled: true,
+    });
+    expect(disabledToggle.getAttribute('aria-busy')).toBe('false');
+    expect(disabledToggle.getAttribute('aria-disabled')).toBe('true');
+    expect(disabledToggle.hasAttribute('disabled')).toBe(false);
   });
 });

@@ -1,12 +1,17 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { HTMLButtonAttributes } from 'svelte/elements';
+  import {
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   const DEFAULT_BASE_CLASS =
     'btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2';
 
   type Props = Omit<HTMLButtonAttributes, 'children' | 'class'> & {
     busy?: boolean;
+    ariaDisabled?: boolean;
     label?: string;
     busyLabel?: string;
     baseClass?: string;
@@ -23,6 +28,7 @@
     type = 'button',
     busy = false,
     disabled = false,
+    ariaDisabled = false,
     label = '',
     busyLabel,
     baseClass = DEFAULT_BASE_CLASS,
@@ -34,15 +40,17 @@
     icon,
     children,
     onclick,
-    'aria-disabled': ariaDisabled,
+    onkeydown,
+    'aria-disabled': ariaDisabledAttr,
     ...restProps
   }: Props = $props();
 
   const isInactive = $derived(
     busy ||
       Boolean(disabled) ||
-      ariaDisabled === true ||
-      ariaDisabled === 'true',
+      Boolean(ariaDisabled) ||
+      ariaDisabledAttr === true ||
+      ariaDisabledAttr === 'true',
   );
 
   const resolvedClass = $derived(
@@ -66,16 +74,19 @@
   function handleClick(
     event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
   ) {
-    if (
-      isInactive ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation?.();
+    if (guardAriaDisabledClick(event, isInactive)) {
       return;
     }
     onclick?.(event);
+  }
+
+  function handleKeydown(
+    event: KeyboardEvent & { currentTarget: EventTarget & HTMLButtonElement },
+  ) {
+    if (guardAriaDisabledKeydown(event, isInactive)) {
+      return;
+    }
+    onkeydown?.(event);
   }
 
   $effect(() => {
@@ -111,6 +122,7 @@
   aria-disabled={isInactive}
   aria-busy={busy}
   onclick={handleClick}
+  onkeydown={handleKeydown}
   {...restProps}
 >
   {#if busy}
