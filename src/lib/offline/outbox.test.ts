@@ -244,6 +244,46 @@ describe('offline mutation outbox', () => {
     );
   });
 
+  it('falls back to timestamp-random IDs when crypto.randomUUID is unavailable in insecure contexts', async () => {
+    const insecureCrypto = {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(
+        globalThis.crypto,
+      ),
+    };
+    vi.stubGlobal('crypto', insecureCrypto);
+
+    const queued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-lan-1',
+      type: 'save',
+      queuedAt: 4_300,
+    });
+
+    expect(queued.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+    expect(queued.idempotencyKey).toMatch(
+      /^offline-idempotency-\d+-[a-z0-9]+$/,
+    );
+    expect(queued.id.slice('offline-mutation-'.length)).not.toBe(
+      queued.idempotencyKey.slice('offline-idempotency-'.length),
+    );
+
+    vi.stubGlobal('crypto', undefined);
+    const conflict = mutation(4, 'article-lan-2', 'hide', {
+      state: 'conflict',
+      lastError: 'idempotency conflict',
+      idempotencyKey: 'conflict-key',
+    });
+    const [requeued] = requeueBlockedMutations([conflict], 600);
+    expect(requeued).toMatchObject({
+      id: conflict.id,
+      state: 'pending',
+      nextAttemptAt: 600,
+    });
+    expect(requeued.idempotencyKey).not.toBe('conflict-key');
+    expect(requeued.idempotencyKey).toMatch(
+      /^offline-idempotency-\d+-[a-z0-9]+$/,
+    );
+  });
+
   it('builds a replay request with a stable idempotency identity', () => {
     const item = mutation(1, 'article-1', 'thumbs_down', {
       id: 'mutation-stable',
