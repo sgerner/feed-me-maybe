@@ -1,6 +1,7 @@
 import type { OfflineArticle, OfflineMutationType } from './types';
 
-export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
+export type OfflineVisibilityFilter =
+  'visible' | 'history' | 'searchable' | 'hidden' | 'rejected';
 
 export function matchesOfflineVisibility(
   article: Pick<
@@ -11,6 +12,8 @@ export function matchesOfflineVisibility(
     | 'feed_enabled'
     | 'cleared_at'
     | 'saved'
+    | 'read'
+    | 'hide_on_open'
   >,
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
@@ -19,8 +22,23 @@ export function matchesOfflineVisibility(
   if (filter === 'rejected') {
     return article.rejected === true || article.thumbs_down === true;
   }
-  if (article.feed_enabled === false || article.feed_enabled === 0)
-    return false;
+  if (filter === 'history') {
+    return (
+      article.read === true &&
+      article.thumbs_down !== true &&
+      article.rejected !== true &&
+      (article.hidden !== true || Boolean(article.hide_on_open))
+    );
+  }
+  if (article.feed_enabled === false) return false;
+  if (filter === 'searchable') {
+    return (
+      article.thumbs_down !== true &&
+      article.rejected !== true &&
+      (article.hidden !== true ||
+        (article.read === true && Boolean(article.hide_on_open)))
+    );
+  }
   return (
     article.hidden !== true &&
     article.thumbs_down !== true &&
@@ -52,21 +70,40 @@ export function applyMutationToArticle(
 ): OfflineArticle {
   switch (type) {
     case 'read':
-      return { ...article, read: true };
+      return {
+        ...article,
+        read: true,
+        read_at: article.read_at ?? Date.now(),
+        history_cached: true,
+      };
     case 'unread':
-      return { ...article, read: false };
+      return {
+        ...article,
+        read: false,
+        read_at: null,
+        history_cached: false,
+        ...(article.hide_on_open && !article.thumbs_down && !article.rejected
+          ? { hidden: false, hide_on_open: false }
+          : {}),
+      };
     case 'save':
       return { ...article, saved: true };
     case 'unsave':
       return { ...article, saved: false };
     case 'hide':
-      return { ...article, hidden: true };
+      return {
+        ...article,
+        hidden: true,
+        hide_on_open: false,
+        history_cached: false,
+      };
     case 'unhide':
       return {
         ...article,
         hidden: false,
         thumbs_down: false,
         rejected: false,
+        hide_on_open: false,
       };
     case 'thumbs_up':
       return {
@@ -84,6 +121,7 @@ export function applyMutationToArticle(
         thumbs_down: false,
         rejected: false,
         hidden: false,
+        hide_on_open: false,
       };
     case 'thumbs_down':
       return {
@@ -92,6 +130,8 @@ export function applyMutationToArticle(
         rejected: true,
         thumbs_up: false,
         hidden: true,
+        hide_on_open: false,
+        history_cached: false,
       };
     case 'restore':
       return {
@@ -99,6 +139,7 @@ export function applyMutationToArticle(
         thumbs_down: false,
         rejected: false,
         hidden: false,
+        hide_on_open: false,
       };
   }
 }

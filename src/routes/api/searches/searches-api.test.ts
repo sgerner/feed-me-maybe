@@ -73,7 +73,7 @@ describe('/api/searches endpoints', () => {
     testDb.cleanup();
   });
 
-  it('creates saved searches with sort persistence, filter-only coercion, and live counts', async () => {
+  it('creates saved searches with sort persistence on text and filter-only queries and live counts', async () => {
     const unauthorized = await send(GET, 'GET', undefined, null);
     expect(unauthorized.status).toBe(401);
 
@@ -105,7 +105,7 @@ describe('/api/searches endpoints', () => {
     expect(filterSearch).toMatchObject({
       name: 'Unread Tech',
       query: 'category:tech is:unread',
-      sort: 'recent',
+      sort: 'relevance',
       unreadCount: 1,
       totalCount: 1,
     });
@@ -241,9 +241,96 @@ describe('/api/searches endpoints', () => {
       pinned: false,
     });
 
+    // Updating to a filter-only query with sort=relevance preserves sort=relevance
+    const patchedFilterRes = await send(PATCH, 'PATCH', {
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
+    });
+    expect(patchedFilterRes.status).toBe(200);
+    expect((await patchedFilterRes.json()).search).toMatchObject({
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
+    });
+
     const deleted = await send(DELETE, 'DELETE', { id: search.id });
     expect(deleted.status).toBe(200);
     const deletedAgain = await send(DELETE, 'DELETE', { id: search.id });
     expect(deletedAgain.status).toBe(404);
+  });
+
+  it('allows PATCH /api/searches metadata edits on legacy rows without re-validating untouched queries', async () => {
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'relevance', 1, ?, ?)`,
+      )
+      .run(
+        'legacy-api-row',
+        'Legacy Pinned Search',
+        'rust before:not-a-date',
+        'Legacy filter',
+        now,
+        now,
+      );
+
+    const unpinRes = await send(PATCH, 'PATCH', {
+      id: 'legacy-api-row',
+      pinned: false,
+    });
+    expect(unpinRes.status).toBe(200);
+    expect((await unpinRes.json()).search).toMatchObject({
+      id: 'legacy-api-row',
+      name: 'Legacy Pinned Search',
+      query: 'rust before:not-a-date',
+      sort: 'recent',
+      pinned: false,
+      unreadCount: 0,
+      totalCount: 0,
+    });
+
+    const renameRes = await send(PATCH, 'PATCH', {
+      id: 'legacy-api-row',
+      name: 'Legacy Renamed Search',
+      description: 'Updated description',
+    });
+    expect(renameRes.status).toBe(200);
+    expect((await renameRes.json()).search).toMatchObject({
+      id: 'legacy-api-row',
+      name: 'Legacy Renamed Search',
+      query: 'rust before:not-a-date',
+      description: 'Updated description',
+      sort: 'recent',
+      pinned: false,
+    });
+
+    for (const badQuery of [
+      'is:unknown-state',
+      'is:unread,starred',
+      '-is:saved',
+      'NOT is:rejected',
+    ]) {
+      const explicitInvalidQuery = await send(PATCH, 'PATCH', {
+        id: 'legacy-api-row',
+        query: badQuery,
+      });
+      expect(explicitInvalidQuery.status).toBe(400);
+    }
+
+    // Repeated state tokens use last recognized state on POST /api/searches
+    const repeatedStateRes = await send(POST, 'POST', {
+      name: 'Repeated State Read',
+      query: 'rust is:unread is:read',
+      sort: 'recent',
+      pinned: true,
+    });
+    expect(repeatedStateRes.status).toBe(201);
+    expect((await repeatedStateRes.json()).search).toMatchObject({
+      query: 'rust is:unread is:read',
+      unreadCount: 0,
+      totalCount: 1,
+    });
   });
 });

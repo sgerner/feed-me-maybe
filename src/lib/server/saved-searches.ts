@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import * as searchModule from './search';
 import {
-  countSearchMatches,
-  parseSearchQuery,
-  resolveSearchSort,
   SearchQueryError,
   type ParsedSearchQuery,
   type SearchMatchCounts,
@@ -57,42 +55,108 @@ type SavedSearchRow = {
   updated_at: number;
 };
 
-function safeCountMatches(query: string): SearchMatchCounts {
-  if (!query.trim()) {
-    return { unreadCount: 0, totalCount: 0 };
-  }
-  try {
-    return countSearchMatches(query);
-  } catch {
-    return { unreadCount: 0, totalCount: 0 };
-  }
-}
+const ZERO_COUNTS: SearchMatchCounts = { unreadCount: 0, totalCount: 0 };
 
-function coerceStoredSort(query: string, rawSort: string | null): SearchSort {
+function parseSavedRowQuery(
+  query: string,
+  rawSort: string | null,
+): { parsed: ParsedSearchQuery | null; sort: SearchSort } {
   const candidate: SearchSort | undefined =
     rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined;
-  if (!query.trim()) return 'recent';
+  if (!query.trim()) {
+    return { parsed: null, sort: 'recent' };
+  }
   try {
-    return resolveSearchSort(parseSearchQuery(query), candidate);
+    const parsed = searchModule.parseSearchQuery(query);
+    return {
+      parsed,
+      sort: searchModule.resolveSearchSort(parsed, candidate),
+    };
   } catch {
-    return candidate ?? 'recent';
+    return {
+      parsed: null,
+      sort: 'recent',
+    };
   }
 }
 
-function mapSavedSearch(row: SavedSearchRow): SavedSearch {
-  const counts = safeCountMatches(row.query);
+function toSavedSearch(
+  row: SavedSearchRow,
+  sort: SearchSort,
+  counts: SearchMatchCounts,
+): SavedSearch {
   return {
     id: row.id,
     name: row.name,
     query: row.query,
     description: row.description || '',
-    sort: coerceStoredSort(row.query, row.sort),
+    sort,
     pinned: Boolean(row.pinned),
     unreadCount: counts.unreadCount,
     totalCount: counts.totalCount,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function mapSavedSearchesBatch(
+  rows: SavedSearchRow[],
+  options: { includeTotal: boolean },
+): SavedSearch[] {
+  if (rows.length === 0) return [];
+
+  const evaluated = rows.map((row) => parseSavedRowQuery(row.query, row.sort));
+  const validQueries: ParsedSearchQuery[] = [];
+  const validRowIndices: number[] = [];
+
+  for (let index = 0; index < evaluated.length; index += 1) {
+    const parsed = evaluated[index]?.parsed;
+    if (parsed) {
+      validQueries.push(parsed);
+      validRowIndices.push(index);
+    }
+  }
+
+  const countsByRow = new Array<SearchMatchCounts>(rows.length).fill(
+    ZERO_COUNTS,
+  );
+  if (validQueries.length > 0) {
+    try {
+      const batchCounts = searchModule.countSearchMatchesBatch(
+        validQueries,
+        options,
+      );
+      for (let i = 0; i < validRowIndices.length; i += 1) {
+        countsByRow[validRowIndices[i]] = batchCounts[i] ?? ZERO_COUNTS;
+      }
+    } catch {
+      // Fall back safely if an unexpected FTS5 runtime error occurs.
+    }
+  }
+
+  return rows.map((row, index) =>
+    toSavedSearch(row, evaluated[index].sort, countsByRow[index]),
+  );
+}
+
+function mapSingleSavedSearchWithParsed(
+  row: SavedSearchRow,
+  parsed: ParsedSearchQuery | null,
+  sort: SearchSort,
+): SavedSearch {
+  if (!parsed) {
+    return toSavedSearch(row, sort, ZERO_COUNTS);
+  }
+  let counts: SearchMatchCounts;
+  try {
+    counts =
+      searchModule.countSearchMatchesBatch([parsed], {
+        includeTotal: true,
+      })[0] ?? ZERO_COUNTS;
+  } catch {
+    counts = ZERO_COUNTS;
+  }
+  return toSavedSearch(row, sort, counts);
 }
 
 function normalizeName(name: string): string {
@@ -127,7 +191,7 @@ function normalizeQuery(query: string): {
     );
   }
   try {
-    const parsed = parseSearchQuery(trimmed);
+    const parsed = searchModule.parseSearchQuery(trimmed);
     return { query: trimmed, parsed };
   } catch (caught) {
     if (caught instanceof SearchQueryError) {
@@ -159,10 +223,27 @@ function normalizeSort(
   }
   const requested = (sort as SearchSort | undefined) ?? fallback;
   try {
-    return resolveSearchSort(parsed, requested);
+    return searchModule.resolveSearchSort(parsed, requested);
   } catch (caught) {
     if (caught instanceof SearchQueryError) {
       throw new SavedSearchError(caught.message, 400, 'sort');
+    }
+    throw caught;
+  }
+}
+
+function parseStoredQuery(query: string): {
+  parsed: ParsedSearchQuery;
+  valid: boolean;
+} {
+  if (!query.trim()) {
+    return { parsed: searchModule.parseSearchQuery(''), valid: false };
+  }
+  try {
+    return { parsed: searchModule.parseSearchQuery(query), valid: true };
+  } catch (caught) {
+    if (caught instanceof SearchQueryError) {
+      return { parsed: searchModule.parseSearchQuery(''), valid: false };
     }
     throw caught;
   }
@@ -180,7 +261,7 @@ export function listSavedSearches(): SavedSearch[] {
        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return rows.map(mapSavedSearch);
+  return mapSavedSearchesBatch(rows, { includeTotal: true });
 }
 
 export function listPinnedSavedSearches(): SavedSearch[] {
@@ -193,7 +274,7 @@ export function listPinnedSavedSearches(): SavedSearch[] {
        ORDER BY lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return rows.map(mapSavedSearch);
+  return mapSavedSearchesBatch(rows, { includeTotal: false });
 }
 
 export function createSavedSearch(input: SavedSearchInput): SavedSearch {
@@ -209,12 +290,14 @@ export function createSavedSearch(input: SavedSearchInput): SavedSearch {
       (id, name, query, description, sort, pinned, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(id, name, query, description, sort, input.pinned ? 1 : 0, now, now);
-  return mapSavedSearch(
+  return mapSingleSavedSearchWithParsed(
     db
       .prepare(
         `SELECT ${SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE id = ?`,
       )
       .get(id) as SavedSearchRow,
+    parsed,
+    sort,
   );
 }
 
@@ -237,18 +320,20 @@ export function updateSavedSearch(
 
   const name =
     input.name === undefined ? existing.name : normalizeName(input.name);
-  const { query, parsed } =
-    input.query === undefined
-      ? (() => {
-          if (!existing.query.trim()) {
-            return {
-              query: existing.query,
-              parsed: parseSearchQuery(''),
-            };
-          }
-          return normalizeQuery(existing.query);
-        })()
-      : normalizeQuery(input.query);
+  let query: string;
+  let parsed: ParsedSearchQuery;
+  let countParsed: ParsedSearchQuery | null;
+  if (input.query === undefined) {
+    query = existing.query;
+    const stored = parseStoredQuery(existing.query);
+    parsed = stored.parsed;
+    countParsed = stored.valid ? stored.parsed : null;
+  } else {
+    const normalized = normalizeQuery(input.query);
+    query = normalized.query;
+    parsed = normalized.parsed;
+    countParsed = normalized.parsed;
+  }
   const description =
     input.description === undefined
       ? existing.description || ''
@@ -258,22 +343,27 @@ export function updateSavedSearch(
   const sort = normalizeSort(parsed, input.sort, existingSort);
   const pinned =
     input.pinned === undefined ? Boolean(existing.pinned) : input.pinned;
-  const updatedAt = Date.now();
+  const now = Date.now();
+
   db.prepare(
     `UPDATE saved_searches
      SET name = ?, query = ?, description = ?, sort = ?, pinned = ?, updated_at = ?
      WHERE id = ?`,
-  ).run(name, query, description, sort, pinned ? 1 : 0, updatedAt, id);
-  return mapSavedSearch(
+  ).run(name, query, description, sort, pinned ? 1 : 0, now, id);
+
+  return mapSingleSavedSearchWithParsed(
     db
       .prepare(
         `SELECT ${SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE id = ?`,
       )
       .get(id) as SavedSearchRow,
+    countParsed,
+    sort,
   );
 }
 
 export function deleteSavedSearch(id: string): boolean {
+  if (!id.trim()) throw new SavedSearchError('id is required');
   const result = getDb()
     .prepare('DELETE FROM saved_searches WHERE id = ?')
     .run(id);

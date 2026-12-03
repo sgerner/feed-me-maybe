@@ -45,6 +45,10 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+  } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -64,6 +68,7 @@
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isHistoryStreamOrigin,
     isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
@@ -71,6 +76,7 @@
     resolveReaderReturnPath,
     serializeReaderQueue,
     shouldPrefetchReaderQueue,
+    streamOriginsMatch,
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
@@ -95,6 +101,7 @@
     fetched_at?: number | null;
     feed_id?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
@@ -138,6 +145,7 @@
   let lightboxIndex = $state(0);
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
@@ -230,8 +238,14 @@
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
   );
+  const readerHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(preservedFrom),
+  );
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
+  );
+  const isHistoryQueue = $derived(
+    isHistoryStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -559,8 +573,16 @@
           feed_category: article.feed_category,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: state.read
+            ? (article.read_at ?? existing?.read_at ?? Date.now())
+            : null,
           saved: state.saved,
           hidden: state.hidden,
+          hide_on_open: state.hidden && !explicitlyHidden && !state.thumbsDown,
+          history_cached:
+            state.read &&
+            !state.thumbsDown &&
+            (!state.hidden || !explicitlyHidden),
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
           rejected: state.thumbsDown,
@@ -661,7 +683,7 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
+      streamOriginsMatch(currentQueue.source, expectedSource) &&
       (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
     ) {
       return;
@@ -1271,6 +1293,40 @@
   });
 
   $effect(() => {
+    const terms = readerHighlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive || terms.length === 0) {
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  });
+
+  $effect(() => {
     const container = readerArticleEl;
     if (!container) return;
 
@@ -1738,9 +1794,23 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
+    const prevExplicitlyHidden = explicitlyHidden;
+    const prevDisliked = disliked;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
+    const clearsAutoHide =
+      nextAction === 'unread' && prevHidden && !explicitlyHidden && !disliked;
     pendingAction = nextAction;
     read = !prevRead;
+    if (clearsAutoHide) {
+      hidden = false;
+    }
+    if (isHistoryQueue) {
+      markQueueArticleDismissed(
+        targetArticleId,
+        !read || explicitlyHidden || disliked,
+      );
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -1749,14 +1819,21 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
+          }
+          if (isHistoryQueue) {
+            markQueueArticleDismissed(
+              targetArticleId,
+              !prevRead || prevExplicitlyHidden || prevDisliked,
+            );
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
-              thumbsDown: disliked,
+              thumbsDown: prevDisliked,
             },
             targetArticleId,
           );
@@ -1768,10 +1845,24 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
+        if (isHistoryQueue) {
+          markQueueArticleDismissed(
+            targetArticleId,
+            !result.after.read || explicitlyHidden || result.after.thumbsDown,
+          );
+        }
       }
     } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
+      }
+      if (isHistoryQueue) {
+        markQueueArticleDismissed(
+          targetArticleId,
+          !prevRead || prevExplicitlyHidden || prevDisliked,
+        );
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -2101,7 +2192,9 @@
                     r="4"
                   /></svg
                 >
-                {article.author}
+                {#key `${article.id}:${article.author}`}
+                  <span bind:this={readerAuthorEl}>{article.author}</span>
+                {/key}
               </span>
             {/if}
             <span class="flex items-center gap-1">
@@ -2162,15 +2255,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            bind:this={articleTitleEl}
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={articleTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if article.ai_summary}

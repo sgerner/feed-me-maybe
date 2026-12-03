@@ -11,6 +11,7 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  historyArticles: 50,
   digests: 8,
 } as const;
 
@@ -53,11 +54,14 @@ export interface OfflineArticle {
   feed_site_url?: string | null;
   feed_category?: string | null;
   feed_open_mode?: string | null;
-  feed_enabled?: boolean | number | null;
+  feed_enabled?: boolean | null;
   cleared_at?: number | null;
   read?: boolean | null;
+  read_at?: number | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  hide_on_open?: boolean | null;
+  history_cached?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
   rejected?: boolean | null;
@@ -65,6 +69,29 @@ export interface OfflineArticle {
   combined_score?: number | null;
   offline_rank_score?: number | null;
 }
+
+export type OfflineArticleInput = Omit<
+  OfflineArticle,
+  | 'feed_enabled'
+  | 'read'
+  | 'saved'
+  | 'hidden'
+  | 'hide_on_open'
+  | 'history_cached'
+  | 'thumbs_up'
+  | 'thumbs_down'
+  | 'rejected'
+> & {
+  feed_enabled?: boolean | number | null;
+  read?: boolean | number | null;
+  saved?: boolean | number | null;
+  hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
+  history_cached?: boolean | number | null;
+  thumbs_up?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+};
 
 export interface CachedArticle extends OfflineArticle {
   cacheVersion: typeof OFFLINE_CACHE_VERSION;
@@ -109,12 +136,14 @@ export interface OfflineMutation {
 export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
+  historyArticles?: number;
   digests?: number;
 }
 
 export interface OfflineLibrarySnapshot {
-  articles?: OfflineArticle[];
-  savedArticles?: OfflineArticle[];
+  articles?: OfflineArticleInput[];
+  savedArticles?: OfflineArticleInput[];
+  historyArticles?: OfflineArticleInput[];
   digests?: OfflineDigest[];
 }
 

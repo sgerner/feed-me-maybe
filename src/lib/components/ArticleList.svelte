@@ -94,6 +94,7 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getCachedHistoryArticles,
     matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -136,9 +137,11 @@
     feed_open_mode?: string | null;
     feed_url?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
     rejected?: boolean | null;
@@ -160,8 +163,10 @@
     onSnapshotCountDelta,
     unreadOnly = false,
     savedOnly = false,
+    historyOnly = false,
     removeOnUnsave = false,
     removeOnRestore = false,
+    removeOnUnread = false,
     keepHiddenCards = false,
     allowOfflineFallback = true,
     feedbackMode = 'standard',
@@ -189,8 +194,10 @@
     onSnapshotCountDelta?: (delta: number) => void;
     unreadOnly?: boolean;
     savedOnly?: boolean;
+    historyOnly?: boolean;
     removeOnUnsave?: boolean;
     removeOnRestore?: boolean;
+    removeOnUnread?: boolean;
     keepHiddenCards?: boolean;
     allowOfflineFallback?: boolean;
     feedbackMode?: 'standard' | 'boost';
@@ -207,10 +214,14 @@
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
+  const isHistoryView = $derived(
+    historyOnly || pageStore.url.pathname === '/history',
+  );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
       savedOnly,
+      historyOnly: isHistoryView,
       feedbackMode,
       pathname: pageStore.url.pathname,
       loadMoreSearchParams,
@@ -370,7 +381,10 @@
     const willHideOnOpen =
       hideOnOpen && !article.saved && !isBoostReview && !keepHiddenCards;
     const shouldRemoveOpened =
-      !savedOnly && mode === 'tab' && (willHideOnOpen || isUnreadOnlyView);
+      !savedOnly &&
+      !isHistoryView &&
+      mode === 'tab' &&
+      (willHideOnOpen || isUnreadOnlyView);
     const articleIndex = shouldRemoveOpened
       ? articles.findIndex((a: Article) => a.id === article.id)
       : -1;
@@ -688,6 +702,7 @@
       typeof window === 'undefined' ||
       !pageStore.data.sessionId ||
       savedOnly ||
+      historyOnly ||
       (!allowOfflineFallback && navigator.onLine === false)
     )
       return;
@@ -741,8 +756,10 @@
     const shouldRemove = shouldRemoveArticleFromStream(type, {
       unreadOnly: isUnreadOnlyView,
       savedOnly,
+      historyOnly: isHistoryView,
       removeOnUnsave,
       removeOnRestore,
+      removeOnUnread,
       keepHiddenCards,
     });
     const previousRead = previousArticle?.read;
@@ -826,7 +843,15 @@
 
     if ((type === 'read' || type === 'unread') && previousArticle) {
       articles = articles.map((a: Article) =>
-        a.id === articleId ? { ...a, read: type === 'read' } : a,
+        a.id === articleId
+          ? {
+              ...a,
+              read: type === 'read',
+              ...(type === 'unread' && a.hide_on_open && !a.thumbs_down
+                ? { hidden: false, hide_on_open: false }
+                : {}),
+            }
+          : a,
       );
     }
 
@@ -958,7 +983,14 @@
 
       if ((type === 'read' || type === 'unread') && previousArticle) {
         articles = articles.map((a: Article) =>
-          a.id === articleId ? { ...a, read: previousRead } : a,
+          a.id === articleId
+            ? {
+                ...a,
+                read: previousRead,
+                hidden: previousHidden,
+                hide_on_open: previousArticle.hide_on_open,
+              }
+            : a,
         );
       }
 
@@ -1490,16 +1522,21 @@
   async function appendCachedFallbackArticles(): Promise<boolean> {
     if (!allowOfflineFallback) return false;
     try {
-      const cached = await getCachedArticles(offlineScope(), {
-        limit: 150,
-        savedOnly,
-      });
+      const cached = historyOnly
+        ? await getCachedHistoryArticles(offlineScope())
+        : await getCachedArticles(offlineScope(), {
+            limit: 150,
+            savedOnly,
+          });
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        if (!savedOnly && !historyOnly && !matchesOfflineVisibility(article))
+          return false;
+        if (historyOnly && !matchesOfflineVisibility(article, 'history'))
+          return false;
         if (feedId && article.feed_id !== feedId) return false;
         if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);
@@ -1746,8 +1783,10 @@
         shouldRemoveOfflineUpdatedArticle(updated, {
           unreadOnly: isUnreadOnlyView,
           savedOnly,
+          historyOnly: isHistoryView,
           removeOnUnsave,
           removeOnRestore,
+          removeOnUnread,
           keepHiddenCards,
           wasHiddenOrRejected,
         })
@@ -1764,8 +1803,10 @@
             ? {
                 ...item,
                 read: updated.read,
+                read_at: updated.read_at ?? item.read_at,
                 saved: updated.saved,
                 hidden: updated.hidden,
+                hide_on_open: updated.hide_on_open ?? item.hide_on_open,
                 thumbs_up: updated.thumbs_up,
                 thumbs_down: updated.thumbs_down,
                 rejected: updated.rejected ?? updated.thumbs_down,
@@ -2227,7 +2268,9 @@
         hidden: article.hidden,
         rejected: isRejectedCard,
       })}
-      {@const articleDate = article.published_at || article.fetched_at}
+      {@const articleDate = historyOnly
+        ? article.read_at || article.published_at || article.fetched_at
+        : article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||

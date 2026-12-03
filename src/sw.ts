@@ -29,7 +29,13 @@ cleanupOutdatedCaches();
 
 function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
-  if (routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved') {
+  if (
+    routePath !== '/' &&
+    routePath !== '/inbox' &&
+    routePath !== '/saved' &&
+    routePath !== '/history' &&
+    routePath !== '/search'
+  ) {
     return null;
   }
   const category = url.searchParams.get('category')?.trim() || '';
@@ -58,28 +64,35 @@ function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
-  const pageNode = {
-    type: 'data',
-    data: [
-      {
-        category: 1,
-        sort: 2,
-        articles: 3,
-        page: 4,
-        totalPages: 4,
-        totalArticles: 5,
-        initialHasMore: 6,
-        snapshotAt: 5,
-      },
-      category,
-      sort,
-      [],
-      1,
-      0,
-      false,
-    ],
-    uses: { url: 1 },
-  };
+  const pageNode =
+    routePath === '/search'
+      ? {
+          type: 'data',
+          data: [{ savedSearches: 1 }, []],
+          uses: { dependencies: ['app:reader-counts'] },
+        }
+      : {
+          type: 'data',
+          data: [
+            {
+              category: 1,
+              sort: 2,
+              articles: 3,
+              page: 4,
+              totalPages: 4,
+              totalArticles: 5,
+              initialHasMore: 6,
+              snapshotAt: 5,
+            },
+            category,
+            sort,
+            [],
+            1,
+            0,
+            false,
+          ],
+          uses: { url: 1 },
+        };
   return new Response(
     JSON.stringify({
       type: 'data',

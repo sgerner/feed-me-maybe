@@ -306,7 +306,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
+      expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -315,7 +318,41 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const savedSearchIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'saved_searches'",
+        )
+        .pluck()
+        .all();
+      expect(savedSearchIndexes).toContain('idx_saved_searches_pinned_order');
+
+      // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+          (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'backup-article',
+        'backup-feed',
+        'https://example.com/story',
+        'Replaced backup story keyword',
+        now,
+        now,
+        now,
+      );
+      db.exec('VACUUM');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Replaced'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['backup-article']);
+
       initializeDatabase();
       expect(
         db
@@ -374,7 +411,7 @@ describe('Database initialization', () => {
         });
         const matchHits = restored
           .prepare(
-            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id WHERE article_search MATCH ?',
           )
           .get('"quorumrestorecheck"') as { count: number };
         expect(matchHits.count).toBe(1);
@@ -435,16 +472,18 @@ describe('Database initialization', () => {
       try {
         registerDbFunctions(blankFtsDb);
         const row = blankFtsDb
-          .prepare('SELECT rowid FROM articles WHERE id = ?')
-          .get('backup-fts-article') as { rowid: number };
+          .prepare(
+            'SELECT fts_rowid FROM article_search_map WHERE article_id = ?',
+          )
+          .get('backup-fts-article') as { fts_rowid: number };
         blankFtsDb
           .prepare('DELETE FROM article_search WHERE rowid = ?')
-          .run(row.rowid);
+          .run(row.fts_rowid);
         blankFtsDb
           .prepare(
             "INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category) VALUES (?, ?, '', '', '', '', 'Backup Dispatch', 'Engineering')",
           )
-          .run(row.rowid, 'backup-fts-article');
+          .run(row.fts_rowid, 'backup-fts-article');
       } finally {
         blankFtsDb.close();
       }

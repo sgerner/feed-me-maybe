@@ -3,12 +3,16 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheHistoryArticles,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedHistoryArticles,
   getCachedSavedArticles,
   reconcileCachedFeed,
+  refreshOfflineArticleBodies,
 } from './store';
 export {
   enqueueOfflineMutation,
@@ -20,6 +24,7 @@ export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,
+  OfflineArticleInput,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

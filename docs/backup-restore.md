@@ -254,30 +254,30 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
       throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
     }
     const counts = Object.fromEntries(
-      ['feeds', 'articles', 'sessions', 'article_search'].map((table) => [
+      ['feeds', 'articles', 'sessions', 'article_search', 'article_search_map'].map((table) => [
         table,
         db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count,
       ]),
     );
     const missingSearch = db
       .prepare(
-        'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search s ON s.rowid = a.rowid WHERE s.rowid IS NULL OR s.article_id != a.id',
+        'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search_map m ON m.article_id = a.id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE m.fts_rowid IS NULL OR s.rowid IS NULL OR s.article_id != a.id',
       )
       .get().count;
     const orphanSearch = db
       .prepare(
-        'SELECT COUNT(*) AS count FROM article_search s LEFT JOIN articles a ON a.rowid = s.rowid LEFT JOIN feeds f ON f.id = a.feed_id WHERE a.rowid IS NULL OR f.id IS NULL',
+        'SELECT COUNT(*) AS count FROM article_search s LEFT JOIN article_search_map m ON m.fts_rowid = s.rowid AND m.article_id = s.article_id LEFT JOIN articles a ON a.id = s.article_id LEFT JOIN feeds f ON f.id = a.feed_id WHERE m.fts_rowid IS NULL OR a.id IS NULL OR f.id IS NULL',
       )
       .get().count;
-    if (missingSearch > 0 || orphanSearch > 0 || counts.articles !== counts.article_search) {
+    if (missingSearch > 0 || orphanSearch > 0 || counts.articles !== counts.article_search || counts.articles !== counts.article_search_map) {
       throw new Error(
         'article_search row parity mismatch: ' +
-          JSON.stringify({ articles: counts.articles, article_search: counts.article_search, missingSearch, orphanSearch }),
+          JSON.stringify({ articles: counts.articles, article_search: counts.article_search, article_search_map: counts.article_search_map, missingSearch, orphanSearch }),
       );
     }
     const suspectRows = db
       .prepare(
-        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search s ON s.rowid = a.rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
+        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
       )
       .all();
     const blankSearch = suspectRows.filter(
@@ -305,7 +305,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
       }
     }
     const matchQuery = db.prepare(
-      'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+      'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id WHERE article_search MATCH ?',
     );
     const matchCount = matchQuery.get('\"' + (sampleToken ?? 'healthcheck') + '\"').count;
     if (sampleToken && matchCount < 1) {

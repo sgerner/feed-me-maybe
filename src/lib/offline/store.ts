@@ -19,6 +19,7 @@ import {
   type CachedArticle,
   type CachedDigest,
   type OfflineArticle,
+  type OfflineArticleInput,
   type OfflineDigest,
   type OfflineJsonValue,
   type OfflineMutation,
@@ -53,6 +54,12 @@ function normalizeLimits(limits: OfflineStorageLimits = {}) {
     savedArticles: Math.max(
       0,
       Math.floor(limits.savedArticles ?? DEFAULT_OFFLINE_LIMITS.savedArticles),
+    ),
+    historyArticles: Math.max(
+      0,
+      Math.floor(
+        limits.historyArticles ?? DEFAULT_OFFLINE_LIMITS.historyArticles,
+      ),
     ),
     digests: Math.max(
       0,
@@ -100,7 +107,7 @@ function preserveArticleContent(
 
 function makeCachedArticle(
   scope: string,
-  article: OfflineArticle,
+  article: OfflineArticleInput,
   previous?: CachedArticle,
 ): CachedArticle {
   const timestamp = now();
@@ -143,8 +150,11 @@ function hasCachedArticleChanged(
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
     Boolean(previous.read) !== Boolean(next.read) ||
+    (previous.read_at ?? null) !== (next.read_at ?? null) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    Boolean(previous.hide_on_open) !== Boolean(next.hide_on_open) ||
+    Boolean(previous.history_cached) !== Boolean(next.history_cached) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     Boolean(previous.rejected) !== Boolean(next.rejected) ||
@@ -154,12 +164,34 @@ function hasCachedArticleChanged(
   );
 }
 
-function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
+function normalizeArticleFlags(article: OfflineArticleInput): OfflineArticle {
+  const {
+    title_highlight: _titleHighlight,
+    summary_highlight: _summaryHighlight,
+    content_highlight: _contentHighlight,
+    feed_title_highlight: _feedTitleHighlight,
+    ...rest
+  } = article as OfflineArticleInput & {
+    title_highlight?: unknown;
+    summary_highlight?: unknown;
+    content_highlight?: unknown;
+    feed_title_highlight?: unknown;
+  };
+  void _titleHighlight;
+  void _summaryHighlight;
+  void _contentHighlight;
+  void _feedTitleHighlight;
   return {
-    ...article,
+    ...rest,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
-      : {}),
+      : { feed_enabled: article.feed_enabled ?? undefined }),
+    ...(article.hide_on_open !== undefined && article.hide_on_open !== null
+      ? { hide_on_open: Boolean(article.hide_on_open) }
+      : { hide_on_open: article.hide_on_open ?? undefined }),
+    ...(article.history_cached !== undefined && article.history_cached !== null
+      ? { history_cached: Boolean(article.history_cached) }
+      : { history_cached: article.history_cached ?? undefined }),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
     hidden: Boolean(article.hidden),
@@ -209,7 +241,7 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
 
 function applyPendingIntent(
   scope: string,
-  article: OfflineArticle,
+  article: OfflineArticleInput,
   mutations: OfflineMutation[],
 ): OfflineArticle {
   return mutations
@@ -220,8 +252,14 @@ function applyPendingIntent(
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
       (current, mutation) => applyMutationToArticle(current, mutation.type),
-      article,
+      normalizeArticleFlags(article),
     );
+}
+
+function sortHistoryArticles(a: CachedArticle, b: CachedArticle): number {
+  const aRead = a.read_at ?? a.updatedAt ?? a.fetched_at ?? 0;
+  const bRead = b.read_at ?? b.updatedAt ?? b.fetched_at ?? 0;
+  return bRead - aRead || b.id.localeCompare(a.id);
 }
 
 function trimArticles(
@@ -241,14 +279,27 @@ function trimArticles(
   const saved = [...protectedSaved, ...otherSaved];
   const savedKeys = new Set(saved.map((article) => article.key));
   const nonSaved = records.filter((article) => !savedKeys.has(article.key));
-  const unreadVisible = nonSaved
+  const history = nonSaved
+    .filter(
+      (article) =>
+        article.history_cached === true &&
+        matchesOfflineVisibility(article, 'history'),
+    )
+    .sort(sortHistoryArticles)
+    .slice(0, limits.historyArticles);
+  const historyKeys = new Set(history.map((article) => article.key));
+  const remaining = nonSaved.filter(
+    (article) =>
+      article.history_cached !== true && !historyKeys.has(article.key),
+  );
+  const unreadVisible = remaining
     .filter((article) => !article.read && matchesOfflineVisibility(article))
     .sort(sortArticles);
-  const restNonSaved = nonSaved
+  const restNonSaved = remaining
     .filter((article) => article.read || !matchesOfflineVisibility(article))
     .sort(sortArticles);
   const recent = [...unreadVisible, ...restNonSaved].slice(0, limits.articles);
-  return [...saved, ...recent];
+  return [...saved, ...recent, ...history];
 }
 
 function getPendingSaveKeys(
@@ -280,7 +331,10 @@ async function getScopedArticles(scope: string): Promise<CachedArticle[]> {
         article.scope === scope &&
         article.cacheVersion === OFFLINE_CACHE_VERSION,
     )
-    .map(normalizeArticleFlags);
+    .map((article) => ({
+      ...article,
+      ...normalizeArticleFlags(article),
+    }));
 }
 
 async function commitArticleChanges(
@@ -303,7 +357,7 @@ async function commitArticleChanges(
 
 export async function cacheArticles(
   userScope: string,
-  articles: OfflineArticle[],
+  articles: OfflineArticleInput[],
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
@@ -339,7 +393,7 @@ export async function cacheArticles(
 
 export async function cacheSavedArticles(
   userScope: string,
-  articles: OfflineArticle[],
+  articles: OfflineArticleInput[],
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
@@ -406,6 +460,42 @@ export async function getCachedSavedArticles(
   limit?: number,
 ): Promise<CachedArticle[]> {
   return getCachedArticles(userScope, { savedOnly: true, limit });
+}
+
+export async function cacheHistoryArticles(
+  userScope: string,
+  articles: OfflineArticleInput[],
+  limits: OfflineStorageLimits = {},
+): Promise<void> {
+  const normalizedLimits = normalizeLimits(limits);
+  const boundedIncoming = [...articles]
+    .sort((a, b) => {
+      const aRead = a.read_at ?? a.fetched_at ?? 0;
+      const bRead = b.read_at ?? b.fetched_at ?? 0;
+      return bRead - aRead || b.id.localeCompare(a.id);
+    })
+    .slice(0, normalizedLimits.historyArticles)
+    .map((article) => ({
+      ...article,
+      read: true,
+      history_cached: true,
+    }));
+  return cacheArticles(userScope, boundedIncoming, limits);
+}
+
+export async function getCachedHistoryArticles(
+  userScope: string,
+  limit?: number,
+): Promise<CachedArticle[]> {
+  const scope = normalizeOfflineScope(userScope);
+  const maxItems =
+    limit === undefined
+      ? DEFAULT_OFFLINE_LIMITS.historyArticles
+      : Math.max(0, Math.floor(limit));
+  const articles = (await getScopedArticles(scope))
+    .filter((article) => matchesOfflineVisibility(article, 'history'))
+    .sort(sortHistoryArticles);
+  return articles.slice(0, maxItems);
 }
 
 const OFFLINE_DIGEST_SUMMARY_MAX_CHARS = 300;
@@ -893,6 +983,11 @@ export async function cacheOfflineSnapshot(
         ...article,
         saved: true,
       })),
+      ...(snapshot.historyArticles ?? []).map((article) => ({
+        ...article,
+        read: true,
+        history_cached: true,
+      })),
     ];
 
     for (const article of incomingArticles) {
@@ -1037,6 +1132,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    historyArticles?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -1048,6 +1144,9 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    historyArticles: Array.isArray(snapshot.historyArticles)
+      ? snapshot.historyArticles.filter(isOfflineArticle)
+      : [],
   });
   return true;
 }
