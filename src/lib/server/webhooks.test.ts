@@ -127,13 +127,21 @@ describe('Webhooks', () => {
     );
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await dispatchWebhookEvent({
+      const dispatchResult = await dispatchWebhookEvent({
         type: 'article.saved',
         timestamp: Date.now(),
         payload: { article: { id: 'test' } },
       });
 
+      expect(dispatchResult.queued).toBe(0);
+      expect(dispatchResult.failed).toBe(1);
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'webhook_deliver'")
+          .pluck()
+          .get(),
+      ).toBe(0);
       expect(
         db
           .prepare(
@@ -1007,5 +1015,176 @@ describe('Webhooks', () => {
     ).toBeUndefined();
 
     deleteWebhook(hookId);
+  });
+
+  it('surfaces unreadable signing secrets and headers before enqueueing or replaying while isolating healthy same-origin webhooks', async () => {
+    const db = getDb();
+    const originalSecret = process.env.APP_SECRET;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      process.env.APP_SECRET = 'd'.repeat(32);
+      const brokenSecretHookId = await createWebhook(
+        'Broken Secret Hook',
+        'https://1.1.1.1/broken-secret',
+        ['article.saved'],
+        'rotated-secret-value',
+      );
+      const brokenHeadersHookId = await createWebhook(
+        'Broken Headers Hook',
+        'https://1.1.1.1/broken-headers',
+        ['article.saved'],
+        undefined,
+        {
+          preset: 'linkding',
+          headers: { Authorization: 'Token secret-token' },
+        },
+      );
+
+      // Rotate APP_SECRET so the two earlier hooks cannot decrypt their credentials,
+      // then register a healthy sibling on the exact same https://1.1.1.1 origin.
+      process.env.APP_SECRET = 'e'.repeat(32);
+      const healthySiblingId = await createWebhook(
+        'Healthy Sibling Hook',
+        'https://1.1.1.1/healthy-sibling',
+        ['article.saved'],
+        'current-valid-secret',
+      );
+
+      // Before enqueueing or sending, getWebhooks() surfaces unreadable credentials per-webhook only.
+      const initialHooks = getWebhooks();
+      expect(
+        initialHooks.find((h) => h.id === brokenSecretHookId),
+      ).toMatchObject({
+        has_secret: 0,
+        secret_unreadable: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(
+        initialHooks.find((h) => h.id === brokenHeadersHookId),
+      ).toMatchObject({
+        has_headers: 0,
+        headers_unreadable: true,
+        last_error:
+          'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
+      });
+      expect(initialHooks.find((h) => h.id === healthySiblingId)).toMatchObject(
+        {
+          has_secret: 1,
+          secret_unreadable: false,
+          headers_unreadable: false,
+          last_error: null,
+        },
+      );
+
+      const { enqueueWebhookEvent } = await import('./webhooks');
+      const enqueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700000005000,
+        payload: {
+          article: {
+            id: 'pre-enqueue-art',
+            title: 'Pre-Enqueue Check',
+            url: 'https://example.com/pre-enqueue',
+          },
+        },
+      });
+
+      // Unreadable hooks fail BEFORE enqueueing into `jobs`; only the healthy sibling is queued.
+      expect(enqueued.queued).toBe(1);
+      expect(enqueued.failed).toBe(2);
+      const queuedJobs = db
+        .prepare(
+          "SELECT json_extract(payload, '$.webhookId') AS webhookId FROM jobs WHERE type = ?",
+        )
+        .pluck()
+        .all(WEBHOOK_DELIVER_JOB_TYPE);
+      expect(queuedJobs).toEqual([healthySiblingId]);
+
+      const brokenSecretDelivery = db
+        .prepare(
+          'SELECT id, job_id, status, attempts, error_message FROM webhook_deliveries WHERE webhook_id = ?',
+        )
+        .get(brokenSecretHookId) as {
+        id: string;
+        job_id: string | null;
+        status: string;
+        attempts: number;
+        error_message: string;
+      };
+      expect(brokenSecretDelivery).toMatchObject({
+        job_id: null,
+        status: 'failed',
+        attempts: 0,
+      });
+      expect(brokenSecretDelivery.error_message).toContain(
+        'Webhook signing secret is unreadable',
+      );
+
+      // Drain due jobs: only the healthy sibling sends a network request.
+      await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+        'https://1.1.1.1/healthy-sibling',
+      );
+
+      // Replaying or testing while the signing secret is still unreadable fails pre-enqueue / pre-send with 0 jobs and 0 network calls.
+      fetchMock.mockClear();
+      const failedReplay = await replayWebhookDelivery(
+        brokenSecretHookId,
+        brokenSecretDelivery.id,
+      );
+      expect(failedReplay.status).toBe('failed');
+      expect(failedReplay.attempts).toBe(0);
+      expect(failedReplay.error_message).toContain(
+        'Webhook signing secret is unreadable',
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = ? AND json_extract(payload, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(WEBHOOK_DELIVER_JOB_TYPE, brokenSecretHookId),
+      ).toBe(0);
+
+      const failedTest = await testWebhook(brokenSecretHookId);
+      expect(failedTest).toEqual({
+        ok: false,
+        status: null,
+        durationMs: 0,
+        error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Healthy sibling remains completely unaffected on the shared origin.
+      expect(
+        getWebhooks().find((h) => h.id === healthySiblingId)?.last_error,
+      ).toBeNull();
+
+      // Once APP_SECRET is restored, replaying the stored delivery enqueues and succeeds.
+      process.env.APP_SECRET = 'd'.repeat(32);
+      const recoveredReplay = await replayWebhookDelivery(
+        brokenSecretHookId,
+        brokenSecretDelivery.id,
+      );
+      expect(recoveredReplay.status).toBe('delivered');
+      expect(recoveredReplay.response_status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      deleteWebhook(brokenSecretHookId);
+      deleteWebhook(brokenHeadersHookId);
+      deleteWebhook(healthySiblingId);
+    } finally {
+      errorLog.mockRestore();
+      if (originalSecret === undefined) {
+        delete process.env.APP_SECRET;
+      } else {
+        process.env.APP_SECRET = originalSecret;
+      }
+    }
   });
 });

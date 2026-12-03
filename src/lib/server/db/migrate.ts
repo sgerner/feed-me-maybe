@@ -753,7 +753,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 24,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {
       ensureColumn(db, 'webhooks', 'preset', "TEXT NOT NULL DEFAULT 'json'");
@@ -915,6 +915,9 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'webhooks', 'preset', "TEXT NOT NULL DEFAULT 'json'");
   ensureColumn(db, 'webhooks', 'headers', 'TEXT');
   db.prepare(
+    "CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE, job_id TEXT, event_type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4, response_status INTEGER, duration_ms INTEGER, error_message TEXT NOT NULL DEFAULT '', next_retry_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  ).run();
+  db.prepare(
     "CREATE TABLE IF NOT EXISTS app_error_logs (id TEXT PRIMARY KEY, source TEXT NOT NULL, message TEXT NOT NULL, details TEXT DEFAULT '{}', path TEXT DEFAULT '', method TEXT DEFAULT '', stack TEXT DEFAULT '', created_at INTEGER NOT NULL)",
   ).run();
 
@@ -958,6 +961,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed')",
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_created ON webhook_deliveries (webhook_id, created_at DESC)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

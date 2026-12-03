@@ -353,6 +353,42 @@ describe('webhooks API request bodies', () => {
         params: { id: hookId },
         locals: { sessionId: 'test-session' },
       } as Parameters<typeof DELETE_BY_ID>[0]);
+
+      // Verify manual save surfaces 409 before enqueueing when a signing secret is unreadable
+      const signedCreated = await send(
+        POST,
+        'POST',
+        JSON.stringify({
+          name: 'Signed Manual Save Hook',
+          url: 'https://1.1.1.1/signed-save',
+          events: ['article.manual_save'],
+          secret: 'initial-signing-secret',
+        }),
+      );
+      const { id: signedHookId } = await signedCreated.json();
+      db.prepare('UPDATE webhooks SET secret = ? WHERE id = ?').run(
+        'v1:corrupted:ciphertext',
+        signedHookId,
+      );
+      fetchMock.mockClear();
+
+      const blockedSaveRes = await MANUAL_SAVE_ARTICLE({
+        params: { id: 'api-art-1' },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+      expect(blockedSaveRes.status).toBe(409);
+      const blockedSaveBody = await blockedSaveRes.json();
+      expect(blockedSaveBody.error).toContain(
+        'Webhook signing secret is unreadable',
+      );
+      expect(blockedSaveBody.queued).toBe(0);
+      expect(blockedSaveBody.failed).toBe(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await DELETE_BY_ID({
+        params: { id: signedHookId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof DELETE_BY_ID>[0]);
     } finally {
       errorLog.mockRestore();
     }

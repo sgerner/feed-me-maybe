@@ -75,9 +75,12 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     vi.mocked(fetchFeed).mockReset();
     vi.mocked(fetchRedditSource).mockReset();
     vi.mocked(broadcast).mockReset();
-    vi.mocked(dispatchWebhookEvent)
-      .mockReset()
-      .mockResolvedValue({ queued: 0, deliveryIds: [] });
+    vi.mocked(dispatchWebhookEvent).mockReset().mockResolvedValue({
+      queued: 0,
+      failed: 0,
+      deliveryIds: [],
+      errors: [],
+    });
     vi.mocked(wakePoller).mockReset();
   });
 

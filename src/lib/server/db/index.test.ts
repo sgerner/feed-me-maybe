@@ -319,7 +319,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 24]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -336,6 +336,94 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Simulate upgrading from production v13 (legacy webhooks table without preset/headers,
+      // legacy idx_jobs_prunable_completed without webhook_deliver) AND with coordinated
+      // sibling migrations 14..23 already recorded in schema_migrations, plus a second startup.
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 24;
+        DROP TABLE IF EXISTS webhook_deliveries;
+        DROP TABLE IF EXISTS webhooks;
+        CREATE TABLE webhooks (
+          id TEXT PRIMARY KEY,
+          url TEXT NOT NULL,
+          name TEXT NOT NULL,
+          secret TEXT,
+          events TEXT NOT NULL DEFAULT '[]',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+        CREATE INDEX idx_jobs_prunable_completed
+          ON jobs (completed_at)
+          WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process') AND status IN ('completed', 'failed');
+      `);
+      db.prepare(
+        'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'v13-hook',
+        'https://1.1.1.1/v13',
+        'Legacy v13 Hook',
+        'plain-secret',
+        '["article.saved"]',
+        now,
+        now,
+      );
+      const insertCoordMigration = db.prepare(
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+      );
+      for (let v = 14; v <= 23; v += 1) {
+        insertCoordMigration.run(v, `coordinated_slot_${v}`, now);
+      }
+
+      initializeDatabase();
+      // Second startup on the upgraded combined schema must also be idempotent.
+      initializeDatabase();
+
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 22, 23, 24,
+      ]);
+      expect(
+        db
+          .prepare(
+            'SELECT id, preset, headers, secret FROM webhooks WHERE id = ?',
+          )
+          .get('v13-hook'),
+      ).toEqual({
+        id: 'v13-hook',
+        preset: 'json',
+        headers: null,
+        secret: 'plain-secret',
+      });
+      const prunableIndexSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_prunable_completed'",
+        )
+        .pluck()
+        .get() as string;
+      expect(prunableIndexSql).toContain("'webhook_deliver'");
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'webhook_deliveries' AND sql IS NOT NULL ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_webhook_deliveries_completed',
+        'idx_webhook_deliveries_webhook_created',
+      ]);
+      db.exec(`
+        DELETE FROM webhooks WHERE id = 'v13-hook';
+        DELETE FROM schema_migrations WHERE version BETWEEN 14 AND 23;
+      `);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');

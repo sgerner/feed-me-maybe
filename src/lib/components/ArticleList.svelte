@@ -71,8 +71,6 @@
     mergeLiveArticles,
   } from '#lib/client/live-articles.ts';
   import {
-    copyArticleLink,
-    copyArticleMarkdownLink,
     executeArticleTriage,
     sendArticleToExternalService,
     shareArticleLink,
@@ -939,11 +937,6 @@
         void sendArticleToExternalService(focusedArticle);
         return true;
       }
-      if (e.key === 'C' || e.key === 'c') {
-        e.preventDefault();
-        void copyArticleLink(focusedArticle);
-        return true;
-      }
       return false;
     }
 
@@ -1273,7 +1266,7 @@
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
     const fallbackMenuHeight =
-      savedOnly || window.innerWidth >= 768 ? 250 : 298;
+      savedOnly || window.innerWidth >= 768 ? 154 : 202;
     const measuredMenuHeight = menu
       ? Math.max(
           menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
@@ -2626,62 +2619,6 @@
                         /></svg
                       >
                       Send to external service
-                    </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Copy link for {article.title}"
-                      title="Copy link (Shift+C)"
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void copyArticleLink(article);
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                        ><path
-                          d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
-                        /><path
-                          d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
-                        /></svg
-                      >
-                      Copy link
-                    </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Copy Markdown link for {article.title}"
-                      title="Copy Markdown link"
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void copyArticleMarkdownLink(article);
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                        ><rect width="20" height="14" x="2" y="5" rx="2" /><path
-                          d="M6 15V9l2.5 3L11 9v6"
-                        /><path d="m16 9 2 3 2-3" /><path d="M18 12v3" /></svg
-                      >
-                      Copy Markdown link
                     </button>
                     <button
                       type="button"

@@ -23,10 +23,7 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
-  copyArticleLink,
-  copyArticleMarkdownLink,
   executeArticleTriage,
-  formatMarkdownArticleLink,
   sendArticleToExternalService,
   shareArticleLink,
   toOfflineMutationType,
@@ -134,40 +131,6 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
 
-  it('copies bare article URL and escaped Markdown links', async () => {
-    const writeText = vi.fn(async () => undefined);
-    vi.stubGlobal('navigator', { onLine: true, clipboard: { writeText } });
-
-    expect(
-      formatMarkdownArticleLink({
-        title: 'Release [v2.0] \\ Notes\nExtra',
-        url: 'https://example.com/path_(test)?a=1 b=2',
-      }),
-    ).toBe(
-      '[Release \\[v2.0\\] \\\\ Notes Extra](https://example.com/path_%28test%29?a=1%20b=2)',
-    );
-
-    const copiedUrl = await copyArticleLink({
-      url: 'https://example.com/bare',
-    });
-    expect(copiedUrl).toBe(true);
-    expect(writeText).toHaveBeenCalledWith('https://example.com/bare');
-    expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
-
-    const copiedMd = await copyArticleMarkdownLink({
-      title: 'Hello [World]',
-      url: 'https://example.com/md(1)',
-    });
-    expect(copiedMd).toBe(true);
-    expect(writeText).toHaveBeenLastCalledWith(
-      '[Hello \\[World\\]](https://example.com/md%281%29)',
-    );
-    expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'Markdown link copied',
-      'success',
-    );
-  });
-
   it('sends article to external service without mutating local triage or offline state', async () => {
     mocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({ success: true, queued: 2, deliveryIds: ['d1', 'd2'] }),
@@ -198,6 +161,22 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenLastCalledWith(
       'No active external save webhooks configured — add one in Settings → Webhooks',
       'info',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error:
+            'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+        },
+        { status: 409 },
+      ),
+    );
+    const unreadable = await sendArticleToExternalService({ id: 'art-3' });
+    expect(unreadable).toEqual({ ok: false, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      'error',
     );
   });
 

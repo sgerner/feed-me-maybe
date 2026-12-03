@@ -32,6 +32,8 @@ export {
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
 const UNREADABLE_SECRET_ERROR =
   'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.';
+const UNREADABLE_HEADERS_ERROR =
+  'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.';
 const REBIND_WILDCARD_REGEX =
   /(?:^|\.)(\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3})\.(?:nip\.io|sslip\.io|xip\.io)$/i;
 const HEADER_NAME_REGEX = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -223,6 +225,44 @@ function revealHeaders(
 
 function isHeadersUnreadable(stored: string | null | undefined): boolean {
   return Boolean(stored && revealHeaders(stored) === null);
+}
+
+function getUnreadableCredentialError(hook: {
+  secret?: string | null;
+  headers?: string | null;
+}): string | null {
+  if (isSecretUnreadable(hook.secret)) {
+    return UNREADABLE_SECRET_ERROR;
+  }
+  if (isHeadersUnreadable(hook.headers)) {
+    return UNREADABLE_HEADERS_ERROR;
+  }
+  return null;
+}
+
+function recordWebhookDiagnosticFailure(params: {
+  webhookId: string;
+  deliveryId: string;
+  url: string;
+  event: string;
+  error: unknown;
+  attempt?: number;
+}): void {
+  const target = logSafeWebhookTarget(params.url);
+  console.error(`[webhook] Failed to send to ${target}:`, params.error);
+  recordAppError({
+    source: 'webhooks',
+    error: params.error,
+    details: {
+      webhookId: params.webhookId,
+      deliveryId: params.deliveryId,
+      target,
+      event: params.event,
+      ...(typeof params.attempt === 'number'
+        ? { attempt: params.attempt }
+        : {}),
+    },
+  });
 }
 
 export async function validatePublicUrlWithDns(
@@ -613,10 +653,16 @@ function toDeliverySummary(row: RawWebhookDeliveryRow): WebhookDeliverySummary {
   };
 }
 
-export function enqueueWebhookEvent(event: WebhookEvent): {
+export type EnqueueWebhookEventResult = {
   queued: number;
+  failed: number;
   deliveryIds: string[];
-} {
+  errors: string[];
+};
+
+export function enqueueWebhookEvent(
+  event: WebhookEvent,
+): EnqueueWebhookEventResult {
   const db = getDb();
   const now = Date.now();
   const payloadEvent: WebhookEvent = {
@@ -626,18 +672,41 @@ export function enqueueWebhookEvent(event: WebhookEvent): {
   };
   const serializedPayload = JSON.stringify(payloadEvent);
 
-  const deliveryIds = db
+  const outcome = db
     .transaction(() => {
       const hooks = db
-        .prepare('SELECT id, events FROM webhooks WHERE enabled = 1')
-        .all() as Array<{ id: string; events: string }>;
+        .prepare(
+          'SELECT id, url, events, secret, headers FROM webhooks WHERE enabled = 1',
+        )
+        .all() as Array<{
+        id: string;
+        url: string;
+        events: string;
+        secret: string | null;
+        headers: string | null;
+      }>;
 
-      const ids: string[] = [];
-      const insertDelivery = db.prepare(
+      const deliveryIds: string[] = [];
+      const blockedFailures: Array<{
+        webhookId: string;
+        deliveryId: string;
+        url: string;
+        errorMessage: string;
+      }> = [];
+      let queued = 0;
+
+      const insertQueuedDelivery = db.prepare(
         `INSERT INTO webhook_deliveries (
           id, webhook_id, job_id, event_type, payload, status,
           attempts, max_attempts, error_message, created_at, updated_at
         ) VALUES (?, ?, NULL, ?, ?, 'queued', 0, ?, '', ?, ?)`,
+      );
+      const insertFailedDelivery = db.prepare(
+        `INSERT INTO webhook_deliveries (
+          id, webhook_id, job_id, event_type, payload, status,
+          attempts, max_attempts, response_status, duration_ms,
+          error_message, next_retry_at, completed_at, created_at, updated_at
+        ) VALUES (?, ?, NULL, ?, ?, 'failed', 0, ?, NULL, 0, ?, NULL, ?, ?, ?)`,
       );
       const attachJob = db.prepare(
         'UPDATE webhook_deliveries SET job_id = ? WHERE id = ?',
@@ -648,7 +717,30 @@ export function enqueueWebhookEvent(event: WebhookEvent): {
           continue;
         }
         const deliveryId = crypto.randomUUID();
-        insertDelivery.run(
+        const unreadableError = getUnreadableCredentialError(hook);
+        if (unreadableError) {
+          insertFailedDelivery.run(
+            deliveryId,
+            hook.id,
+            payloadEvent.type,
+            serializedPayload,
+            DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
+            unreadableError,
+            now,
+            now,
+            now,
+          );
+          blockedFailures.push({
+            webhookId: hook.id,
+            deliveryId,
+            url: hook.url,
+            errorMessage: unreadableError,
+          });
+          deliveryIds.push(deliveryId);
+          continue;
+        }
+
+        insertQueuedDelivery.run(
           deliveryId,
           hook.id,
           payloadEvent.type,
@@ -662,27 +754,42 @@ export function enqueueWebhookEvent(event: WebhookEvent): {
           maxAttempts: DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
         });
         attachJob.run(job.id, deliveryId);
-        ids.push(deliveryId);
+        queued += 1;
+        deliveryIds.push(deliveryId);
       }
 
-      return ids;
+      return { queued, deliveryIds, blockedFailures };
     })
     .immediate();
 
-  if (deliveryIds.length > 0) {
+  for (const blocked of outcome.blockedFailures) {
+    recordWebhookDiagnosticFailure({
+      webhookId: blocked.webhookId,
+      deliveryId: blocked.deliveryId,
+      url: blocked.url,
+      event: payloadEvent.type,
+      error: new WebhookDeliveryError(blocked.errorMessage, {
+        permanent: true,
+        durationMs: 0,
+      }),
+    });
+  }
+
+  if (outcome.queued > 0) {
     wakePoller();
   }
 
   return {
-    queued: deliveryIds.length,
-    deliveryIds,
+    queued: outcome.queued,
+    failed: outcome.blockedFailures.length,
+    deliveryIds: outcome.deliveryIds,
+    errors: outcome.blockedFailures.map((item) => item.errorMessage),
   };
 }
 
-export async function dispatchWebhookEvent(event: WebhookEvent): Promise<{
-  queued: number;
-  deliveryIds: string[];
-}> {
+export async function dispatchWebhookEvent(
+  event: WebhookEvent,
+): Promise<EnqueueWebhookEventResult> {
   const queuedResult = enqueueWebhookEvent(event);
   if (queuedResult.queued === 0) {
     return queuedResult;
@@ -696,10 +803,9 @@ export async function dispatchWebhookEvent(event: WebhookEvent): Promise<{
   return queuedResult;
 }
 
-export async function dispatchManualArticleSave(articleId: string): Promise<{
-  queued: number;
-  deliveryIds: string[];
-}> {
+export async function dispatchManualArticleSave(
+  articleId: string,
+): Promise<EnqueueWebhookEventResult> {
   const db = getDb();
   const payload = buildArticleWebhookPayload(articleId, db);
   if (!payload) {
@@ -729,13 +835,10 @@ async function sendWebhook(
 
   const customHeaders = revealHeaders(hook.headers);
   if (hook.headers && customHeaders === null) {
-    throw new WebhookDeliveryError(
-      'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
-      {
-        permanent: true,
-        durationMs: Math.max(0, Date.now() - startedAt),
-      },
-    );
+    throw new WebhookDeliveryError(UNREADABLE_HEADERS_ERROR, {
+      permanent: true,
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
   }
 
   let safeUrl: string;
@@ -895,18 +998,13 @@ export async function executeWebhookDeliveryJob(
       delivered: true,
     };
   } catch (err) {
-    const target = logSafeWebhookTarget(hook.url);
-    console.error(`[webhook] Failed to send to ${target}:`, err);
-    recordAppError({
-      source: 'webhooks',
+    recordWebhookDiagnosticFailure({
+      webhookId: hook.id,
+      deliveryId,
+      url: hook.url,
+      event: parsedEvent.type,
       error: err,
-      details: {
-        webhookId: hook.id,
-        deliveryId,
-        target,
-        event: parsedEvent.type,
-        attempt: job.attempts,
-      },
+      attempt: job.attempts,
     });
     throw err;
   }
@@ -918,8 +1016,15 @@ export async function replayWebhookDelivery(
 ): Promise<WebhookDeliverySummary> {
   const db = getDb();
   const hook = db
-    .prepare('SELECT id FROM webhooks WHERE id = ?')
-    .get(webhookId) as { id: string } | undefined;
+    .prepare('SELECT id, url, secret, headers FROM webhooks WHERE id = ?')
+    .get(webhookId) as
+    | {
+        id: string;
+        url: string;
+        secret: string | null;
+        headers: string | null;
+      }
+    | undefined;
   if (!hook) {
     throw new WebhookNotFoundError(webhookId);
   }
@@ -932,6 +1037,45 @@ export async function replayWebhookDelivery(
   }
 
   const now = Date.now();
+  const unreadableError = getUnreadableCredentialError(hook);
+  if (unreadableError) {
+    db.transaction(() => {
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type = ?
+           AND status = 'queued'
+           AND json_valid(payload) = 1
+           AND json_extract(payload, '$.deliveryId') = ?`,
+      ).run(WEBHOOK_DELIVER_JOB_TYPE, deliveryId);
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'failed', attempts = 0, job_id = NULL,
+             response_status = NULL, duration_ms = 0, error_message = ?,
+             next_retry_at = NULL, completed_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(unreadableError, now, now, deliveryId);
+    }).immediate();
+
+    recordWebhookDiagnosticFailure({
+      webhookId: hook.id,
+      deliveryId,
+      url: hook.url,
+      event: existing.event_type,
+      error: new WebhookDeliveryError(unreadableError, {
+        permanent: true,
+        durationMs: 0,
+      }),
+    });
+
+    const failedRow = db
+      .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
+      .get(deliveryId) as RawWebhookDeliveryRow | undefined;
+    if (!failedRow) {
+      throw new WebhookDeliveryNotFoundError(deliveryId);
+    }
+    return toDeliverySummary(failedRow);
+  }
+
   db.transaction(() => {
     const job = enqueueWebhookDelivery(deliveryId, webhookId, {
       replay: true,
@@ -985,6 +1129,41 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
     },
   };
 
+  const unreadableError = getUnreadableCredentialError(hook);
+  if (unreadableError) {
+    db.prepare(
+      `INSERT INTO webhook_deliveries (
+        id, webhook_id, job_id, event_type, payload, status,
+        attempts, max_attempts, response_status, duration_ms,
+        error_message, next_retry_at, completed_at, created_at, updated_at
+      ) VALUES (?, ?, NULL, 'webhook.test', ?, 'failed', 0, 1, NULL, 0, ?, NULL, ?, ?, ?)`,
+    ).run(
+      deliveryId,
+      hook.id,
+      JSON.stringify(event),
+      unreadableError,
+      startedAt,
+      startedAt,
+      startedAt,
+    );
+    recordWebhookDiagnosticFailure({
+      webhookId: hook.id,
+      deliveryId,
+      url: hook.url,
+      event: 'webhook.test',
+      error: new WebhookDeliveryError(unreadableError, {
+        permanent: true,
+        durationMs: 0,
+      }),
+    });
+    return {
+      ok: false,
+      status: null,
+      durationMs: 0,
+      error: unreadableError,
+    };
+  }
+
   try {
     const { status, durationMs } = await sendWebhook(hook, event, deliveryId);
     const completedAt = Date.now();
@@ -1020,7 +1199,6 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
     const status = typeof err?.status === 'number' ? err.status : null;
     const errorMessage =
       err instanceof Error ? err.message : 'Webhook test failed';
-    const target = logSafeWebhookTarget(hook.url);
 
     db.prepare(
       `INSERT INTO webhook_deliveries (
@@ -1039,15 +1217,12 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
       startedAt,
       completedAt,
     );
-    recordAppError({
-      source: 'webhooks',
+    recordWebhookDiagnosticFailure({
+      webhookId: hook.id,
+      deliveryId,
+      url: hook.url,
+      event: 'webhook.test',
       error: err,
-      details: {
-        webhookId: hook.id,
-        deliveryId,
-        target,
-        event: 'webhook.test',
-      },
     });
     return {
       ok: false,
@@ -1070,6 +1245,7 @@ export type PublicWebhookRow = {
   has_secret: number;
   secret_unreadable: boolean;
   has_headers: number;
+  headers_unreadable: boolean;
   deliveries: WebhookDeliverySummary[];
   failed_deliveries_count: number;
   last_error: string | null;
@@ -1081,8 +1257,7 @@ export function getWebhooks(): PublicWebhookRow[] {
   const db = getDb();
   const hooks = db
     .prepare(
-      `SELECT id, name, url, preset, events, secret, enabled, created_at, updated_at,
-        CASE WHEN headers IS NOT NULL AND headers != '' THEN 1 ELSE 0 END AS has_headers
+      `SELECT id, name, url, preset, events, secret, headers, enabled, created_at, updated_at
        FROM webhooks ORDER BY created_at DESC`,
     )
     .all() as Array<{
@@ -1092,10 +1267,10 @@ export function getWebhooks(): PublicWebhookRow[] {
     preset: string | null;
     events: string;
     secret: string | null;
+    headers: string | null;
     enabled: number;
     created_at: number;
     updated_at: number;
-    has_headers: number;
   }>;
 
   const deliveriesByHookId = new Map<string, WebhookDeliverySummary[]>();
@@ -1122,14 +1297,14 @@ export function getWebhooks(): PublicWebhookRow[] {
     )
     .all() as Array<{ message: string; details: string; created_at: number }>;
 
-  const latestErrorLogByHookId = new Map<
-    string,
-    { message: string; failedAt: number; event?: string }
-  >();
-  const latestErrorLogByTarget = new Map<
-    string,
-    { message: string; failedAt: number; event?: string }
-  >();
+  type LoggedFailureEntry = {
+    message: string;
+    failedAt: number;
+    event?: string;
+    hasDeliveryId: boolean;
+  };
+  const latestErrorLogByHookId = new Map<string, LoggedFailureEntry>();
+  const latestErrorLogByTarget = new Map<string, LoggedFailureEntry>();
   const webhookIdsByTarget = new Map<string, string[]>();
 
   for (const hook of hooks) {
@@ -1143,12 +1318,15 @@ export function getWebhooks(): PublicWebhookRow[] {
     try {
       const parsed = JSON.parse(row.details || '{}') as {
         webhookId?: string;
+        deliveryId?: string;
         target?: string;
         event?: string;
       };
-      const entry = {
+      const entry: LoggedFailureEntry = {
         message: row.message,
         failedAt: row.created_at,
+        hasDeliveryId:
+          typeof parsed.deliveryId === 'string' && parsed.deliveryId.length > 0,
         ...(typeof parsed.event === 'string' ? { event: parsed.event } : {}),
       };
       const hasWebhookId =
@@ -1169,11 +1347,17 @@ export function getWebhooks(): PublicWebhookRow[] {
     }
   }
 
-  return hooks.map(({ secret: rawSecret, ...hook }) => {
+  return hooks.map(({ secret: rawSecret, headers: rawHeaders, ...hook }) => {
     const hasStoredSecret =
       typeof rawSecret === 'string' && rawSecret.length > 0;
     const revealedSecret = hasStoredSecret ? revealSecret(rawSecret) : '';
     const secretUnreadable = hasStoredSecret && !revealedSecret;
+
+    const hasStoredHeaders =
+      typeof rawHeaders === 'string' && rawHeaders.length > 0;
+    const headersUnreadable =
+      hasStoredHeaders && isHeadersUnreadable(rawHeaders);
+
     const deliveries = deliveriesByHookId.get(hook.id) || [];
     const latestDelivery = deliveries[0] || null;
     const target = logSafeWebhookTarget(hook.url);
@@ -1190,7 +1374,17 @@ export function getWebhooks(): PublicWebhookRow[] {
       event?: string;
     } | null = null;
     if (latestDelivery) {
-      if (latestDelivery.status === 'retrying') {
+      if (
+        loggedFailure &&
+        !loggedFailure.hasDeliveryId &&
+        loggedFailure.failedAt > latestDelivery.updated_at
+      ) {
+        activeFailure = {
+          message: loggedFailure.message,
+          failedAt: loggedFailure.failedAt,
+          ...(loggedFailure.event ? { event: loggedFailure.event } : {}),
+        };
+      } else if (latestDelivery.status === 'retrying') {
         activeFailure = {
           message: latestDelivery.error_message || 'Delivery retrying',
           failedAt: latestDelivery.updated_at,
@@ -1206,12 +1400,22 @@ export function getWebhooks(): PublicWebhookRow[] {
           event: latestDelivery.event_type,
         };
       }
-    } else {
-      activeFailure = loggedFailure;
+    } else if (loggedFailure) {
+      activeFailure = {
+        message: loggedFailure.message,
+        failedAt: loggedFailure.failedAt,
+        ...(loggedFailure.event ? { event: loggedFailure.event } : {}),
+      };
     }
-    const failure = secretUnreadable
+
+    const unreadableError = secretUnreadable
+      ? UNREADABLE_SECRET_ERROR
+      : headersUnreadable
+        ? UNREADABLE_HEADERS_ERROR
+        : null;
+    const failure = unreadableError
       ? {
-          message: UNREADABLE_SECRET_ERROR,
+          message: unreadableError,
           failedAt:
             activeFailure?.failedAt ??
             loggedFailure?.failedAt ??
@@ -1231,11 +1435,11 @@ export function getWebhooks(): PublicWebhookRow[] {
       preset: hook.preset || 'json',
       has_secret: hasStoredSecret && Boolean(revealedSecret) ? 1 : 0,
       secret_unreadable: secretUnreadable,
+      has_headers: hasStoredHeaders && !headersUnreadable ? 1 : 0,
+      headers_unreadable: headersUnreadable,
       deliveries,
       failed_deliveries_count: failedDeliveriesCount,
-      last_error: secretUnreadable
-        ? UNREADABLE_SECRET_ERROR
-        : (activeFailure?.message ?? null),
+      last_error: unreadableError ?? activeFailure?.message ?? null,
       last_error_at: activeFailure?.failedAt ?? null,
       last_failure: failure,
     };

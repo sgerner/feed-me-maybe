@@ -1068,7 +1068,12 @@
                   >
                     {presetLabel(hook.preset)}
                   </span>
-                  {#if hook.has_headers}
+                  {#if hook.headers_unreadable}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >Headers unreadable</span
+                    >
+                  {:else if hook.has_headers}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
                       >Encrypted headers</span
@@ -1090,7 +1095,7 @@
                       >Unsigned</span
                     >
                   {/if}
-                  {#if hook.last_error && (!hook.secret_unreadable || hook.last_error_at)}
+                  {#if hook.last_error && ((!hook.secret_unreadable && !hook.headers_unreadable) || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
                       >Delivery failed</span
@@ -1407,11 +1412,13 @@
                       type="password"
                       bind:value={editAuthToken}
                       disabled={editClearHeaders}
-                      placeholder={hook.has_headers
-                        ? 'Leave blank to keep existing encrypted headers'
-                        : editPresetInfo.authScheme
-                          ? `${editPresetInfo.authScheme} <your-api-token>`
-                          : 'Optional Authorization token'}
+                      placeholder={hook.headers_unreadable
+                        ? 'Enter a new token to replace unreadable encrypted headers'
+                        : hook.has_headers
+                          ? 'Leave blank to keep existing encrypted headers'
+                          : editPresetInfo.authScheme
+                            ? `${editPresetInfo.authScheme} <your-api-token>`
+                            : 'Optional Authorization token'}
                       class="input glass-input text-sm"
                     />
                   </label>
@@ -1467,7 +1474,7 @@
                       {/each}
                     </div>
                   {/if}
-                  {#if hook.has_headers}
+                  {#if hook.has_headers || hook.headers_unreadable}
                     <label class="flex items-center gap-2 pt-1 text-xs">
                       <input
                         type="checkbox"

@@ -13,9 +13,25 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 
   try {
     const result = await dispatchManualArticleSave(id);
+    if (result.queued === 0 && result.failed > 0) {
+      return Response.json(
+        {
+          error:
+            result.errors[0] ||
+            'Failed to send article to external service due to unreadable webhook credentials',
+          queued: 0,
+          failed: result.failed,
+          deliveryIds: result.deliveryIds,
+        },
+        { status: 409 },
+      );
+    }
     return Response.json({
       success: true,
       queued: result.queued,
+      ...(result.failed > 0
+        ? { failed: result.failed, warning: result.errors[0] }
+        : {}),
       deliveryIds: result.deliveryIds,
     });
   } catch (err: any) {

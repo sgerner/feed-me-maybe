@@ -201,49 +201,6 @@ export async function shareArticleLink(
   }
 }
 
-export function formatMarkdownArticleLink(article: {
-  title: string;
-  url: string;
-}): string {
-  const rawTitle = (article.title || '').replace(/\s+/g, ' ').trim();
-  const titleText = rawTitle || article.url.trim();
-  const escapedTitle = titleText.replace(/([\\[\]])/g, '\\$1');
-  const escapedUrl = article.url
-    .trim()
-    .replace(/ /g, '%20')
-    .replace(/\(/g, '%28')
-    .replace(/\)/g, '%29');
-  return `[${escapedTitle}](${escapedUrl})`;
-}
-
-export async function copyArticleLink(
-  article: { url: string },
-  copiedMessage = 'Link copied',
-): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(article.url);
-    addToast(copiedMessage, 'success');
-    return true;
-  } catch {
-    addToast('Could not copy link', 'error');
-    return false;
-  }
-}
-
-export async function copyArticleMarkdownLink(
-  article: { title: string; url: string },
-  copiedMessage = 'Markdown link copied',
-): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(formatMarkdownArticleLink(article));
-    addToast(copiedMessage, 'success');
-    return true;
-  } catch {
-    addToast('Could not copy Markdown link', 'error');
-    return false;
-  }
-}
-
 export async function sendArticleToExternalService(article: {
   id: string;
   title?: string;
@@ -260,6 +217,8 @@ export async function sendArticleToExternalService(article: {
     const payload = (await res.json().catch(() => ({}))) as {
       success?: boolean;
       queued?: number;
+      failed?: number;
+      warning?: string;
       error?: string;
     };
 
@@ -277,12 +236,16 @@ export async function sendArticleToExternalService(article: {
       return { ok: true, queued: 0 };
     }
 
-    addToast(
-      queued === 1
-        ? 'Sent to external service'
-        : `Sent to ${queued} external services`,
-      'success',
-    );
+    if (payload.warning) {
+      addToast(payload.warning, 'warning');
+    } else {
+      addToast(
+        queued === 1
+          ? 'Sent to external service'
+          : `Sent to ${queued} external services`,
+        'success',
+      );
+    }
     return { ok: true, queued };
   } catch {
     addToast('Could not send to external service', 'error');

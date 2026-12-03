@@ -3099,10 +3099,15 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema includes PR #156 migration version 14
+    // Schema includes PR #156 coordinated migration version 24
     expect(
-      db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+      db
+        .prepare(
+          "SELECT version FROM schema_migrations WHERE name = 'webhooks_presets_and_durable_deliveries'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(24);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
