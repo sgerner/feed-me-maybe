@@ -814,7 +814,13 @@ function hadPriorUnreadSearchState(
           SELECT 1
           FROM user_interactions ui
           WHERE ui.article_id = ?
-            AND ui.interaction_type IN ('open', 'read')
+            AND (
+              ui.interaction_type = 'read'
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.already_read'), 0) = 0
+              )
+            )
             AND ${ACTIVE_INTERACTION_SQL}
         ) AS had_interaction
     `,
@@ -822,6 +828,64 @@ function hadPriorUnreadSearchState(
     .get(articleId, articleId) as
     { had_history: number; had_interaction: number } | undefined;
   return Boolean(row?.had_history || row?.had_interaction);
+}
+
+function hadPriorVisibleSearchState(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.hidden') = 0
+            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
+            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type IN ('hide', 'thumbs_down')
+            AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.reason'), '') != 'preference_model'
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions pref
+          WHERE pref.article_id = ?
+            AND pref.interaction_type = 'hide'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
+            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions restore_ui
+              WHERE restore_ui.article_id = pref.article_id
+                AND restore_ui.interaction_type IN ('unhide', 'boost')
+                AND restore_ui.timestamp >= pref.timestamp
+                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            )
+        ) AS has_unrestored_pref_hide
+    `,
+    )
+    .get(articleId, articleId, articleId) as
+    | {
+        had_history: number;
+        had_interaction: number;
+        has_unrestored_pref_hide: number;
+      }
+    | undefined;
+  if (!row || row.has_unrestored_pref_hide) {
+    return false;
+  }
+  return Boolean(row.had_history || row.had_interaction);
 }
 
 export function findSearchNeighbors(
@@ -849,7 +913,8 @@ export function findSearchNeighbors(
                a.saved,
                a.hidden,
                a.rejected,
-               a.thumbs_down
+               a.thumbs_down,
+               a.cleared_at
         ${anchoredParts.from}
         WHERE a.id = ? AND ${anchoredParts.where}
       `,
@@ -862,6 +927,7 @@ export function findSearchNeighbors(
           hidden: number;
           rejected: number;
           thumbs_down: number;
+          cleared_at: number | null;
         }
       | undefined;
     if (!target) {
@@ -870,6 +936,15 @@ export function findSearchNeighbors(
 
     const { filters } = parsed;
     if (filters.unread && filters.read) {
+      return { previous: null, next: null };
+    }
+    if (
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved &&
+      target.hidden &&
+      (target.cleared_at !== null || !hadPriorVisibleSearchState(db, articleId))
+    ) {
       return { previous: null, next: null };
     }
     if (

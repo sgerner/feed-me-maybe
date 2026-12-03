@@ -63,6 +63,12 @@ export function queryRankedFeedKeysetNeighbors(
     targetScoreExpr: string;
     timestampExpr: string;
     targetTimestampExpr: string;
+    canAnchorRemovedTarget?: (target: {
+      read: number;
+      hidden: number;
+      thumbs_down: number;
+      cleared_at: number | null;
+    }) => boolean;
   },
 ): ArticleNeighbors {
   const unreadClause = options.unreadOnly ? 'AND a.read = 0' : '';
@@ -70,6 +76,10 @@ export function queryRankedFeedKeysetNeighbors(
     .prepare(
       `
       SELECT
+        target.read,
+        target.hidden,
+        target.thumbs_down,
+        target.cleared_at,
         (
           SELECT a.id
           FROM articles a
@@ -94,11 +104,35 @@ export function queryRankedFeedKeysetNeighbors(
     `,
     )
     .get(options.articleId, options.feedId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
+    | {
+        read: number;
+        hidden: number;
+        thumbs_down: number;
+        cleared_at: number | null;
+        previous_id: string | null;
+        next_id: string | null;
+      }
+    | undefined;
+  if (!row) {
+    return { previous: null, next: null };
+  }
+
+  const isRemovedFromScope =
+    row.hidden !== 0 ||
+    row.thumbs_down !== 0 ||
+    row.cleared_at !== null ||
+    (options.unreadOnly && row.read !== 0);
+  if (
+    isRemovedFromScope &&
+    options.canAnchorRemovedTarget &&
+    !options.canAnchorRemovedTarget(row)
+  ) {
+    return { previous: null, next: null };
+  }
 
   return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
+    previous: row.previous_id ?? null,
+    next: row.next_id ?? null,
   };
 }
 

@@ -1144,6 +1144,7 @@
             const shouldTreatReloadAsDismissed = isArticleDismissedFromStream(
               stored.source,
               {
+                read: Boolean(article.read),
                 saved: Boolean(article.saved),
                 hidden: Boolean(article.hidden),
                 explicitlyHidden: Boolean(article.explicitly_hidden),
@@ -3184,8 +3185,19 @@
       thumbsUp: snapLiked,
       thumbsDown: snapDisliked,
     });
+    const wasDismissedBeforeToggleRead =
+      dismissedQueueIds.includes(targetArticleId);
     setArticlePendingAction(targetArticleId, nextAction);
     read = nextRead;
+    const activeStreamOrigin =
+      validatedFrom ?? validateStreamOrigin(readerQueue?.source) ?? returnPath;
+    const readDismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      nextAction,
+    );
+    if (readDismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, readDismissalChange);
+    }
     const optimisticSnapshot = captureArticleSnapshot({
       read: nextRead,
       saved: snapSaved,
@@ -3206,6 +3218,10 @@
               if (article.id === targetArticleId) {
                 read = prevRead;
               }
+              markQueueArticleDismissed(
+                targetArticleId,
+                wasDismissedBeforeToggleRead,
+              );
               void cacheReaderState(
                 {
                   read: prevRead,
@@ -3254,6 +3270,10 @@
           if (article.id === targetArticleId) {
             read = prevRead;
           }
+          markQueueArticleDismissed(
+            targetArticleId,
+            wasDismissedBeforeToggleRead,
+          );
           void cacheReaderState(
             {
               read: prevRead,

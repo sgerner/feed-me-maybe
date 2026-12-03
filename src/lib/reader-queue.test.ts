@@ -572,6 +572,9 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(getQueueDismissalChange('/search?q=is%3Arejected', 'boost')).toBe(
       true,
     );
+    expect(getQueueDismissalChange('/search?q=is%3Aread', 'unread')).toBe(true);
+    expect(getQueueDismissalChange('/search?q=is%3Aread', 'read')).toBe(false);
+    expect(getQueueDismissalChange('/search?q=is%3Aread', 'hide')).toBe(true);
     expect(getQueueDismissalChange('/search?q=rust', 'hide')).toBe(true);
     expect(getQueueDismissalChange('/search?q=rust', 'thumbs_down')).toBe(true);
 

@@ -48,6 +48,130 @@ const ACTIVE_UI_METADATA_EXPR =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 const ACTIVE_INTERACTION_PREDICATE = `COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undone_at'), 0) = 0`;
 
+function hadPriorUnreadStreamState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.read') = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND (
+              ui.interaction_type = 'read'
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.already_read'), 0) = 0
+              )
+            )
+            AND ${ACTIVE_INTERACTION_PREDICATE}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
+function hadPriorVisibleStreamState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.hidden') = 0
+            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
+            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type IN ('hide', 'thumbs_down')
+            AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason'), '') != 'preference_model'
+            AND ${ACTIVE_INTERACTION_PREDICATE}
+        ) AS had_interaction,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions pref
+          WHERE pref.article_id = ?
+            AND pref.interaction_type = 'hide'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
+            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions restore_ui
+              WHERE restore_ui.article_id = pref.article_id
+                AND restore_ui.interaction_type IN ('unhide', 'boost')
+                AND restore_ui.timestamp >= pref.timestamp
+                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            )
+        ) AS has_unrestored_pref_hide
+    `,
+    )
+    .get(articleId, articleId, articleId) as
+    | {
+        had_history: number;
+        had_interaction: number;
+        has_unrestored_pref_hide: number;
+      }
+    | undefined;
+  if (!row || row.has_unrestored_pref_hide) {
+    return false;
+  }
+  return Boolean(row.had_history || row.had_interaction);
+}
+
+function canAnchorStreamTarget(
+  db: Database.Database,
+  articleId: string,
+  target: {
+    read: number;
+    hidden: number;
+    thumbs_down: number;
+    cleared_at: number | null;
+  },
+  options: { unreadOnly: boolean },
+): boolean {
+  if (target.cleared_at !== null) {
+    return false;
+  }
+  if (
+    (target.hidden !== 0 || target.thumbs_down !== 0) &&
+    !hadPriorVisibleStreamState(db, articleId)
+  ) {
+    return false;
+  }
+  if (
+    options.unreadOnly &&
+    target.read !== 0 &&
+    !hadPriorUnreadStreamState(db, articleId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function singleFeedNeighbors(
   db: Database.Database,
   article: ArticleNeighborSeed,
@@ -55,13 +179,28 @@ function singleFeedNeighbors(
   const target = db
     .prepare(
       `
-      SELECT ${effectiveTimestampExpression('')} AS ts
+      SELECT read,
+             hidden,
+             thumbs_down,
+             cleared_at,
+             ${effectiveTimestampExpression('')} AS ts
       FROM articles
       WHERE id = ? AND feed_id = ?
     `,
     )
-    .get(article.id, article.feed_id) as { ts: number } | undefined;
-  if (!target) {
+    .get(article.id, article.feed_id) as
+    | {
+        read: number;
+        hidden: number;
+        thumbs_down: number;
+        cleared_at: number | null;
+        ts: number;
+      }
+    | undefined;
+  if (
+    !target ||
+    !canAnchorStreamTarget(db, article.id, target, { unreadOnly: false })
+  ) {
     return { previous: null, next: null };
   }
 
@@ -96,14 +235,31 @@ function queryGlobalStreamNeighbors(
     const target = db
       .prepare(
         `
-        SELECT ${effectiveTimestampExpression('a')} AS ts
+        SELECT a.read,
+               a.hidden,
+               a.thumbs_down,
+               a.cleared_at,
+               ${effectiveTimestampExpression('a')} AS ts
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${targetWhereParts.join(' AND ')}
       `,
       )
-      .get(...targetParams) as { ts: number } | undefined;
-    if (!target) {
+      .get(...targetParams) as
+      | {
+          read: number;
+          hidden: number;
+          thumbs_down: number;
+          cleared_at: number | null;
+          ts: number;
+        }
+      | undefined;
+    if (
+      !target ||
+      !canAnchorStreamTarget(db, articleId, target, {
+        unreadOnly: options.unreadOnly,
+      })
+    ) {
       return { previous: null, next: null };
     }
 
@@ -137,6 +293,9 @@ function queryGlobalStreamNeighbors(
       SELECT target.id,
              target.feed_id,
              target.read,
+             target.hidden,
+             target.thumbs_down,
+             target.cleared_at,
              ${rankingOrderExpression('target')} AS rank_score,
              ${effectiveTimestampExpression('target')} AS effective_ts
       FROM articles target
@@ -149,11 +308,19 @@ function queryGlobalStreamNeighbors(
         id: string;
         feed_id: string;
         read: number;
+        hidden: number;
+        thumbs_down: number;
+        cleared_at: number | null;
         rank_score: number;
         effective_ts: number;
       }
     | undefined;
-  if (!target) {
+  if (
+    !target ||
+    !canAnchorStreamTarget(db, articleId, target, {
+      unreadOnly: options.unreadOnly,
+    })
+  ) {
     return { previous: null, next: null };
   }
 
@@ -327,14 +494,31 @@ function queryFeedStreamNeighbors(
     const target = db
       .prepare(
         `
-        SELECT ${effectiveTimestampExpression('a')} AS ts
+        SELECT a.read,
+               a.hidden,
+               a.thumbs_down,
+               a.cleared_at,
+               ${effectiveTimestampExpression('a')} AS ts
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.id = ? AND a.feed_id = ?
       `,
       )
-      .get(articleId, feedId) as { ts: number } | undefined;
-    if (!target) {
+      .get(articleId, feedId) as
+      | {
+          read: number;
+          hidden: number;
+          thumbs_down: number;
+          cleared_at: number | null;
+          ts: number;
+        }
+      | undefined;
+    if (
+      !target ||
+      !canAnchorStreamTarget(db, articleId, target, {
+        unreadOnly: options.unreadOnly,
+      })
+    ) {
       return { previous: null, next: null };
     }
 
@@ -363,6 +547,10 @@ function queryFeedStreamNeighbors(
     targetScoreExpr: rankingOrderExpression('target'),
     timestampExpr: effectiveTimestampExpression('a'),
     targetTimestampExpr: effectiveTimestampExpression('target'),
+    canAnchorRemovedTarget: (target) =>
+      canAnchorStreamTarget(db, articleId, target, {
+        unreadOnly: options.unreadOnly,
+      }),
   });
 }
 

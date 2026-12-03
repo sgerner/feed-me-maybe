@@ -307,7 +307,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+      expect(versions).toEqual([
+        ...Array.from({ length: 15 }, (_, i) => i + 1),
+        205,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -316,6 +319,8 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_visible_order');
+      expect(articleIndexes).toContain('idx_articles_feed_visible_order');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
       const jobIndexes = db
         .prepare(
@@ -600,5 +605,39 @@ describe('Database initialization', () => {
         comments_url: '',
       },
     ]);
+
+    // Simulate upgrading a populated v15 database to unique migration 205
+    db.exec(`
+      DROP INDEX IF EXISTS idx_articles_visible_order;
+      DROP INDEX IF EXISTS idx_articles_feed_visible_order;
+    `);
+    db.prepare('DELETE FROM schema_migrations WHERE version = 205').run();
+
+    initializeDatabase();
+    const afterUpgradeVersions = db
+      .prepare('SELECT version FROM schema_migrations ORDER BY version')
+      .pluck()
+      .all();
+    expect(afterUpgradeVersions).toEqual([
+      ...Array.from({ length: 15 }, (_, i) => i + 1),
+      205,
+    ]);
+    const upgradedIndexes = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
+      )
+      .pluck()
+      .all();
+    expect(upgradedIndexes).toContain('idx_articles_visible_order');
+    expect(upgradedIndexes).toContain('idx_articles_feed_visible_order');
+
+    // Second initializeDatabase() call is a clean idempotent no-op
+    initializeDatabase();
+    expect(
+      db
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .pluck()
+        .all(),
+    ).toEqual(afterUpgradeVersions);
   });
 });

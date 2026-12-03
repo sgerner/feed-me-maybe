@@ -477,6 +477,7 @@ function parseSearchStateTokens(rawQuery: string): Set<string> {
 export function isArticleDismissedFromStream(
   streamOrigin: string | null | undefined,
   state: {
+    read?: boolean;
     saved: boolean;
     hidden: boolean;
     explicitlyHidden?: boolean;
@@ -532,6 +533,14 @@ export function isArticleDismissedFromStream(
     }
     if (states.has('hidden')) {
       return !(state.hidden || state.explicitlyHidden);
+    }
+    if (
+      states.has('read') &&
+      !states.has('unread') &&
+      state.read !== undefined &&
+      !state.read
+    ) {
+      return true;
     }
     return normalStreamDismissed;
   }
@@ -825,6 +834,10 @@ export function getQueueDismissalChange(
     }
     if (states.has('saved')) {
       return null;
+    }
+    if (states.has('read') && !states.has('unread')) {
+      if (action === 'unread') return true;
+      if (action === 'read') return false;
     }
   }
 

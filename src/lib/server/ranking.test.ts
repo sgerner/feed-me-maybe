@@ -577,4 +577,114 @@ describe('ranking recency boost for undated articles', () => {
       'rk-10',
     ]);
   });
+
+  it('preserves Page 2 prolific diversity ranks after hiding or rejecting Page 1 items and supports Undo between pages', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { updateHeuristicScore } = await import('./preferences');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('pro-hide', 'https://pro-hide.example/rss', 'Prolific', now, now);
+    for (let f = 1; f <= 20; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        `peer-h-${f}`,
+        `https://peer-h-${f}.example/rss`,
+        `Peer ${f}`,
+        now,
+        now,
+      );
+    }
+
+    const insertScored = (
+      id: string,
+      feedId: string,
+      aiScore: number,
+      offsetMs: number,
+    ) => {
+      const ts = now - offsetMs;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 50, ?, ?, ?, ?)`,
+      ).run(id, feedId, `https://example.com/${id}`, id, ts, ts, now, now);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (
+          id, article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, ?, 'ready', ?, ?, ?, ?)`,
+      ).run(`am-${id}`, id, aiScore, aiScore, aiScore, now);
+    };
+
+    const proAiScores = [1.0, 0.95, 0.85, 0.8, 0.75, 0.7, 0.6];
+    for (let i = 1; i <= 7; i += 1) {
+      insertScored(`ph-${i}`, 'pro-hide', proAiScores[i - 1]!, i * 1_000);
+    }
+    for (let f = 1; f <= 20; f += 1) {
+      insertScored(`ph-peer-${f}`, `peer-h-${f}`, 0.55, (20 + f) * 1_000);
+    }
+    for (let i = 1; i <= 7; i += 1) {
+      updateHeuristicScore(`ph-${i}`);
+    }
+    for (let f = 1; f <= 20; f += 1) {
+      updateHeuristicScore(`ph-peer-${f}`);
+    }
+
+    // Page 1 returns 25 items (`ph-1..ph-5` and `ph-peer-1..ph-peer-20`); `ph-6` (feed_rank 6) sits first on Page 2
+    const page1 = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 25,
+    });
+    const seenPage1 = new Set(page1.articles.map((a) => a.id));
+    expect(seenPage1.has('ph-5')).toBe(true);
+    expect(seenPage1.has('ph-6')).toBe(false);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Hide `ph-1`, reject `ph-2`, and hide `ph-7` on Page 2
+    const hidePh1 = applyArticleState({
+      articleIds: ['ph-1'],
+      action: 'hide',
+    });
+    const rejectPh2 = applyArticleState({
+      articleIds: ['ph-2'],
+      action: 'reject',
+    });
+    const hidePh7 = applyArticleState({
+      articleIds: ['ph-7'],
+      action: 'hide',
+    });
+
+    // Without snapshot visibility retention, `ph-6` would jump from feed_rank 6 to feed_rank 4 above `page1.nextCursor` and be skipped!
+    const page2WhileHidden = queryGlobalArticlePage<{ id: string }>(db, {
+      cursor: page1.nextCursor!,
+      limit: 25,
+    });
+    expect(page2WhileHidden.articles.map((a) => a.id)).toEqual(['ph-6']);
+
+    // Partial Undo while `ph-2`'s reject still penalizes `pro-hide` siblings visits unseen `['ph-6', 'ph-7']` cleanly
+    undoArticleState(hidePh7.operationId);
+    undoArticleState(hidePh1.operationId);
+    const page2PartialUndo = queryGlobalArticlePage<{ id: string }>(db, {
+      cursor: page1.nextCursor!,
+      limit: 25,
+    });
+    expect(
+      page2PartialUndo.articles
+        .map((a) => a.id)
+        .filter((id) => !seenPage1.has(id)),
+    ).toEqual(['ph-6', 'ph-7']);
+
+    // Undoing `ph-2`'s reject restores initial feed scores so raw SQL Page 2 returns exact `['ph-6', 'ph-7']`
+    undoArticleState(rejectPh2.operationId);
+    const page2FullUndo = queryGlobalArticlePage<{ id: string }>(db, {
+      cursor: page1.nextCursor!,
+      limit: 25,
+    });
+    expect(page2FullUndo.articles.map((a) => a.id)).toEqual(['ph-6', 'ph-7']);
+  });
 });

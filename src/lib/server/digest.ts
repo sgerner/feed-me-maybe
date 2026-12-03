@@ -2148,21 +2148,50 @@ export function getCachedDigestNeighbors(
   const activeOpenSql =
     "COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0";
 
+  let targetLastOpenTs: number | null = null;
+  let targetExplicitlyHidden = false;
+  if (
+    target.cleared_at ||
+    target.thumbs_down ||
+    target.rejected ||
+    target.hidden
+  ) {
+    const targetInteractionState = db
+      .prepare(
+        `
+        SELECT
+          MAX(CASE WHEN interaction_type = 'open' AND ${activeOpenSql} THEN timestamp END) AS last_open_ts,
+          MAX(
+            CASE
+              WHEN interaction_type = 'hide'
+                AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+                AND ${activeOpenSql}
+              THEN 1
+              ELSE 0
+            END
+          ) AS is_explicitly_hidden
+        FROM user_interactions
+        WHERE article_id = ?
+          AND interaction_type IN ('open', 'hide')
+      `,
+      )
+      .get(articleId) as
+      | { last_open_ts: number | null; is_explicitly_hidden: number | null }
+      | undefined;
+    targetLastOpenTs = targetInteractionState?.last_open_ts ?? null;
+    targetExplicitlyHidden = Boolean(
+      targetInteractionState?.is_explicitly_hidden,
+    );
+  }
+
   const targetCurrentlyExcluded = Boolean(
     target.cleared_at ||
     target.thumbs_down ||
     target.rejected ||
-    (target.hidden && !target.read),
+    (target.hidden && (!target.read || targetExplicitlyHidden)),
   );
-  if (targetCurrentlyExcluded) {
-    const hadOpenInteraction = db
-      .prepare(
-        `SELECT 1 FROM user_interactions WHERE article_id = ? AND interaction_type = 'open' AND ${activeOpenSql} LIMIT 1`,
-      )
-      .get(articleId);
-    if (!hadOpenInteraction) {
-      return { previous: null, next: null };
-    }
+  if (targetCurrentlyExcluded && targetLastOpenTs === null) {
+    return { previous: null, next: null };
   }
 
   const normalizedQuery = filters?.query?.trim().toLowerCase() || '';
@@ -2258,15 +2287,13 @@ export function getCachedDigestNeighbors(
         continue;
       }
       anchorArticle = normalizeDigestArticleRow(targetRow);
-      if (!targetCurrentlyExcluded && target.hidden) {
-        const openedAfterDigest = db
-          .prepare(
-            `SELECT 1 FROM user_interactions WHERE article_id = ? AND interaction_type = 'open' AND timestamp >= ? AND ${activeOpenSql} LIMIT 1`,
-          )
-          .get(articleId, windowEnd);
-        if (!openedAfterDigest) {
-          return { previous: null, next: null };
-        }
+      if (
+        target.hidden &&
+        !target.thumbs_down &&
+        !target.rejected &&
+        (targetLastOpenTs === null || targetLastOpenTs < windowEnd)
+      ) {
+        return { previous: null, next: null };
       }
     }
 

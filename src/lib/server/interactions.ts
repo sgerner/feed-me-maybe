@@ -175,6 +175,7 @@ export function recordInteraction(
         'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
       );
       let recordedOpenId: string | null = null;
+      let openWasAlreadyRead = false;
       if (type === 'open') {
         const openId = crypto.randomUUID();
         const inserted = db
@@ -254,9 +255,12 @@ export function recordInteraction(
           break;
         case 'open': {
           // Open implies read
-          db.prepare(
-            'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
-          ).run(now, now, articleId);
+          const readUpdated = db
+            .prepare(
+              'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
+            )
+            .run(now, now, articleId);
+          openWasAlreadyRead = readUpdated.changes === 0;
 
           if (firstOpen) pendingWebhook = 'article.read';
 
@@ -335,7 +339,10 @@ export function recordInteraction(
         db.prepare(
           'UPDATE user_interactions SET metadata = ? WHERE id = ?',
         ).run(
-          JSON.stringify({ preference_deltas: preferenceDeltas }),
+          JSON.stringify({
+            preference_deltas: preferenceDeltas,
+            ...(openWasAlreadyRead ? { already_read: 1 } : {}),
+          }),
           recordedOpenId,
         );
       } else if (type !== 'open') {

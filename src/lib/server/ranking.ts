@@ -398,6 +398,7 @@ function executeGlobalArticleQuery(
     partitionReadExpr: string;
     partitionParams: unknown[];
     postWindowUnreadOnly: boolean;
+    retainSnapshotRanks?: boolean;
     sort: ArticleSort;
     referenceTimeMs?: number;
     decodedCursor?: ArticleCursor;
@@ -412,6 +413,7 @@ function executeGlobalArticleQuery(
     partitionReadExpr,
     partitionParams,
     postWindowUnreadOnly,
+    retainSnapshotRanks = false,
     sort,
     referenceTimeMs,
     decodedCursor,
@@ -495,14 +497,16 @@ function executeGlobalArticleQuery(
     postWhereParams.push(...cleanExcludeIds);
   }
 
-  // In snapshot-bounded unread streams, preWindowWhere includes items that were
-  // unread at snapshotAt. Keeping items read after snapshotAt (`read = 1`)
-  // ahead of remaining unread siblings in ROW_NUMBER() preserves initial
-  // diversity penalties even after `recordInteraction` recalculates
-  // `heuristic_score`, while postWhereParts omits them from the returned page.
+  // In snapshot-bounded continuation queries, preWindowWhere retains items that
+  // were visible (and unread, for unreadOnly) at snapshotAt so hiding or
+  // rejecting a Page 1 item does not shift Page 2 feed_rank values. For unread
+  // streams, keeping non-dismissed items read after snapshotAt ahead of unread
+  // siblings preserves initial diversity penalties even if read interactions
+  // recompute synthetic heuristic scores, without promoting lower-ranked hidden
+  // or rejected items ahead of visible siblings.
   const windowOrderPrefix =
-    referenceTimeMs !== undefined && postWindowUnreadOnly
-      ? 'CASE WHEN a.read = 1 THEN 0 ELSE 1 END ASC, '
+    referenceTimeMs !== undefined && retainSnapshotRanks && postWindowUnreadOnly
+      ? 'CASE WHEN a.read = 1 AND a.hidden = 0 AND a.thumbs_down = 0 THEN 0 ELSE 1 END ASC, '
       : '';
 
   const diversityCte = buildFeedDiversityCte(preWindowWhere, {
@@ -588,13 +592,22 @@ export function queryGlobalArticlePage<
       : Date.now());
 
   const unreadOnly = Boolean(options.unreadOnly);
+  const useSnapshotRetention = Boolean(
+    decodedCursor ||
+    (options.offset ?? 0) > 0 ||
+    (options.excludeIds?.length ?? 0) > 0,
+  );
   const { whereClause: preWindowWhere, params: preWindowParams } =
     buildGlobalStreamFilter({
       category: options.category,
       feedId: options.feedId,
       unreadOnly: sort === 'ranked' && unreadOnly,
       unreadSnapshotAt:
-        sort === 'ranked' && unreadOnly ? snapshotAt : undefined,
+        sort === 'ranked' && unreadOnly && useSnapshotRetention
+          ? snapshotAt
+          : undefined,
+      visibleSnapshotAt:
+        sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
       snapshotAt,
     });
 
@@ -604,7 +617,7 @@ export function queryGlobalArticlePage<
   if (sort === 'ranked') {
     if (unreadOnly) {
       partitionReadExpr = '0';
-    } else {
+    } else if (useSnapshotRetention) {
       const snapshotUnread = buildSnapshotUnreadClause('a', snapshotAt);
       partitionReadExpr = `CASE WHEN ${snapshotUnread.sql} THEN 0 ELSE 1 END`;
       partitionParams = [...snapshotUnread.params];
@@ -617,6 +630,7 @@ export function queryGlobalArticlePage<
     partitionReadExpr,
     partitionParams,
     postWindowUnreadOnly: unreadOnly,
+    retainSnapshotRanks: useSnapshotRetention,
     sort,
     referenceTimeMs: snapshotAt,
     decodedCursor,
