@@ -11,6 +11,7 @@ import {
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
+  retryAtFromHeader,
 } from './network';
 
 const ARCHIVE_MIRRORS = [
@@ -84,16 +85,6 @@ export class PublisherFetchError extends Error {
   }
 }
 
-function parsePublisherRetryAfter(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  const time = /^\d+$/.test(trimmed)
-    ? Date.now() + Number(trimmed) * 1000
-    : Date.parse(trimmed);
-  return Number.isSafeInteger(time) ? time : undefined;
-}
-
 async function fetchPage(
   url: string,
   timeoutMs = 15000,
@@ -149,9 +140,7 @@ async function fetchPublisherPage(
     );
     if (!response.ok) {
       const status = response.status;
-      const retryAt = parsePublisherRetryAfter(
-        response.headers.get('retry-after'),
-      );
+      const retryAt = retryAtFromHeader(response.headers.get('retry-after'));
       await response.body?.cancel();
       if (
         status === 408 ||
