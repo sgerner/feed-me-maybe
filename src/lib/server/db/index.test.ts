@@ -306,7 +306,9 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -551,5 +553,117 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('applies migrations 14 and 15 cleanly to backfill body_origin provenance and rebuild FTS5 escaped code tokens', () => {
+    testDb.reset();
+    const db = getDb();
+
+    const versions = db
+      .prepare(
+        'SELECT version, name FROM schema_migrations WHERE version >= 14 ORDER BY version',
+      )
+      .all();
+    expect(versions).toEqual([
+      { version: 14, name: 'article_body_origin_provenance' },
+      { version: 15, name: 'rebuild_fts_preserved_escaped_code' },
+    ]);
+
+    // Simulate pre-migration-14 legacy rows (body_origin empty) and pre-migration-15 stale FTS rows
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'f-mig',
+      'https://example.com/rss',
+      'Rust & React',
+      'dev',
+      now,
+      now,
+    );
+
+    const insertLegacy = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, 'f-mig', ?, ?, ?, ?, '', ?, ?, ?)`,
+    );
+    insertLegacy.run(
+      'mig-empty',
+      'https://example.com/0',
+      'Blank item',
+      '',
+      '',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-long-teaser',
+      'https://example.com/1',
+      'Long Summary Teaser',
+      's'.repeat(620),
+      `<p>${'s'.repeat(620)}</p>`,
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-inline-full',
+      'https://example.com/2',
+      'Inline Full Post',
+      'Short intro.',
+      '<p>Short intro followed by a complete multi-paragraph inline feed body with <code>Vec&lt;String&gt;</code>.</p>',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-crawled',
+      'https://example.com/3',
+      'Upgraded Crawl Post',
+      'Short teaser.',
+      '<p>Publisher extracted article text that replaced the feed teaser.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES ('job-mig-crawled', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'mig-crawled', feedId: 'f-mig' }),
+      JSON.stringify({ upgraded: true }),
+      now,
+      now,
+    );
+
+    // Corrupt FTS row to simulate legacy double-stripped escaped code (`Vec` lost `<String>`) and re-run migrations 14 + 15
+    const inlineRow = db
+      .prepare('SELECT rowid FROM articles WHERE id = ?')
+      .get('mig-inline-full') as { rowid: number };
+    db.prepare(
+      "UPDATE article_search SET content = 'Short intro followed by stripped code' WHERE rowid = ?",
+    ).run(inlineRow.rowid);
+    db.prepare(
+      'DELETE FROM schema_migrations WHERE version IN (14, 15)',
+    ).run();
+
+    initializeDatabase();
+
+    const origins = db
+      .prepare('SELECT id, body_origin FROM articles ORDER BY id')
+      .all();
+    expect(origins).toEqual([
+      { id: 'mig-crawled', body_origin: 'crawled' },
+      { id: 'mig-empty', body_origin: 'empty' },
+      { id: 'mig-inline-full', body_origin: 'full' },
+      { id: 'mig-long-teaser', body_origin: 'summary' },
+    ]);
+
+    const ftsHit = db
+      .prepare(
+        'SELECT article_id FROM article_search WHERE article_search MATCH \'"Vec" AND "String"\'',
+      )
+      .all();
+    expect(ftsHit).toEqual([{ article_id: 'mig-inline-full' }]);
   });
 });

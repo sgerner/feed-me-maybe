@@ -1780,4 +1780,52 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.description).toBeUndefined();
     expect(emptyResult.link).toBeUndefined();
   });
+
+  it('classifies bodyOrigin across summary-only (>500 chars), inline full-text, and empty feed items (#188)', async () => {
+    const longTeaser = `<p>${'Teaser sentence from description only. '.repeat(20)}</p>`;
+    const rss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Provenance Feed</title>
+          <item>
+            <title>Long Description Teaser</title>
+            <link>https://example.com/long-teaser</link>
+            <description><![CDATA[${longTeaser}]]></description>
+          </item>
+          <item>
+            <title>Inline Content Encoded</title>
+            <link>https://example.com/full-inline</link>
+            <description>Short deck.</description>
+            <content:encoded><![CDATA[<p>Short deck plus the complete inline article body published directly in RSS.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title>Headline Only</title>
+            <link>https://example.com/empty-body</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const { fetchFeed } = await import('./fetcher');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+
+    const result = await fetchFeed('https://example.com/provenance.xml');
+    expect(result.success).toBe(true);
+    expect(
+      result.items.map((item) => ({
+        title: item.title,
+        bodyOrigin: item.bodyOrigin,
+      })),
+    ).toEqual([
+      { title: 'Long Description Teaser', bodyOrigin: 'summary' },
+      { title: 'Inline Content Encoded', bodyOrigin: 'full' },
+      { title: 'Headline Only', bodyOrigin: 'empty' },
+    ]);
+  });
 });

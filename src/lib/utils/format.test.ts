@@ -653,4 +653,18 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(parentBlockResolved?.tagName).toBe('P');
     expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
   });
+
+  it('strips publisher interactive form, button, dialog, select, and input chrome from sanitized reader HTML (#170)', () => {
+    const html = sanitizeHtml(
+      '<p>Lead paragraph.</p><form action="/subscribe"><label>Email <input type="email" value="x" /></label><select><option>Daily</option></select><button type="submit">Subscribe</button></form><dialog open><p>Paywall modal</p></dialog><p>Closing paragraph.</p>',
+    );
+
+    expect(html).toContain('<p>Lead paragraph.</p>');
+    expect(html).toContain('<p>Closing paragraph.</p>');
+    expect(html).not.toContain('<form');
+    expect(html).not.toContain('<button');
+    expect(html).not.toContain('<dialog');
+    expect(html).not.toContain('<select');
+    expect(html).not.toContain('<input');
+  });
 });

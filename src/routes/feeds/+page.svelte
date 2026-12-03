@@ -4,7 +4,7 @@
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts } from '#lib/feeds.ts';
+  import { importOpmlWithToasts, retryFeedCrawls } from '#lib/feeds.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     createFocusGuard,
@@ -32,6 +32,9 @@
     last_error?: string | null;
     health_status?: string;
     health_stale?: boolean;
+    crawl_failure_count?: number;
+    crawl_pending_count?: number;
+    last_crawl_error?: string;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -58,6 +61,26 @@
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let retryingCrawlsFeedId = $state<string | null>(null);
+
+  async function handleRetryFeedCrawls(feedId: string) {
+    if (retryingCrawlsFeedId) return;
+    retryingCrawlsFeedId = feedId;
+    let retried: boolean;
+    try {
+      const result = await retryFeedCrawls(feedId);
+      retried = Boolean(result && result.crawlsRetried > 0);
+    } finally {
+      retryingCrawlsFeedId = null;
+    }
+    if (retried) {
+      try {
+        await refreshAll();
+      } catch {
+        // Keep post-mutation state if background refresh fails.
+      }
+    }
+  }
 
   const openAddFeed = getContext<() => void>('openAddFeed');
 
@@ -992,6 +1015,30 @@
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>
+                {/if}
+                {#if Number(feed.crawl_failure_count || 0) > 0}
+                  <div
+                    class="mt-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span class="min-w-0 truncate text-warning-300">
+                      {feed.crawl_failure_count} crawl {feed.crawl_failure_count ===
+                      1
+                        ? 'failure'
+                        : 'failures'}{feed.last_crawl_error
+                        ? ` · ${feed.last_crawl_error}`
+                        : ''}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn preset-tonal inline-flex min-h-6 shrink-0 items-center justify-center px-2.5 py-1 text-xs"
+                      disabled={retryingCrawlsFeedId !== null}
+                      onclick={() => void handleRetryFeedCrawls(feed.id)}
+                    >
+                      {retryingCrawlsFeedId === feed.id
+                        ? 'Retrying…'
+                        : 'Retry crawls'}
+                    </button>
+                  </div>
                 {/if}
               </div>
             {/each}

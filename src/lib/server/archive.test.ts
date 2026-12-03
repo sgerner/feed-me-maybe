@@ -2048,4 +2048,114 @@ describe('archive fetching safety and challenge detection', () => {
       expect(publisherElapsedMs).toBeLessThan(200);
     }
   });
+
+  it('prunes hidden, navigation, and share chrome in extractWithCssSelector and falls back to Readability when selector text is < 80 chars (#159, #161, #170)', async () => {
+    const {
+      extractWithCssSelector,
+      fetchPublisherArticle,
+      withPublisherFetchDiagnostics,
+    } = await import('./archive');
+
+    const prunedHtml = `<!doctype html>
+      <html>
+        <head><title>Selector Prune Post</title></head>
+        <body>
+          <article class="post-body">
+            <nav>Home / Blog</nav>
+            <div hidden>Hidden draft note</div>
+            <div aria-hidden="true">Decorative icon text</div>
+            <div class="share-buttons"><button>Share</button></div>
+            <form><input type="email" /><button type="submit">Subscribe</button></form>
+            <p>Clean publisher prose after removing navigation, hidden blocks, and interactive widgets from the matched container.</p>
+            <footer>Copyright 2026</footer>
+          </article>
+        </body>
+      </html>`;
+
+    const extracted = extractWithCssSelector(
+      prunedHtml,
+      'https://93.184.216.34/pruned',
+      'article.post-body',
+    );
+    expect(extracted).not.toBeNull();
+    expect(extracted?.content).toContain(
+      'Clean publisher prose after removing navigation',
+    );
+    expect(extracted?.content).not.toContain('Home / Blog');
+    expect(extracted?.content).not.toContain('Hidden draft note');
+    expect(extracted?.content).not.toContain('Decorative icon text');
+    expect(extracted?.content).not.toContain('Share');
+    expect(extracted?.content).not.toContain('Subscribe');
+    expect(extracted?.content).not.toContain('Copyright 2026');
+
+    // < 80 char selector match falls back to Readability when fuller article prose exists
+    const fullParagraph =
+      'Comprehensive Readability body paragraph recovered when the configured CSS selector matched only a short byline badge on the publisher page.';
+    const fallbackHtml = `<!doctype html>
+      <html>
+        <head><title>Selector Fallback Story</title></head>
+        <body>
+          <div class="byline-only">By Jane Doe — Updated 2m ago</div>
+          <article>
+            <h1>Selector Fallback Story</h1>
+            <p>${fullParagraph}</p>
+            <p>${fullParagraph}</p>
+          </article>
+        </body>
+      </html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(fallbackHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      ),
+    );
+
+    const recovered = await fetchPublisherArticle(
+      'https://93.184.216.34/fallback',
+      undefined,
+      '.byline-only',
+    );
+    expect(recovered?.content).toContain('Comprehensive Readability body');
+    expect(recovered?.selectorMatched).toBe(false);
+
+    // Structured diagnostics distinguish retryable 429 + Retry-After from permanent 404
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'retry-after': '90' },
+          }),
+        )
+        .mockResolvedValueOnce(new Response('Gone', { status: 410 })),
+    );
+
+    const before429 = Date.now();
+    const rateLimited = await withPublisherFetchDiagnostics(() =>
+      fetchPublisherArticle('https://93.184.216.34/rate-limited'),
+    );
+    expect(rateLimited.value).toBeNull();
+    expect(rateLimited.failure).toMatchObject({
+      httpStatus: 429,
+      retryable: true,
+      permanent: false,
+    });
+    expect(rateLimited.failure?.retryAt).toBeGreaterThanOrEqual(
+      before429 + 89_000,
+    );
+
+    const permanentGone = await withPublisherFetchDiagnostics(() =>
+      fetchPublisherArticle('https://93.184.216.34/gone'),
+    );
+    expect(permanentGone.failure).toMatchObject({
+      httpStatus: 410,
+      retryable: false,
+      permanent: true,
+    });
+  });
 });

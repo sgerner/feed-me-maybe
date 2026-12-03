@@ -633,4 +633,42 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('preserves cached crawled full-text bodies across summary-only stream refreshes while accepting genuinely expanded editions (#160, #188)', async () => {
+    const crawledBody = `<p>${'Cached full publisher body synced for offline reading. '.repeat(12)}</p>`;
+    await cacheArticles('reader', [
+      {
+        id: 'art-offline-crawl',
+        url: 'https://example.com/offline-crawl',
+        title: 'Offline Crawl Story',
+        summary: 'Short teaser.',
+        content: crawledBody,
+        body_origin: 'crawled',
+        read: false,
+        saved: true,
+      },
+    ]);
+
+    // Subsequent stream snapshot carries only summary/null content without body_origin='crawled' -> keeps cached crawled body
+    await cacheArticles('reader', [
+      {
+        id: 'art-offline-crawl',
+        url: 'https://example.com/offline-crawl',
+        title: 'Offline Crawl Story (Headline Edit)',
+        summary: 'Short teaser.',
+        content: '<p>Short teaser.</p>',
+        body_origin: 'summary',
+        read: true,
+        saved: true,
+      },
+    ]);
+
+    const { getCachedArticles } = await import('./store');
+    const cached = await getCachedArticles('reader');
+    const preserved = cached.find((item) => item.id === 'art-offline-crawl');
+    expect(preserved?.title).toBe('Offline Crawl Story (Headline Edit)');
+    expect(preserved?.read).toBe(true);
+    expect(preserved?.body_origin).toBe('crawled');
+    expect(preserved?.content).toBe(crawledBody);
+  });
 });

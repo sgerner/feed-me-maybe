@@ -9,10 +9,12 @@ import {
   crawlAndSaveArticleFullText,
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
+import { shouldCrawlArticleBody } from '#lib/server/feed/body-origin.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
-  isFailedArticleCrawlInCooldown,
+  normalizeCrawlSettings,
   settleArticleCrawlJob,
+  shouldExtractArticleCrawlInAppMode,
 } from '#lib/server/feed/job-queue.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -43,10 +45,19 @@ function shouldExtractImmediatelyInAppMode(
   articleId: string,
   now = Date.now(),
 ): boolean {
+  if (article.saved && stripHtmlToText(article.content).length > 0) {
+    return false;
+  }
+
+  const settings = normalizeCrawlSettings({
+    cssSelector: article.feed_css_selector as string | null,
+    useProxy: article.feed_use_proxy as number | null,
+  });
+
   const existingJobs = db
     .prepare(
       `
-        SELECT status, completed_at, created_at, result FROM jobs
+        SELECT status, payload, completed_at, created_at, result, attempts, scheduled_at FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
@@ -55,32 +66,88 @@ function shouldExtractImmediatelyInAppMode(
     )
     .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
     status: string;
+    payload: string | null;
     completed_at: number | null;
     created_at: number | null;
     result: string | null;
+    attempts: number | null;
+    scheduled_at: number | null;
   }>;
 
-  if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
-  }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        (job.status === 'failed' && isFailedArticleCrawlInCooldown(job, now)),
-    )
-  ) {
+  const jobDecision = shouldExtractArticleCrawlInAppMode(
+    existingJobs,
+    settings,
+    now,
+  );
+  if (jobDecision === 'skip') {
     return false;
+  }
+  if (jobDecision === 'extract_queued') {
+    return true;
   }
 
   if (!article.feed_fetch_full_text) {
     return false;
   }
 
-  const contentLength = stripHtmlToText(article.content).length;
-  const summaryLength = stripHtmlToText(article.summary).length;
-  return contentLength <= summaryLength;
+  return shouldCrawlArticleBody({
+    bodyOrigin: article.body_origin as string | null,
+    content: article.content as string | null,
+    summary: article.summary as string | null,
+    cssSelector: settings.cssSelector,
+  });
+}
+
+function resolveReaderCrawlState(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+  article: Record<string, unknown>,
+): {
+  crawlStatus: 'idle' | 'pending' | 'failed';
+  crawlError: string;
+} {
+  if (article.body_origin === 'crawled') {
+    return { crawlStatus: 'idle', crawlError: '' };
+  }
+
+  const jobs = db
+    .prepare(
+      `
+        SELECT status, error_message
+        FROM jobs
+        WHERE type = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY CASE status
+          WHEN 'processing' THEN 0
+          WHEN 'queued' THEN 1
+          WHEN 'failed' THEN 2
+          ELSE 3
+        END,
+        COALESCE(completed_at, created_at) DESC,
+        id DESC
+      `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    error_message: string | null;
+  }>;
+
+  if (
+    jobs.some((job) => job.status === 'processing' || job.status === 'queued')
+  ) {
+    return { crawlStatus: 'pending', crawlError: '' };
+  }
+
+  const latestFailed = jobs.find((job) => job.status === 'failed');
+  if (latestFailed) {
+    return {
+      crawlStatus: 'failed',
+      crawlError: latestFailed.error_message || '',
+    };
+  }
+
+  return { crawlStatus: 'idle', crawlError: '' };
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -120,8 +187,12 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     shouldExtractImmediatelyInAppMode(db, article, params.id)
   ) {
     const crawlNow = Date.now();
+    const forceSelectorCrawl = Boolean(
+      String(article.feed_css_selector || '').trim(),
+    );
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
+      force: forceSelectorCrawl,
       now: crawlNow,
     });
     if (outcome.status === 'failed') {
@@ -146,6 +217,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       {
         feedId: String(article.feed_id || ''),
         recordIfMissing: true,
+        cssSelector: String(article.feed_css_selector || ''),
+        useProxy: Boolean(article.feed_use_proxy),
         now: crawlNow,
         result: {
           upgraded: outcome.upgraded,
@@ -155,6 +228,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         ...(outcome.status === 'failed'
           ? {
               errorMessage: outcome.error,
+              httpStatus: outcome.httpStatus,
               retryable: outcome.retryable,
               explicitPermanent: outcome.explicitPermanent,
               ssrfBlocked: outcome.ssrfBlocked,
@@ -165,6 +239,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.body_origin = 'crawled';
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -228,7 +303,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             existingLength,
           )
         ) {
-          updateArticleExtractedContent(
+          const applied = updateArticleExtractedContent(
             params.id,
             {
               content: archived.content,
@@ -236,6 +311,14 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             },
             db,
           );
+          if (applied) {
+            article.body_origin = 'crawled';
+            settleArticleCrawlJob(params.id, 'completed', {
+              feedId: String(article.feed_id || ''),
+              recordIfMissing: true,
+              result: { upgraded: true, source: 'archive' },
+            });
+          }
         }
       } else {
         archiveFailed = true;
@@ -245,11 +328,19 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     }
   }
 
+  const { crawlStatus, crawlError } = resolveReaderCrawlState(
+    db,
+    params.id,
+    article,
+  );
+
   return {
     article,
     neighbors,
     returnPath,
     archiveFailed,
+    crawlStatus,
+    crawlError,
   };
 };
 

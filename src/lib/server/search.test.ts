@@ -637,4 +637,40 @@ describe('personal search engine', () => {
       searchArticles({ query: 'climate', sort: 'relevance' }).articles,
     ).toHaveLength(0);
   });
+
+  it('indexes entity-escaped generics and JSX inside HTML bodies without dropping inner tokens (#138)', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at,
+         read, saved, hidden, thumbs_down, heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-science', ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 75, 75, ?, ?)`,
+    ).run(
+      'article-escaped-generics',
+      'https://example.com/generics',
+      'Type Safety Notes',
+      'Compare Vec&lt;UniqueTokenRust&gt; in collections.',
+      '<p>Render <code>&lt;FancyDialogWidget /&gt;</code> safely.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    expect(
+      searchArticles({
+        query: 'UniqueTokenRust',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-escaped-generics']);
+    expect(
+      searchArticles({
+        query: 'FancyDialogWidget',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-escaped-generics']);
+  });
 });

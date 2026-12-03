@@ -2128,6 +2128,14 @@ describe('feed job queue', () => {
         attempts: 2,
       });
       expect(getJob(j429.id)).toMatchObject({
+        status: 'queued',
+        attempts: 2,
+      });
+
+      // Attempt 3 exhausts DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS (3)
+      await runDueJobs({ now: now + 180_000, maxJobs: 10 });
+
+      expect(getJob(j429.id)).toMatchObject({
         status: 'failed',
         attempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
       });
@@ -3373,10 +3381,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at migration version 13 with zero DDL changes
+    // Schema is at migration version 15
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(13);
+    ).toBe(15);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
@@ -3641,6 +3649,124 @@ describe('feed job queue', () => {
       expect(getJob('blocked-feed-q')?.status).toBe('completed');
     } finally {
       ingestSpy.mockRestore();
+    }
+  });
+
+  it('honors Retry-After floors, skips reader-open retries during active backoff, unlocks settings-keyed tombstones, falls back to summary enrichment on terminal crawl failure, and supports manual retryFailedArticleCrawls (#159, #161, #188, #215)', async () => {
+    const {
+      enqueueArticleCrawl,
+      getJob,
+      hasBlockingArticleCrawlJob,
+      retryFailedArticleCrawls,
+      runDueJobs,
+      shouldExtractArticleCrawlInAppMode,
+    } = await import('./job-queue');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_api_key', 'test-ai-key', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 1, NULL, 0, ?, ?)',
+    ).run(
+      'feed-unified-crawl',
+      'https://example.com/rss',
+      'Unified Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-unified-1', 'feed-unified-crawl', 'https://93.184.216.34/unified-1', 'Unified Story', 'Summary fallback text for AI.', '<p>Summary fallback text for AI.</p>', 'summary', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const diagSpy = vi
+      .spyOn(archiveMod, 'withPublisherFetchDiagnostics')
+      .mockResolvedValueOnce({
+        value: null,
+        failure: {
+          error: 'Publisher returned HTTP 429',
+          httpStatus: 429,
+          retryable: true,
+          permanent: false,
+          retryAt: now + 120_000,
+        },
+      })
+      .mockResolvedValueOnce({
+        value: null,
+        failure: {
+          error: 'Publisher returned HTTP 404',
+          httpStatus: 404,
+          retryable: false,
+          permanent: true,
+        },
+      });
+
+    try {
+      const queued = enqueueArticleCrawl('art-unified-1', {
+        feedId: 'feed-unified-crawl',
+        now,
+        cssSelector: '',
+        useProxy: false,
+      });
+      expect(queued).not.toBeNull();
+
+      // Attempt 1: 429 with Retry-After 120s schedules >= now + 120s and reader-open skips hammering publisher
+      await runDueJobs({ now: now + 10, maxJobs: 1, jobId: queued!.id });
+      const after429 = getJob(queued!.id);
+      expect(after429).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      expect(after429?.scheduledAt).toBeGreaterThanOrEqual(now + 120_000);
+      expect(
+        shouldExtractArticleCrawlInAppMode('art-unified-1', now + 5_000),
+      ).toBe('skip');
+
+      // Attempt 2 after Retry-After: permanent 404 fails immediately AND enqueues fallback ai_process enrichment (#159)
+      await runDueJobs({ now: now + 125_000, maxJobs: 1, jobId: queued!.id });
+      expect(getJob(queued!.id)).toMatchObject({
+        status: 'failed',
+        attempts: 2,
+      });
+      const fallbackAi = db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-unified-1'",
+        )
+        .get() as { status: string } | undefined;
+      expect(['queued', 'completed']).toContain(fallbackAi?.status);
+
+      // Same-settings check hits permanent tombstone, while changing cssSelector unlocks it
+      expect(
+        hasBlockingArticleCrawlJob(
+          'art-unified-1',
+          { cssSelector: '', useProxy: false },
+          now + 130_000,
+        ),
+      ).toBe(true);
+      expect(
+        hasBlockingArticleCrawlJob(
+          'art-unified-1',
+          { cssSelector: '.article-body', useProxy: false },
+          now + 130_000,
+        ),
+      ).toBe(false);
+
+      // Manual retryFailedArticleCrawls (#215) re-queues the failed crawl row cleanly
+      const retried = retryFailedArticleCrawls({
+        now: now + 140_000,
+      });
+      expect(retried.queued).toBe(1);
+      expect(getJob(queued!.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+      });
+    } finally {
+      diagSpy.mockRestore();
+      db.prepare("DELETE FROM app_settings WHERE key = 'ai_api_key'").run();
     }
   });
 });

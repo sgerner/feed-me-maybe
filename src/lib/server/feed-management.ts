@@ -16,6 +16,7 @@ import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   isClaimableFeedFetchJob,
+  retryFailedArticleCrawlsForFeed,
   runDueJobs,
   type JobRecord,
 } from '#lib/server/feed/job-queue.ts';
@@ -47,6 +48,9 @@ export type FeedHealth = {
   lastFetchAt: number | null;
   lastSuccessAt: number | null;
   lastError: string;
+  crawlFailureCount: number;
+  crawlPendingCount: number;
+  lastCrawlError: string;
   activeJob: {
     id: string;
     status: string;
@@ -132,6 +136,9 @@ type GroupedFeedHealthRow = FeedHealthRow & {
   job_max_attempts: number | null;
   job_scheduled_at: number | null;
   job_started_at: number | null;
+  crawl_failure_count: number | null;
+  crawl_pending_count: number | null;
+  last_crawl_error: string | null;
 };
 
 const GROUPED_FEED_HEALTH_SELECT = `
@@ -152,7 +159,10 @@ const GROUPED_FEED_HEALTH_SELECT = `
     j.job_attempts,
     j.job_max_attempts,
     j.job_scheduled_at,
-    j.job_started_at
+    j.job_started_at,
+    COALESCE(c.crawl_failure_count, 0) AS crawl_failure_count,
+    COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
+    c.last_crawl_error
   FROM feeds f
   LEFT JOIN (
     SELECT
@@ -192,6 +202,39 @@ const GROUPED_FEED_HEALTH_SELECT = `
     )
     WHERE rn = 1
   ) j ON j.feed_id = f.id
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS crawl_failure_count,
+      SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END) AS crawl_pending_count,
+      MAX(CASE WHEN status = 'failed' AND fail_rn = 1 THEN error_message END) AS last_crawl_error
+    FROM (
+      SELECT
+        COALESCE(a.feed_id, json_extract(jc.payload, '$.feedId')) AS feed_id,
+        jc.status,
+        jc.error_message,
+        ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(a.feed_id, json_extract(jc.payload, '$.feedId')), jc.status
+          ORDER BY COALESCE(jc.completed_at, jc.created_at) DESC, jc.id DESC
+        ) AS fail_rn
+      FROM jobs jc
+      LEFT JOIN articles a ON a.id = json_extract(jc.payload, '$.articleId')
+      WHERE jc.type = 'article_crawl'
+        AND jc.status IN ('queued', 'processing', 'failed')
+        AND json_valid(jc.payload) = 1
+        AND (
+          a.id IS NULL
+          OR (
+            a.cleared_at IS NULL
+            AND COALESCE(a.hidden, 0) = 0
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+          )
+        )
+    )
+    WHERE feed_id IS NOT NULL
+    GROUP BY feed_id
+  ) c ON c.feed_id = f.id
 `;
 
 function buildFeedHealthFromRow(
@@ -268,6 +311,9 @@ function buildFeedHealthFromRow(
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt: feed.last_success_at ?? null,
     lastError: feed.last_error || '',
+    crawlFailureCount: Number(feed.crawl_failure_count || 0),
+    crawlPendingCount: Number(feed.crawl_pending_count || 0),
+    lastCrawlError: feed.last_crawl_error || '',
     activeJob,
   };
 }
@@ -445,6 +491,52 @@ export async function parseRefreshForceFlag(
 ): Promise<boolean> {
   const body = await readJsonObject(request);
   return body?.force !== false;
+}
+
+export async function parseRefreshOptions(
+  request: Request,
+): Promise<{ force: boolean; retryCrawls: boolean }> {
+  const body = await readJsonObject(request);
+  const retryCrawls = body?.retryCrawls === true;
+  const force = retryCrawls ? body?.force === true : body?.force !== false;
+  return { force, retryCrawls };
+}
+
+export function dispatchFeedCrawlRetry(
+  feedId: string,
+  options: { force?: boolean; path?: string } = {},
+): {
+  success: true;
+  queued: boolean;
+  crawlsRetried: number;
+  job: JobRecord | null;
+  fetch: FeedFetchLogSummary | null;
+  health: FeedHealth | null;
+} {
+  const crawlsRetried = retryFailedArticleCrawlsForFeed(feedId);
+  if (options.force) {
+    const refreshed = dispatchFeedRefresh(feedId, {
+      force: true,
+      path: options.path,
+    });
+    return {
+      ...refreshed,
+      queued: refreshed.queued || crawlsRetried > 0,
+      crawlsRetried,
+      health: getFeedHealth(feedId),
+    };
+  }
+  if (crawlsRetried > 0) {
+    wakePoller();
+  }
+  return {
+    success: true,
+    queued: crawlsRetried > 0,
+    crawlsRetried,
+    job: null,
+    fetch: getLatestFeedFetchLog(feedId),
+    health: getFeedHealth(feedId),
+  };
 }
 
 export function dispatchFeedRefresh(

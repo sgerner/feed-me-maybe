@@ -307,5 +307,6 @@ describe('settings status page load', () => {
     expect(rendered.body).toContain('1 active crawl lease');
     expect(rendered.body).toContain('In-Flight Publisher Story');
     expect(rendered.body).toContain('Publisher returned HTTP 503');
+    expect(rendered.body).toContain('Retry failed crawls');
   });
 });

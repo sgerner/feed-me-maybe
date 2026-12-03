@@ -29,6 +29,8 @@
     allowAddAnother = false,
     initialPreviewCandidates = [],
     initialPreviewUrl = '',
+    initialFetchFullText = false,
+    initialCssSelector = '',
     disabled = false,
     onCancel,
     onBusyChange,
@@ -43,6 +45,8 @@
     allowAddAnother?: boolean;
     initialPreviewCandidates?: FeedPreviewCandidate[];
     initialPreviewUrl?: string;
+    initialFetchFullText?: boolean;
+    initialCssSelector?: string;
     disabled?: boolean;
     onCancel?: () => void;
     onBusyChange?: (busy: boolean) => void;
@@ -73,10 +77,12 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
-  let fetchFullText = $state(false);
+  let fetchFullText = $state(untrack(() => initialFetchFullText));
+  let cssSelector = $state(untrack(() => initialCssSelector));
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -197,11 +203,13 @@
     feedUrl = '';
     feedTitle = '';
     fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -280,6 +288,11 @@
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
+
+    let createdFeeds: Array<Record<string, unknown>>;
+    let keepOpen: boolean;
+    const trimmedCssSelector = cssSelector.trim();
 
     try {
       const requestBody =
@@ -289,11 +302,17 @@
               title: feedTitle.trim(),
               category: feedCategory.trim(),
               fetch_full_text: fetchFullText,
+              ...(trimmedCssSelector
+                ? { css_selector: trimmedCssSelector }
+                : {}),
             }
           : {
               urls: targetUrls,
               category: feedCategory.trim(),
               fetch_full_text: fetchFullText,
+              ...(trimmedCssSelector
+                ? { css_selector: trimmedCssSelector }
+                : {}),
             };
 
       const response = await fetchWithCsrf('/api/feeds', {
@@ -316,20 +335,23 @@
 
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
+        cssSelectorInvalid = payload?.field === 'css_selector';
         return;
       }
 
-      const createdFeeds = Array.isArray(payload?.feeds)
+      createdFeeds = Array.isArray(payload?.feeds)
         ? payload.feeds
         : payload?.feed
           ? [payload.feed]
           : [];
-      const keepOpen = Boolean(allowAddAnother && addAnother);
+      keepOpen = Boolean(allowAddAnother && addAnother);
 
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
       fetchFullText = false;
+      cssSelector = '';
+      cssSelectorInvalid = false;
       candidates = [];
       selectedCandidateUrls = [];
       submittedSiteUrl = '';
@@ -337,18 +359,24 @@
         sessionAddedCount += Math.max(1, createdFeeds.length);
       }
       setBusy(false);
+    } catch {
+      feedError = 'Failed to add feed. Check your connection and try again.';
+      return;
+    } finally {
+      if (loading) setBusy(false);
+    }
+
+    try {
       await onSuccess?.(createdFeeds[0] ?? {}, {
         feeds: createdFeeds,
         addAnother: keepOpen,
       });
-      if (keepOpen) {
-        await tick();
-        urlInputEl?.focus();
-      }
     } catch {
-      feedError = 'Failed to add feed. Check your connection and try again.';
-    } finally {
-      if (loading) setBusy(false);
+      // Subscription succeeded; keep post-mutation reset state if refresh callback rejects.
+    }
+    if (keepOpen) {
+      await tick();
+      urlInputEl?.focus();
     }
   }
 
@@ -727,6 +755,39 @@
       Queue background publisher extraction for summary-only articles.
     </p>
   </div>
+
+  {#if fetchFullText || Boolean(cssSelector.trim()) || cssSelectorInvalid}
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        CSS selector <span class="font-normal text-surface-300">(optional)</span
+        >
+      </span>
+      <input
+        id="{idPrefix}-css-selector"
+        name="cssSelector"
+        type="text"
+        bind:value={cssSelector}
+        oninput={() => {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }}
+        placeholder="e.g., article .post-body, [itemprop=&quot;articleBody&quot;]"
+        autocomplete="off"
+        class="input glass-input w-full font-mono text-sm"
+        aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+        aria-describedby={cssSelectorInvalid
+          ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+          : `${idPrefix}-css-selector-help`}
+        disabled={formDisabled}
+      />
+      <span
+        id="{idPrefix}-css-selector-help"
+        class="mt-1 block text-xs text-surface-300"
+      >
+        Tried before Readability when extracting publisher pages.
+      </span>
+    </label>
+  {/if}
 
   {#if allowAddAnother}
     <label

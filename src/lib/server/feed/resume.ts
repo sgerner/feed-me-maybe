@@ -9,16 +9,24 @@ import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_BATCH_STAGGER_MS,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  hasBlockingArticleCrawlJob,
+  MAX_CONCURRENT_ARTICLE_CRAWLS,
   MAX_RETRY_DELAY_MS,
+  normalizeCrawlSettings,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
+import {
+  isArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -72,13 +80,16 @@ type ResumeArticleCandidateRow = {
   saved: number;
   summary: string | null;
   content: string | null;
+  body_origin: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
   fetch_full_text: number;
+  css_selector: string | null;
+  use_proxy: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
-  has_any_crawl_job: number;
+  has_active_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
@@ -295,18 +306,22 @@ export function reconcileResumedFeeds(
                COALESCE(a.saved, 0) AS saved,
                a.summary,
                a.content,
+               a.body_origin,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
+               f.css_selector,
+               COALESCE(f.use_proxy, 0) AS use_proxy,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing')
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_any_crawl_job,
+               ) THEN 1 ELSE 0 END AS has_active_crawl_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
@@ -397,6 +412,15 @@ export function reconcileResumedFeeds(
       ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
     `,
   );
+  const readCrawlJobsForArticle = db.prepare(
+    `
+      SELECT status, payload, completed_at, created_at, result
+      FROM jobs
+      WHERE type = 'article_crawl'
+        AND CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.articleId') END = ?
+    `,
+  );
 
   let articlesHidden = 0;
   let refreshesQueued = 0;
@@ -428,36 +452,71 @@ export function reconcileResumedFeeds(
       updateHeuristicScore(row.id);
     }
 
+    const crawlSettings = normalizeCrawlSettings({
+      cssSelector: row.css_selector,
+      useProxy: row.use_proxy,
+    });
+    const hasPendingCrawl = row.has_active_crawl_job === 1;
+    const hasSavedBody =
+      row.saved === 1 &&
+      (row.body_origin === 'crawled' ||
+        stripHtml(row.content || '').length >
+          stripHtml(row.summary || '').length);
+
     if (
       enqueueCrawl &&
       row.fetch_full_text === 1 &&
-      row.has_any_crawl_job === 0
+      !hasPendingCrawl &&
+      !hasSavedBody
     ) {
-      const olderThanJobRetention =
-        row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-      const shouldCrawl = !olderThanJobRetention
-        ? true
-        : (() => {
-            const contentLen = stripHtml(row.content || '').length;
-            const summaryLen = stripHtml(row.summary || '').length;
-            return (
-              contentLen <= summaryLen ||
-              contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-            );
-          })();
-      if (shouldCrawl) {
-        insertQueuedJob.run(
-          crypto.randomUUID(),
-          ARTICLE_CRAWL_JOB_TYPE,
-          JSON.stringify({
-            articleId: row.id,
-            feedId: row.feed_id,
-          } satisfies ArticleCrawlJobPayload),
-          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-          now,
-          now,
-        );
-        crawlJobsQueued += 1;
+      const priorCrawls = readCrawlJobsForArticle.all(row.id) as Array<{
+        status: string;
+        payload: string | null;
+        completed_at: number | null;
+        created_at: number | null;
+        result: string | null;
+      }>;
+      if (!hasBlockingArticleCrawlJob(priorCrawls, crawlSettings, now)) {
+        const olderThanJobRetention =
+          row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
+        const eligibleByOrigin = shouldCrawlArticleBody({
+          bodyOrigin: row.body_origin,
+          content: row.content,
+          summary: row.summary,
+          cssSelector: crawlSettings.cssSelector,
+        });
+        const shouldCrawl = !eligibleByOrigin
+          ? false
+          : !olderThanJobRetention || isArticleBodyOrigin(row.body_origin)
+            ? true
+            : (() => {
+                const contentLen = stripHtml(row.content || '').length;
+                const summaryLen = stripHtml(row.summary || '').length;
+                return (
+                  contentLen <= summaryLen ||
+                  contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
+                );
+              })();
+        if (shouldCrawl) {
+          const staggerDelay =
+            Math.floor(crawlJobsQueued / MAX_CONCURRENT_ARTICLE_CRAWLS) *
+            ARTICLE_CRAWL_BATCH_STAGGER_MS;
+          insertQueuedJob.run(
+            crypto.randomUUID(),
+            ARTICLE_CRAWL_JOB_TYPE,
+            JSON.stringify({
+              articleId: row.id,
+              feedId: row.feed_id,
+              cssSelector: crawlSettings.cssSelector,
+              useProxy: crawlSettings.useProxy,
+              ...(crawlSettings.cssSelector ? { force: true } : {}),
+            } satisfies ArticleCrawlJobPayload),
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            now + staggerDelay,
+            now,
+          );
+          crawlJobsQueued += 1;
+        }
       }
     }
 

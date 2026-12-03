@@ -658,4 +658,56 @@ describe('fetchRedditSource', () => {
     expect(result.success).toBe(false);
     expect(mockFetch).not.toHaveBeenCalled();
   });
+
+  it('tags Reddit JSON items with bodyOrigin and escapes code entities safely in summaries (#138, #188)', async () => {
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
+      items: [],
+    });
+
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          data: {
+            children: [
+              {
+                data: {
+                  id: 'self-full',
+                  title: 'Rust post',
+                  permalink: '/r/rust/comments/self-full/rust_post/',
+                  is_self: true,
+                  selftext: `Use Vec<String> & Option<T>. ${'Detailed paragraph text. '.repeat(30)}`,
+                  subreddit: 'rust',
+                },
+              },
+              {
+                data: {
+                  id: 'ext-link',
+                  title: 'External link post',
+                  permalink: '/r/rust/comments/ext-link/external_link/',
+                  url: 'https://blog.example.com/rust-article',
+                  is_self: false,
+                  selftext: '',
+                  subreddit: 'rust',
+                },
+              },
+            ],
+          },
+        }),
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const source = normalizeRedditUrl('https://reddit.com/r/rust');
+    const result = await fetchRedditSource(source);
+
+    expect(result.success).toBe(true);
+    expect(result.items[0]?.bodyOrigin).toBe('full');
+    expect(result.items[0]?.summary).toContain(
+      'Use Vec&lt;String&gt; &amp; Option&lt;T&gt;.',
+    );
+    expect(result.items[1]?.bodyOrigin).toBe('summary');
+  });
 });

@@ -82,20 +82,69 @@ export async function activateOfflineUser(userScope: string): Promise<string> {
   return serialize(() => activateOfflineUserInternal(userScope));
 }
 
-function preserveArticleContent(
-  incomingContent: string | null | undefined,
-  previousContent: string | null | undefined,
-): string | null | undefined {
+function countUserContentIdsWorkerSafe(html: string): number {
+  const matches = html.match(
+    /\bid\s*=\s*(?:"user-content-|'user-content-|user-content-)/gi,
+  );
+  return matches ? matches.length : 0;
+}
+
+function resolveCachedArticleBody(
+  incoming: Pick<OfflineArticle, 'content' | 'body_origin'>,
+  previous?: Pick<OfflineArticle, 'content' | 'body_origin'>,
+): { content: string | null | undefined; body_origin?: string | null } {
+  const incomingContent = incoming.content;
+  const previousContent = previous?.content;
+  const incomingOrigin = incoming.body_origin ?? null;
+  const previousOrigin = previous?.body_origin ?? null;
+
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
-    if (
-      typeof previousContent === 'string' &&
-      previousContent.length > incomingContent.length
-    ) {
-      return previousContent;
+    if (incomingOrigin === 'crawled') {
+      return {
+        content: incomingContent,
+        body_origin: 'crawled',
+      };
     }
-    return incomingContent;
+    if (typeof previousContent === 'string' && previousContent.length > 0) {
+      const incomingHasMoreIds =
+        countUserContentIdsWorkerSafe(incomingContent) >
+        countUserContentIdsWorkerSafe(previousContent);
+      if (
+        previousOrigin === 'crawled' &&
+        incomingContent.length <= previousContent.length + 50 &&
+        !incomingHasMoreIds
+      ) {
+        return {
+          content: previousContent,
+          body_origin: previousOrigin,
+        };
+      }
+      if (
+        previousContent.length > incomingContent.length &&
+        !incomingHasMoreIds
+      ) {
+        return {
+          content: previousContent,
+          ...(previousOrigin !== null || incomingOrigin !== null
+            ? { body_origin: previousOrigin ?? incomingOrigin }
+            : {}),
+        };
+      }
+    }
+    return {
+      content: incomingContent,
+      ...(incomingOrigin !== null || previousOrigin !== null
+        ? { body_origin: incomingOrigin ?? previousOrigin }
+        : {}),
+    };
   }
-  return previousContent ?? incomingContent;
+
+  return {
+    content: previousContent ?? incomingContent,
+    ...(previousOrigin !== null || incomingOrigin !== null
+      ? { body_origin: previousOrigin ?? incomingOrigin }
+      : {}),
+  };
 }
 
 function makeCachedArticle(
@@ -130,6 +179,7 @@ function hasCachedArticleChanged(
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
+    (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
@@ -312,12 +362,13 @@ export async function cacheArticles(
       if (article.id) {
         const key = scopedKey(scope, article.id);
         const previous = merged.get(key);
+        const resolvedBody = resolveCachedArticleBody(article, previous);
         const withLocalIntent = applyPendingIntent(
           scope,
           {
             ...previous,
             ...article,
-            content: preserveArticleContent(article.content, previous?.content),
+            ...resolvedBody,
           },
           pending,
         );
@@ -362,12 +413,13 @@ export async function cacheSavedArticles(
     const incoming = articles.map((article) => {
       const key = scopedKey(scope, article.id);
       const previous = merged.get(key);
+      const resolvedBody = resolveCachedArticleBody(article, previous);
       const withLocalIntent = applyPendingIntent(
         scope,
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          ...resolvedBody,
           saved: true,
         },
         pending,
@@ -895,12 +947,13 @@ export async function cacheOfflineSnapshot(
       if (!article.id) continue;
       const key = scopedKey(scope, article.id);
       const previous = reconciled.get(key) ?? existingByKey.get(key);
+      const resolvedBody = resolveCachedArticleBody(article, previous);
       const withLocalIntent = applyPendingIntent(
         scope,
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          ...resolvedBody,
         },
         pending,
       );
@@ -1048,6 +1101,66 @@ export async function refreshOfflineArticleBodies(
   return true;
 }
 
+const DEFAULT_BODY_REFRESH_DEBOUNCE_MS = 2_500;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let bodyRefreshInFlight = false;
+let pendingBodyRefreshAfterCurrent: {
+  userScope: string;
+  fetchImpl: typeof fetch;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingBodyRefreshAfterCurrent = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: { delayMs?: number; fetchImpl?: typeof fetch } = {},
+): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    options.delayMs ?? DEFAULT_BODY_REFRESH_DEBOUNCE_MS,
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (bodyRefreshInFlight) {
+    pendingBodyRefreshAfterCurrent = { userScope, fetchImpl };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    bodyRefreshInFlight = true;
+    void refreshOfflineArticleBodies(userScope, fetchImpl)
+      .catch(() => false)
+      .finally(() => {
+        bodyRefreshInFlight = false;
+        const followUp = pendingBodyRefreshAfterCurrent;
+        pendingBodyRefreshAfterCurrent = null;
+        if (followUp) {
+          scheduleOfflineArticleBodyRefresh(followUp.userScope, {
+            delayMs,
+            fetchImpl: followUp.fetchImpl,
+          });
+        }
+      });
+  }, delayMs);
+}
+
 export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
@@ -1069,6 +1182,7 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  cancelScheduledOfflineArticleBodyRefresh();
   return serialize(async () => {
     await clearOfflineStores();
 

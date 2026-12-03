@@ -342,3 +342,88 @@ export async function syncFeed(
     return false;
   }
 }
+
+export async function retryFeedCrawls(
+  feedId: string,
+): Promise<{ crawlsRetried: number } | false> {
+  if (isOffline()) {
+    addToast('Retrying crawls requires an internet connection', 'error');
+    return false;
+  }
+  try {
+    const res = await fetchWithCsrf(
+      `/api/feeds/${encodeURIComponent(feedId)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryCrawls: true }),
+      },
+    );
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      crawlsRetried?: number;
+      error?: string;
+    } | null;
+    if (!res.ok) {
+      addToast(payload?.error || 'Could not retry failed crawls', 'error');
+      return false;
+    }
+    const crawlsRetried = Math.max(0, Number(payload?.crawlsRetried || 0));
+    addToast(
+      crawlsRetried > 0
+        ? `Queued ${crawlsRetried} failed ${crawlsRetried === 1 ? 'crawl' : 'crawls'} for retry`
+        : 'No failed crawls to retry',
+      crawlsRetried > 0 ? 'success' : 'info',
+    );
+    return { crawlsRetried };
+  } catch {
+    addToast('Could not retry failed crawls', 'error');
+    return false;
+  }
+}
+
+export async function retryFailedCrawls(
+  options: { limit?: number } = {},
+): Promise<{ queued: number; limit: number } | false> {
+  if (isOffline()) {
+    addToast('Retrying crawls requires an internet connection', 'error');
+    return false;
+  }
+  try {
+    const res = await fetchWithCsrf('/api/feeds/crawl-retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        options.limit !== undefined ? { limit: options.limit } : {},
+      ),
+    });
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      queued?: number;
+      limit?: number;
+      error?: string;
+    } | null;
+    if (!res.ok) {
+      addToast(payload?.error || 'Could not retry failed crawls', 'error');
+      return false;
+    }
+    const queued = Math.max(0, Number(payload?.queued || 0));
+    const limit = Math.max(1, Number(payload?.limit || 25));
+    addToast(
+      queued > 0
+        ? `Queued ${queued} failed ${queued === 1 ? 'crawl' : 'crawls'} for retry`
+        : 'No failed crawls to retry',
+      queued > 0 ? 'success' : 'info',
+    );
+    return { queued, limit };
+  } catch {
+    addToast('Could not retry failed crawls', 'error');
+    return false;
+  }
+}

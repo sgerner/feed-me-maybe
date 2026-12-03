@@ -98,6 +98,21 @@ export function pruneOperationalHistory(now: number): void {
          )`,
     ).run(cutoff);
     db.prepare(
+      `UPDATE articles
+       SET body_origin = 'crawled'
+       WHERE body_origin != 'crawled'
+         AND EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'article_crawl'
+             AND j.status = 'completed'
+             AND j.completed_at < ?
+             AND json_valid(j.payload) = 1
+             AND json_extract(j.payload, '$.articleId') = articles.id
+             AND json_valid(j.result) = 1
+             AND json_extract(j.result, '$.upgraded') = 1
+         )`,
+    ).run(cutoff);
+    db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
@@ -121,7 +136,11 @@ export function pruneOperationalHistory(now: number): void {
                    AND j.status = 'completed'
                    AND COALESCE(a.read, 0) = 0
                    AND a.cleared_at IS NULL
-                   AND length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                   AND COALESCE(a.body_origin, '') IN ('', 'empty', 'summary')
+                   AND (
+                     COALESCE(a.body_origin, '') IN ('empty', 'summary')
+                     OR length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                   )
                ) WHERE newest = 1
              )
            )

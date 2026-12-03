@@ -15,6 +15,7 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  clearFailedCrawlWorkForFeed,
   DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
   deleteJobsForFeeds,
   enqueueFeedFetch,
@@ -345,6 +346,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
+          clearFailedCrawlWorkForFeed(params.id, db);
+        } else if (
+          useProxyChanged ||
+          cssSelectorChanged ||
+          fullTextEnabledNow
+        ) {
+          clearFailedCrawlWorkForFeed(params.id, db);
         }
 
         if (urlChanged) {

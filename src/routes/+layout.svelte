@@ -33,11 +33,13 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cancelScheduledOfflineArticleBodyRefresh,
     clearOfflinePrivateData,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
@@ -46,6 +48,7 @@
     type OfflineMutationType,
     installOfflineSync,
     retryBlockedOfflineMutations,
+    scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
 
   let sidebarOpen = $state(false);
@@ -348,6 +351,7 @@
   }
 
   async function logout() {
+    cancelScheduledOfflineArticleBodyRefresh();
     stopOfflineSync?.();
     stopOfflineSync = null;
     await fetch('/api/logout', { method: 'POST' }).catch(() => undefined);
@@ -404,6 +408,7 @@
     const scope = userId;
     const refresh = () => void refreshOfflineStatus(scope);
     const handleOffline = () => {
+      cancelScheduledOfflineArticleBodyRefresh();
       offlineState = 'offline';
       refresh();
     };
@@ -603,6 +608,7 @@
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
+    let hasConnectedOnce = false;
     let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
@@ -705,9 +711,14 @@
 
       eventSource.onopen = () => {
         reconnectAttempt = 0;
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
           void refreshOfflineStatus(userId);
+        }
+        if (isReconnect) {
+          scheduleOfflineArticleBodyRefresh(userId);
         }
       };
 
@@ -740,6 +751,36 @@
         }
       });
 
+      eventSource.addEventListener('article_updated', (event) => {
+        const detail = parseArticleUpdatedPayload(event.data);
+        if (!detail) return;
+
+        if (
+          cachedArticle?.id === detail.articleId &&
+          detail.upgraded &&
+          detail.content
+        ) {
+          cachedArticle = {
+            ...cachedArticle,
+            content: detail.content,
+            body_origin: 'crawled',
+            ...(detail.imageUrl && !cachedArticle.image_url
+              ? { image_url: detail.imageUrl }
+              : {}),
+          };
+        }
+
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:article-updated', {
+            detail,
+          }),
+        );
+
+        if (detail.upgraded) {
+          scheduleOfflineArticleBodyRefresh(userId);
+        }
+      });
+
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
@@ -765,6 +806,7 @@
 
     return () => {
       disposed = true;
+      cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

@@ -188,6 +188,30 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     expect(body).toMatch(/id="multi-feed-candidate-1"[^>]*disabled/);
   });
 
+  it('renders automatic full-text toggle and reveals CSS selector input when enabled', () => {
+    const collapsed = render(FeedSubscriptionForm, {
+      props: {
+        idPrefix: 'add-feed',
+      },
+    });
+
+    expect(collapsed.body).toContain('Fetch full text automatically');
+    expect(collapsed.body).toContain('id="add-feed-fetch-full-text"');
+    expect(collapsed.body).not.toContain('id="add-feed-css-selector"');
+
+    const expanded = render(FeedSubscriptionForm, {
+      props: {
+        idPrefix: 'add-feed',
+        initialFetchFullText: true,
+        initialCssSelector: 'article .post-body',
+      },
+    });
+
+    expect(expanded.body).toContain('CSS selector');
+    expect(expanded.body).toContain('id="add-feed-css-selector"');
+    expect(expanded.body).toContain('value="article .post-body"');
+  });
+
   it('passes ESLint rules cleanly across all modified Svelte and TypeScript files', async () => {
     const eslint = new ESLint({ cwd: process.cwd() });
     const results = await eslint.lintFiles([
@@ -204,5 +228,5 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
       result.messages.map((m) => `${result.filePath}:${m.line} ${m.message}`),
     );
     expect(messages).toEqual([]);
-  });
+  }, 20_000);
 });

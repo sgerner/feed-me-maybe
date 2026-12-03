@@ -45,9 +45,14 @@ export type ArchivedArticle = {
 import {
   MIN_CSS_SELECTOR_TEXT_LENGTH,
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  MIN_MINI_SELECTOR_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
 
-export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
+export {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  MIN_MINI_SELECTOR_TEXT_LENGTH,
+};
 
 export type PublisherFetchFailure = {
   error: string;
@@ -58,6 +63,33 @@ export type PublisherFetchFailure = {
   ssrfBlocked?: boolean;
   cause?: unknown;
 };
+
+export class PublisherFetchError extends Error {
+  readonly retryable: boolean;
+  readonly permanent: boolean;
+  readonly httpStatus?: number;
+  readonly retryAt?: number;
+  readonly ssrfBlocked?: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      ssrfBlocked?: boolean;
+      cause?: unknown;
+    },
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : {});
+    this.name = 'PublisherFetchError';
+    this.retryable = options.retryable;
+    this.permanent = !options.retryable;
+    this.httpStatus = options.httpStatus;
+    this.retryAt = options.retryAt;
+    this.ssrfBlocked = options.ssrfBlocked;
+  }
+}
 
 type PublisherDiagnosticsStore = {
   failure: PublisherFetchFailure | null;
@@ -73,12 +105,105 @@ function recordPublisherFailure(failure: PublisherFetchFailure): void {
   }
 }
 
-export async function capturePublisherFetchFailure<T>(
-  fn: () => Promise<T>,
-): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
+export function isRetryablePublisherHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+export function classifyPublisherFetchException(
+  error: unknown,
+): PublisherFetchFailure {
+  if (error instanceof PublisherFetchError) {
+    return {
+      error: error.message || 'Publisher request failed',
+      retryable: error.retryable,
+      permanent: error.permanent,
+      ...(error.httpStatus !== undefined
+        ? { httpStatus: error.httpStatus }
+        : {}),
+      ...(error.retryAt !== undefined ? { retryAt: error.retryAt } : {}),
+      ...(error.ssrfBlocked !== undefined
+        ? { ssrfBlocked: error.ssrfBlocked }
+        : {}),
+      cause: error,
+    };
+  }
+  if (error instanceof SafeFetchError) {
+    const retryable = error.code === 'dns_failure';
+    const ssrfBlocked =
+      error.code === 'private_network' ||
+      error.code === 'invalid_url' ||
+      error.code === 'unsafe_redirect';
+    return {
+      error: error.message || 'Publisher request blocked',
+      retryable,
+      permanent: !retryable,
+      ssrfBlocked,
+      cause: error,
+    };
+  }
+
+  const record =
+    error && typeof error === 'object'
+      ? (error as Record<string, unknown>)
+      : undefined;
+  const httpStatus =
+    typeof record?.httpStatus === 'number'
+      ? record.httpStatus
+      : typeof record?.status === 'number'
+        ? record.status
+        : undefined;
+  const retryAt =
+    typeof record?.retryAt === 'number' && Number.isFinite(record.retryAt)
+      ? record.retryAt
+      : undefined;
+  const retryable =
+    typeof record?.retryable === 'boolean'
+      ? record.retryable
+      : typeof record?.temporary === 'boolean'
+        ? record.temporary
+        : httpStatus !== undefined
+          ? isRetryablePublisherHttpStatus(httpStatus)
+          : true;
+
+  return {
+    error:
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher request failed',
+    retryable,
+    permanent: !retryable,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(retryAt !== undefined ? { retryAt } : {}),
+    cause: error,
+  };
+}
+
+export async function withPublisherFetchDiagnostics<T>(
+  fn: () => Promise<T | null>,
+): Promise<{ value: T | null; failure: PublisherFetchFailure | null }> {
   const store: PublisherDiagnosticsStore = { failure: null };
-  const value = await publisherDiagnosticsStorage.run(store, fn);
-  return { value, failure: store.failure };
+  return publisherDiagnosticsStorage.run(store, async () => {
+    try {
+      const value = await fn();
+      return { value, failure: store.failure };
+    } catch (error) {
+      return {
+        value: null,
+        failure: store.failure ?? classifyPublisherFetchException(error),
+      };
+    }
+  });
+}
+
+export function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T | null>,
+): Promise<{ value: T | null; failure: PublisherFetchFailure | null }> {
+  return withPublisherFetchDiagnostics(fn);
 }
 
 function parseRetryAfterHeader(value: string | null): number | undefined {
@@ -89,15 +214,6 @@ function parseRetryAfterHeader(value: string | null): number | undefined {
     ? Date.now() + Number(trimmed) * 1000
     : Date.parse(trimmed);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
-}
-
-function isTransientHttpStatus(status: number): boolean {
-  return (
-    status === 408 ||
-    status === 425 ||
-    status === 429 ||
-    (status >= 500 && status <= 599)
-  );
 }
 
 function plainTextLength(html: string): number {
@@ -155,7 +271,7 @@ async function fetchPage(
       const retryAt = parseRetryAfterHeader(
         response.headers.get('retry-after'),
       );
-      const retryable = isTransientHttpStatus(response.status);
+      const retryable = isRetryablePublisherHttpStatus(response.status);
       recordPublisherFailure({
         error: `Publisher returned HTTP ${response.status}`,
         retryable,
@@ -169,30 +285,7 @@ async function fetchPage(
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
   } catch (error) {
-    if (error instanceof SafeFetchError) {
-      const retryable = error.code === 'dns_failure';
-      const ssrfBlocked =
-        error.code === 'private_network' ||
-        error.code === 'invalid_url' ||
-        error.code === 'unsafe_redirect';
-      recordPublisherFailure({
-        error: error.message,
-        retryable,
-        permanent: !retryable,
-        ssrfBlocked,
-        cause: error,
-      });
-    } else {
-      recordPublisherFailure({
-        error:
-          error instanceof Error && error.message
-            ? error.message
-            : 'Publisher request failed',
-        retryable: true,
-        permanent: false,
-        cause: error,
-      });
-    }
+    recordPublisherFailure(classifyPublisherFetchException(error));
     return null;
   }
 }
@@ -1395,6 +1488,70 @@ function filterTopLevelMatches<T extends { parentNode: unknown }>(
   });
 }
 
+const CSS_SELECTOR_NOISE_TAGS = new Set([
+  'button',
+  'dialog',
+  'footer',
+  'form',
+  'label',
+  'nav',
+  'noscript',
+  'script',
+  'select',
+  'style',
+  'template',
+]);
+
+function hasHiddenInlineStyle(styleValue: string | null | undefined): boolean {
+  if (!styleValue) return false;
+  return /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(
+    styleValue,
+  );
+}
+
+function isCssSelectorNoiseElement(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const el = node as {
+    tagName?: string;
+    hasAttribute?: (name: string) => boolean;
+    getAttribute?: (name: string) => string | null;
+  };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+  if (CSS_SELECTOR_NOISE_TAGS.has(tag)) return true;
+  if (el.hasAttribute?.('hidden')) return true;
+  const ariaHidden = el.getAttribute?.('aria-hidden')?.trim().toLowerCase();
+  if (ariaHidden === 'true') return true;
+  const role = el.getAttribute?.('role')?.trim().toLowerCase();
+  if (role === 'navigation' || role === 'contentinfo') return true;
+  if (hasHiddenInlineStyle(el.getAttribute?.('style'))) return true;
+  return false;
+}
+
+function hasHiddenOrNoiseAncestor(node: unknown): boolean {
+  let current: unknown = node;
+  while (current && typeof current === 'object') {
+    if (isCssSelectorNoiseElement(current)) return true;
+    current = (current as { parentNode?: unknown }).parentNode ?? null;
+  }
+  return false;
+}
+
+function pruneNoiseFromClonedSubtree(root: {
+  querySelectorAll?: (selector: string) => Iterable<unknown>;
+}): void {
+  if (typeof root.querySelectorAll !== 'function') return;
+  const candidates = Array.from(
+    root.querySelectorAll(
+      '[hidden], [aria-hidden="true"], [role="navigation"], [role="contentinfo"], [style], nav, footer, button, dialog, form, label, select, template, script, style, noscript',
+    ),
+  );
+  for (const candidate of candidates) {
+    if (isCssSelectorNoiseElement(candidate)) {
+      (candidate as { remove?: () => void }).remove?.();
+    }
+  }
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1409,16 +1566,33 @@ function extractFromDocumentWithCssSelector(
   try {
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    );
+    ).filter((element) => !hasHiddenOrNoiseAncestor(element));
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
-    const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
-      .filter(Boolean)
-      .join('\n');
+    const serializedParts: string[] = [];
+    for (const element of topLevelMatches) {
+      const cloned = (
+        element as unknown as {
+          cloneNode?: (deep?: boolean) => {
+            outerHTML?: string;
+            innerHTML?: string;
+            querySelectorAll?: (selector: string) => Iterable<unknown>;
+          };
+        }
+      ).cloneNode?.(true);
+      if (cloned) {
+        pruneNoiseFromClonedSubtree(cloned);
+        const htmlFragment = cloned.outerHTML || cloned.innerHTML || '';
+        if (htmlFragment) serializedParts.push(htmlFragment);
+      } else {
+        const htmlFragment = element.outerHTML || element.innerHTML || '';
+        if (htmlFragment) serializedParts.push(htmlFragment);
+      }
+    }
+    const combinedHtml = serializedParts.join('\n');
     if (!combinedHtml.trim()) {
       return null;
     }
@@ -1426,7 +1600,7 @@ function extractFromDocumentWithCssSelector(
     const content = normalizeContent(combinedHtml, pageUrl);
     if (
       !content.trim() ||
-      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      plainTextLength(content) < MIN_MINI_SELECTOR_TEXT_LENGTH ||
       isCloudflareChallenge(content) ||
       isGarbageContent(content)
     ) {
@@ -1494,11 +1668,18 @@ function extractWithReadability(
   }
 }
 
+export type PublisherArticleExtract = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+};
+
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
+): Promise<PublisherArticleExtract | null> {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page) return null;
   if (isCloudflareChallenge(page.html)) {
@@ -1536,7 +1717,24 @@ export async function fetchPublisherArticle(
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+    const selectorTextLength = plainTextLength(selectorParsed.content);
+    if (selectorTextLength >= MIN_CSS_SELECTOR_TEXT_LENGTH) {
+      return { ...selectorParsed, imageUrl, selectorMatched: true };
+    }
+    const readabilityFallback = extractFromDocumentWithReadability(
+      document,
+      page.url,
+    );
+    if (
+      readabilityFallback &&
+      readabilityFallback.content.trim() &&
+      !isGarbageContent(readabilityFallback.content) &&
+      plainTextLength(readabilityFallback.content) >=
+        MIN_CSS_SELECTOR_TEXT_LENGTH
+    ) {
+      return { ...readabilityFallback, imageUrl, selectorMatched: false };
+    }
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1556,7 +1754,7 @@ export async function fetchPublisherArticle(
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
 }
 
 function extractWithFallback(

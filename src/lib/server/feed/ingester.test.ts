@@ -367,7 +367,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).run('feed-content-upgrade', 'https://example.com/rss', 'rss', now, now);
 
     const item = {
-      guid: 'stable-guid',
+      guid: '',
       url: 'https://example.com/story',
       title: 'Story',
       summary: 'Short summary',
@@ -759,6 +759,9 @@ describe('feed ingester identity and duplicate handling', () => {
         (await ingestFeed({ feedId: 'feed-lazy-sanitize' })).articlesNew,
       ).toBe(1);
       expect(sanitizeSpy).toHaveBeenCalled();
+      db.prepare(
+        "UPDATE articles SET body_origin = 'crawled' WHERE feed_id = ?",
+      ).run('feed-lazy-sanitize');
 
       // Poll 2: identical item should not run sanitizeHtml at all
       sanitizeSpy.mockClear();
@@ -1316,5 +1319,193 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
+  });
+
+  it('updates shorter RSS retractions and link repairs in-place while preserving body_origin=crawled across repolls and Day-31 job pruning (#110, #161, #188)', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-guid-prov',
+      'https://example.com/guid.xml',
+      'GUID Feed',
+      now,
+      now,
+    );
+
+    // Initial poll: one >500-char summary-only stub (should queue crawl) and one inline full-text post (should skip crawl)
+    const longSummaryOnly = 'Summary sentence from RSS description. '.repeat(
+      18,
+    );
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'guid-crawled-1',
+          url: 'https://example.com/post-1',
+          title: 'Original Headline',
+          summary: longSummaryOnly.slice(0, 500),
+          content: `<p>${longSummaryOnly}</p>`,
+          bodyOrigin: 'summary',
+          publishedAt: new Date(now - 5_000),
+          categories: [],
+        },
+        {
+          guid: 'guid-inline-2',
+          url: 'https://example.com/post-2',
+          title: 'Inline Edition',
+          summary: 'Deck.',
+          content:
+            '<p>Deck plus first edition inline prose with <a href="https://example.com/broken">link</a> and extra detail that is later retracted.</p>',
+          bodyOrigin: 'full',
+          publishedAt: new Date(now - 4_000),
+          categories: [],
+        },
+      ],
+    });
+
+    await ingestFeed({ feedId: 'feed-guid-prov' });
+
+    const queuedIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    const post1 = db
+      .prepare('SELECT id, body_origin FROM articles WHERE guid = ?')
+      .get('guid-crawled-1') as { id: string; body_origin: string };
+    const post2 = db
+      .prepare('SELECT id, body_origin FROM articles WHERE guid = ?')
+      .get('guid-inline-2') as { id: string; body_origin: string };
+
+    expect(post1.body_origin).toBe('summary');
+    expect(post2.body_origin).toBe('full');
+    expect(queuedIds).toEqual([post1.id]);
+
+    // Simulate completed full-text crawl on post1 and an un-upgraded completed marker on a 3rd unread stub
+    const extractedBody = `<p>${'Full publisher article paragraph recovered by crawler. '.repeat(25)}</p>`;
+    db.prepare(
+      "UPDATE articles SET content = ?, body_origin = 'crawled' WHERE id = ?",
+    ).run(extractedBody, post1.id);
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = ?,
+           created_at = ?,
+           completed_at = ?
+       WHERE type = 'article_crawl'`,
+    ).run(
+      JSON.stringify({ upgraded: true }),
+      now - 40 * 86_400_000,
+      now - 40 * 86_400_000,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('stub-durable', 'feed-guid-prov', 'guid-stub-3', 'https://example.com/post-3', 'Stub 3', 'Short stub', '<p>Short stub</p>', 'summary', 0, 0, ?, ?, ?)`,
+    ).run(now - 40 * 86_400_000, now - 40 * 86_400_000, now - 40 * 86_400_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES ('old-marker', 'article_crawl', 'completed', ?, '{}', 1, 3, ?, ?),
+              ('newest-marker', 'article_crawl', 'completed', ?, '{}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'stub-durable',
+        feedId: 'feed-guid-prov',
+        cssSelector: null,
+        useProxy: false,
+      }),
+      now - 45 * 86_400_000,
+      now - 45 * 86_400_000,
+      JSON.stringify({
+        articleId: 'stub-durable',
+        feedId: 'feed-guid-prov',
+        cssSelector: null,
+        useProxy: false,
+      }),
+      now - 35 * 86_400_000,
+      now - 35 * 86_400_000,
+    );
+
+    // Day-31 operational history prune drops old-marker and post1's job, but retains newest-marker for unread stub-durable
+    pruneOperationalHistory(now);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'old-marker'").get(),
+    ).toBeUndefined();
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'newest-marker'").get(),
+    ).toEqual({ id: 'newest-marker' });
+
+    // Repoll: post1 updates title without clobbering crawled body; post2 applies shorter retraction + link repair; stub-durable does NOT re-crawl
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'guid-crawled-1',
+          url: 'https://example.com/post-1',
+          title: 'Updated Headline After Crawl',
+          summary: 'Updated short summary.',
+          content: '<p>Updated short summary.</p>',
+          bodyOrigin: 'summary',
+          publishedAt: new Date(now - 5_000),
+          categories: [],
+        },
+        {
+          guid: 'guid-inline-2',
+          url: 'https://example.com/post-2',
+          title: 'Inline Edition (Corrected)',
+          summary: 'Deck.',
+          content:
+            '<p>Deck plus corrected shorter inline prose with <a href="https://example.com/fixed">link</a>.</p>',
+          bodyOrigin: 'full',
+          publishedAt: new Date(now - 4_000),
+          categories: [],
+        },
+        {
+          guid: 'guid-stub-3',
+          url: 'https://example.com/post-3',
+          title: 'Stub 3',
+          summary: 'Short stub',
+          content: '<p>Short stub</p>',
+          bodyOrigin: 'summary',
+          publishedAt: new Date(now - 3_000),
+          categories: [],
+        },
+      ],
+    });
+
+    await ingestFeed({ feedId: 'feed-guid-prov' });
+
+    const updatedPost1 = db
+      .prepare('SELECT title, content, body_origin FROM articles WHERE id = ?')
+      .get(post1.id) as { title: string; content: string; body_origin: string };
+    expect(updatedPost1.title).toBe('Updated Headline After Crawl');
+    expect(updatedPost1.body_origin).toBe('crawled');
+    expect(updatedPost1.content).toContain(
+      'Full publisher article paragraph recovered by crawler.',
+    );
+
+    const updatedPost2 = db
+      .prepare('SELECT title, content, body_origin FROM articles WHERE id = ?')
+      .get(post2.id) as { title: string; content: string; body_origin: string };
+    expect(updatedPost2.title).toBe('Inline Edition (Corrected)');
+    expect(updatedPost2.content).toContain('https://example.com/fixed');
+    expect(updatedPost2.content).not.toContain('later retracted');
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
   });
 });

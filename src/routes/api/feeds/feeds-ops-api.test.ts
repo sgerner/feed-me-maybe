@@ -1198,4 +1198,75 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('preserves feed ETag/Last-Modified when editing fetch_full_text or css_selector and retries failed crawls via refresh and crawl-retry endpoints (#188, #215)', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: refreshOne } = await import('./[id]/refresh/+server');
+    const { POST: retryAllCrawls } = await import('./crawl-retry/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, etag, last_modified, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-etag-crawl', 'https://etag.example/rss', 'ETag Feed', 1, '"etag-v1"', 'Wed, 01 Jan 2026 00:00:00 GMT', 0, NULL, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-etag-1', 'feed-etag-crawl', 'https://etag.example/p1', 'Post 1', 'Teaser', '<p>Teaser</p>', 'summary', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const patchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true, css_selector: 'article .entry-content' },
+        { id: 'feed-etag-crawl' },
+      ),
+    );
+    expect(patchRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT etag, last_modified, css_selector FROM feeds WHERE id = ?',
+        )
+        .get('feed-etag-crawl'),
+    ).toEqual({
+      etag: '"etag-v1"',
+      last_modified: 'Wed, 01 Jan 2026 00:00:00 GMT',
+      css_selector: 'article .entry-content',
+    });
+
+    // Mark the queued crawl job as failed, then retry via POST /api/feeds/[id]/refresh { retryCrawls: true }
+    db.prepare(
+      "UPDATE jobs SET status = 'failed', attempts = 3, error_message = 'Publisher returned HTTP 503', completed_at = ? WHERE type = 'article_crawl'",
+    ).run(now + 50);
+
+    const retryFeedRes = await refreshOne(
+      requestEvent('POST', { retryCrawls: true }, { id: 'feed-etag-crawl' }),
+    );
+    expect(retryFeedRes.status).toBe(200);
+    expect(await retryFeedRes.json()).toMatchObject({
+      success: true,
+      retriedCrawls: 1,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status, attempts FROM jobs WHERE type = 'article_crawl'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued', attempts: 0 });
+
+    // Fail again and retry globally via POST /api/feeds/crawl-retry
+    db.prepare(
+      "UPDATE jobs SET status = 'failed', attempts = 3, error_message = 'Timed out', completed_at = ? WHERE type = 'article_crawl'",
+    ).run(now + 100);
+
+    const retryGlobalRes = await retryAllCrawls(requestEvent('POST', {}));
+    expect(retryGlobalRes.status).toBe(200);
+    expect(await retryGlobalRes.json()).toMatchObject({
+      success: true,
+      retried: 1,
+    });
+  });
 });

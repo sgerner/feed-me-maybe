@@ -411,4 +411,80 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-short-sel'),
     ).toBe('');
   });
+
+  it('replaces bloated feed HTML with a shorter selector-matched body on { force: true } (#170) and returns 502 on transient publisher errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-bloated',
+      'https://example.com/bloated.xml',
+      'Bloated Feed',
+      'article .clean-prose',
+      now,
+      now,
+    );
+    const bloatedHtml = `<p>${'Newsletter footer promo and related links bloat. '.repeat(20)}</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-bloated', 'feed-bloated', 'https://example.com/bloated-post', 'Bloated Story', 'Deck', ?, 'full', ?, ?, ?)`,
+    ).run(bloatedHtml, now, now, now);
+
+    vi.mocked(archiveMod.fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Bloated Story',
+      content:
+        '<p>Concise clean publisher prose matched directly by the configured CSS selector.</p>',
+      imageUrl: undefined,
+      selectorMatched: true,
+    });
+
+    const forcedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(forcedRes.status).toBe(200);
+    const stored = db
+      .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+      .get('art-bloated') as { content: string; body_origin: string };
+    expect(stored.body_origin).toBe('crawled');
+    expect(stored.content).toContain(
+      'Concise clean publisher prose matched directly',
+    );
+
+    // Transient publisher 503 surfaces HTTP 502 with upstream diagnostic message
+    vi.mocked(archiveMod.fetchPublisherArticle).mockRejectedValueOnce(
+      Object.assign(new Error('Publisher returned HTTP 503'), {
+        httpStatus: 503,
+        retryable: true,
+      }),
+    );
+    const transientRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(transientRes.status).toBe(502);
+    const transientBody = (await transientRes.json()) as { error: string };
+    expect(transientBody.error).toContain('503');
+  });
 });

@@ -5,7 +5,7 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
-  import { syncFeed } from '#lib/feeds.ts';
+  import { retryFeedCrawls, syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -54,6 +54,11 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      health?: {
+        crawlFailureCount?: number;
+        crawlPendingCount?: number;
+        lastCrawlError?: string;
+      } | null;
       feedId: string;
       page: number;
       totalPages: number;
@@ -94,6 +99,26 @@
   let cssSelector = $state('');
 
   let syncing = $state(false);
+  let retryingCrawls = $state(false);
+
+  async function handleRetryCrawls() {
+    if (retryingCrawls || syncing) return;
+    retryingCrawls = true;
+    let retried: boolean;
+    try {
+      const result = await retryFeedCrawls(pageData.feedId);
+      retried = Boolean(result && result.crawlsRetried > 0);
+    } finally {
+      retryingCrawls = false;
+    }
+    if (retried) {
+      try {
+        await refreshAll();
+      } catch {
+        // Keep post-mutation state if background refresh fails.
+      }
+    }
+  }
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
@@ -273,7 +298,11 @@
             openMode: openMode || null,
           },
         ).catch(() => undefined);
-        await refreshAll();
+        try {
+          await refreshAll();
+        } catch {
+          // Keep saved state if background refresh rejects.
+        }
         setTimeout(() => {
           saveSuccess = false;
         }, 2000);
@@ -433,14 +462,41 @@
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
       {/if}
+      {#if (pageData.health?.crawlFailureCount ?? 0) > 0}
+        <p class="mt-2 break-words text-xs text-warning-300">
+          {pageData.health?.crawlFailureCount} full-text crawl {pageData.health
+            ?.crawlFailureCount === 1
+            ? 'failure'
+            : 'failures'}{#if pageData.health?.lastCrawlError}
+            · {pageData.health.lastCrawlError}{/if}
+        </p>
+      {:else if (pageData.health?.crawlPendingCount ?? 0) > 0}
+        <p class="mt-2 text-xs text-surface-300">
+          {pageData.health?.crawlPendingCount} full-text {pageData.health
+            ?.crawlPendingCount === 1
+            ? 'crawl'
+            : 'crawls'} queued
+        </p>
+      {/if}
     {/snippet}
 
     {#snippet actions()}
+      {#if (pageData.health?.crawlFailureCount ?? 0) > 0}
+        <button
+          type="button"
+          class="btn preset-filled-surface-200-800 h-10 px-3"
+          onclick={handleRetryCrawls}
+          disabled={retryingCrawls || syncing}
+          aria-busy={retryingCrawls}
+        >
+          {retryingCrawls ? 'Retrying…' : 'Retry crawls'}
+        </button>
+      {/if}
       <button
         type="button"
         class="btn preset-filled-surface-200-800 h-10 px-3"
         onclick={handleSync}
-        disabled={syncing}
+        disabled={syncing || retryingCrawls}
         aria-busy={syncing}
       >
         {syncing ? 'Refreshing…' : 'Refresh feed'}

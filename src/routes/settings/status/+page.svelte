@@ -1,8 +1,9 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
-  import { syncFeed } from '#lib/feeds.ts';
+  import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
   type RecentJob = {
+    id?: string;
     status: string;
     created_at: number;
     articles_found?: number | null;
@@ -10,6 +11,7 @@
   };
 
   type RecentError = {
+    id?: string;
     source: string;
     message: string;
     path?: string | null;
@@ -54,11 +56,19 @@
         processingCount: number;
         completedCount: number;
         failedCount: number;
+        counts?: {
+          queued: number;
+          processing: number;
+          completed: number;
+          failed: number;
+        };
+        retryableFailedCount?: number;
         jobs: Array<{ status: string; count: number }>;
         activeLeases: Array<{
           id: string;
           article_id: string | null;
           article_title: string | null;
+          feed_id?: string | null;
           feed_title: string | null;
           attempts: number;
           max_attempts: number;
@@ -70,6 +80,7 @@
           status: string;
           article_id: string | null;
           article_title: string | null;
+          feed_id?: string | null;
           feed_title: string | null;
           attempts: number;
           max_attempts: number;
@@ -77,6 +88,9 @@
           completed_at: number | null;
           created_at: number;
           error_message: string | null;
+          httpStatus?: number | null;
+          retryable?: boolean;
+          cooldownUntil?: number | null;
         }>;
       };
       recentJobs?: RecentJob[];
@@ -91,14 +105,42 @@
   }>();
 
   let refreshing = $state<string | null>(null);
+  let retryingCrawls = $state(false);
   async function retryFeed(id: string) {
-    if (refreshing) return;
+    if (refreshing || retryingCrawls) return;
     refreshing = id;
+    let synced: boolean;
     try {
       const result = await syncFeed(id);
-      if (result) await refreshAll();
+      synced = Boolean(result);
     } finally {
       refreshing = null;
+    }
+    if (synced) {
+      try {
+        await refreshAll();
+      } catch {
+        // Keep post-mutation state if background refresh fails.
+      }
+    }
+  }
+
+  async function handleRetryFailedCrawls() {
+    if (retryingCrawls || refreshing !== null) return;
+    retryingCrawls = true;
+    let retried: boolean;
+    try {
+      const result = await retryFailedCrawls();
+      retried = Boolean(result && result.queued > 0);
+    } finally {
+      retryingCrawls = false;
+    }
+    if (retried) {
+      try {
+        await refreshAll();
+      } catch {
+        // Keep post-mutation state if background refresh fails.
+      }
     }
   }
 </script>
@@ -156,11 +198,27 @@
 {#if pageData.crawl}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Full-Text Extraction</h3>
   <div class="glass-card space-y-2 p-3 text-xs">
-    <p>
-      <span class="mr-3">{pageData.crawl.processingCount} processing</span>
-      <span class="mr-3">{pageData.crawl.queuedCount} queued</span>
-      <span class="mr-3">{pageData.crawl.completedCount} completed</span>
-      <span>{pageData.crawl.failedCount} failed</span>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p>
+        <span class="mr-3">{pageData.crawl.processingCount} processing</span>
+        <span class="mr-3">{pageData.crawl.queuedCount} queued</span>
+        <span class="mr-3">{pageData.crawl.completedCount} completed</span>
+        <span>{pageData.crawl.failedCount} failed</span>
+      </p>
+      <button
+        type="button"
+        class="btn preset-filled-surface-200-800 btn-sm"
+        disabled={retryingCrawls ||
+          refreshing !== null ||
+          (pageData.crawl.retryableFailedCount ?? 0) === 0}
+        onclick={handleRetryFailedCrawls}
+      >
+        {retryingCrawls ? 'Queuing…' : 'Retry failed crawls'}
+      </button>
+    </div>
+    <p style="color: var(--color-surface-300);">
+      Transient rate limits and server errors retry automatically with backoff.
+      Manual retries queue up to 25 failed articles on active full-text feeds.
     </p>
     {#if pageData.crawl.activeLeases.length > 0}
       <div class="space-y-1.5 border-t border-white/10 pt-2">
@@ -174,9 +232,18 @@
             {:else}
               <span>{lease.article_title || lease.id}</span>
             {/if}
+            {#if lease.feed_id}
+              <span class="text-surface-300"> · </span>
+              <a
+                class="underline text-surface-300"
+                href="/feeds/{lease.feed_id}"
+                >{lease.feed_title || lease.feed_id}</a
+              >
+            {:else if lease.feed_title}
+              <span class="text-surface-300">{` · ${lease.feed_title}`}</span>
+            {/if}
             <span class="text-surface-300"
               >{` · ${[
-                lease.feed_title,
                 `attempt ${lease.attempts}/${lease.max_attempts}`,
                 lease.lease_expires_at
                   ? `lease until ${new Date(lease.lease_expires_at).toLocaleTimeString()}`
@@ -190,31 +257,54 @@
       </div>
     {/if}
     {#if pageData.crawl.recentFailures.length > 0}
-      <div class="space-y-1.5 border-t border-white/10 pt-2">
+      <div class="space-y-2 border-t border-white/10 pt-2">
         <p class="font-medium">Recent extraction errors</p>
         {#each pageData.crawl.recentFailures as failure (failure.id)}
-          <div class="text-error-300">
-            {#if failure.article_id}
-              <a class="underline" href="/articles/{failure.article_id}"
-                >{failure.article_title || failure.article_id}</a
-              >
-            {:else}
-              <span>{failure.article_title || failure.id}</span>
-            {/if}
-            {#if failure.feed_title}
-              <span class="text-surface-300">{` · ${failure.feed_title}`}</span>
-            {/if}
-            <span
-              >{` · ${[
+          <div
+            class="space-y-0.5 border-t border-white/5 pt-2 first:border-t-0 first:pt-0"
+          >
+            <p>
+              {#if failure.article_id}
+                <a class="underline" href="/articles/{failure.article_id}"
+                  >{failure.article_title || failure.article_id}</a
+                >
+              {:else}
+                <span>{failure.article_title || failure.id}</span>
+              {/if}
+              {#if failure.feed_id}
+                · <a
+                  class="underline"
+                  style="color: var(--color-surface-300);"
+                  href="/feeds/{failure.feed_id}"
+                  >{failure.feed_title || failure.feed_id}</a
+                >
+              {:else if failure.feed_title}
+                <span class="text-surface-300"
+                  >{` · ${failure.feed_title}`}</span
+                >
+              {/if}
+            </p>
+            <p style="color: var(--color-surface-300);">
+              {[
                 `${failure.status === 'queued' ? 'retry scheduled' : 'failed'} (attempt ${failure.attempts}/${failure.max_attempts})`,
+                ...(failure.httpStatus != null
+                  ? [`HTTP ${failure.httpStatus}`]
+                  : []),
+                failure.retryable ? 'transient' : 'permanent',
                 failure.status === 'queued' && failure.scheduled_at
                   ? `next at ${new Date(failure.scheduled_at).toLocaleTimeString()}`
-                  : '',
-                failure.error_message,
+                  : failure.status === 'failed' &&
+                      failure.retryable &&
+                      failure.cooldownUntil
+                    ? `cooldown until ${new Date(failure.cooldownUntil).toLocaleTimeString()}`
+                    : '',
               ]
                 .filter(Boolean)
-                .join(' · ')}`}</span
-            >
+                .join(' · ')}
+            </p>
+            {#if failure.error_message}
+              <p class="text-error-300">{failure.error_message}</p>
+            {/if}
           </div>
         {/each}
       </div>
@@ -241,7 +331,7 @@
           type="button"
           class="btn preset-filled-surface-200-800"
           aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
+          disabled={refreshing !== null || retryingCrawls}
           onclick={() => retryFeed(feed.id)}
         >
           {refreshing === feed.id ? 'Queuing…' : 'Retry'}
