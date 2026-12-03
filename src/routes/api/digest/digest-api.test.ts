@@ -464,4 +464,242 @@ describe('digest API query and timeout handling', () => {
     expect(clientThrowBody.aiGenerated).toBe(false);
     expect(clientThrowBody.headline).toBe('A calm look at your reading');
   });
+
+  it('parses category, feedId, and signature parameters, serves scoped snapshots, and returns 404 on unknown signatures without calling AI', async () => {
+    expect(
+      parseDigestQuery(
+        new URL('http://localhost/api/digest?days=3&category=Work'),
+      ),
+    ).toEqual({
+      windowDays: 3,
+      forceRefresh: false,
+      category: 'Work',
+    });
+    expect(
+      parseDigestQuery(
+        new URL('http://localhost/api/digest?feedId=feed-work-1'),
+      ),
+    ).toEqual({
+      windowDays: 7,
+      forceRefresh: false,
+      feedId: 'feed-work-1',
+    });
+    expect(
+      parseDigestQuery(
+        new URL('http://localhost/api/digest?signature=abc123def456'),
+      ),
+    ).toEqual({
+      windowDays: 7,
+      forceRefresh: false,
+      signature: 'abc123def456',
+    });
+    expect(() =>
+      parseDigestQuery(
+        new URL('http://localhost/api/digest?category=Work&feedId=feed-1'),
+      ),
+    ).toThrow(/either category or feedId/i);
+    expect(() =>
+      parseDigestQuery(new URL('http://localhost/api/digest?category=Work%00')),
+    ).toThrow(/category/i);
+
+    const { load: loadDigestPage } = await import('../../digest/+page.server');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?), (?, ?, ?, ?, 1, ?, ?)',
+      )
+      .run(
+        'f-news',
+        'https://news.example.com/rss',
+        'News Wire',
+        'News',
+        now,
+        now,
+        'f-work',
+        'https://work.example.com/rss',
+        'Work Notes',
+        'Work',
+        now,
+        now,
+      );
+    testDb.db
+      .prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES
+           ('a-news', 'f-news', 'https://news.example.com/1', 'News Story', 'Summary', ?, ?, 90, 90, '["news"]', ?, ?),
+           ('a-work', 'f-work', 'https://work.example.com/1', 'Work Story', 'Summary', ?, ?, 60, 60, '["work"]', ?, ?)`,
+      )
+      .run(now - 1000, now - 1000, now, now, now - 2000, now - 2000, now, now);
+
+    const scopedRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/api/digest?category=Work'),
+      request: new Request('http://localhost/api/digest?category=Work'),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(scopedRes.status).toBe(200);
+    const scopedBody = (await scopedRes.json()) as {
+      category: string | null;
+      totalArticles: number;
+      signature: string;
+      allArticles: Array<{ id: string }>;
+    };
+    expect(scopedBody.category).toBe('Work');
+    expect(scopedBody.totalArticles).toBe(1);
+    expect(scopedBody.allArticles.map((a) => a.id)).toEqual(['a-work']);
+
+    aiSpy.mockClear();
+    const pageSnapshot = (await loadDigestPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/digest?category=Work&signature=${encodeURIComponent(scopedBody.signature)}`,
+      ),
+    } as never)) as {
+      isHistorical: boolean;
+      signature: string;
+      allArticles: Array<{ id: string }>;
+    };
+    expect(pageSnapshot.isHistorical).toBe(true);
+    expect(pageSnapshot.signature).toBe(scopedBody.signature);
+    expect(pageSnapshot.allArticles.map((a) => a.id)).toEqual(['a-work']);
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    // Unknown signature returns HTTP 404 on /api/digest and signatureUnavailable on /digest SSR with zero AI calls
+    const missingSigUrl = new URL(
+      'http://localhost/api/digest?signature=unknown-expired-sig',
+    );
+    const missingRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: missingSigUrl,
+      request: new Request(missingSigUrl),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(missingRes.status).toBe(404);
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    const missingPage = (await loadDigestPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/digest?signature=unknown-expired-sig'),
+    } as never)) as { signatureUnavailable?: boolean };
+    expect(missingPage.signatureUnavailable).toBe(true);
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    const invalidRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/api/digest?category=Work&feedId=f-work'),
+      request: new Request(
+        'http://localhost/api/digest?category=Work&feedId=f-work',
+      ),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(invalidRes.status).toBe(400);
+  });
+
+  it('starts a separate upstream synthesis flight when API credentials rotate during an active GET /api/digest request', async () => {
+    const now = Date.now();
+    await seedDigestFixtures(now);
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+
+    const resolversByAuth = new Map<string, (res: Response) => void>();
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get('Authorization') ?? '';
+      return new Promise<Response>((resolve) => {
+        resolversByAuth.set(auth, resolve);
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const url = new URL('http://localhost/api/digest?days=30&refresh=1');
+    const firstReq = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url),
+    } as unknown as Parameters<typeof GET>[0]);
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    const rotatedCreds = encrypt(
+      JSON.stringify({ apiKey: 'sk-rotated-api-key' }),
+    );
+    testDb.db
+      .prepare(
+        'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(
+        rotatedCreds.encrypted,
+        rotatedCreds.nonce,
+        now + 1_000,
+        'api-digest-cfg',
+      );
+
+    const secondReq = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url),
+    } as unknown as Parameters<typeof GET>[0]);
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    resolversByAuth.get('Bearer sk-test-digest-key')!(
+      new Response(JSON.stringify({ error: 'revoked' }), { status: 401 }),
+    );
+    resolversByAuth.get('Bearer sk-rotated-api-key')!(
+      Response.json({
+        model: 'gpt-4o-mini',
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                headline: 'Rotated API Key Synthesis',
+                summary: 'Fresh flight completed with rotated key.',
+                takeaways: ['Key rotation isolated active flight.'],
+                topSignal: [
+                  {
+                    articleId: 'api-story-1',
+                    reason: 'Primary monthly benchmark.',
+                    status: 'new',
+                  },
+                ],
+                worthYourTime: [],
+                whatChanged: [],
+                uncertainty: [],
+                themes: [],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+
+    const [res1, res2] = await Promise.all([firstReq, secondReq]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    const body1 = await res1.json();
+    const body2 = await res2.json();
+    expect(body1.aiGenerated).toBe(false);
+    expect(body2.aiGenerated).toBe(true);
+    expect(body2.headline).toBe('Rotated API Key Synthesis');
+  });
 });

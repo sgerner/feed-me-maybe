@@ -3,12 +3,18 @@ export type DigestArticle = {
   feed_id: string;
   url: string;
   title: string;
+  summary?: string | null;
+  author?: string | null;
   feed_title: string | null;
+  feed_category?: string | null;
   published_at: number | null;
   fetched_at: number | null;
   read: number;
   saved: number;
   hidden: number;
+  rank_score?: number | null;
+  thumbs_up?: number;
+  thumbs_down?: number;
 };
 
 export type DigestCluster = {
@@ -32,6 +38,32 @@ export type DigestInclusionCounts = {
   saved: number;
   duplicateArticles: number;
   deduplicatedArticles: number;
+};
+
+export type WeeklyDigestRawTheme = {
+  name: string;
+  summary: string;
+  articleIds: string[];
+};
+
+export type WeeklyDigestRawStory = {
+  articleId: string;
+  reason: string;
+  status?: 'new' | 'ongoing';
+  uncertainty?: string;
+};
+
+export type WeeklyDigestRaw = {
+  headline: string;
+  summary: string;
+  takeaways: string[];
+  themes: WeeklyDigestRawTheme[];
+  topStories: WeeklyDigestRawStory[];
+  missedStories: WeeklyDigestRawStory[];
+  topSignal?: WeeklyDigestRawStory[];
+  worthYourTime?: WeeklyDigestRawStory[];
+  whatChanged?: WeeklyDigestRawStory[];
+  uncertainty?: string[];
 };
 
 export type WeeklyDigestTheme<TArticle = DigestArticle> = {
@@ -61,10 +93,16 @@ export type CalmDailyBriefing<TArticle = DigestArticle> = {
 export type DigestHistoryEntry = {
   generatedAt: number;
   windowDays: number;
+  category?: string | null;
+  feedId?: string | null;
+  feedTitle?: string | null;
   headline: string;
   totalArticles: number;
   deduplicatedArticles: number;
   signature: string;
+  source?: 'ai' | 'empty' | 'fallback';
+  articleIds?: string[];
+  raw?: WeeklyDigestRaw;
 };
 
 export const WEEKLY_DIGEST_LIMIT = 60;
@@ -101,18 +139,24 @@ export function inferDigestSynthesisStatus(data: {
   ) {
     return data.synthesisStatus;
   }
+  const hasCount =
+    typeof data.totalArticles === 'number' || Array.isArray(data.allArticles);
   const count =
     typeof data.totalArticles === 'number'
       ? data.totalArticles
       : Array.isArray(data.allArticles)
         ? data.allArticles.length
         : 0;
-  if (count <= 0) return 'empty';
+  if (hasCount && count <= 0) return 'empty';
   if (data.aiGenerated) return 'ai';
   return data.aiEnabled ? 'fallback' : 'heuristic';
 }
 
 export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
+  category?: string | null;
+  feedId?: string | null;
+  signature?: string;
+  isHistorical?: boolean;
   headline: string;
   summary: string;
   takeaways: string[];
@@ -147,6 +191,10 @@ export const EMPTY_DIGEST_INCLUSION_COUNTS: DigestInclusionCounts = {
 
 export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
   return {
+    category: null,
+    feedId: null,
+    signature: '',
+    isHistorical: false,
     headline: 'Calm Daily Briefing',
     summary: '',
     takeaways: [],

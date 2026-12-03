@@ -10,6 +10,9 @@ import {
   createBriefingRequestSignal,
   createBriefingRequestTracker,
   findMatchingCachedBriefing,
+  normalizeBriefingHistory,
+  normalizeBriefingThemes,
+  selectCachedBriefingForWindow,
 } from './digest';
 
 describe('client digest helpers', () => {
@@ -203,5 +206,151 @@ describe('client digest helpers', () => {
     expect(first.inclusionCounts).not.toBe(second.inclusionCounts);
     expect(withBriefing.inclusionCounts.eligibleArticles).toBe(0);
     expect(withBriefing.inclusionCounts).not.toBe(first.inclusionCounts);
+  });
+
+  it('merges duplicate themes case-insensitively, prunes empty history entries, and supports cross-window and scoped offline selection', () => {
+    const mergedThemes = normalizeBriefingThemes([
+      {
+        name: 'Grid Storage',
+        summary: '',
+        articles: [
+          {
+            id: 'a1',
+            feed_id: 'f1',
+            feed_title: 'Feed 1',
+            url: 'https://example.com/1',
+            title: 'One',
+            published_at: 1_000,
+            fetched_at: 1_000,
+            read: 0,
+            saved: 0,
+            hidden: 0,
+          },
+        ],
+      },
+      {
+        name: '  grid   storage ',
+        summary: 'Merged summary.',
+        articles: [
+          {
+            id: 'a1',
+            feed_id: 'f1',
+            feed_title: 'Feed 1',
+            url: 'https://example.com/1',
+            title: 'One',
+            published_at: 1_000,
+            fetched_at: 1_000,
+            read: 0,
+            saved: 0,
+            hidden: 0,
+          },
+          {
+            id: 'a2',
+            feed_id: 'f1',
+            feed_title: 'Feed 1',
+            url: 'https://example.com/2',
+            title: 'Two',
+            published_at: 1_000,
+            fetched_at: 1_000,
+            read: 0,
+            saved: 0,
+            hidden: 0,
+          },
+        ],
+      },
+    ]);
+    expect(mergedThemes).toHaveLength(1);
+    expect(mergedThemes[0]?.summary).toBe('Merged summary.');
+    expect(mergedThemes[0]?.articles.map((a) => a.id)).toEqual(['a1', 'a2']);
+
+    const history = normalizeBriefingHistory([
+      {
+        generatedAt: 2_000,
+        windowDays: 1,
+        headline: 'Zero Story Run',
+        totalArticles: 0,
+        deduplicatedArticles: 0,
+        signature: 'sig-empty',
+      },
+      {
+        generatedAt: 1_000,
+        windowDays: 7,
+        headline: 'A calm look at your reading',
+        totalArticles: 4,
+        deduplicatedArticles: 4,
+        signature: 'sig-shared',
+        source: 'fallback',
+      },
+      {
+        generatedAt: 900,
+        windowDays: 7,
+        headline: 'AI Synthesized Headline',
+        totalArticles: 4,
+        deduplicatedArticles: 4,
+        signature: 'sig-shared',
+        source: 'ai',
+      },
+    ]);
+    expect(history).toHaveLength(1);
+    expect(history[0]?.headline).toBe('AI Synthesized Headline');
+
+    const cachedSevenGlobal = {
+      id: 'briefing-7',
+      generatedAt: 1_000,
+      payload: {
+        ...createEmptyDigest(1_000),
+        windowDays: 7,
+        totalArticles: 5,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'Global 7d AI',
+      } satisfies WeeklyDigestResult,
+    };
+    const cachedSevenWork = {
+      id: 'briefing-7:cat:Work',
+      generatedAt: 1_500,
+      payload: {
+        ...createEmptyDigest(1_500),
+        windowDays: 7,
+        category: 'Work',
+        totalArticles: 2,
+        aiEnabled: false,
+        aiGenerated: false,
+        synthesisStatus: 'heuristic',
+        headline: 'Work 7d Heuristic',
+      } satisfies WeeklyDigestResult,
+    };
+
+    // Exact match for global 7d ignores Work-scoped 7d entry
+    expect(
+      selectCachedBriefingForWindow([cachedSevenWork, cachedSevenGlobal], 7),
+    ).toEqual({
+      entry: cachedSevenGlobal,
+      exactWindow: true,
+    });
+
+    // Cross-window fallback for global 30d uses global 7d and marks exactWindow: false
+    expect(
+      selectCachedBriefingForWindow([cachedSevenWork, cachedSevenGlobal], 30),
+    ).toEqual({
+      entry: cachedSevenGlobal,
+      exactWindow: false,
+    });
+
+    // Requesting an uncached feed scope does not leak global cache
+    expect(
+      selectCachedBriefingForWindow([cachedSevenWork, cachedSevenGlobal], 7, {
+        feedId: 'feed-uncached',
+      }),
+    ).toBeUndefined();
+
+    // Scoped request tracker aborts when switching category on the same 7-day window
+    const tracker = createBriefingRequestTracker();
+    const globalReq = tracker.begin('7||');
+    expect(globalReq.controller.signal.aborted).toBe(false);
+    const workReq = tracker.begin('7|Work|');
+    expect(globalReq.controller.signal.aborted).toBe(true);
+    expect(workReq.controller.signal.aborted).toBe(false);
   });
 });
