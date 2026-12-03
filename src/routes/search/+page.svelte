@@ -7,15 +7,17 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
+    escapeDismiss,
     findArticleCardAnchor,
     findElementById,
-    isFocusWithin,
+    focusElement,
+    guardAriaDisabledClick,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
-  import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
@@ -159,6 +161,7 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let saveSearchToggleEl = $state<HTMLButtonElement | null>(null);
   let saveSearchFormEl = $state<HTMLFormElement | null>(null);
+  let saveSearchNameInputEl = $state<HTMLInputElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let editingSavedSearchQuery = $state('');
   let editingSavedSearchSort = $state<SearchSort>('relevance');
@@ -713,8 +716,19 @@
     editingSavedSearchPinned = search.pinned;
     clearSavedSearchError();
     void tick().then(() =>
-      document.getElementById(`saved-search-name-${search.id}`)?.focus(),
+      focusElement(() => findElementById(`saved-search-name-${search.id}`)),
     );
+  }
+
+  async function cancelEditSavedSearch(id: string, origin?: unknown) {
+    const focusGuard = createFocusGuard(origin);
+    editingSavedSearchId = null;
+    clearSavedSearchError();
+    await tick();
+    focusGuard.restore([
+      () => findElementById(`saved-search-edit-${id}`),
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
   }
 
   async function updateSavedSearch(
@@ -1001,20 +1015,30 @@
   });
 
   async function dismissSaveSearchForm(origin?: unknown) {
-    const focusGuard = createFocusGuard(origin ?? saveSearchFormEl);
+    const focusGuard = createFocusGuard(
+      origin ?? [() => saveSearchFormEl, () => saveSearchToggleEl],
+    );
     showSaveSearch = false;
     clearSavedSearchError();
     await tick();
-    focusGuard.restore([() => saveSearchToggleEl, () => searchInputEl]);
+    focusGuard.restore([
+      () => saveSearchToggleEl ?? findElementById('save-search-toggle'),
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
   }
 
-  function toggleSaveSearchForm() {
+  async function toggleSaveSearchForm() {
     if (showSaveSearch) {
-      void dismissSaveSearchForm(saveSearchToggleEl);
+      await dismissSaveSearchForm(saveSearchToggleEl);
       return;
     }
     showSavedSearchDetails = true;
     showSaveSearch = true;
+    await tick();
+    if (!showSaveSearch) return;
+    focusElement(
+      () => saveSearchNameInputEl ?? findElementById('saved-search-name'),
+    );
   }
 
   $effect(() => {
@@ -1023,24 +1047,7 @@
       clearSavedSearchError();
     }
   });
-
-  function handleSearchKeydown(event: KeyboardEvent) {
-    if (
-      event.key === 'Escape' &&
-      showSaveSearch &&
-      isFocusWithin(saveSearchFormEl)
-    ) {
-      event.preventDefault();
-      void dismissSaveSearchForm(saveSearchFormEl);
-      return;
-    }
-    if (event.key !== '/' || !canTriggerSingleKeyShortcut(event)) return;
-    event.preventDefault();
-    searchInputEl?.focus();
-  }
 </script>
-
-<svelte:window onkeydown={handleSearchKeydown} />
 
 <svelte:head>
   <title>Search · Feed Me Maybe</title>
@@ -1151,7 +1158,11 @@
             class="btn preset-tonal h-9 px-3 text-xs"
             aria-expanded={showSaveSearch}
             aria-controls="save-search-form"
-            onclick={toggleSaveSearchForm}>Save search</button
+            onclick={() => void toggleSaveSearchForm()}
+            use:escapeDismiss={{
+              enabled: showSaveSearch,
+              onEscape: (node) => void dismissSaveSearchForm(node),
+            }}>Save search</button
           >
         {/if}
       {/if}
@@ -1197,6 +1208,10 @@
           bind:this={saveSearchFormEl}
           class="flex w-full gap-2 sm:w-auto"
           hidden={!showSaveSearch}
+          use:escapeDismiss={{
+            enabled: showSaveSearch,
+            onEscape: (node) => void dismissSaveSearchForm(node),
+          }}
           onsubmit={(event) => {
             event.preventDefault();
             void saveCurrentSearch();
@@ -1207,6 +1222,7 @@
           >
           <input
             id="saved-search-name"
+            bind:this={saveSearchNameInputEl}
             class="input glass-input h-9 w-full sm:w-48"
             bind:value={saveSearchName}
             oninput={() => {
@@ -1231,7 +1247,13 @@
               : ''}"
             disabled={!saveSearchName.trim()}
             aria-busy={savingSearch}
-            aria-disabled={savingSearch || !saveSearchName.trim()}>Save</button
+            aria-disabled={savingSearch || !saveSearchName.trim()}
+            onclick={(event) => {
+              guardAriaDisabledClick(
+                event,
+                savingSearch || !saveSearchName.trim(),
+              );
+            }}>Save</button
           >
           <button
             type="button"
@@ -1267,6 +1289,8 @@
                   savedSearchErrorField === 'form'
                     ? `saved-search-error-${savedSearch.id}`
                     : undefined}
+                  use:escapeDismiss={(node) =>
+                    void cancelEditSavedSearch(savedSearch.id, node)}
                   onsubmit={(event) =>
                     void saveEditedSavedSearch(event, savedSearch)}
                 >
@@ -1384,17 +1408,11 @@
                       <button
                         type="button"
                         class="btn preset-tonal h-9 px-3 text-xs"
-                        onclick={() => {
-                          editingSavedSearchId = null;
-                          clearSavedSearchError();
-                          void tick().then(() =>
-                            document
-                              .getElementById(
-                                `saved-search-edit-${savedSearch.id}`,
-                              )
-                              ?.focus(),
-                          );
-                        }}>Cancel</button
+                        onclick={(event) =>
+                          void cancelEditSavedSearch(
+                            savedSearch.id,
+                            event.currentTarget,
+                          )}>Cancel</button
                       >
                     </div>
                   </div>
@@ -1435,17 +1453,23 @@
                     >
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
-                    <button
+                    <ToggleButton
                       id="saved-search-pin-{savedSearch.id}"
-                      type="button"
-                      class="btn preset-tonal h-8 px-3 text-xs {pinningSavedSearchIds[
+                      class="btn h-8 px-3 text-xs {pinningSavedSearchIds[
                         savedSearch.id
                       ]
                         ? 'cursor-not-allowed'
                         : ''}"
+                      pressedClass="border border-primary-400/40 bg-primary-500/15 text-primary-200"
+                      unpressedClass="preset-tonal"
                       data-saved-search-pin={savedSearch.id}
-                      aria-label={`Pin saved search ${savedSearch.name}`}
-                      aria-pressed={savedSearch.pinned}
+                      pressed={savedSearch.pinned}
+                      label="Pin"
+                      accessibleLabel={`Pin saved search ${savedSearch.name}`}
+                      contextKey={savedSearch.name}
+                      title={savedSearch.pinned
+                        ? 'Unpin saved search'
+                        : 'Pin saved search'}
                       aria-busy={Boolean(pinningSavedSearchIds[savedSearch.id])}
                       aria-disabled={Boolean(
                         pinningSavedSearchIds[savedSearch.id],
@@ -1454,8 +1478,8 @@
                         void toggleSavedSearchPin(
                           savedSearch,
                           event.currentTarget,
-                        )}>{savedSearch.pinned ? 'Pinned' : 'Pin'}</button
-                    >
+                        )}
+                    />
                     <button
                       id="saved-search-edit-{savedSearch.id}"
                       type="button"
