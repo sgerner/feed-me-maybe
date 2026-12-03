@@ -45,12 +45,12 @@ export const GET: RequestHandler = async ({ locals }) => {
       LIMIT 1
     ), 'manual_hide')
   END`;
-  const columns = `a.id, a.feed_id, a.url, a.title, a.author,
+  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
                    a.hidden, (${hideReasonExpr}) AS hide_reason,
-                   a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,

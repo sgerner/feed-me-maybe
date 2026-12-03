@@ -31,6 +31,7 @@ export type ArticleStatePayload = {
   saved: boolean;
   hidden: boolean;
   thumbsUp: boolean;
+  boosted?: boolean;
   thumbsDown: boolean;
 };
 
@@ -180,6 +181,7 @@ export type TriageArticleFlags = {
   saved?: boolean | number | null;
   hidden?: boolean | number | null;
   thumbs_up?: boolean | number | null;
+  boosted?: boolean | number | null;
   thumbs_down?: boolean | number | null;
   rejected?: boolean | number | null;
 };
@@ -251,6 +253,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
   action: TriageAction,
 ): T {
   const hasRejectedField = 'rejected' in article;
+  const hasBoostedField = 'boosted' in article;
   switch (action) {
     case 'read':
       return { ...article, read: true };
@@ -274,17 +277,25 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
       return {
         ...article,
         thumbs_up: true,
+        ...(hasBoostedField && (article.thumbs_down || article.rejected)
+          ? { boosted: false }
+          : {}),
         thumbs_down: false,
         hidden:
           article.thumbs_down || article.rejected ? false : article.hidden,
         ...(hasRejectedField ? { rejected: false } : {}),
       };
     case 'unthumbs_up':
-      return { ...article, thumbs_up: false };
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
+      };
     case 'thumbs_down':
       return {
         ...article,
         thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
         thumbs_down: true,
         hidden: true,
         ...(hasRejectedField ? { rejected: true } : {}),
@@ -293,6 +304,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
       return {
         ...article,
         thumbs_up: true,
+        ...(hasBoostedField ? { boosted: true } : {}),
         thumbs_down: false,
         hidden: false,
         ...(hasRejectedField ? { rejected: false } : {}),

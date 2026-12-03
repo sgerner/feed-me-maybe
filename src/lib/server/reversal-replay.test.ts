@@ -1,9 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { POST as postArticleState } from '../../routes/api/article-state/+server';
+import { GET as getRecovery } from '../../routes/api/article-state/recovery/+server';
 import { POST as postArticleStateUndo } from '../../routes/api/article-state/undo/+server';
+import { GET as getArticlesApi } from '../../routes/api/articles/+server';
+import { POST as postClearFeed } from '../../routes/api/feeds/[id]/clear/+server';
 import { POST as postInteractions } from '../../routes/api/interactions/+server';
+import { GET as getOfflineArticles } from '../../routes/api/offline/articles/+server';
 import { POST as postSettings } from '../../routes/api/settings/+server';
+import { load as loadReaderArticle } from '../../routes/articles/[id]/+page.server';
+import { applyTriageActionToArticle } from '#lib/client/triage.ts';
 import {
   OFFLINE_PROTOCOL_HEADER,
   OFFLINE_PROTOCOL_VERSION,
@@ -280,8 +286,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
 
   it('preserves hide_on_open rollback (#126) and manual-hide provenance (#224) across interactions, article-state, and undo', async () => {
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
-    const { getArticleHideReason } =
-      await import('#lib/server/preferences.ts');
+    const { getArticleHideReason } = await import('#lib/server/preferences.ts');
     const db = await seedFeedAndArticles('open-hide-feed', [
       { id: 'open-only', title: 'Open Only Article' },
       { id: 'open-then-manual', title: 'Open Then Manual Hide Article' },
@@ -485,8 +490,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     const { applyArticleState, undoArticleState } =
       await import('#lib/server/article-state.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { getArticleHideReason } =
-      await import('#lib/server/preferences.ts');
+    const { getArticleHideReason } = await import('#lib/server/preferences.ts');
     const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
 
@@ -751,15 +755,346 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     expect(rejected.hide_reason).toBe('rejected');
     expect(matchesOfflineVisibility(rejected, 'rejected')).toBe(true);
 
-    const boostedFromRejected = applyMutationToArticle(rejected, 'boost');
+    const boostedFromRejected = applyMutationToArticle(
+      { ...rejected, boosted: false },
+      'boost',
+    );
     expect(boostedFromRejected.thumbs_up).toBe(true);
+    expect(boostedFromRejected.boosted).toBe(true);
     expect(boostedFromRejected.thumbs_down).toBe(false);
     expect(boostedFromRejected.rejected).toBe(false);
     expect(boostedFromRejected.hidden).toBe(false);
     expect(boostedFromRejected.hide_reason).toBeNull();
     expect(matchesOfflineVisibility(boostedFromRejected, 'visible')).toBe(true);
 
+    // Repeat thumbs_up on visible boosted article preserves boosted: true, while unthumbs_up clears it
+    expect(
+      applyMutationToArticle(boostedFromRejected, 'thumbs_up').boosted,
+    ).toBe(true);
     const unliked = applyMutationToArticle(boostedFromRejected, 'unthumbs_up');
     expect(unliked.thumbs_up).toBe(false);
+    expect(unliked.boosted).toBe(false);
+
+    // Card triage helper maintains identical boosted transitions
+    const triageBoosted = applyTriageActionToArticle(
+      {
+        hidden: true,
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+      'boost',
+    );
+    expect(triageBoosted).toEqual({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(applyTriageActionToArticle(triageBoosted, 'thumbs_up').boosted).toBe(
+      true,
+    );
+    expect(
+      applyTriageActionToArticle(triageBoosted, 'unthumbs_up').boosted,
+    ).toBe(false);
+  });
+
+  it('preserves provenance, hidden-open guards, and boosted state across SSR reader load, recovery API, and offline bootstrap API', async () => {
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const db = await seedFeedAndArticles('reader-recovery-feed', [
+      { id: 'reader-open-1', title: 'SSR Reader Open Story' },
+      { id: 'reader-manual-1', title: 'SSR Manual Hidden Story' },
+      { id: 'reader-rejected-1', title: 'SSR Rejected Story' },
+    ]);
+    await seedFeedAndArticles('reader-cleared-feed', [
+      { id: 'reader-cleared-1', title: 'SSR Cleared Story' },
+    ]);
+    applySettingsMutation('hide_on_open', 'true');
+
+    // 1. SSR reader load on visible unread story records open + hide_on_open
+    const loadedOpen = (await loadReaderArticle({
+      params: { id: 'reader-open-1' },
+      locals: authLocals,
+      url: new URL('http://localhost/articles/reader-open-1'),
+    } as never)) as {
+      article: {
+        read: number;
+        hidden: number;
+        explicitly_hidden: boolean;
+        hide_reason: string | null;
+        boosted: number;
+      };
+    };
+    expect(loadedOpen.article).toMatchObject({
+      read: 1,
+      hidden: 1,
+      explicitly_hidden: false,
+      hide_reason: 'hide_on_open',
+      boosted: 0,
+    });
+
+    // 2. Manual hide, reject, and clear_feed populate distinct provenance states
+    await postArticleState({
+      request: jsonPost('http://localhost/api/article-state', {
+        articleId: 'reader-manual-1',
+        action: 'hide',
+      }),
+      locals: authLocals,
+    } as never);
+    const rejectRes = await postArticleState({
+      request: jsonPost('http://localhost/api/article-state', {
+        articleId: 'reader-rejected-1',
+        action: 'reject',
+      }),
+      locals: authLocals,
+    } as never);
+    const rejectOp = (await rejectRes.json()) as { operationId: string };
+    const clearFeedRes = await postClearFeed({
+      params: { id: 'reader-cleared-feed' },
+      locals: authLocals,
+    } as never);
+    expect(clearFeedRes.status).toBe(200);
+    expect(await clearFeedRes.json()).toMatchObject({
+      success: true,
+      cleared: 1,
+    });
+
+    // SSR reader load on already-hidden / rejected items does NOT mark them read via implicit open
+    const loadedManual = (await loadReaderArticle({
+      params: { id: 'reader-manual-1' },
+      locals: authLocals,
+      url: new URL('http://localhost/articles/reader-manual-1'),
+    } as never)) as {
+      article: {
+        read: number;
+        hidden: number;
+        explicitly_hidden: boolean;
+        hide_reason: string | null;
+      };
+    };
+    expect(loadedManual.article).toMatchObject({
+      read: 0,
+      hidden: 1,
+      explicitly_hidden: true,
+      hide_reason: 'manual_hide',
+    });
+
+    const loadedRejected = (await loadReaderArticle({
+      params: { id: 'reader-rejected-1' },
+      locals: authLocals,
+      url: new URL('http://localhost/articles/reader-rejected-1'),
+    } as never)) as {
+      article: {
+        read: number;
+        hidden: number;
+        rejected: number;
+        hide_reason: string | null;
+      };
+    };
+    expect(loadedRejected.article).toMatchObject({
+      read: 0,
+      hidden: 1,
+      rejected: 1,
+      hide_reason: 'rejected',
+    });
+
+    // 3. GET /api/article-state/recovery partitions provenance accurately and excludes cleared items
+    const queryRecoveryIds = async (params: string) => {
+      const res = await getRecovery({
+        locals: authLocals,
+        url: new URL(`http://localhost/api/article-state/recovery?${params}`),
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        articles: Array<{ id: string; hideReason: string | null }>;
+      };
+      return body.articles.map((a) => a.id);
+    };
+
+    expect(await queryRecoveryIds('reason=manual_hide')).toEqual([
+      'reader-manual-1',
+    ]);
+    expect(await queryRecoveryIds('reason=rejected&kind=rejected')).toEqual([
+      'reader-rejected-1',
+    ]);
+    expect(await queryRecoveryIds('reason=hide_on_open')).toEqual([
+      'reader-open-1',
+    ]);
+    const actionableIds = await queryRecoveryIds('reason=actionable');
+    expect(actionableIds).toContain('reader-manual-1');
+    expect(actionableIds).toContain('reader-rejected-1');
+    expect(actionableIds).not.toContain('reader-open-1');
+    expect(await queryRecoveryIds('reason=all')).not.toContain(
+      'reader-cleared-1',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, cleared_at IS NOT NULL AS is_cleared FROM articles WHERE id = ?',
+        )
+        .get('reader-cleared-1'),
+    ).toEqual({ hidden: 1, is_cleared: 1 });
+
+    // Declarative { state: { hidden: false } } on POST /api/article-state restores manual hide and supports undo
+    const declUnhideRes = await postArticleState({
+      request: jsonPost('http://localhost/api/article-state', {
+        articleId: 'reader-manual-1',
+        state: { hidden: false },
+      }),
+      locals: authLocals,
+    } as never);
+    expect(declUnhideRes.status).toBe(200);
+    const declUnhide = (await declUnhideRes.json()) as { operationId: string };
+    expect(await queryRecoveryIds('reason=manual_hide')).toEqual([]);
+    await postArticleStateUndo({
+      request: jsonPost('http://localhost/api/article-state/undo', {
+        operationId: declUnhide.operationId,
+      }),
+      locals: authLocals,
+    } as never);
+    expect(await queryRecoveryIds('reason=manual_hide')).toEqual([
+      'reader-manual-1',
+    ]);
+
+    // 4. Boosting + saving the rejected item removes it from recovery, exposes boosted=1 in reader load & offline bootstrap, and cleanly reverses on undo
+    await postArticleState({
+      request: jsonPost('http://localhost/api/article-state', {
+        articleId: 'reader-rejected-1',
+        action: 'save',
+      }),
+      locals: authLocals,
+    } as never);
+    const boostRejectedRes = await postArticleState({
+      request: jsonPost('http://localhost/api/article-state', {
+        articleId: 'reader-rejected-1',
+        action: 'boost',
+        idempotencyKey: 'recovery-boost-1',
+      }),
+      locals: authLocals,
+    } as never);
+    const boostRejected = (await boostRejectedRes.json()) as {
+      operationId: string;
+    };
+    expect(await queryRecoveryIds('kind=all')).not.toContain(
+      'reader-rejected-1',
+    );
+
+    const offlineBootstrapRes = await getOfflineArticles({
+      locals: authLocals,
+    } as never);
+    expect(offlineBootstrapRes.status).toBe(200);
+    const offlineBootstrap = (await offlineBootstrapRes.json()) as {
+      savedArticles: Array<{
+        id: string;
+        boosted: number;
+        thumbs_up: number;
+        hidden: number;
+        hide_reason: string | null;
+      }>;
+    };
+    expect(
+      offlineBootstrap.savedArticles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 1,
+      thumbs_up: 1,
+      hidden: 0,
+      hide_reason: null,
+    });
+
+    const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+    const { searchArticles } = await import('#lib/server/search.ts');
+
+    const streamArticlesRes = await getArticlesApi({
+      locals: authLocals,
+      url: new URL('http://localhost/api/articles'),
+    } as never);
+    expect(streamArticlesRes.status).toBe(200);
+    const streamPayload = (await streamArticlesRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(
+      streamPayload.articles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 1,
+      thumbs_up: 1,
+      thumbs_down: 0,
+      rejected: 0,
+    });
+
+    const savedArticlesRes = await getArticlesApi({
+      locals: authLocals,
+      url: new URL('http://localhost/api/articles?saved=1'),
+    } as never);
+    expect(savedArticlesRes.status).toBe(200);
+    const savedPayload = (await savedArticlesRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(
+      savedPayload.articles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 1,
+      thumbs_up: 1,
+      thumbs_down: 0,
+      rejected: 0,
+    });
+
+    const feedResult = getFeedArticles({ feedId: 'reader-recovery-feed' });
+    expect(
+      feedResult.articles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 1,
+      thumbs_up: 1,
+      thumbs_down: 0,
+      rejected: 0,
+    });
+
+    const boostedSearch = searchArticles({ query: 'SSR Rejected Story' });
+    expect(
+      boostedSearch.articles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 1,
+      thumbsUp: 1,
+      thumbsDown: 0,
+      rejected: 0,
+    });
+
+    // Undo boost returns reader-rejected-1 back to rejected recovery state
+    const undoBoostRes = await postArticleStateUndo({
+      request: jsonPost('http://localhost/api/article-state/undo', {
+        operationId: boostRejected.operationId,
+      }),
+      locals: authLocals,
+    } as never);
+    expect(undoBoostRes.status).toBe(200);
+    expect(await queryRecoveryIds('reason=rejected&kind=rejected')).toEqual([
+      'reader-rejected-1',
+    ]);
+    const revertedSearch = searchArticles({
+      query: 'is:rejected SSR Rejected Story',
+    });
+    expect(
+      revertedSearch.articles.find((a) => a.id === 'reader-rejected-1'),
+    ).toMatchObject({
+      id: 'reader-rejected-1',
+      boosted: 0,
+      thumbsUp: 0,
+      rejected: 1,
+      hidden: 1,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT boosted, thumbs_up, rejected, hidden FROM articles WHERE id = ?',
+        )
+        .get('reader-rejected-1'),
+    ).toEqual({ boosted: 0, thumbs_up: 0, rejected: 1, hidden: 1 });
+    expect(rejectOp.operationId).toBeTruthy();
   });
 });

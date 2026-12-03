@@ -42,6 +42,8 @@ export type OfflineHideReason =
 export interface OfflineArticle {
   id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
@@ -61,6 +63,7 @@ export interface OfflineArticle {
   hidden?: boolean | null;
   hide_reason?: OfflineHideReason | null;
   thumbs_up?: boolean | null;
+  boosted?: boolean | null;
   thumbs_down?: boolean | null;
   rejected?: boolean | null;
   heuristic_score?: number | null;

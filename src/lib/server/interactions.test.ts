@@ -1080,6 +1080,27 @@ describe('interaction side effects', () => {
         ).toEqual({ jev_score: null, combined_score: null });
       }
     };
+    const assertImplicitCohortCleared = (expectedSibling: {
+      jev_score: number;
+      combined_score: number;
+    }) => {
+      for (const id of ['zf-int-a', 'zf-int-vis']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get('zf-int-sib'),
+      ).toEqual(expectedSibling);
+    };
 
     let expectedRev = getRankingFeedbackRevision();
 
@@ -1089,7 +1110,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertImplicitCohortCleared({ jev_score: 0.75, combined_score: 68 });
 
     recordInteraction('zf-int-a', 'read', {
       visibleArticleIds: ['zf-int-vis'],
@@ -1102,7 +1123,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertCohortCleared();
+    assertImplicitCohortCleared({ jev_score: 0.8, combined_score: 71 });
 
     recordInteraction('zf-int-a', 'unread', {
       visibleArticleIds: ['zf-int-vis'],
