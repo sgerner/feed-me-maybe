@@ -1270,4 +1270,117 @@ describe('synchronous feed resume reconciliation', () => {
         .get('art-manual-hide'),
     ).toEqual({ hidden: 1 });
   });
+
+  it('coordinates resumed-feed reconciliation with startup claim refunds, lease-expiry retry backoff, and per-feed cancellation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_PROCESS_LEASE_MS,
+      getJob,
+      getRetryDelayMs,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    const prose =
+      'Detailed distributed consensus protocol analysis with sufficient length for crawl and AI enrichment.';
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('resume-fair-a', 'https://fair-a.example/rss', 'Fair Feed A', 0, 1, ?, ?),
+              ('resume-fair-b', 'https://fair-b.example/rss', 'Fair Feed B', 0, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, ?, 1, 0.75, ?, ?, ?, ?, ?),
+              ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
+    ).run(
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 1_000,
+      now - 10_000,
+      now - 10_000,
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 2_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    const enableRes = await batchPost(
+      feedBatchEvent({
+        feedIds: ['resume-fair-a', 'resume-fair-b'],
+        action: 'enable',
+      }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    const crawlA = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'fair-art-a'",
+      )
+      .pluck()
+      .get() as string;
+    const aiB = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'fair-art-b'",
+      )
+      .pluck()
+      .get() as string;
+
+    // Simulate interrupted final-attempt crawl on Feed A across restart -> refunded to queued (1/2)
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 2, max_attempts = 2, started_at = ? WHERE id = ?",
+    ).run(now + 100, crawlA);
+    expect(reclaimInterruptedProcessingJobs(now + 200)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(crawlA)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      maxAttempts: 2,
+      scheduledAt: now + 200,
+    });
+
+    // Simulate expired AI lease on Feed B -> requeued with exponential backoff
+    const leaseStartedAt = now + 300;
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 1, max_attempts = 3, started_at = ? WHERE id = ?",
+    ).run(leaseStartedAt, aiB);
+    const atExpiry = leaseStartedAt + AI_PROCESS_LEASE_MS;
+    expect(recoverAbandonedJobs(atExpiry)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(aiB)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: atExpiry + getRetryDelayMs(1),
+    });
+
+    // Pausing Feed A cancels only Feed A's queued enrichment & refresh rows, preserving Feed B
+    const disableARes = await batchPost(
+      feedBatchEvent({ feedIds: ['resume-fair-a'], action: 'disable' }),
+    );
+    expect(disableARes.status).toBe(200);
+
+    expect(getJob(crawlA)).toBeNull();
+    expect(getJob(aiB)).toMatchObject({ status: 'queued', attempts: 1 });
+    const remainingRefreshes = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
+  });
 });
