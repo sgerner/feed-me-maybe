@@ -6,16 +6,7 @@
     "target": "es2022",
     "erasableSyntaxOnly": true
   },
-  "include": [
-    "src/**/*.ts",
-    "src/**/*.svelte",
-    "static/**/*.js",
-    "reddit-proxy/**/*.ts",
-    "vite.config.ts",
-    "vitest.config.ts",
-    "drizzle.config.ts",
-    "eslint.config.js"
-  ],
+  "include": ["src/**/*.ts", "src/**/*.svelte", "static/**/*.js"],
   "exclude": [
     "node_modules",
     ".svelte-kit",
