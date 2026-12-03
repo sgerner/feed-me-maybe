@@ -868,4 +868,58 @@ describe('selected ranking provider', () => {
       { id: 'cache-art-2', jev_score: 0.75 },
     ]);
   });
+
+  it('distinguishes Retry-After delay-seconds from X-RateLimit-Reset and RateLimit-Reset epochs for the same numeric value', async () => {
+    await insertArticle('jev-header-compare');
+    const { DEFAULT_MAX_RETRY_DELAY_MS, ProviderHttpError } =
+      await import('./provider-error');
+    const { processJevArticle } = await import('./jev');
+
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms if epoch
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    try {
+      vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response('Slow down', {
+            status: 429,
+            headers: { 'retry-after': sameNumericInput },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Slow down', {
+            status: 429,
+            headers: { 'x-ratelimit-reset': sameNumericInput },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Slow down', {
+            status: 429,
+            headers: { 'ratelimit-reset': sameNumericInput },
+          }),
+        );
+
+      const retryAfterErr = await processJevArticle('jev-header-compare').catch(
+        (e) => e,
+      );
+      expect(retryAfterErr.cause).toBeInstanceOf(ProviderHttpError);
+      expect(retryAfterErr.cause.retryAt).toBe(
+        fixedNow + DEFAULT_MAX_RETRY_DELAY_MS,
+      );
+
+      const xResetErr = await processJevArticle('jev-header-compare').catch(
+        (e) => e,
+      );
+      expect(xResetErr.cause).toBeInstanceOf(ProviderHttpError);
+      expect(xResetErr.cause.retryAt).toBe(fixedNow + 90_000);
+
+      const resetErr = await processJevArticle('jev-header-compare').catch(
+        (e) => e,
+      );
+      expect(resetErr.cause).toBeInstanceOf(ProviderHttpError);
+      expect(resetErr.cause.retryAt).toBe(fixedNow + 90_000);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

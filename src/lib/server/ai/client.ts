@@ -262,7 +262,7 @@ function resolveInlineErrorRetryAt(
   const metaHeaders =
     metadata && isObjectRecord(metadata.headers) ? metadata.headers : undefined;
 
-  const candidates: unknown[] = [
+  const typedCandidates: unknown[] = [
     record?.retryAt,
     record?.retry_at,
     record?.retryAfter,
@@ -275,19 +275,51 @@ function resolveInlineErrorRetryAt(
     metadata?.retry_after,
     metadata?.resetAt,
     metadata?.reset_at,
-    metaHeaders ? getHeaderCaseInsensitive(metaHeaders, 'retry-after') : null,
-    metaHeaders
-      ? getHeaderCaseInsensitive(metaHeaders, 'x-ratelimit-reset')
-      : null,
-    metaHeaders
-      ? getHeaderCaseInsensitive(metaHeaders, 'ratelimit-reset')
-      : null,
-    responseHeaders.get('retry-after'),
-    responseHeaders.get('x-ratelimit-reset'),
   ];
-
-  for (const candidate of candidates) {
+  for (const candidate of typedCandidates) {
     const parsed = parseRetryValue(candidate, now, maxDelayMs);
+    if (parsed !== undefined) return parsed;
+  }
+
+  if (metaHeaders) {
+    const rawMetaRetryAfter = getHeaderCaseInsensitive(
+      metaHeaders,
+      'retry-after',
+    );
+    if (typeof rawMetaRetryAfter === 'string') {
+      const parsed = retryAtFromHeader(rawMetaRetryAfter, now, maxDelayMs);
+      if (parsed !== undefined) return parsed;
+    } else if (typeof rawMetaRetryAfter === 'number') {
+      const parsed = retryAtFromHeader(
+        String(rawMetaRetryAfter),
+        now,
+        maxDelayMs,
+      );
+      if (parsed !== undefined) return parsed;
+    }
+    for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
+      const parsed = parseRetryValue(
+        getHeaderCaseInsensitive(metaHeaders, resetHeader),
+        now,
+        maxDelayMs,
+      );
+      if (parsed !== undefined) return parsed;
+    }
+  }
+
+  const headerRetryAfter = retryAtFromHeader(
+    responseHeaders.get('retry-after'),
+    now,
+    maxDelayMs,
+  );
+  if (headerRetryAfter !== undefined) return headerRetryAfter;
+
+  for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
+    const parsed = parseRetryValue(
+      responseHeaders.get(resetHeader),
+      now,
+      maxDelayMs,
+    );
     if (parsed !== undefined) return parsed;
   }
   return undefined;
