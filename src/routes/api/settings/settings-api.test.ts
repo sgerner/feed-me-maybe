@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { POST } from './+server';
 
@@ -410,10 +410,37 @@ describe('settings API mutations', () => {
     expect(loaded.preferences[1]?.id).toBe('stale-p2');
     expect(loaded.preferences[1]!.strength).toBeLessThan(0.2);
 
+    const executedSqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'all' || prop === 'get') {
+            return (...args: unknown[]) => {
+              executedSqls.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     applySettingsMutation('delete_pref_del-p1', 'true');
     expect(
-      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('auto-hide-1'),
-    ).toEqual({ hidden: 0 });
+      executedSqls.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
@@ -433,10 +460,19 @@ describe('settings API mutations', () => {
       now + 1,
       '{"auto":true,"reason":"preference_model"}',
     );
+    executedSqls.length = 0;
     applySettingsMutation('reset_training', 'true');
+    prepareSpy.mockRestore();
     expect(
-      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('auto-hide-1'),
-    ).toEqual({ hidden: 0 });
+      executedSqls.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
