@@ -241,6 +241,9 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
               a.categories,
               a.summary,
               a.content,
+              a.read,
+              a.saved,
+              a.hidden,
               am.id AS metadata_id,
               am.created_at AS metadata_created_at,
               am.analysis_status,
@@ -256,6 +259,9 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     categories: string | null;
     summary: string | null;
     content: string | null;
+    read: number | null;
+    saved: number | null;
+    hidden: number | null;
     metadata_id: string;
     metadata_created_at: number;
     analysis_status: string | null;
@@ -278,7 +284,13 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       storeMutated = true;
       continue;
     }
-    if (row.analysis_status === 'ready' && row.processed_at != null) {
+    const eligibleForBackgroundRefresh =
+      (!row.hidden || Boolean(row.saved)) && (!row.read || Boolean(row.saved));
+    if (
+      eligibleForBackgroundRefresh &&
+      row.analysis_status === 'ready' &&
+      row.processed_at != null
+    ) {
       const currentHash = hashPromptEquivalenceInput({
         title: row.title,
         author: row.author,

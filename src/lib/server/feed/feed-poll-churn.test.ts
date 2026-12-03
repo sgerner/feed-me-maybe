@@ -638,6 +638,18 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       hasProcessedAt: 1,
     });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    enqueueAiBackfill({ now: (cursorNow += 5_000) });
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at IS NOT NULL as hasProcessedAt FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(hideOpenId),
+    ).toEqual({
+      analysis_status: 'ready',
+      hasProcessedAt: 1,
+    });
     expect(llmCalls).toHaveLength(4);
     expect(systemOneCalls).toHaveLength(3);
 

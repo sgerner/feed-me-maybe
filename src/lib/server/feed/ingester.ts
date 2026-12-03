@@ -1222,6 +1222,8 @@ export function commitFetchedFeedResult(options: {
       preferencesMod.updateHeuristicScore(existing.id);
       refreshCombinedScore(existing.id);
 
+      if (existing.read && !existing.saved) return;
+
       const prevSummaryPlain = stripHtml(prevSummary || '');
       const nextSummaryPlain = stripHtml(existing.summary || '');
       const prevContentPlain = stripHtml(prevContent || '');
@@ -1265,8 +1267,6 @@ export function commitFetchedFeedResult(options: {
            WHERE article_id = ? AND analysis_status = 'ready'`,
         ).run(existing.id);
       }
-
-      if (existing.read && !existing.saved) return;
 
       const existingAiMeta = readExistingAiMeta.get(existing.id) as
         { analysis_status: string | null; summary: string | null } | undefined;
