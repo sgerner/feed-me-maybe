@@ -568,4 +568,64 @@ describe('feed article queries', () => {
       expect(badRes.status).toBe(400);
     }
   });
+
+  it('projects external_url and comments_url in feed queries and GET /api/articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedArticles } = await import('./articles');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-links',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles
+       (id, feed_id, url, external_url, comments_url, title, read, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-linkpost',
+      'feed-links',
+      'https://www.reddit.com/r/rust/comments/xyz/async_traits',
+      'https://blog.rust-lang.org/async-traits',
+      'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
+      'Async Traits',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const feedResult = getFeedArticles({ feedId: 'feed-links' });
+    expect(feedResult.articles[0]).toMatchObject({
+      id: 'art-linkpost',
+      url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits',
+      external_url: 'https://blog.rust-lang.org/async-traits',
+      comments_url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
+    });
+
+    const apiRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?sort=newest'),
+    } as never);
+    const apiBody = (await apiRes.json()) as {
+      articles: Array<{
+        id: string;
+        external_url: string | null;
+        comments_url: string | null;
+      }>;
+    };
+    expect(apiBody.articles[0]).toMatchObject({
+      id: 'art-linkpost',
+      external_url: 'https://blog.rust-lang.org/async-traits',
+      comments_url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
+    });
+  });
 });

@@ -194,7 +194,7 @@ export const load: PageServerLoad = async ({
   let archiveFailed = false;
   if (effectiveMode === 'archive') {
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
     );
