@@ -227,7 +227,11 @@ function installReaderDom() {
   // document.activeElement to BODY.
   let focusedElement: Element | null = null;
   const setFocusedElement = (next: Element | null) => {
+    const prev = focusedElement;
     focusedElement = next;
+    if (prev && prev !== next) {
+      prev.dispatchEvent(new Event('blur'));
+    }
   };
   const htmlProto = window.HTMLElement.prototype as unknown as {
     focus: (opts?: FocusOptions) => void;
@@ -866,6 +870,393 @@ describe('Reader speech and toolbar focus retention', () => {
       ) as HTMLButtonElement;
       expect(moreListenBtn).not.toBeNull();
       expect(ctx.document.activeElement).toBe(moreListenBtn);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'preserves native button semantics on Listen/Pause/Resume/Stop and manages overflow menu focus transitions in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({ mode });
+      await ctx.flushUi();
+
+      const summary = ctx.target.querySelector(
+        'summary[aria-label="More reader actions"]',
+      ) as HTMLElement;
+      expect(summary).not.toBeNull();
+
+      const assertNativeActionButton = (btn: Element | null, label: string) => {
+        expect(btn, `Expected ${label} button`).not.toBeNull();
+        expect(btn!.tagName.toUpperCase()).toBe('BUTTON');
+        expect(btn!.getAttribute('type')).toBe('button');
+        expect(btn!.hasAttribute('role')).toBe(false);
+        expect(btn!.hasAttribute('aria-pressed')).toBe(false);
+        expect(btn!.hasAttribute('disabled')).toBe(false);
+        expect(btn!.hasAttribute('aria-disabled')).toBe(false);
+      };
+
+      const idleToolbarBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      );
+      assertNativeActionButton(idleToolbarBtn, 'Read article aloud');
+
+      // 1. Activate Listen from open #reader-more-actions -> closes menu and focuses <summary>
+      const details = ctx.openMoreMenu();
+      const moreListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(moreListen, 'Listen to article');
+
+      ctx.clickAndFocus(moreListen);
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+
+      // 2. While speaking, toolbar & overflow Pause and Stop are native action buttons (no aria-pressed)
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+        ),
+        'Toolbar Pause',
+      );
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Stop reading aloud"]',
+        ),
+        'Toolbar Stop',
+      );
+
+      ctx.openMoreMenu();
+      const morePause = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      const moreStop = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Stop reading aloud"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(morePause, 'Overflow Pause');
+      assertNativeActionButton(moreStop, 'Overflow Stop');
+
+      // Clicking Pause -> Resume inside open #reader-more-actions keeps menu open & retains button focus
+      ctx.clickAndFocus(morePause);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(true);
+      const moreResume = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Resume reading aloud"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(moreResume, 'Overflow Resume');
+      expect(ctx.document.activeElement).toBe(moreResume);
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Resume reading aloud"]',
+        ),
+        'Toolbar Resume',
+      );
+
+      ctx.clickAndFocus(moreResume);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(true);
+      expect(ctx.document.activeElement).toBe(moreResume);
+
+      // 3. Clicking Stop inside open #reader-more-actions closes menu and focuses <summary>
+      ctx.clickAndFocus(moreStop);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+      expect(ctx.target.querySelector('.reader-tts-controls')).toBeNull();
+
+      // 4. If #reader-more-actions remains open while focus sits on Stop or Jump and playback ends
+      //    (utterance.onerror or natural completion), focus restores to Listen inside the open menu
+      const readAloudAgain = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudAgain);
+      await ctx.flushUi();
+
+      ctx.openMoreMenu();
+      const focusedMoreStop = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Stop reading aloud"]',
+      ) as HTMLButtonElement;
+      focusedMoreStop.focus();
+      expect(ctx.document.activeElement).toBe(focusedMoreStop);
+
+      ctx.utterances[ctx.utterances.length - 1]?.onerror?.({
+        error: 'audio-busy',
+      });
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(true);
+      const restoredMoreListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(restoredMoreListen, 'Restored Listen');
+      expect(ctx.document.activeElement).toBe(restoredMoreListen);
+
+      // 5. While #reader-more-actions remains open with focus on Jump (X/Y) or Next,
+      //    natural playback completion via utterance.onend keeps menu open and restores focus to Listen
+      const readAloudForJump = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudForJump);
+      await ctx.flushUi();
+
+      ctx.openMoreMenu();
+      const moreJumpBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label$="to spoken block"]',
+      ) as HTMLButtonElement;
+      expect(moreJumpBtn).not.toBeNull();
+      moreJumpBtn.focus();
+      expect(ctx.document.activeElement).toBe(moreJumpBtn);
+
+      while (ctx.utterances.length > 0) {
+        const current = ctx.utterances[ctx.utterances.length - 1]!;
+        const countBefore = ctx.utterances.length;
+        current.onend?.();
+        mod.flushSync();
+        if (ctx.utterances.length === countBefore) break;
+      }
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(true);
+      const afterJumpEndListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(afterJumpEndListen, 'Post-Jump Restored Listen');
+      expect(ctx.document.activeElement).toBe(afterJumpEndListen);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'preserves focus and spoken-block ARIA state across desktop and tablet layout transitions and disconnected Jump fallbacks in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({
+        mode,
+        article: {
+          content:
+            '<p>Desktop and tablet paragraph one.</p><p>Desktop and tablet paragraph two.</p>',
+        },
+      });
+      await ctx.flushUi();
+
+      const setViewport = (width: number, height: number) => {
+        Object.defineProperty(globalThis.window, 'innerWidth', {
+          value: width,
+          configurable: true,
+          writable: true,
+        });
+        Object.defineProperty(globalThis.window, 'innerHeight', {
+          value: height,
+          configurable: true,
+          writable: true,
+        });
+        globalThis.window.dispatchEvent(new ctx.Event('resize'));
+        mod.flushSync();
+      };
+
+      // Start on Desktop (1280x800, single-row .reader-action-bar-tts)
+      setViewport(1280, 800);
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      const ttsControlsBefore = ctx.target.querySelector(
+        '.reader-tts-controls',
+      ) as HTMLElement;
+      const pauseToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      const nextToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      expect(ctx.document.activeElement).toBe(pauseToolbarBtn);
+
+      // Advance to first prose paragraph (block 2 of 3) and transition Desktop -> Tablet (768x1024, stacked two-row)
+      ctx.clickAndFocus(nextToolbarBtn);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(nextToolbarBtn);
+
+      setViewport(768, 1024);
+      await ctx.flushUi();
+
+      const paragraphs = Array.from(
+        ctx.target.querySelectorAll('.prose p'),
+      ) as HTMLElement[];
+      const descEl = ctx.document.getElementById(
+        'reader-tts-active-block-state',
+      )!;
+      const statusEl = ctx.document.getElementById('reader-tts-status')!;
+
+      // Persistent DOM keeps exact control instance focused and preserves spoken-block ARIA state
+      expect(ctx.target.querySelectorAll('.reader-tts-controls').length).toBe(
+        1,
+      );
+      expect(ctx.target.querySelector('.reader-tts-controls')).toBe(
+        ttsControlsBefore,
+      );
+      expect(ctx.document.activeElement).toBe(nextToolbarBtn);
+      expect(paragraphs[0]!.getAttribute('data-tts-active')).toBe('true');
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 2 of 3');
+
+      // Pause on Tablet, Jump to spoken block, then transition Tablet (768x1024) -> Desktop (1280x800)
+      ctx.clickAndFocus(pauseToolbarBtn);
+      await ctx.flushUi();
+      const jumpToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Jump to spoken block (2 of 3)"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(jumpToolbarBtn);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+
+      setViewport(1280, 800);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(descEl.textContent).toBe('Paused reading aloud, block 2 of 3');
+      expect(statusEl.textContent?.trim()).toBe(
+        'Paused reading aloud, block 2 of 3: Desktop and tablet paragraph one.',
+      );
+
+      // If active prose block disconnects before overflow Jump, closeReaderMore falls back to <summary>
+      paragraphs[0]!.remove();
+      const summary = ctx.target.querySelector(
+        'summary[aria-label="More reader actions"]',
+      ) as HTMLElement;
+      const details = ctx.openMoreMenu();
+      const overflowJump = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Jump (2/3) to spoken block"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(overflowJump);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'syncs spoken-block ARIA state, polite paused status, and toolbar/overflow Jump focus in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({
+        mode,
+        article: {
+          content:
+            '<p id="prose-1" aria-describedby="existing-note">First paragraph of the article.</p><p id="prose-2">Second paragraph of the article.</p>',
+        },
+      });
+      await ctx.flushUi();
+
+      const descEl = ctx.document.getElementById(
+        'reader-tts-active-block-state',
+      )!;
+      const statusEl = ctx.document.getElementById('reader-tts-status')!;
+      const titleEl = ctx.target.querySelector('article h1') as HTMLElement;
+      const paragraphs = Array.from(
+        ctx.target.querySelectorAll('.prose p'),
+      ) as HTMLElement[];
+      expect(paragraphs.length).toBe(2);
+      // Verify pre-existing aria-describedby token preservation
+      paragraphs[0]!.setAttribute('aria-describedby', 'existing-note');
+
+      expect(descEl.textContent).toBe('');
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Start speech -> block 1 of 3 (title) carries aria-current="step" & aria-describedby
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      expect(titleEl.getAttribute('data-tts-active')).toBe('true');
+      expect(titleEl.getAttribute('aria-current')).toBe('step');
+      expect(titleEl.getAttribute('aria-describedby')).toBe(
+        'reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 1 of 3');
+      // Polite status stays silent during continuous speaking
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Advance to block 2 of 3 (first prose paragraph with pre-existing aria-describedby)
+      const nextBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(nextBtn);
+      await ctx.flushUi();
+
+      expect(titleEl.hasAttribute('data-tts-active')).toBe(false);
+      expect(titleEl.hasAttribute('aria-current')).toBe(false);
+      expect(titleEl.hasAttribute('aria-describedby')).toBe(false);
+
+      expect(paragraphs[0]!.getAttribute('data-tts-active')).toBe('true');
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'existing-note reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 2 of 3');
+
+      // Pause -> updates #reader-tts-active-block-state AND polite #reader-tts-status
+      const pauseBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(pauseBtn);
+      await ctx.flushUi();
+
+      expect(descEl.textContent).toBe('Paused reading aloud, block 2 of 3');
+      expect(statusEl.textContent?.trim()).toBe(
+        'Paused reading aloud, block 2 of 3: First paragraph of the article.',
+      );
+
+      // Toolbar Jump to spoken block (2 of 3) -> focuses active prose paragraph with temporary tabindex="-1"
+      const toolbarJump = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Jump to spoken block (2 of 3)"]',
+      ) as HTMLButtonElement;
+      expect(toolbarJump).not.toBeNull();
+      ctx.clickAndFocus(toolbarJump);
+      await ctx.flushUi();
+
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('tabindex')).toBe('-1');
+
+      // Moving focus away cleans up temporary tabindex="-1" via one-time blur listener
+      const resumeBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Resume reading aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(resumeBtn);
+      await ctx.flushUi();
+      expect(paragraphs[0]!.hasAttribute('tabindex')).toBe(false);
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Overflow Jump (2/3) -> closes menu WITHOUT focusing <summary> and focuses spoken block directly
+      const details = ctx.openMoreMenu();
+      const moreJump = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Jump (2/3) to spoken block"]',
+      ) as HTMLButtonElement;
+      expect(moreJump).not.toBeNull();
+      expect(moreJump.textContent?.trim()).toBe('Jump (2/3)');
+      ctx.clickAndFocus(moreJump);
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('tabindex')).toBe('-1');
+
+      // Stopping speech while user is reading/focused on the jumped prose block preserves prose focus
+      // and cleans up spoken-block ARIA tokens without clobbering existing-note
+      ctx.pressShortcut('P', true);
+      await ctx.flushUi();
+
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.hasAttribute('data-tts-active')).toBe(false);
+      expect(paragraphs[0]!.hasAttribute('aria-current')).toBe(false);
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'existing-note',
+      );
+      expect(descEl.textContent).toBe('');
+      expect(statusEl.textContent?.trim()).toBe('');
     },
   );
 

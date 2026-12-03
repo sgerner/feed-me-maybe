@@ -1,6 +1,11 @@
 import { parseHTML } from 'linkedom';
 import { render } from 'svelte/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  formatSpeechJumpMenuLabels,
+  formatSpeechJumpToolbarLabel,
+  READER_SPEECH_DESCRIPTION_ID,
+} from '#lib/utils/reader-tts.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 const mockPage = vi.hoisted(() => ({
@@ -242,17 +247,25 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(unlikedToggle?.getAttribute('aria-pressed')).toBe('false');
     expect(unlikedToggle?.textContent?.trim()).toBe('Like');
 
-    const listenToggle = unreadUnsavedDoc.querySelector(
+    const listenBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Listen to article"]',
     );
-    expect(listenToggle?.getAttribute('aria-pressed')).toBe('false');
-    expect(listenToggle?.textContent?.trim()).toBe('Listen');
+    expect(listenBtn).not.toBeNull();
+    expect(listenBtn?.getAttribute('type')).toBe('button');
+    expect(listenBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(listenBtn?.hasAttribute('disabled')).toBe(false);
+    expect(listenBtn?.textContent?.trim()).toBe('Listen');
+    expect(
+      unreadUnsavedDoc.querySelector('button[aria-label="Stop reading aloud"]'),
+    ).toBeNull();
 
     const idleToolbarListen = unreadUnsavedDoc.querySelector(
       'button[aria-label="Read article aloud"]',
     );
     expect(idleToolbarListen).not.toBeNull();
+    expect(idleToolbarListen?.getAttribute('type')).toBe('button');
     expect(idleToolbarListen?.hasAttribute('aria-pressed')).toBe(false);
+    expect(idleToolbarListen?.hasAttribute('disabled')).toBe(false);
 
     const slowerBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Slower speech speed"]',
@@ -315,6 +328,70 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(activeDoc.querySelector('[aria-label="Unsave article"]')).toBeNull();
     expect(activeDoc.querySelector('[aria-label="Remove like"]')).toBeNull();
 
+    const activeSpeechDesc = activeDoc.getElementById(
+      READER_SPEECH_DESCRIPTION_ID,
+    );
+    expect(activeSpeechDesc).not.toBeNull();
+    expect(activeSpeechDesc?.hasAttribute('data-tts-ignore')).toBe(true);
+    expect(activeSpeechDesc?.textContent).toBe('');
+
+    const speechStatusEl = activeDoc.getElementById('reader-tts-status');
+    expect(speechStatusEl?.getAttribute('role')).toBe('status');
+    expect(speechStatusEl?.getAttribute('aria-live')).toBe('polite');
+    expect(speechStatusEl?.hasAttribute('data-tts-ignore')).toBe(true);
+    expect(speechStatusEl?.textContent?.trim()).toBe('');
+
+    // Verify archive mode keeps speech state nodes while iframe mode omits them
+    mockPage.url = new URL('http://localhost/articles/a2?mode=archive');
+    const archiveDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a2',
+          url: 'https://example.com/a2',
+          title: 'Archived Story',
+          content: '<p>Archived body</p>',
+        },
+      },
+    });
+    expect(
+      archiveDoc.getElementById(READER_SPEECH_DESCRIPTION_ID),
+    ).not.toBeNull();
+    expect(archiveDoc.getElementById('reader-tts-status')).not.toBeNull();
+
+    mockPage.url = new URL('http://localhost/articles/a2?mode=iframe');
+    const iframeDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a2',
+          url: 'https://example.com/a2',
+          title: 'Embedded Story',
+          content: '<p>Embedded body</p>',
+        },
+      },
+    });
+    expect(iframeDoc.getElementById(READER_SPEECH_DESCRIPTION_ID)).toBeNull();
+    expect(iframeDoc.getElementById('reader-tts-status')).toBeNull();
+
+    // Jump button block count labels satisfy WCAG 2.5.3 Label in Name
+    for (const [index, total] of [
+      [0, 1],
+      [2, 9],
+      [11, 12],
+    ] as const) {
+      const toolbarLabel = formatSpeechJumpToolbarLabel(index, total);
+      expect(toolbarLabel).toBe(
+        `Jump to spoken block (${index + 1} of ${total})`,
+      );
+      const menuLabels = formatSpeechJumpMenuLabels(index, total);
+      expect(menuLabels.visibleLabel).toBe(`Jump (${index + 1}/${total})`);
+      expect(
+        hasExactVisibleLabelPrefix(
+          menuLabels.ariaLabel,
+          menuLabels.visibleLabel,
+        ),
+      ).toBe(true);
+    }
+
     // Reader controls expose aria-disabled/aria-busy instead of native disabled
     const fetchFullTextBtn = Array.from(
       unreadUnsavedDoc.querySelectorAll('button'),
@@ -329,7 +406,6 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       'button[aria-label="Read article"]',
       'button[aria-label="Like article"]',
       'button[aria-label="Dislike and hide article"]',
-      'button[aria-label="Listen to article"]',
       'button[aria-label="Slower speech speed"]',
       'button[aria-label="Faster speech speed"]',
       'button[aria-label="Hide article"]',
