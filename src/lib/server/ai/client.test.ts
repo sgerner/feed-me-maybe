@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAiClient } from './client';
+import {
+  AiRefusalError,
+  AiTruncationError,
+  createAiClient,
+  parseLlmJsonObject,
+} from './client';
 import {
   DEFAULT_MAX_RETRY_DELAY_MS,
+  parseRetryValue,
+  ProviderHttpError,
   retryAtFromHeader,
 } from './provider-error';
 
@@ -103,11 +110,12 @@ describe('AI provider network restrictions', () => {
       ),
     ).toBe(Date.parse('2026-11-22T19:30:00.000Z'));
 
-    // 10-digit Unix epoch seconds (e.g. X-RateLimit-Reset style values)
+    // 10-digit Unix epoch seconds and 13-digit Unix epoch milliseconds (e.g. X-RateLimit-Reset)
     expect(retryAtFromHeader('1795375729', now)).toBe(now + 60_000);
     expect(retryAtFromHeader('1795375729.5', now)).toBe(now + 60_500);
+    expect(retryAtFromHeader(String(now + 60_000), now)).toBe(now + 60_000);
 
-    // Clamps delays, HTTP-dates, and epoch seconds exceeding maxDelayMs (1 hour)
+    // Clamps delays, HTTP-dates, epoch seconds, and epoch milliseconds exceeding maxDelayMs (1 hour)
     expect(retryAtFromHeader('86400', now)).toBe(
       now + DEFAULT_MAX_RETRY_DELAY_MS,
     );
@@ -117,6 +125,20 @@ describe('AI provider network restrictions', () => {
     expect(retryAtFromHeader('2500000000', now)).toBe(
       now + DEFAULT_MAX_RETRY_DELAY_MS,
     );
+    expect(retryAtFromHeader('3590751278000', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+
+    // parseRetryValue shares the same 1-hour cap for numbers, durations, and headers
+    expect(parseRetryValue(60, now)).toBe(now + 60_000);
+    expect(parseRetryValue(86_400, now)).toBe(now + DEFAULT_MAX_RETRY_DELAY_MS);
+    expect(parseRetryValue('90s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('24h', now)).toBe(now + DEFAULT_MAX_RETRY_DELAY_MS);
+    expect(parseRetryValue(3_590_751_278_000, now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('0', now)).toBeUndefined();
+    expect(parseRetryValue(0, now)).toBeUndefined();
 
     // Rejects negative, past, or malformed Retry-After headers
     expect(retryAtFromHeader(null, now)).toBeUndefined();
@@ -332,5 +354,422 @@ describe('AI provider network restrictions', () => {
       .analyzeArticle({ title: 'Truncated' })
       .catch((e) => e);
     expect(truncatedErr.permanent).toBe(true);
+  });
+
+  it('parses fenced and unfenced JSON containing <think> braces, draft fences, prose braces, and inner triple backticks', () => {
+    const fencedWithInnerCode = [
+      '<think>',
+      'Drafting {invalid} and an earlier draft fence:',
+      '```json',
+      '{"summary":"Draft that must be ignored","topics":["wrong"]}',
+      '```',
+      'Unclosed brace in thought: {',
+      '</think>',
+      'Preface {note} and smiley :{ before fence:',
+      '```json',
+      '{',
+      '  "summary": "Example snippet:\\n```ts\\nexport function run() { return { ok: true, label: \\"hi\\" }; }\\n```\\nEnd.",',
+      '  "topics": ["typescript",],',
+      '  "path": "C:\\\\work\\\\repo"',
+      '}',
+      '```',
+      'Trailing {ignored} } text.',
+    ].join('\n');
+
+    expect(parseLlmJsonObject(fencedWithInnerCode)).toEqual({
+      summary:
+        'Example snippet:\n```ts\nexport function run() { return { ok: true, label: "hi" }; }\n```\nEnd.',
+      topics: ['typescript'],
+      path: 'C:\\work\\repo',
+    });
+
+    const unfencedWithInnerFence = [
+      '<think>{"draft":1} and ```json\n{"draft":2}\n```</think>',
+      'Intro {prose} note:',
+      '{"headline":"Calm Digest","summary":"Inline fence:\\n```json\\n{\\"nested\\": 1}\\n```","takeaways":["Keep `{a: 1}` intact"]}',
+      'Outro {more prose}',
+    ].join('\n');
+
+    expect(parseLlmJsonObject(unfencedWithInnerFence)).toEqual({
+      headline: 'Calm Digest',
+      summary: 'Inline fence:\n```json\n{"nested": 1}\n```',
+      takeaways: ['Keep `{a: 1}` intact'],
+    });
+
+    expect(
+      parseLlmJsonObject(
+        '{"summary":"The literal <think>article text</think> stays unchanged."}',
+      ),
+    ).toEqual({
+      summary: 'The literal <think>article text</think> stays unchanged.',
+    });
+  });
+
+  it('bounds candidate scans when malformed output has too many object starts', () => {
+    const malformed = `${'{'.repeat(33)}{"summary":"candidate after the scan limit"}`;
+
+    expect(() => parseLlmJsonObject(malformed)).toThrow(
+      'AI provider returned invalid JSON',
+    );
+  });
+
+  it('filters typed thinking/reasoning parts and strips <think> blocks in analyzeArticleWithMeta and completeChat', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            model: 'magistral-medium',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: [
+                    {
+                      type: 'thinking',
+                      thinking: [
+                        {
+                          type: 'text',
+                          text: 'Internal draft {"summary":"wrong"}',
+                        },
+                      ],
+                    },
+                    {
+                      type: 'reasoning',
+                      text: 'More hidden chain-of-thought',
+                    },
+                    {
+                      type: 'text',
+                      text: '<think>Final check {draft}</think>\n```json\n{"summary":"Snippet:\\n```js\\nconst x = { a: 1 };\\n```","topics":["code"],"entities":[],"contentType":"news","relevanceScore":0.85,"noveltyScore":0.6,"qualityScore":0.9,"likelyUserInterest":"high","signals":["specific_details"],"explanation":"Clear technical takeaways."}\n```',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: [
+                    { type: 'thinking', text: 'Let me think step by step.' },
+                    { type: 'reasoning', content: 'Drafting two sentences.' },
+                    {
+                      type: 'text',
+                      text: '<think>Scratchpad notes.</think>\n\nClean two-sentence summary without reasoning traces.',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content:
+                    '{"summary":"Literal <think>article text</think> stays unchanged."}',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'qwen/qwen3-32b',
+    });
+
+    const analyzed = await client.analyzeArticleWithMeta({ title: 'Code' });
+    expect(analyzed.model).toBe('magistral-medium');
+    expect(analyzed.analysis.summary).toContain('const x = { a: 1 };');
+    expect(analyzed.analysis.summary).not.toContain('Internal draft');
+
+    const summary = await client.completeChat('System.', 'Long article text');
+    expect(summary).toBe(
+      'Clean two-sentence summary without reasoning traces.',
+    );
+    expect(summary).not.toContain('<think>');
+    expect(summary).not.toContain('step by step');
+
+    expect(
+      await client.completeChat('System.', 'Literal think tag content'),
+    ).toBe(
+      '{"summary":"Literal <think>article text</think> stays unchanged."}',
+    );
+  });
+
+  it('throws permanent AiTruncationError when unclosed <think> or stripped reasoning consumes finish_reason length', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content:
+                    '<think>Reasoning through {"summary":"draft"} before running out of tokens',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content:
+                    '<think>Completed thought but zero budget left</think>   ',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content: [
+                    {
+                      type: 'thinking',
+                      thinking: [{ type: 'text', text: 'Used all tokens' }],
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'qwen/qwen3-32b',
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      const err = await client
+        .analyzeArticleWithMeta({ title: `Truncated ${i}` })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(AiTruncationError);
+      expect(err.permanent).toBe(true);
+    }
+  });
+
+  it('throws redacted ProviderHttpError on HTTP 200 data.error and choices[0].error even with partial content', async () => {
+    const resetEpochMs = Date.now() + 120_000;
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 402,
+              message:
+                'Insufficient credits for my-custom-secret, Bearer tok_live_987654, sk-or-v1-abcdef123456, and https://gw.example/v1?api_key=querysecret1',
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'error',
+                error: {
+                  code: 429,
+                  message: 'Upstream rate limit for my-custom-secret',
+                  metadata: {
+                    headers: {
+                      'X-RateLimit-Reset': String(resetEpochMs),
+                    },
+                  },
+                },
+                message: {
+                  content: JSON.stringify(validAnalysis),
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: null,
+            choices: [{ message: { content: 'Normal summary.' } }],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'my-custom-secret',
+      model: 'openrouter/auto',
+    });
+
+    const billingErr = await client
+      .analyzeArticle({ title: 'Billing' })
+      .catch((e) => e);
+    expect(billingErr).toBeInstanceOf(ProviderHttpError);
+    expect(billingErr.status).toBe(402);
+    expect(billingErr.permanent).toBe(true);
+    expect(billingErr.message).not.toContain('my-custom-secret');
+    expect(billingErr.message).not.toContain('tok_live_987654');
+    expect(billingErr.message).not.toContain('sk-or-v1-abcdef123456');
+    expect(billingErr.message).not.toContain('querysecret1');
+    expect(billingErr.message).toContain('[REDACTED]');
+
+    const rateErr = await client
+      .analyzeArticle({ title: 'Partial error' })
+      .catch((e) => e);
+    expect(rateErr).toBeInstanceOf(ProviderHttpError);
+    expect(rateErr.status).toBe(429);
+    expect(rateErr.permanent).toBe(false);
+    expect(rateErr.retryAt).toBe(resetEpochMs);
+    expect(rateErr.message).not.toContain('my-custom-secret');
+
+    await expect(client.completeChat('System.', 'ok')).resolves.toBe(
+      'Normal summary.',
+    );
+  });
+
+  it('throws permanent AiRefusalError with redacted text on message.refusal and content_filter', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: null,
+                  refusal:
+                    'Cannot process request authenticated with my-custom-secret or sk-proj-1234567890',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'content_filter',
+                message: {
+                  content: '{"summary":"partial filtered text"}',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'my-custom-secret',
+      model: 'gpt-4o-mini',
+    });
+
+    const refusalErr = await client
+      .analyzeArticle({ title: 'Refused' })
+      .catch((e) => e);
+    expect(refusalErr).toBeInstanceOf(AiRefusalError);
+    expect(refusalErr).not.toBeInstanceOf(ProviderHttpError);
+    expect(refusalErr.permanent).toBe(true);
+    expect(refusalErr.message).not.toContain('my-custom-secret');
+    expect(refusalErr.message).not.toContain('sk-proj-1234567890');
+    expect(refusalErr.message).toContain('[REDACTED]');
+
+    const filterErr = await client
+      .completeChat('System.', 'Filtered content')
+      .catch((e) => e);
+    expect(filterErr).toBeInstanceOf(AiRefusalError);
+    expect(filterErr).not.toBeInstanceOf(ProviderHttpError);
+    expect(filterErr.permanent).toBe(true);
+  });
+
+  it('caps HTTP 200 inline error X-RateLimit-Reset and retryAfter durations at DEFAULT_MAX_RETRY_DELAY_MS', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Rate limited until 2083',
+              metadata: {
+                headers: {
+                  'X-RateLimit-Reset': '3590751278000',
+                },
+              },
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'error',
+                error: {
+                  code: 503,
+                  message: 'Upstream overloaded',
+                  retryAfter: '24h',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const beforeReset = Date.now();
+    const resetErr = await client
+      .analyzeArticle({ title: 'Oversized reset' })
+      .catch((e) => e);
+    expect(resetErr).toBeInstanceOf(ProviderHttpError);
+    expect(resetErr.status).toBe(429);
+    expect(resetErr.retryAt).toBeGreaterThanOrEqual(
+      beforeReset + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(resetErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+
+    const beforeDuration = Date.now();
+    const durationErr = await client
+      .completeChat('System.', 'Oversized duration')
+      .catch((e) => e);
+    expect(durationErr).toBeInstanceOf(ProviderHttpError);
+    expect(durationErr.status).toBe(503);
+    expect(durationErr.retryAt).toBeGreaterThanOrEqual(
+      beforeDuration + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(durationErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
   });
 });

@@ -15,7 +15,21 @@ import {
 } from './archive';
 import { createTestDb } from './db/test-db';
 import { POST as postArticleContent } from '../../routes/api/articles/[id]/content/+server';
+import { load as loadArticlePage } from '../../routes/articles/[id]/+page.server';
 import { load as loadLoginPage } from '../../routes/login/+page.server';
+
+const linkedomTracker = vi.hoisted(() => ({ parseHtmlCalls: 0 }));
+
+vi.mock('linkedom', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('linkedom')>();
+  return {
+    ...actual,
+    parseHTML: (...args: Parameters<typeof actual.parseHTML>) => {
+      linkedomTracker.parseHtmlCalls += 1;
+      return actual.parseHTML(...args);
+    },
+  };
+});
 
 vi.mock('node:dns/promises', () => ({
   default: {
@@ -27,6 +41,7 @@ vi.mock('node:dns/promises', () => ({
 
 describe('archive fetching safety and challenge detection', () => {
   beforeEach(() => {
+    linkedomTracker.parseHtmlCalls = 0;
     vi.spyOn(dns, 'lookup').mockImplementation(async (hostname: string) => {
       if (hostname.includes('private') || hostname.includes('127.0.0.1')) {
         return [{ address: '127.0.0.1', family: 4 }] as never;
@@ -104,6 +119,669 @@ describe('archive fetching safety and challenge detection', () => {
     );
   });
 
+  it('bounds mirror concurrency to 4 and snapshot concurrency to 3 across at most 5 snapshots', async () => {
+    vi.useFakeTimers();
+    try {
+      let inFlightMirrors = 0;
+      let maxInFlightMirrors = 0;
+      let inFlightSnapshots = 0;
+      let maxInFlightSnapshots = 0;
+      const requestedUrls: string[] = [];
+
+      const searchHtmlWithSevenSnapshots = `<html style="background-color:#FFFAE1"><body>
+        <a href="https://archive.is/snap1">1</a>
+        <a href="https://archive.is/snap2">2</a>
+        <a href="https://archive.is/snap3">3</a>
+        <a href="https://archive.is/snap4">4</a>
+        <a href="https://archive.is/snap5">5</a>
+        <a href="https://archive.is/snap6">6</a>
+        <a href="https://archive.is/snap7">7</a>
+      </body></html>`;
+
+      const fetchMock = vi.fn(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          const isMirrorRequest = url.startsWith('https://archive.');
+          const isSnapshotRequest = /^https:\/\/archive\.is\/snap\d+$/.test(
+            url,
+          );
+          const isMirrorSearchRequest = isMirrorRequest && !isSnapshotRequest;
+
+          if (isMirrorSearchRequest) {
+            inFlightMirrors += 1;
+            maxInFlightMirrors = Math.max(maxInFlightMirrors, inFlightMirrors);
+          }
+          if (isSnapshotRequest) {
+            inFlightSnapshots += 1;
+            maxInFlightSnapshots = Math.max(
+              maxInFlightSnapshots,
+              inFlightSnapshots,
+            );
+          }
+
+          return new Promise<Response>((resolve, reject) => {
+            const finish = () => {
+              if (isMirrorSearchRequest) inFlightMirrors -= 1;
+              if (isSnapshotRequest) inFlightSnapshots -= 1;
+            };
+            const timer = setTimeout(() => {
+              finish();
+              if (url === 'https://archive.is/https://93.184.216.34/story') {
+                resolve(
+                  new Response(searchHtmlWithSevenSnapshots, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(
+                new Response('Not found', {
+                  status: 404,
+                  headers: { 'content-type': 'text/html; charset=utf-8' },
+                }),
+              );
+            }, 50);
+
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                finish();
+                reject(
+                  init.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              },
+              { once: true },
+            );
+          });
+        },
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/story',
+        'Bounded Story',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result).toBeNull();
+      expect(maxInFlightMirrors).toBe(4);
+      expect(maxInFlightSnapshots).toBe(3);
+      expect(
+        requestedUrls.filter((u) => u.startsWith('https://archive.is/snap')),
+      ).toEqual([
+        'https://archive.is/snap1',
+        'https://archive.is/snap2',
+        'https://archive.is/snap3',
+        'https://archive.is/snap4',
+        'https://archive.is/snap5',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels stalled peer mirrors and sibling snapshots on the first valid snapshot', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      const abortedUrls: string[] = [];
+
+      const validSnapshotHtml = `<!doctype html>
+        <html style="background-color:#EEEEEE">
+          <head><title>Recovered Archive Post</title></head>
+          <body>
+            <article>
+              <h1>Recovered Archive Post</h1>
+              <p>First substantial archived paragraph providing complete journalistic context so Readability extracts clean prose.</p>
+              <p>Second substantial archived paragraph continuing the article body with detailed technical observations.</p>
+              <p>Third substantial archived paragraph concluding the story without triggering any garbage heuristics.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const archiveVnSearchHtml = `<html style="background-color:#FFFAE1"><body>
+        <a href="https://archive.vn/snap1">1</a>
+        <a href="https://archive.vn/snap2">2</a>
+        <a href="https://archive.vn/snap3">3</a>
+        <a href="https://archive.vn/snap4">4</a>
+        <a href="https://archive.vn/snap5">5</a>
+      </body></html>`;
+
+      const fetchMock = vi.fn(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedUrls.push(url);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+
+            const delay =
+              url === 'https://archive.vn/https://93.184.216.34/story'
+                ? 20
+                : url === 'https://archive.vn/snap2'
+                  ? 30
+                  : 60_000;
+
+            const timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              if (url === 'https://archive.vn/https://93.184.216.34/story') {
+                resolve(
+                  new Response(archiveVnSearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              if (url === 'https://archive.vn/snap2') {
+                resolve(
+                  new Response(validSnapshotHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(
+                new Response('Not found', {
+                  status: 404,
+                  headers: { 'content-type': 'text/html; charset=utf-8' },
+                }),
+              );
+            }, delay);
+
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        },
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/story',
+        'Fallback Title',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result?.archiveUrl).toBe('https://archive.vn/snap2');
+      expect(result?.content).toContain('First substantial archived paragraph');
+      expect(abortedUrls).toEqual(
+        expect.arrayContaining([
+          'https://archive.is/https://93.184.216.34/story',
+          'https://archive.today/https://93.184.216.34/story',
+          'https://archive.ph/https://93.184.216.34/story',
+          'https://archive.vn/snap1',
+          'https://archive.vn/snap3',
+        ]),
+      );
+      expect(requestedUrls).not.toContain('https://archive.vn/snap4');
+      expect(requestedUrls).not.toContain('https://archive.vn/snap5');
+      expect(requestedUrls).not.toContain(
+        'https://archive.md/https://93.184.216.34/story',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://r.jina.ai/https://93.184.216.34/story',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps probing peer mirrors after an empty preferred search and falls back to Jina when peers stall', async () => {
+    vi.useFakeTimers();
+    try {
+      const challengeHtml =
+        '<html><head><title>Just a moment...</title></head><body>Verify you are a human. Ray ID: 123456</body></html>';
+      const emptySearchHtml =
+        '<html style="background-color:#FFFAE1"><body><div>No results found</div></body></html>';
+      const jinaSuccessBody =
+        'Title: Jina Fallback Title\nMarkdown Content:\nParagraph one extracted cleanly through Jina reader fallback.\n\nParagraph two with additional verified article prose.';
+
+      // 1. An empty preferred result does not cancel peers. Stalled peers reach the deadline before Jina.
+      {
+        const requestedUrls: string[] = [];
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/empty'
+                  ? 10
+                  : url.startsWith('https://r.jina.ai/')
+                    ? 10
+                    : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (url.startsWith('https://r.jina.ai/')) {
+                  resolve(
+                    new Response(jinaSuccessBody, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(emptySearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/empty',
+          'Empty Search',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://r.jina.ai/https://93.184.216.34/empty',
+        );
+        expect(requestedUrls).toContain(
+          'https://archive.today/https://93.184.216.34/empty',
+        );
+        expect(requestedUrls).toContain(
+          'https://archive.md/https://93.184.216.34/empty',
+        );
+      }
+
+      // 2. Snapshot challenge cancels sibling snapshots on that mirror, and second challenge aborts remaining mirrors
+      {
+        const requestedUrls: string[] = [];
+        const abortedUrls: string[] = [];
+        const searchHtml = `<html style="background-color:#FFFAE1"><body>
+          <a href="https://archive.is/chlg1">1</a>
+          <a href="https://archive.is/chlg2">2</a>
+          <a href="https://archive.is/chlg3">3</a>
+          <a href="https://archive.is/chlg4">4</a>
+          <a href="https://archive.is/chlg5">5</a>
+        </body></html>`;
+
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                abortedUrls.push(url);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/challenged'
+                  ? 10
+                  : url === 'https://archive.is/chlg1'
+                    ? 15
+                    : url ===
+                        'https://archive.today/https://93.184.216.34/challenged'
+                      ? 40
+                      : url.startsWith('https://r.jina.ai/')
+                        ? 10
+                        : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (
+                  url === 'https://archive.is/https://93.184.216.34/challenged'
+                ) {
+                  resolve(
+                    new Response(searchHtml, {
+                      status: 200,
+                      headers: { 'content-type': 'text/html; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                if (url.startsWith('https://r.jina.ai/')) {
+                  resolve(
+                    new Response(jinaSuccessBody, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(challengeHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/challenged',
+          'Challenged Story',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://r.jina.ai/https://93.184.216.34/challenged',
+        );
+        expect(abortedUrls).toEqual(
+          expect.arrayContaining([
+            'https://archive.is/chlg2',
+            'https://archive.is/chlg3',
+            'https://archive.ph/https://93.184.216.34/challenged',
+            'https://archive.vn/https://93.184.216.34/challenged',
+          ]),
+        );
+        expect(requestedUrls).not.toContain('https://archive.is/chlg4');
+        expect(requestedUrls).not.toContain('https://archive.is/chlg5');
+        expect(requestedUrls).not.toContain(
+          'https://archive.fo/https://93.184.216.34/challenged',
+        );
+      }
+
+      // 3. Single challenge does not abort a healthy sibling mirror
+      {
+        const singleChallengeSnapshot = `<!doctype html>
+          <html style="background-color:#EEEEEE">
+            <head><title>Healthy Sibling</title></head>
+            <body>
+              <article>
+                <h1>Healthy Sibling</h1>
+                <p>Substantial archived paragraph one from healthy mirror after one sibling challenged.</p>
+                <p>Substantial archived paragraph two with complete editorial detail and structure.</p>
+                <p>Substantial archived paragraph three finishing the article cleanly.</p>
+              </article>
+            </body>
+          </html>`;
+
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/one-chl'
+                  ? 10
+                  : url ===
+                      'https://archive.today/https://93.184.216.34/one-chl'
+                    ? 30
+                    : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (
+                  url === 'https://archive.is/https://93.184.216.34/one-chl'
+                ) {
+                  resolve(
+                    new Response(challengeHtml, {
+                      status: 200,
+                      headers: { 'content-type': 'text/html; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(singleChallengeSnapshot, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/one-chl',
+          'Single Challenge',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://archive.today/https://93.184.216.34/one-chl',
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns a peer mirror snapshot when the preferred mirror reports an empty search', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      const abortedUrls: string[] = [];
+      const emptySearchHtml =
+        '<html style="background-color:#FFFAE1"><body><div>No results found</div></body></html>';
+      const validSnapshotHtml = `<!doctype html>
+        <html style="background-color:#EEEEEE">
+          <head><title>Peer Archive Post</title></head>
+          <body>
+            <article>
+              <h1>Peer Archive Post</h1>
+              <p>First substantial paragraph from the peer archive mirror with enough context for clean extraction.</p>
+              <p>Second substantial paragraph provides the additional narrative detail needed for article recovery.</p>
+              <p>Third substantial paragraph concludes the archived story and verifies that the snapshot is usable.</p>
+            </article>
+          </body>
+        </html>`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedUrls.push(url);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+            const delay =
+              url === 'https://archive.is/https://93.184.216.34/empty-preferred'
+                ? 10
+                : url ===
+                    'https://archive.today/https://93.184.216.34/empty-preferred'
+                  ? 20
+                  : 60_000;
+            const timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              if (
+                url ===
+                'https://archive.is/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(emptySearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              if (
+                url ===
+                'https://archive.today/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(validSnapshotHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(new Response('Not found', { status: 404 }));
+            }, delay);
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }),
+      );
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/empty-preferred',
+        'Fallback Title',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result?.archiveUrl).toBe(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(result?.content).toContain(
+        'First substantial paragraph from the peer archive mirror',
+      );
+      expect(requestedUrls).toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(abortedUrls).not.toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://r.jina.ai/https://93.184.216.34/empty-preferred',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives tryJinaAi an independent 5,000 ms timeout after mirrors hit the 6,000 ms deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const timeoutBudgets: number[] = [];
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        timeoutBudgets.push(ms);
+        const controller = new AbortController();
+        setTimeout(
+          () =>
+            controller.abort(
+              new DOMException(
+                'The operation was aborted due to timeout',
+                'TimeoutError',
+              ),
+            ),
+          ms,
+        );
+        return controller.signal;
+      });
+
+      let jinaSignalAbortedAtStart: boolean | undefined;
+      let jinaStartedAt = -1;
+      const startTime = Date.now();
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          return new Promise<Response>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout>;
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+
+            if (url.startsWith('https://r.jina.ai/')) {
+              jinaStartedAt = Date.now() - startTime;
+              jinaSignalAbortedAtStart = init?.signal?.aborted;
+              timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                resolve(
+                  new Response(
+                    'Title: Recovered via Jina\nMarkdown Content:\nParagraph one recovered via independent Jina timeout budget after mirror deadline.\n\nParagraph two with complete article text and context.',
+                    {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    },
+                  ),
+                );
+              }, 3_500);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+              return;
+            }
+
+            // All archive mirrors stall past the 6,000 ms mirror deadline
+            timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              resolve(new Response('Too late', { status: 200 }));
+            }, 60_000);
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }),
+      );
+
+      let resolvedElapsed = 0;
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/stalled',
+        'Stalled Mirrors Story',
+      ).then((res) => {
+        resolvedElapsed = Date.now() - startTime;
+        return res;
+      });
+
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(jinaStartedAt).toBe(6_000);
+      expect(jinaSignalAbortedAtStart).toBe(false);
+      expect(timeoutBudgets).toContain(6_000);
+      expect(timeoutBudgets).toContain(5_000);
+      expect(resolvedElapsed).toBe(9_500);
+      expect(result?.archiveUrl).toBe(
+        'https://r.jina.ai/https://93.184.216.34/stalled',
+      );
+      expect(result?.title).toBe('Recovered via Jina');
+      expect(result?.content).toContain(
+        'Paragraph one recovered via independent Jina timeout budget',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('detects challenge and error wrappers accurately', () => {
     expect(
       isCloudflareChallenge(
@@ -116,10 +794,214 @@ describe('archive fetching safety and challenge detection', () => {
       ),
     ).toBe(true);
     expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nwarning:   Target URL returned error 451\r\nMarkdown Content:\r\nUnavailable',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nWarning: Cached snapshot\r\nWARNING:\tUpstream 502 Bad Gateway\r\nMarkdown Content:\r\nBody',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\r\nWarning:   \r\nMarkdown Content:\r\nStatus 404, 403 forbidden, and 500 errors are explained below.',
+      ),
+    ).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\nWarning: Rendered from cached copy (5000 words, port 4040)\nMarkdown Content:\nStatus 404, 429, and 503 responses in normal prose.',
+      ),
+    ).toBe(false);
+
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+
+    expect(
       isGarbageContent(
         '<p>Target URL returned error 404: Page not found on this server</p>',
       ),
     ).toBe(true);
+  });
+
+  it('scans space-padded Jina Warning lines in linear time during GET /articles/[id]?mode=archive without stalling GET /login', async () => {
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    const headerPaddedPayload = [
+      'Title: Header Padded Archive Check',
+      'URL Source: https://93.184.216.34/header-padded',
+      'Warning:' + ' '.repeat(32_000) + 'inert',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+    ].join('\r\n');
+    const millionSpacePayload =
+      'Title: Megabyte Check\nWarning:' +
+      ' '.repeat(1_000_000) +
+      'inert\nMarkdown Content:\nBody';
+
+    const scanStart = performance.now();
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+    expect(isJinaErrorPayload(headerPaddedPayload)).toBe(false);
+    expect(isJinaErrorPayload(millionSpacePayload)).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Warning:' + ' '.repeat(64_000) + 'Access Denied\r\nBody',
+      ),
+    ).toBe(true);
+    const scanElapsedMs = performance.now() - scanStart;
+    expect(scanElapsedMs).toBeLessThan(100);
+
+    const testDb = createTestDb('feed-me-maybe-jina-warning-linear-');
+    try {
+      const { getDb } = await import('./db/index');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-jina-linear',
+        'https://93.184.216.34/rss',
+        'Jina Linear Feed',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-header',
+        'feed-jina-linear',
+        'https://93.184.216.34/header-padded',
+        'Short Header Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-large',
+        'feed-jina-linear',
+        'https://93.184.216.34/large',
+        'Short Feed Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      let scheduledLoginElapsedMs = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === 'https://r.jina.ai/https://93.184.216.34/header-padded') {
+            const loginTickStart = performance.now();
+            setImmediate(() => {
+              scheduledLoginElapsedMs = performance.now() - loginTickStart;
+            });
+            return new Response(headerPaddedPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          if (url === 'https://r.jina.ai/https://93.184.216.34/large') {
+            return new Response(jinaPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          return new Response('Not found', {
+            status: 404,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }),
+      );
+
+      const headerRouteStart = performance.now();
+      const [headerPageData, headerLoginData] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-header' },
+          url: new URL(
+            'http://localhost/articles/art-jina-header?mode=archive',
+          ),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ]);
+      const headerRouteElapsedMs = performance.now() - headerRouteStart;
+
+      const headerLoaded = headerPageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(headerLoaded.archiveFailed).toBe(false);
+      expect(headerLoaded.article.title).toBe('Header Padded Archive Check');
+      expect(headerLoginData).toEqual({ returnTo: '/' });
+      expect(scheduledLoginElapsedMs).toBeLessThan(100);
+      expect(headerRouteElapsedMs).toBeLessThan(200);
+
+      const loginStart = performance.now();
+      const loginPromise = Promise.resolve(
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ).then((data) => ({
+        data,
+        elapsedMs: performance.now() - loginStart,
+      }));
+
+      const routeStart = performance.now();
+      const [archivePageData, loginOutcome] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-large' },
+          url: new URL('http://localhost/articles/art-jina-large?mode=archive'),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loginPromise,
+      ]);
+      const routeElapsedMs = performance.now() - routeStart;
+
+      const loaded = archivePageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(loaded.archiveFailed).toBe(false);
+      expect(loaded.article.archive_url).toBe(
+        'https://r.jina.ai/https://93.184.216.34/large',
+      );
+      expect(loaded.article.title).toBe('Large Archive Check');
+      expect(String(loaded.article.content)).toContain(
+        'This archived article body has enough normal prose to exceed the short feed summary.',
+      );
+      expect(loginOutcome.data).toEqual({ returnTo: '/' });
+      expect(loginOutcome.elapsedMs).toBeLessThan(50);
+      expect(routeElapsedMs).toBeLessThan(1_000);
+    } finally {
+      testDb.cleanup();
+    }
   });
 
   it('inspects only the root <html> background-color style across quote, CSS, comment, and unclosed-tag edge cases', async () => {
@@ -327,6 +1209,14 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: 'article:has(> .lead)',
     });
+    expect(
+      validateCssSelector(
+        `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+      ),
+    ).toEqual({
+      valid: true,
+      normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+    });
 
     for (const invalid of [
       'div[',
@@ -342,9 +1232,79 @@ describe('archive fetching safety and challenge detection', () => {
       'div:nth-child(abc)',
       'div$foo',
       'body { color: red }',
+      'a[title="escaped\\"]',
+      'div:not([title="unclosed\\"])',
+      'a[data-x=foo\\]',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
+  });
+
+  it('uses HTML title fallback for archive snapshots while keeping fallbackTitle on direct publisher Readability extraction', async () => {
+    const richBody = `
+      <article>
+        <p>First long analytical paragraph detailing distributed consensus trade-offs across geographically replicated clusters and storage engines.</p>
+        <p>Second long analytical paragraph explaining quorum leases, clock skew bounds, and deterministic state machine replay during failover.</p>
+        <p>Third long analytical paragraph summarizing benchmark latency percentiles and operational lessons from production deployments.</p>
+      </article>`;
+
+    // Snapshot page where Readability has no document title falls back to extractTitleFromHtml
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          return new Response(
+            `<html style="background-color:#EEEEEE"><head></head><body><svg><title>Snapshot Extracted Title</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const snapshotResult = await fetchArchivedArticle(
+      'https://93.184.216.34/snapshot-story',
+      'Caller Fallback Title',
+    );
+    expect(snapshotResult?.title).toBe('Snapshot Extracted Title');
+    expect(snapshotResult?.content).toContain(
+      'distributed consensus trade-offs',
+    );
+
+    // Direct publisher fallback keeps readability.title || fallbackTitle when Readability title is empty
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/direct-story') {
+          return new Response(
+            `<html><head></head><body><svg><title>Inline Diagram Label</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const directResult = await fetchArchivedArticle(
+      'https://93.184.216.34/direct-story',
+      'Caller Fallback Title',
+    );
+    expect(directResult?.title).toBe('Caller Fallback Title');
+    expect(directResult?.content).toContain('distributed consensus trade-offs');
   });
 
   it('evaluates CSS selector rules before Readability and falls back to Readability when selector misses', async () => {
@@ -421,6 +1381,425 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reuses cached probe document in validateCssSelector without reparsing HTML', () => {
+    linkedomTracker.parseHtmlCalls = 0;
+
+    expect(
+      validateCssSelector('main > article.story, section:has(> h2)'),
+    ).toEqual({
+      valid: true,
+      normalized: 'main > article.story, section:has(> h2)',
+    });
+    expect(validateCssSelector('div:nth-child(abc)')).toEqual({
+      valid: false,
+      error: 'Invalid CSS selector syntax',
+    });
+    expect(validateCssSelector('a'.repeat(501)).valid).toBe(false);
+    expect(validateCssSelector('article\u0000p').valid).toBe(false);
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(0);
+  });
+
+  it('deduplicates nested CSS matches in one parse, strips title tags, resolves relative URLs, and preserves code literals', () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Release <b>Notes</b> &amp; Guide</title></head>
+        <body>
+          <div class="story-shell">
+            <section class="story-section">
+              <div class="story-leaf">
+                <p>Nested paragraph content kept once with <a href="../docs/api">API docs</a> and <img src="/media/chart.png" alt="Chart">.</p>
+                <pre><code>const snippet = '&lt;a href="/literal/path"&gt;Keep relative literal&lt;/a&gt;';</code></pre>
+              </div>
+            </section>
+          </div>
+          <aside class="story-callout">
+            <p>Sibling callout block preserved in document order.</p>
+          </aside>
+        </body>
+      </html>`;
+
+    linkedomTracker.parseHtmlCalls = 0;
+    expect(
+      extractWithCssSelector(
+        html,
+        'https://93.184.216.34/blog/v2/post',
+        'div[',
+      ),
+    ).toBeNull();
+    expect(linkedomTracker.parseHtmlCalls).toBe(0);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    expect(
+      extractWithCssSelector(
+        html,
+        'https://93.184.216.34/blog/v2/post',
+        'div:nth-child(abc)',
+      ),
+    ).toBeNull();
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const extracted = extractWithCssSelector(
+      html,
+      'https://93.184.216.34/blog/v2/post',
+      '.story-shell, .story-section, .story-leaf, .story-callout',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(extracted?.title).toBe('Release  Notes  & Guide');
+    expect(
+      extracted?.content.match(/Nested paragraph content kept once/g),
+    ).toHaveLength(1);
+    expect(extracted?.content).toContain(
+      'href="https://93.184.216.34/blog/docs/api"',
+    );
+    expect(extracted?.content).toContain(
+      'src="https://93.184.216.34/media/chart.png"',
+    );
+    expect(extracted?.content).toContain(
+      '&lt;a href="/literal/path"&gt;Keep relative literal&lt;/a&gt;',
+    );
+    expect(extracted?.content.indexOf('Nested paragraph content')).toBeLessThan(
+      extracted?.content.indexOf('Sibling callout block') ?? -1,
+    );
+  });
+
+  it('parses publisher HTML once across CSS extraction, Readability fallback, and og:image lookup', async () => {
+    const publisherHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="OG Headline &amp; Analysis">
+          <meta name="OG:IMAGE" content="/assets/og-banner.webp">
+          <title>Fallback Window Title</title>
+        </head>
+        <body>
+          <article>
+            <h1>Fallback Window Title</h1>
+            <p>Primary Readability paragraph one with comprehensive narrative prose so Readability scores this article body reliably during fallback extraction.</p>
+            <p>Primary Readability paragraph two with <a href="related/deep-dive">relative article link</a> and enough sentences to exceed content thresholds.</p>
+            <p>Primary Readability paragraph three wrapping up the main story body with additional context and analysis.</p>
+          </article>
+          <section class="custom-body">
+            <p>Custom selector body with <a href="/guides/setup">relative setup link</a> and detailed explanation.</p>
+          </section>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(publisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    // 1. CSS selector hit: parses HTML once and resolves og:title + relative og:image
+    linkedomTracker.parseHtmlCalls = 0;
+    const selectorHit = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+      undefined,
+      '.custom-body',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(selectorHit?.title).toBe('OG Headline & Analysis');
+    expect(selectorHit?.imageUrl).toBe(
+      'https://93.184.216.34/assets/og-banner.webp',
+    );
+    expect(selectorHit?.content).toContain(
+      'href="https://93.184.216.34/guides/setup"',
+    );
+
+    // 2. CSS selector miss -> Readability fallback: still parses HTML only once and retains og:image
+    linkedomTracker.parseHtmlCalls = 0;
+    const fallbackHit = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+      undefined,
+      '.missing-selector',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(fallbackHit?.title).toBe('OG Headline & Analysis');
+    expect(fallbackHit?.imageUrl).toBe(
+      'https://93.184.216.34/assets/og-banner.webp',
+    );
+    expect(fallbackHit?.content).toContain('Primary Readability paragraph one');
+    expect(fallbackHit?.content).toContain(
+      'href="https://93.184.216.34/articles/2026/related/deep-dive"',
+    );
+
+    // 3. Rejects non-http(s) og:image URLs while preserving single-parse Readability extraction
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            publisherHtml.replace(
+              '/assets/og-banner.webp',
+              'javascript:alert(1)',
+            ),
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          ),
+      ),
+    );
+    linkedomTracker.parseHtmlCalls = 0;
+    const unsafeImageResult = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(unsafeImageResult?.imageUrl).toBeUndefined();
+    expect(unsafeImageResult?.content).toContain(
+      'Primary Readability paragraph one',
+    );
+
+    // 4. Preserves empty Readability title on direct publisher HTML without grabbing inline <svg><title>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            `<!doctype html><html><head></head><body><svg><title>Inline Diagram Label</title></svg><article><p>Primary Readability paragraph one with comprehensive narrative prose so Readability scores this article body reliably during fallback extraction.</p><p>Primary Readability paragraph two with additional sentences to exceed content thresholds.</p><p>Primary Readability paragraph three wrapping up the main story body with additional context and analysis.</p></article></body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          ),
+      ),
+    );
+    linkedomTracker.parseHtmlCalls = 0;
+    const untitledPublisherResult = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/untitled',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(untitledPublisherResult?.title).toBe('');
+    expect(untitledPublisherResult?.content).toContain(
+      'Primary Readability paragraph one',
+    );
+  });
+
+  it('selects the longest closed <article> or <main> fallback block and strips HTML comments', async () => {
+    const snapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head>
+          <!-- <title>Commented Out Title</title> -->
+          <title>Fallback &amp; Snapshot Title</title>
+        </head>
+        <body>
+          <div aria-hidden="true">
+            <!-- <article><p>${'Commented article padding '.repeat(30)}</p></article> -->
+            <articles><p>Non-matching tag prefix should be ignored.</p></articles>
+            <article class="short-card"><p>Short note.</p></article>
+            <main id="primary">
+              <p>Brief main block that is longer than short-card and closes cleanly.</p>
+            </main>
+          </div>
+        </body>
+      </html>`;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://archive.is/')) {
+        return new Response(snapshotHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const archived = await fetchArchivedArticle(
+      'https://93.184.216.34/short-post',
+      'Default Fallback Title',
+    );
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(archived).not.toBeNull();
+    expect(archived?.content).not.toContain('readability-page-1');
+    expect(archived?.title).toBe('Fallback & Snapshot Title');
+    expect(archived?.content).toContain(
+      'Brief main block that is longer than short-card and closes cleanly.',
+    );
+    expect(archived?.content).not.toContain('Short note.');
+    expect(archived?.content).not.toContain('Non-matching tag prefix');
+    expect(archived?.content).not.toContain('Commented article padding');
+
+    const longerArticleHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>İstanbul Article Wins</title></head>
+        <body>
+          <div aria-hidden="true">
+            <p>İstanbul</p>
+            <main><p>Tiny main.</p></main>
+            <ARTICLE class="featured">
+              <p>Longer closed uppercase article block wins over shorter main block.</p>
+            </ARTICLE>
+          </div>
+        </body>
+      </html>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(longerArticleHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const articleResult = await fetchArchivedArticle(
+      'https://93.184.216.34/featured-post',
+      'Default Fallback Title',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(articleResult?.content).not.toContain('readability-page-1');
+    expect(articleResult?.title).toBe('İstanbul Article Wins');
+    expect(articleResult?.content).toContain(
+      'Longer closed uppercase article block wins over shorter main block.',
+    );
+    expect(articleResult?.content).not.toContain('Tiny main.');
+
+    const unclosedBodyHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <body>
+          <div aria-hidden="true">
+            <article><p>Full HTML fallback when neither article nor body closes.</p>
+          </div>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(unclosedBodyHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const fullHtmlFallback = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed-body',
+      'Fallback Title Used',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(fullHtmlFallback?.content).not.toContain('readability-page-1');
+    expect(fullHtmlFallback?.title).toBe('Fallback Title Used');
+    expect(fullHtmlFallback?.content).toContain(
+      'Full HTML fallback when neither article nor body closes.',
+    );
+  });
+
+  it('scans 16,000 unclosed fallback tags in linear time without backtracking or stack overflow', async () => {
+    const buildHtml = (title: string, tagCount: number) =>
+      `<!doctype html><html><head><title>${title}</title></head><body><!-- ${'<article>'.repeat(tagCount)} --></body></html>`;
+
+    const buildUnclosedMarkupHtml = (tagCount: number) =>
+      `<!doctype html><html style="background-color:#EEEEEE"><head>${'<title>'.repeat(tagCount)}</head><body><div aria-hidden="true">${'<article>'.repeat(tagCount)}${'<main>'.repeat(tagCount)}<p>Recovered body text after unclosed tags.</p></div></body></html>`;
+
+    let currentHtml = buildHtml('Warmup', 100);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (
+        url === 'https://93.184.216.34/warmup' ||
+        url === 'https://93.184.216.34/base' ||
+        url === 'https://93.184.216.34/small' ||
+        url === 'https://93.184.216.34/large'
+      ) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.is/https://93.184.216.34/unclosed')) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Warm up JIT before timing
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+    currentHtml = buildHtml('WarmupSmall', 4_000);
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+
+    const measureMedianMs = async (
+      url: string,
+      title: string,
+      html: string,
+      runs = 5,
+    ): Promise<[number, Awaited<ReturnType<typeof fetchArchivedArticle>>]> => {
+      currentHtml = html;
+      const samples: number[] = [];
+      let lastResult: Awaited<ReturnType<typeof fetchArchivedArticle>> = null;
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        lastResult = await fetchArchivedArticle(url, title);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], lastResult];
+    };
+
+    const [baselineMs, baselineResult] = await measureMedianMs(
+      'https://93.184.216.34/base',
+      'Baseline',
+      buildHtml('Baseline', 0),
+    );
+    expect(baselineResult).toBeNull();
+
+    const [smallMs, smallResult] = await measureMedianMs(
+      'https://93.184.216.34/small',
+      'Small',
+      buildHtml('Small', 4_000),
+    );
+    expect(smallResult).toBeNull();
+
+    const [largeMs, largeResult] = await measureMedianMs(
+      'https://93.184.216.34/large',
+      'Large',
+      buildHtml('Large', 16_000),
+    );
+    expect(largeResult).toBeNull();
+
+    const netSmall = Math.max(1, smallMs - baselineMs);
+    const netLarge = Math.max(1, largeMs - baselineMs);
+    const ratio = netLarge / netSmall;
+
+    expect(largeMs).toBeLessThan(600);
+    expect(ratio).toBeLessThan(8.0);
+
+    // Also verify uncommented 16,000 unclosed <title>, <article>, and <main> tags fall back to <body> cleanly
+    currentHtml = buildUnclosedMarkupHtml(16_000);
+    linkedomTracker.parseHtmlCalls = 0;
+    const unclosedStart = performance.now();
+    const recovered = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed',
+      'Fallback When Title Unclosed',
+    );
+    const unclosedMs = performance.now() - unclosedStart;
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(unclosedMs).toBeLessThan(600);
+    expect(recovered).not.toBeNull();
+    expect(recovered?.content).not.toContain('readability-page-1');
+    expect(recovered?.title).toBe('Fallback When Title Unclosed');
+    expect(recovered?.content).toContain(
+      'Recovered body text after unclosed tags.',
+    );
   });
 
   it('extracts case-insensitive <meta> and <title> metadata across attribute orderings and edge cases', async () => {

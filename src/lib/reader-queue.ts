@@ -2,6 +2,14 @@ export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
 
 const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
+const PROTECTED_ARTICLES_QUEUE_PARAMS = new Set([
+  'page',
+  'offset',
+  'limit',
+  'excludeIds',
+  'excludeId',
+  'feedId',
+]);
 
 export type ArticlesQueuePagination = {
   kind: 'articles';
@@ -45,6 +53,18 @@ export type ReaderQueue = {
   source: string;
   pagination?: ReaderQueuePagination | null;
 };
+
+export function isActiveArticleReaderPage(
+  pageState:
+    | {
+        route?: { id?: string | null } | null;
+        error?: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  return pageState?.route?.id === '/articles/[id]' && !pageState.error;
+}
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -92,6 +112,16 @@ export function validateStreamOrigin(value: unknown): string | null {
     return `${target.pathname}${target.search}${target.hash}`;
   } catch {
     return null;
+  }
+}
+
+export function isSavedStreamOrigin(value: string | null | undefined): boolean {
+  const valid = validateStreamOrigin(value);
+  if (!valid) return false;
+  try {
+    return new URL(valid, INTERNAL_ORIGIN).pathname === '/saved';
+  } catch {
+    return false;
   }
 }
 
@@ -428,16 +458,20 @@ export function buildQueueNextPageRequest(
               dismissed.size,
           );
 
+    if (pagination.params) {
+      for (const [key, value] of Object.entries(pagination.params)) {
+        if (PROTECTED_ARTICLES_QUEUE_PARAMS.has(key)) continue;
+        params.set(key, value);
+      }
+    }
+    if (isSavedStreamOrigin(queue.source)) {
+      params.set('saved', '1');
+    }
     params.set('page', String(nextPage));
     params.set('offset', String(computedOffset));
     params.set('limit', String(pagination.limit));
     if (pagination.feedId) {
       params.set('feedId', pagination.feedId);
-    }
-    if (pagination.params) {
-      for (const [key, value] of Object.entries(pagination.params)) {
-        params.set(key, value);
-      }
     }
     if (excludeSlice.length > 0) {
       params.set('excludeIds', excludeSlice.join(','));

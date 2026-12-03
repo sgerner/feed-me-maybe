@@ -548,10 +548,27 @@ export function reconcileResumedFeeds(
       }
     }
 
+    const maxRetryAt = now + MAX_RETRY_DELAY_MS;
     const wakeQueuedFeedFetch = db.prepare(
       `
         UPDATE jobs
-        SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+        SET scheduled_at = MIN(
+              MAX(
+                MIN(COALESCE(scheduled_at, ?), ?),
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ),
+              ?
+            ),
+            result = CASE
+              WHEN json_valid(result) = 1
+                AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+              THEN json_set(result, '$.retryAt', ?)
+              ELSE result
+            END,
             error_message = '',
             payload = json_set(payload, '$.force', json('true'))
         WHERE id = ? AND status = 'queued'
@@ -561,7 +578,14 @@ export function reconcileResumedFeeds(
     for (const feedId of uniqueFeedIds) {
       const existingJobId = queuedJobByFeedId.get(feedId);
       if (existingJobId) {
-        wakeQueuedFeedFetch.run(now, now, existingJobId);
+        wakeQueuedFeedFetch.run(
+          now,
+          now,
+          maxRetryAt,
+          maxRetryAt,
+          maxRetryAt,
+          existingJobId,
+        );
         fetchJobsQueued += 1;
       } else if (!processingForcedFeedIds.has(feedId)) {
         insertQueuedJob.run(

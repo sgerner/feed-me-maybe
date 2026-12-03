@@ -14,6 +14,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import {
   decryptProviderCredentials,
   hasProviderCredentials,
+  mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -140,9 +141,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       )
       .all() as Array<{ article_id: string; feed_id: string }>;
 
+    const retryNow = Date.now();
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     for (const article of candidates) {
-      if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
+      if (
+        !enqueueAiProcess(article.article_id, {
+          feedId: article.feed_id,
+          now: retryNow,
+        })
+      ) {
         continue;
       }
       db.prepare(
@@ -216,25 +224,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       { status: 400 },
     );
 
-  const provider = await getProvider(providerIdValue);
-  const isCustomModel =
-    typeof customBaseUrl === 'string' && customBaseUrl.trim().length > 0;
-  if (
-    !provider ||
-    (isCustomModel
-      ? !isValidCustomModelId(modelIdValue)
-      : !provider.models.some((model) => model.id === modelIdValue))
-  ) {
-    return Response.json(
-      {
-        error: isCustomModel
-          ? 'Enter a valid model ID for the selected provider.'
-          : 'Select a supported text chat model and provider.',
-      },
-      { status: 400 },
-    );
-  }
-
   if (
     (config !== undefined &&
       (typeof config !== 'object' ||
@@ -248,7 +237,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  let validatedBaseUrl: string | null = null;
+  const db = getDb();
+  const existingRows = db
+    .prepare(
+      'SELECT id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = ? ORDER BY enabled DESC, updated_at DESC, id DESC',
+    )
+    .all(providerIdValue) as Array<{
+    id: string;
+    model_id: string;
+    custom_base_url: string | null;
+    api_key_encrypted: string | null;
+    api_key_nonce: string | null;
+  }>;
+  const existing =
+    existingRows.find((row) =>
+      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
+    ) ?? existingRows[0];
+
+  let validatedBaseUrl: string | null =
+    customBaseUrl === undefined ? (existing?.custom_base_url ?? null) : null;
   if (typeof customBaseUrl === 'string' && customBaseUrl.trim()) {
     let parsedCustomUrl: URL;
     try {
@@ -296,34 +303,59 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
+  let provider;
+  let catalogUnavailable = false;
+  try {
+    provider = await getProvider(providerIdValue);
+  } catch {
+    provider = undefined;
+    catalogUnavailable = true;
+  }
+
+  const isCustomModel = Boolean(validatedBaseUrl);
+  const canUseWithoutCatalogProvider = Boolean(
+    isCustomModel || (catalogUnavailable && existing),
+  );
+  const isModelValid =
+    isCustomModel || (catalogUnavailable && !provider && Boolean(existing))
+      ? isValidCustomModelId(modelIdValue)
+      : Boolean(
+          provider &&
+          (provider.models.some((model) => model.id === modelIdValue) ||
+            (existing &&
+              !existing.custom_base_url &&
+              existing.model_id === modelIdValue &&
+              isValidCustomModelId(modelIdValue))),
+        );
+
+  if ((!provider && !canUseWithoutCatalogProvider) || !isModelValid) {
+    return Response.json(
+      {
+        error:
+          isCustomModel || (catalogUnavailable && Boolean(existing))
+            ? 'Enter a valid model ID for the selected provider.'
+            : 'Select a supported text chat model and provider.',
+      },
+      { status: 400 },
+    );
+  }
+
   const safeConfig = Object.fromEntries(
     Object.entries((config || {}) as Record<string, unknown>)
       .filter(
         ([, value]) => typeof value === 'string' && value.trim().length > 0,
       )
-      .map(([key, value]) => [key, String(value)]),
+      .map(([key, value]) => [key, String(value).trim()]),
   );
-
-  const db = getDb();
-  const existingRows = db
-    .prepare(
-      'SELECT id, api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = ? ORDER BY enabled DESC, updated_at DESC, id DESC',
-    )
-    .all(providerIdValue) as Array<{
-    id: string;
-    api_key_encrypted: string | null;
-    api_key_nonce: string | null;
-  }>;
-  const existing =
-    existingRows.find((row) =>
-      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
-    ) ?? existingRows[0];
 
   const existingCredentials = decryptProviderCredentials(
     existing?.api_key_encrypted,
     existing?.api_key_nonce,
   );
-  const credentialsToStore = { ...existingCredentials, ...safeConfig };
+  const credentialsToStore = mergeProviderCredentials(
+    existingCredentials,
+    safeConfig,
+  );
   if (Object.keys(credentialsToStore).length === 0) {
     return Response.json(
       {

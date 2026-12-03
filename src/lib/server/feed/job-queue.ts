@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  ProviderHttpError,
+} from '#lib/server/ai/provider-error.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -30,7 +34,7 @@ export const ARTICLE_CRAWL_LEASE_MS = 2 * 60 * 1000;
 export const AI_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
-export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+export const MAX_RETRY_DELAY_MS = DEFAULT_MAX_RETRY_DELAY_MS;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
@@ -304,27 +308,49 @@ function recoverProcessingJobsInternal(
       const candidates = db
         .prepare(
           `
-          SELECT * FROM jobs
+          SELECT *, COALESCE(started_at, created_at) AS lease_started_at
+          FROM jobs
           WHERE status = 'processing'
-            AND started_at IS NOT NULL
         `,
         )
-        .all() as RawJobRow[];
+        .all() as Array<RawJobRow & { lease_started_at: number | null }>;
 
       let jobsRequeued = 0;
       let jobsFailed = 0;
       const feedIds = new Set<string>();
+      const staleFeedIds = new Set<string>();
+      const supersededFeeds = new Set<string>();
       const abandonedFeedStarts = new Map<string, number>();
       const exhaustedFeeds = new Map<string, number>();
 
       for (const job of candidates) {
-        const startedAt = Number(job.started_at || 0);
+        const startedAt = Number(
+          job.lease_started_at ?? job.started_at ?? job.created_at ?? 0,
+        );
         if (!ignoreLease && now - startedAt < leaseMsForJobType(job.type)) {
           continue;
         }
 
-        const exhausted =
-          Number(job.attempts || 0) >= Number(job.max_attempts || 0);
+        const rawAttempts = Number(job.attempts || 0);
+        const attempts = ignoreLease
+          ? Math.max(0, rawAttempts - 1)
+          : rawAttempts;
+        const maxAttempts = Number(job.max_attempts || 0);
+        const exhausted = attempts >= maxAttempts;
+        const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+        const jobResult = parseJsonObject(job.result);
+        const rawJobRetryAt = parseRetryAt(jobResult.retryAt);
+        const jobRetryAt =
+          rawJobRetryAt !== undefined
+            ? Math.min(Math.round(rawJobRetryAt), maxRetryAt)
+            : undefined;
+        const scheduledAt = Math.min(
+          Math.max(
+            ignoreLease ? now : now + getRetryDelayMs(attempts),
+            jobRetryAt ?? 0,
+          ),
+          maxRetryAt,
+        );
         const message = ignoreLease
           ? `Reclaimed interrupted ${job.type} job on startup`
           : `Recovered abandoned ${job.type} job after its lease expired`;
@@ -367,10 +393,10 @@ function recoverProcessingJobsInternal(
             db.prepare(
               `
               UPDATE jobs
-              SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
+              SET status = 'failed', attempts = ?, error_message = ?, completed_at = ?, started_at = NULL
               WHERE id = ? AND status = 'processing'
             `,
-            ).run(message, now, job.id);
+            ).run(attempts, message, now, job.id);
             for (const duplicate of nonSupersedingSuccessors) {
               db.prepare(
                 `
@@ -383,13 +409,14 @@ function recoverProcessingJobsInternal(
                     scheduled_at = NULL
                 WHERE id = ? AND status = 'queued'
               `,
-              ).run(Number(job.attempts || 0), message, now, duplicate.id);
+              ).run(attempts, message, now, duplicate.id);
             }
             jobsFailed += 1;
             continue;
           }
 
           if (supersedingSuccessors.length > 0) {
+            supersededFeeds.add(feedId);
             for (const duplicate of nonSupersedingSuccessors) {
               db.prepare(
                 `
@@ -412,6 +439,7 @@ function recoverProcessingJobsInternal(
               `
               UPDATE jobs
               SET status = 'completed',
+                  attempts = ?,
                   result = ?,
                   error_message = '',
                   completed_at = ?,
@@ -420,6 +448,7 @@ function recoverProcessingJobsInternal(
               WHERE id = ? AND status = 'processing'
             `,
             ).run(
+              attempts,
               JSON.stringify({ supersededBy: supersedingSuccessors[0].id }),
               now,
               job.id,
@@ -431,18 +460,21 @@ function recoverProcessingJobsInternal(
           if (nonSupersedingSuccessors.length > 0) {
             const [target, ...extraDuplicates] = nonSupersedingSuccessors;
             const jobPayload = parseJsonObject(job.payload);
-            const jobResult = parseJsonObject(job.result);
-            const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+            const mergedAttempts = Math.max(target.attempts, attempts);
             const rawMergedRetryAt = mergeRetryAt(
               target.result.retryAt,
-              jobResult.retryAt,
+              jobRetryAt,
             );
             const mergedRetryAt =
               rawMergedRetryAt !== undefined
                 ? Math.min(Math.round(rawMergedRetryAt), maxRetryAt)
                 : undefined;
             const mergedScheduledAt = Math.min(
-              Math.max(now, target.scheduledAt ?? 0, mergedRetryAt ?? 0),
+              Math.max(
+                ignoreLease ? now : now + getRetryDelayMs(mergedAttempts),
+                target.scheduledAt ?? 0,
+                mergedRetryAt ?? 0,
+              ),
               maxRetryAt,
             );
             const mergedPayload =
@@ -469,8 +501,8 @@ function recoverProcessingJobsInternal(
               WHERE id = ? AND status = 'queued'
             `,
             ).run(
-              Number(job.attempts || 0),
-              Number(job.max_attempts || 0),
+              attempts,
+              maxAttempts,
               mergedScheduledAt,
               message,
               JSON.stringify(mergedPayload),
@@ -506,6 +538,7 @@ function recoverProcessingJobsInternal(
               `
               UPDATE jobs
               SET status = 'completed',
+                  attempts = ?,
                   result = ?,
                   error_message = '',
                   completed_at = ?,
@@ -514,6 +547,7 @@ function recoverProcessingJobsInternal(
               WHERE id = ? AND status = 'processing'
             `,
             ).run(
+              attempts,
               JSON.stringify({
                 coalescedInto: target.id,
                 ...(mergedRetryAt !== undefined
@@ -532,19 +566,39 @@ function recoverProcessingJobsInternal(
           db.prepare(
             `
             UPDATE jobs
-            SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
+            SET status = 'failed', attempts = ?, error_message = ?, completed_at = ?, started_at = NULL
             WHERE id = ? AND status = 'processing'
           `,
-          ).run(message, now, job.id);
+          ).run(attempts, message, now, job.id);
           jobsFailed += 1;
+        } else if (rawJobRetryAt !== undefined && rawJobRetryAt > maxRetryAt) {
+          db.prepare(
+            `
+            UPDATE jobs
+            SET status = 'queued',
+                attempts = ?,
+                error_message = ?,
+                scheduled_at = ?,
+                started_at = NULL,
+                result = ?
+            WHERE id = ? AND status = 'processing'
+          `,
+          ).run(
+            attempts,
+            message,
+            scheduledAt,
+            JSON.stringify({ ...jobResult, retryAt: jobRetryAt }),
+            job.id,
+          );
+          jobsRequeued += 1;
         } else {
           db.prepare(
             `
             UPDATE jobs
-            SET status = 'queued', error_message = ?, scheduled_at = ?, started_at = NULL
+            SET status = 'queued', attempts = ?, error_message = ?, scheduled_at = ?, started_at = NULL
             WHERE id = ? AND status = 'processing'
           `,
-          ).run(message, now, job.id);
+          ).run(attempts, message, scheduledAt, job.id);
           jobsRequeued += 1;
         }
       }
@@ -564,8 +618,7 @@ function recoverProcessingJobsInternal(
                 `
                 SELECT id, feed_id FROM feed_fetch_logs
                 WHERE status IN ('pending', 'fetching')
-                  AND started_at IS NOT NULL
-                  AND started_at < ?
+                  AND COALESCE(started_at, created_at) <= ?
               `,
               )
               .all(now - FEED_FETCH_LEASE_MS)
@@ -577,7 +630,19 @@ function recoverProcessingJobsInternal(
       const staleFetchLogIds = new Set<string>();
       for (const log of staleFetchLogs) {
         feedIds.add(log.feed_id);
+        staleFeedIds.add(log.feed_id);
         staleFetchLogIds.add(log.id);
+      }
+
+      if (ignoreLease) {
+        const fetchingFeeds = db
+          .prepare(
+            "SELECT id FROM feeds WHERE last_fetch_status IN ('pending', 'fetching')",
+          )
+          .all() as Array<{ id: string }>;
+        for (const row of fetchingFeeds) {
+          feedIds.add(row.id);
+        }
       }
 
       const staleLogMessage = ignoreLease
@@ -588,13 +653,10 @@ function recoverProcessingJobsInternal(
         if (ignoreLease) {
           db.prepare(
             `
-            UPDATE feed_fetch_logs
-            SET status = 'error',
-                error_message = ?,
-                completed_at = ?
+            DELETE FROM feed_fetch_logs
             WHERE status IN ('pending', 'fetching')
           `,
-          ).run(staleLogMessage, now);
+          ).run();
         } else {
           db.prepare(
             `
@@ -603,8 +665,7 @@ function recoverProcessingJobsInternal(
                 error_message = ?,
                 completed_at = ?
             WHERE status IN ('pending', 'fetching')
-              AND started_at IS NOT NULL
-              AND started_at < ?
+              AND COALESCE(started_at, created_at) <= ?
           `,
           ).run(staleLogMessage, now, now - FEED_FETCH_LEASE_MS);
         }
@@ -621,6 +682,47 @@ function recoverProcessingJobsInternal(
           )
           .get(feedId);
         if (activeFetch) continue;
+
+        if (supersededFeeds.has(feedId)) {
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = CASE
+                  WHEN last_fetch_status IN ('pending', 'fetching') THEN 'never'
+                  ELSE last_fetch_status
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(now, feedId);
+          continue;
+        }
+
+        const exhausted = exhaustedFeeds.has(feedId);
+        if (ignoreLease && !exhausted) {
+          const restoreFromLog = staleFeedIds.has(feedId) ? 1 : 0;
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = CASE
+                  WHEN ? = 1 OR last_fetch_status IN ('pending', 'fetching') THEN COALESCE(
+                    (
+                      SELECT status FROM feed_fetch_logs
+                      WHERE feed_id = feeds.id
+                        AND status IN ('success', 'error')
+                      ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, id DESC
+                      LIMIT 1
+                    ),
+                    'never'
+                  )
+                  ELSE last_fetch_status
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(restoreFromLog, now, feedId);
+          continue;
+        }
 
         const abandonedStart = abandonedFeedStarts.get(feedId) ?? null;
         // Only inspect fetch logs created at/after the abandoned job started
@@ -648,20 +750,6 @@ function recoverProcessingJobsInternal(
 
         const recoveredLog =
           Boolean(logAfterStart) && staleFetchLogIds.has(logAfterStart!.id);
-        const exhausted = exhaustedFeeds.has(feedId);
-
-        if (ignoreLease && !exhausted) {
-          db.prepare(
-            `
-            UPDATE feeds
-            SET last_fetch_status = CASE WHEN last_fetch_status = 'fetching' THEN 'never' ELSE last_fetch_status END,
-                updated_at = ?
-            WHERE id = ?
-          `,
-          ).run(now, feedId);
-          continue;
-        }
-
         const missingErrorRow = !logAfterStart;
         if (!recoveredLog && !missingErrorRow && !exhausted) continue;
 
@@ -1696,7 +1784,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
             )
           UNION ALL
           SELECT MIN(
-            started_at + CASE type
+            COALESCE(started_at, created_at) + CASE type
               WHEN 'article_crawl' THEN ?
               WHEN 'ai_process' THEN ?
               WHEN 'jev_process' THEN ?
@@ -1704,7 +1792,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
             END
           ) AS scheduled_at
           FROM jobs
-          WHERE status = 'processing' AND started_at IS NOT NULL
+          WHERE status = 'processing'
         )
       `,
     )
@@ -1958,22 +2046,37 @@ class FeedJobError extends Error {
   }
 }
 
+function collectErrorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return chain;
+}
+
 function failOrRetryJob(
   job: JobRecord,
   error: unknown,
   now: number,
 ): 'retried' | 'failed' {
   const db = getDb();
-  const message =
+  const rawMessage =
     error instanceof Error
       ? error.message
       : String(error || 'Unknown job error');
-  const cause = error instanceof Error ? error.cause : undefined;
-  const providerRejection = error instanceof ProviderHttpError ? error : cause;
+  const message = redactSecrets(rawMessage);
   const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+  const chain = collectErrorChain(error);
+  const providerRejection = chain.find(
+    (item): item is ProviderHttpError => item instanceof ProviderHttpError,
+  );
   if (
     (job.type === AI_PROCESS_JOB_TYPE || job.type === JEV_PROCESS_JOB_TYPE) &&
-    providerRejection instanceof ProviderHttpError &&
+    providerRejection &&
     [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
   ) {
     setProviderCooldown(
@@ -1985,25 +2088,32 @@ function failOrRetryJob(
       now,
     );
   }
-  const networkError = error instanceof SafeFetchError ? error : cause;
-  const permanentFlag =
-    (error instanceof Error &&
-      (error as { permanent?: unknown }).permanent === true) ||
-    (cause instanceof Error &&
-      (cause as { permanent?: unknown }).permanent === true);
+  const networkError = chain.find(
+    (item): item is SafeFetchError => item instanceof SafeFetchError,
+  );
+  const permanentFlag = chain.some(
+    (item) =>
+      item instanceof Error &&
+      (item as { permanent?: unknown }).permanent === true,
+  );
   const exhausted =
     job.attempts >= job.maxAttempts ||
     permanentFlag ||
-    (providerRejection instanceof ProviderHttpError &&
-      providerRejection.permanent) ||
+    Boolean(providerRejection?.permanent) ||
     (networkError instanceof SafeFetchError &&
       networkError.code !== 'dns_failure');
-  const retryAt =
-    providerRejection instanceof ProviderHttpError
-      ? providerRejection.retryAt
-      : undefined;
-  const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
-  const rawRetryAt = retryAt ?? feedRetryAt;
+  const retryAt = providerRejection?.retryAt;
+  const feedJobError = chain.find(
+    (item): item is FeedJobError => item instanceof FeedJobError,
+  );
+  const chainRetryAt = chain
+    .map((item) =>
+      item && typeof item === 'object'
+        ? parseRetryAt((item as { retryAt?: unknown }).retryAt)
+        : undefined,
+    )
+    .find((value): value is number => value !== undefined);
+  const rawRetryAt = retryAt ?? feedJobError?.retryAt ?? chainRetryAt;
   const effectiveRetryAt =
     rawRetryAt !== undefined && Number.isFinite(rawRetryAt) && rawRetryAt > 0
       ? Math.min(Math.round(rawRetryAt), maxRetryAt)
@@ -2258,9 +2368,19 @@ async function executeJob(
       await import('#lib/server/feed/article-crawl.ts');
     const outcome = await crawlAndSaveArticleFullText(articleId, { now });
     if (outcome.status === 'failed') {
+      const retryable =
+        'retryable' in outcome &&
+        (outcome as { retryable?: unknown }).retryable === true;
+      const outcomeRetryAt =
+        'retryAt' in outcome
+          ? parseRetryAt((outcome as { retryAt?: unknown }).retryAt)
+          : undefined;
       throw new FeedJobError(
         outcome.error || 'Failed to extract full text from publisher',
-        true,
+        !retryable,
+        outcomeRetryAt !== undefined
+          ? Math.min(Math.round(outcomeRetryAt), now + MAX_RETRY_DELAY_MS)
+          : undefined,
       );
     }
     return {
@@ -2373,7 +2493,9 @@ export function isClaimableFeedFetchJob(
   now = Date.now(),
 ): boolean {
   if (!jobId) return false;
-  const row = getDb()
+  const db = getDb();
+  clampQueuedJobSchedules(db, now);
+  const row = db
     .prepare(
       `
         SELECT 1 FROM jobs

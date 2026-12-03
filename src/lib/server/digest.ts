@@ -7,6 +7,7 @@ import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import {
   AI_PROCESS_JOB_TYPE,
   getProviderCooldown,
+  MAX_RETRY_DELAY_MS,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
@@ -1309,13 +1310,22 @@ async function buildWeeklyDigestRaw(
       ) {
         throw error;
       }
+      const providerError =
+        error instanceof ProviderHttpError
+          ? error
+          : error instanceof Error && error.cause instanceof ProviderHttpError
+            ? error.cause
+            : null;
       if (
-        error instanceof ProviderHttpError &&
-        [400, 401, 402, 403, 404, 429].includes(error.status)
+        providerError &&
+        [400, 401, 402, 403, 404, 429].includes(providerError.status)
       ) {
         setProviderCooldown(
           AI_PROCESS_JOB_TYPE,
-          Math.max(now + 60_000, error.retryAt ?? 0),
+          Math.min(
+            Math.max(now + 60_000, providerError.retryAt ?? 0),
+            now + MAX_RETRY_DELAY_MS,
+          ),
           now,
         );
       }
