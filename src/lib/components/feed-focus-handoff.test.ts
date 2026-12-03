@@ -443,6 +443,8 @@ describe('Reconciled feed focus handoffs and persistent modal lifecycle', () => 
         'export const openOpmlImportPicker = () => undefined;',
         'export const importOpmlWithToasts = () => undefined;',
         'export const reconcileOpmlOfflineCache = async () => undefined;',
+        'export const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15000;',
+        'export const FEED_DISCOVERY_TIMEOUT_MS = 30000;',
         'export const fetchWithCsrf = (...args) => globalThis.__feedFocusHandoffMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
         'export const redirectToLoginOnUnauthorized = async () => undefined;',
@@ -926,6 +928,13 @@ describe('Reconciled feed focus handoffs and persistent modal lifecycle', () => 
       'Feed added successfully',
       'success',
     );
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed added, but failed to refresh the view.',
+      'warning',
+    );
+    expect(
+      target.querySelector('#modal-feed-post-save-status')?.textContent?.trim(),
+    ).toBe('Feed added, but failed to refresh the view.');
     expect(document.activeElement).toBe(
       target.querySelector('#modal-feed-url'),
     );
@@ -971,7 +980,7 @@ describe('Reconciled feed focus handoffs and persistent modal lifecycle', () => 
 
     expect(target.querySelector('[role="dialog"]')).toBeNull();
     expect(document.activeElement).toBe(sidebarAddBtn);
-    expect(mocks.addToast).toHaveBeenCalledTimes(2);
+    expect(mocks.addToast).toHaveBeenCalledTimes(4);
 
     // Open modal from an opener that unmounts during refreshAll() -> falls back to #main-content
     const ephemeralOpener = target.querySelector(

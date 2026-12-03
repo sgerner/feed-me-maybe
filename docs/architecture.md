@@ -215,7 +215,7 @@ The feed parser extracts additional metadata beyond standard RSS/Atom fields:
 
 ### Article Deduplication
 
-Articles are identified by a deterministic SHA-256 hash of `url|title`, truncated to 32 characters. A unique composite index on `(feed_id, url)` provides a secondary deduplication layer.
+Articles are identified by a deterministic SHA-256 hash scoped to `feed_id` and `guid` when present (falling back to normalized `url` and `title`), truncated to 32 characters. Reddit Atom and `.json` fallback items share canonical `t3_`/`t1_` fullname GUIDs, and standalone legacy `reddit_<id>` GUID rows are upgraded in-place on refresh without resetting read, saved, or reaction state.
 
 ## Authentication Model
 
@@ -256,7 +256,7 @@ On first launch, the `app_settings` table has no `setup_complete` entry. After l
 
 - `idx_articles_feed_id` — articles by feed
 - `idx_articles_published_at` — articles by publication date (DESC)
-- `idx_articles_feed_url` — unique constraint for deduplication
+- `idx_articles_feed_url_noguid` — conditional unique constraint for URL deduplication when `guid` is empty
 - `idx_fetch_logs_feed_id` — fetch logs by feed
 - `idx_jobs_status` — jobs by status and scheduled time
 - `idx_interactions_article` — interactions by article

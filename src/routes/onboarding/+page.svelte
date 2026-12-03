@@ -53,7 +53,6 @@
     }
     return seeded;
   }
-
   let step = $state(1);
   const totalSteps = 2;
   let submittingFeed = $state(false);
@@ -69,17 +68,23 @@
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
   let continueButtonEl = $state<HTMLButtonElement | null>(null);
   let stepTwoCardEl = $state<HTMLDivElement | null>(null);
+  let importedFeedCount = $state(0);
 
   const stepOneBusy = $derived(submittingFeed || importing);
-  const existingCategories = $derived.by<string[]>(() => {
+  const onboardingCategories = $derived.by<string[]>(() => {
     const base = Array.isArray(page.data.feedCategories)
       ? (page.data.feedCategories as string[])
       : [];
     const fromAdded = addedFeeds
       .map((feed) => feed.category || '')
       .filter((category) => category.length > 0);
-    return Array.from(new Set([...base, ...fromAdded]));
+    return Array.from(new Set([...base, ...fromAdded])).sort((left, right) =>
+      left.localeCompare(right),
+    );
   });
+  const hasAddedFeeds = $derived(
+    addedFeeds.length > 0 || importedFeedCount > 0,
+  );
 
   function resolveStartReadingButton() {
     return findElementById('onboarding-start-reading');
@@ -198,7 +203,6 @@
       // Keep client-side list if background refresh fails
     }
   }
-
   function importOpml() {
     openOpmlImportPicker({
       isBusy: () => stepOneBusy,
@@ -227,6 +231,7 @@
         feedImportErrorsOpen = changedCount === 0 && result.errors.length > 0;
 
         if (changedCount > 0 || result.imported > 0) {
+          importedFeedCount += Math.max(changedCount, result.imported);
           await reconcileOpmlOfflineCache(
             String(page.data.userId || 'admin'),
             result,
@@ -321,7 +326,7 @@
 
       <FeedSubscriptionForm
         idPrefix="onboarding-feed"
-        categories={existingCategories}
+        categories={onboardingCategories}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}
@@ -358,7 +363,7 @@
                   <p class="truncate font-medium text-surface-100">
                     {added.title}
                   </p>
-                  {#if added.url}
+                  {#if added.url && added.url !== added.title}
                     <p class="truncate text-[11px] text-surface-400">
                       {added.url}
                     </p>
@@ -394,8 +399,7 @@
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
-
-        {#if addedFeeds.length > 0}
+        {#if hasAddedFeeds}
           <button
             bind:this={continueButtonEl}
             type="button"
@@ -403,10 +407,12 @@
             aria-disabled={stepOneBusy ? 'true' : undefined}
             onclick={(event) => {
               if (guardAriaDisabledClick(event, stepOneBusy)) return;
-              void finishFeeds(true);
+              void finishFeeds(Boolean(feedImportResult));
             }}
           >
-            Continue ({addedFeeds.length})
+            {addedFeeds.length > 0
+              ? `Continue (${addedFeeds.length})`
+              : 'Continue'}
           </button>
         {:else}
           <button
@@ -484,7 +490,7 @@
             if (guardAriaDisabledClick(event, finishingSetup)) return;
             void returnToFeedsStep();
           }}
-          class="btn preset-tonal min-h-11 px-4"
+          class="btn preset-tonal inline-flex min-h-11 items-center justify-center px-4"
         >
           Back
         </button>
