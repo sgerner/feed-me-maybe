@@ -1166,7 +1166,7 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
-  it('batches 200-item commits, gates disabled webhooks, flushes same-batch duplicate URLs, and uses idx_jobs_crawl_article_id on full-text polls', async () => {
+  it('batches 200-item commits, gates disabled webhooks, flushes same-batch duplicate URLs, and uses idx_jobs_article_lookup on full-text polls', async () => {
     const originalJevApiKey = process.env.JEV_API_KEY;
     process.env.JEV_API_KEY = 'test-jev-ranking-key';
     vi.resetModules();
@@ -1400,7 +1400,16 @@ describe('feed ingester identity and duplicate handling', () => {
             .get(),
         ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
 
-        // Verify idx_jobs_crawl_article_id and idx_jobs_active_article_lookup query plans without sqlite_stat1
+        // Verify idx_jobs_article_lookup covering-index and idx_jobs_active_article_lookup query plans without sqlite_stat1
+        const jobIndexNames = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+          )
+          .pluck()
+          .all();
+        expect(jobIndexNames).toContain('idx_jobs_article_lookup');
+        expect(jobIndexNames).not.toContain('idx_jobs_crawl_article_id');
+
         const crawlPlanDetails = (
           db
             .prepare(
@@ -1418,7 +1427,43 @@ describe('feed ingester identity and duplicate handling', () => {
         ).map((r) => r.detail);
         expect(
           crawlPlanDetails.some((detail) =>
-            detail.includes('idx_jobs_crawl_article_id'),
+            detail.includes('COVERING INDEX idx_jobs_article_lookup'),
+          ),
+        ).toBe(true);
+
+        const settleCrawlPlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT 1 FROM jobs
+               WHERE type = ?
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?
+               LIMIT 1`,
+            )
+            .all('article_crawl', 'sample-id') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          settleCrawlPlanDetails.some((detail) =>
+            detail.includes('COVERING INDEX idx_jobs_article_lookup'),
+          ),
+        ).toBe(true);
+
+        const jevDeletePlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               DELETE FROM jobs
+               WHERE type = 'jev_process'
+                 AND status != 'processing'
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?`,
+            )
+            .all('sample-id') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          jevDeletePlanDetails.some((detail) =>
+            detail.includes('idx_jobs_article_lookup'),
           ),
         ).toBe(true);
 
@@ -1547,6 +1592,72 @@ describe('feed ingester identity and duplicate handling', () => {
           'Expanded body text after flush',
         );
         expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+
+        // Verify single-vs-batch preference parity, interaction exemption, and idempotent re-run
+        const {
+          applyPreferenceModelToArticle,
+          applyPreferenceModelToArticles,
+        } = await import('#lib/server/preferences.ts');
+        const seedParityArticle = (id: string) => {
+          db.prepare(
+            'INSERT INTO articles (id, feed_id, url, title, categories, saved, hidden, state_version, jev_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.8, ?, ?, ?)',
+          ).run(
+            id,
+            'feed-batch-200',
+            `https://example.com/${id}`,
+            `Obituary: Sponsored Spam ${id}`,
+            JSON.stringify(['sponsored_spam']),
+            now,
+            now,
+            now,
+          );
+        };
+        seedParityArticle('parity-single');
+        seedParityArticle('parity-batch');
+        seedParityArticle('parity-exempt-restore');
+        db.prepare(
+          'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+        ).run(
+          'parity-ui-restore',
+          'parity-exempt-restore',
+          'restore',
+          now,
+          '{}',
+        );
+
+        const parityNow = now + 5_000;
+        applyPreferenceModelToArticle('parity-single');
+        const parityHidden = applyPreferenceModelToArticles(
+          ['parity-batch', 'parity-exempt-restore'],
+          { db, now: parityNow },
+        );
+        expect([...parityHidden]).toEqual(['parity-batch']);
+
+        const paritySingleRow = db
+          .prepare(
+            'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+          )
+          .get('parity-single');
+        const parityBatchRow = db
+          .prepare(
+            'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+          )
+          .get('parity-batch');
+        expect(parityBatchRow).toEqual(paritySingleRow);
+        expect(
+          db
+            .prepare(
+              "SELECT hidden FROM articles WHERE id = 'parity-exempt-restore'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(0);
+        expect(
+          applyPreferenceModelToArticles(['parity-batch'], {
+            db,
+            now: parityNow + 1_000,
+          }).size,
+        ).toBe(0);
       } finally {
         closeDb();
       }

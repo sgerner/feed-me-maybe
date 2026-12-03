@@ -3180,7 +3180,7 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema is at migration version 14 (idx_jobs_crawl_article_id)
+    // Schema stays at current migration version 14
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
     ).toBe(14);
@@ -3448,6 +3448,156 @@ describe('feed job queue', () => {
       expect(getJob('blocked-feed-q')?.status).toBe('completed');
     } finally {
       ingestSpy.mockRestore();
+    }
+  });
+
+  it('preserves startup attempt refunds and expired-lease backoff schedules across batch article job helpers', async () => {
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-batch-lease-key';
+    try {
+      const {
+        AI_PROCESS_LEASE_MS,
+        ARTICLE_CRAWL_LEASE_MS,
+        JEV_PROCESS_LEASE_MS,
+        enqueueAiProcessBatch,
+        enqueueArticleCrawlBatch,
+        enqueueJevProcessBatch,
+        getJob,
+        getRetryDelayMs,
+        reclaimInterruptedProcessingJobs,
+        recoverAbandonedJobs,
+      } = await import('./job-queue');
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      const baseAt = 250_000_000;
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+      ).run('feed-b', 'https://batch-lease.example/rss', baseAt, baseAt);
+
+      const insertArticle = db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const id of [
+        'art-batch-crawl',
+        'art-batch-crawl-new',
+        'art-batch-ai',
+        'art-batch-ai-new',
+        'art-batch-jev',
+        'art-batch-jev-new',
+      ]) {
+        insertArticle.run(
+          id,
+          'feed-b',
+          `https://batch-lease.example/${id}`,
+          `Title ${id}`,
+          baseAt,
+          baseAt,
+          baseAt,
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('batch-startup-crawl', 'article_crawl', 'processing', ?, '{}', 2, 2, NULL, ?, ?),
+                ('batch-lease-ai', 'ai_process', 'processing', ?, '{}', 2, 3, NULL, ?, ?),
+                ('batch-lease-jev', 'jev_process', 'processing', ?, ?, 1, 3, NULL, ?, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'art-batch-crawl', feedId: 'feed-b' }),
+        baseAt,
+        baseAt,
+        JSON.stringify({ articleId: 'art-batch-ai', feedId: 'feed-b' }),
+        baseAt,
+        baseAt,
+        JSON.stringify({ articleId: 'art-batch-jev', feedId: 'feed-b' }),
+        JSON.stringify({ retryAt: baseAt + JEV_PROCESS_LEASE_MS + 180_000 }),
+        baseAt,
+        baseAt,
+      );
+
+      // Startup reclaim refunds attempts so batch-startup-crawl remains queued with attempts=1
+      expect(reclaimInterruptedProcessingJobs(baseAt + 100)).toEqual({
+        jobsRequeued: 3,
+        jobsFailed: 0,
+        fetchLogsRecovered: 0,
+      });
+      expect(getJob('batch-startup-crawl')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: baseAt + 100,
+      });
+
+      // Simulate worker re-claiming ai and jev jobs, then expiring their leases
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = attempts + 1, started_at = ?
+         WHERE id IN ('batch-lease-ai', 'batch-lease-jev')`,
+      ).run(baseAt + 200);
+
+      const atExpiry =
+        baseAt +
+        200 +
+        Math.max(
+          ARTICLE_CRAWL_LEASE_MS,
+          AI_PROCESS_LEASE_MS,
+          JEV_PROCESS_LEASE_MS,
+        );
+      expect(recoverAbandonedJobs(atExpiry)).toEqual({
+        jobsRequeued: 2,
+        jobsFailed: 0,
+        fetchLogsRecovered: 0,
+      });
+
+      const expectedAiScheduled = atExpiry + getRetryDelayMs(2);
+      const expectedJevRetryAt = baseAt + JEV_PROCESS_LEASE_MS + 180_000;
+      expect(getJob('batch-lease-ai')).toMatchObject({
+        status: 'queued',
+        attempts: 2,
+        scheduledAt: expectedAiScheduled,
+      });
+      expect(getJob('batch-lease-jev')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: expectedJevRetryAt,
+      });
+
+      // Subsequent batch enqueue calls reuse active queued rows without resetting attempts, backoff scheduledAt, or retryAt
+      const crawlInserted = enqueueArticleCrawlBatch(
+        ['art-batch-crawl', 'art-batch-crawl-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+      const aiInserted = enqueueAiProcessBatch(
+        ['art-batch-ai', 'art-batch-ai-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+      const jevInserted = enqueueJevProcessBatch(
+        ['art-batch-jev', 'art-batch-jev-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+
+      expect(crawlInserted).toBe(1);
+      expect(aiInserted).toBe(1);
+      expect(jevInserted).toBe(1);
+
+      expect(getJob('batch-startup-crawl')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: baseAt + 100,
+      });
+      expect(getJob('batch-lease-ai')).toMatchObject({
+        status: 'queued',
+        attempts: 2,
+        scheduledAt: expectedAiScheduled,
+      });
+      expect(getJob('batch-lease-jev')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: expectedJevRetryAt,
+        result: { retryAt: expectedJevRetryAt },
+      });
+    } finally {
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
 });

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
@@ -918,7 +919,7 @@ const BATCH_ARTICLE_SELECT_CHUNK_SIZE = 400;
 const BATCH_JOB_INSERT_CHUNK_SIZE = 100;
 
 function readActiveArticleJobIds(
-  db: ReturnType<typeof getDb>,
+  db: Database.Database,
   type: string,
   articleIds: string[],
 ): Set<string> {
@@ -940,7 +941,7 @@ function readActiveArticleJobIds(
 }
 
 function insertQueuedJobsBatch(
-  db: ReturnType<typeof getDb>,
+  db: Database.Database,
   type: string,
   payloads: JobPayload[],
   maxAttempts: number,
@@ -979,12 +980,12 @@ function insertQueuedJobsBatch(
 
 export function enqueueArticleCrawlBatch(
   articleIds: string[],
-  options: { feedId?: string; now?: number } = {},
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
 ): number {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return 0;
 
-  const db = getDb();
+  const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const runBatch = (): number => {
     const eligibleFeedById = new Map<string, string>();
@@ -1174,12 +1175,12 @@ export function enqueueAiProcess(
 
 export function enqueueAiProcessBatch(
   articleIds: string[],
-  options: { feedId?: string; now?: number } = {},
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
 ): number {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return 0;
 
-  const db = getDb();
+  const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const runBatch = (): number => {
     if (options.feedId) {
@@ -1256,13 +1257,13 @@ export function enqueueAiProcessBatch(
 
 export function enqueueJevProcessBatch(
   articleIds: string[],
-  options: { feedId?: string; now?: number } = {},
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
 ): number {
   if (!isRankingProviderConfigured()) return 0;
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return 0;
 
-  const db = getDb();
+  const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const runBatch = (): number => {
     const active = db

@@ -1068,8 +1068,8 @@ export function commitFetchedFeedResult(options: {
         db.prepare(
           `DELETE FROM jobs
            WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?`,
         ).run(existing.id);
         if (queueAi) {
           db.prepare(
@@ -1271,11 +1271,18 @@ export function commitFetchedFeedResult(options: {
     flushPendingInserts();
 
     if (newArticleIds.length > 0) {
+      let batchHiddenIds: Set<string> | null = null;
       if (
         'applyPreferenceModelToArticles' in preferencesMod &&
         typeof preferencesMod.applyPreferenceModelToArticles === 'function'
       ) {
-        preferencesMod.applyPreferenceModelToArticles(newArticleIds);
+        const result = preferencesMod.applyPreferenceModelToArticles(
+          newArticleIds,
+          { db },
+        );
+        if (result instanceof Set) {
+          batchHiddenIds = result;
+        }
       } else {
         for (const articleId of newArticleIds) {
           preferencesMod.applyPreferenceModelToArticle(articleId);
@@ -1286,39 +1293,51 @@ export function commitFetchedFeedResult(options: {
         string,
         { hidden: number; rejected: number; thumbs_down: number }
       >();
-      for (
-        let offset = 0;
-        offset < newArticleIds.length;
-        offset += ARTICLE_SELECT_CHUNK_SIZE
-      ) {
-        const chunk = newArticleIds.slice(
-          offset,
-          offset + ARTICLE_SELECT_CHUNK_SIZE,
-        );
-        const rows = db
-          .prepare(
-            `SELECT id, hidden, rejected, thumbs_down
-             FROM articles
-             WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-          )
-          .all(...chunk) as Array<{
-          id: string;
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-        }>;
-        for (const row of rows) {
-          visibilityById.set(row.id, row);
+      if (batchHiddenIds === null) {
+        for (
+          let offset = 0;
+          offset < newArticleIds.length;
+          offset += ARTICLE_SELECT_CHUNK_SIZE
+        ) {
+          const chunk = newArticleIds.slice(
+            offset,
+            offset + ARTICLE_SELECT_CHUNK_SIZE,
+          );
+          const rows = db
+            .prepare(
+              `SELECT id, hidden, rejected, thumbs_down
+               FROM articles
+               WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+            )
+            .all(...chunk) as Array<{
+            id: string;
+            hidden: number;
+            rejected: number;
+            thumbs_down: number;
+          }>;
+          for (const row of rows) {
+            visibilityById.set(row.id, row);
+          }
         }
       }
 
       for (const { articleId, hasAnalysisText } of newlyInsertedMeta) {
-        const visibility = visibilityById.get(articleId);
         const isVisible =
-          Boolean(visibility) &&
-          !visibility?.hidden &&
-          !visibility?.rejected &&
-          !visibility?.thumbs_down;
+          batchHiddenIds !== null
+            ? !batchHiddenIds.has(articleId)
+            : (() => {
+                const visibility = visibilityById.get(articleId);
+                return (
+                  Boolean(visibility) &&
+                  !visibility?.hidden &&
+                  !visibility?.rejected &&
+                  !visibility?.thumbs_down
+                );
+              })();
+        const existingEntry = existingById.get(articleId);
+        if (existingEntry && !isVisible) {
+          existingEntry.hidden = 1;
+        }
         if (isVisible) {
           if (queueFullTextCrawl) {
             crawlCandidateIds.push(articleId);
