@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
+import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import { AI_ELIGIBLE_VISIBILITY_SQL } from '#lib/server/ai/eligibility.ts';
+import { clearPersistedPromptSnapshots } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   AI_PROCESS_JOB_TYPE,
   enqueueAiBackfill,
@@ -34,6 +36,22 @@ function isLoopbackHttpHost(url: URL): boolean {
   if (url.protocol !== 'http:') return false;
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+function areCredentialRecordsEqual(
+  left: Record<string, string>,
+  right: Record<string, string>,
+): boolean {
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index++) {
+    const key = leftKeys[index];
+    if (key !== rightKeys[index] || left[key] !== right[key]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export const POST: RequestHandler = async ({ request, locals }) => {
@@ -216,11 +234,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     customBaseUrl === undefined
   ) {
     const db = getDb();
+    const now = Date.now();
     db.transaction(() => {
       db.prepare('DELETE FROM provider_configs').run();
-      db.prepare(
-        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-      ).run();
+      advanceAiConfigRevision({ db, now });
+      clearPersistedPromptSnapshots(db);
     })();
     return Response.json({ success: true, cleared: true });
   }
@@ -387,6 +405,35 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     nonce = result.nonce;
   }
 
+  const previousActive = db
+    .prepare(
+      `SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce
+       FROM provider_configs
+       WHERE enabled = 1
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`,
+    )
+    .get() as
+    | {
+        provider_id: string;
+        model_id: string;
+        custom_base_url: string | null;
+        api_key_encrypted: string | null;
+        api_key_nonce: string | null;
+      }
+    | undefined;
+  const previousActiveCredentials = decryptProviderCredentials(
+    previousActive?.api_key_encrypted,
+    previousActive?.api_key_nonce,
+  );
+  const didActiveConfigChange =
+    !previousActive ||
+    previousActive.provider_id !== providerIdValue ||
+    previousActive.model_id !== modelIdValue ||
+    (previousActive.custom_base_url ?? null) !== (validatedBaseUrl ?? null) ||
+    !areCredentialRecordsEqual(previousActiveCredentials, credentialsToStore);
+
+  const saveNow = Date.now();
   db.transaction(() => {
     if (existing) {
       if (encrypted && nonce) {
@@ -397,13 +444,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           encrypted,
           nonce,
           validatedBaseUrl,
-          Date.now(),
+          saveNow,
           existing.id,
         );
       } else {
         db.prepare(
           'UPDATE provider_configs SET model_id = ?, custom_base_url = ?, updated_at = ? WHERE id = ?',
-        ).run(modelIdValue, validatedBaseUrl, Date.now(), existing.id);
+        ).run(modelIdValue, validatedBaseUrl, saveNow, existing.id);
       }
     } else {
       const id = crypto.randomUUID();
@@ -416,8 +463,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         encrypted || '',
         nonce || '',
         validatedBaseUrl,
-        Date.now(),
-        Date.now(),
+        saveNow,
+        saveNow,
       );
     }
 
@@ -437,12 +484,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    db.prepare(
-      "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    ).run();
+    if (didActiveConfigChange) {
+      advanceAiConfigRevision({ db, now: saveNow });
+    } else {
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+    }
   })();
 
-  enqueueAiBackfill({ limit: 25 });
+  enqueueAiBackfill({ now: saveNow, limit: 25 });
   wakePoller();
 
   return Response.json({ success: true });

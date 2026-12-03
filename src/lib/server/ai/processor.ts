@@ -1,12 +1,21 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import { getAiConfigRevision } from './config-revision';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
 import type { ArticleScore } from './types';
 import {
+  areNormalizedPromptInputsEqual,
   hasArticleAnalysisText,
-  normalizeArticleAnalysisText,
-  type NormalizedArticleAnalysisText,
+  normalizeArticlePromptInput,
+  type NormalizedArticlePromptInput,
 } from './prompts';
+import {
+  computeNormalizedPromptHash,
+  getActiveAiModelScope,
+  readPersistedPromptSnapshotForRow,
+  readVerifiedPromptSnapshot,
+  recordPromptSnapshot,
+} from './prompt-snapshots';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -21,6 +30,17 @@ import { isRankingProviderConfigured } from './jev';
 import { redactSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+export class StaleAiRevisionError extends Error {
+  readonly staleAiRevision = true;
+
+  constructor(
+    message = 'AI configuration changed while analysis was in flight',
+  ) {
+    super(message);
+    this.name = 'StaleAiRevisionError';
+  }
+}
 
 type ArticleAnalysisRow = {
   feed_id: string;
@@ -59,9 +79,15 @@ function shouldSkipArticleAnalysis(
 }
 
 type CachedAiMetadataRow = {
+  article_id: string;
+  metadata_id: string;
+  created_at: number;
+  processed_at: number | null;
   feed_id: string;
   guid: string | null;
   article_title: string | null;
+  article_author: string | null;
+  article_categories: string | null;
   article_summary: string | null;
   article_content: string | null;
   summary: string | null;
@@ -80,6 +106,7 @@ export type ProcessArticleTelemetry = {
   model?: string;
   usage?: Record<string, number>;
   cached?: boolean;
+  staleAiRevision?: boolean;
 };
 
 function coerceTimestamp(value: number | string | Date | null): number | null {
@@ -123,16 +150,28 @@ function markAnalysisFailed(
   articleId: string,
   status: 'failed' | 'skipped',
   message: string,
+  expectedRevision?: number,
 ): void {
   const db = getDb();
+  if (
+    expectedRevision !== undefined &&
+    getAiConfigRevision(db) !== expectedRevision
+  ) {
+    return;
+  }
   const now = Date.now();
   const existing = db
-    .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
-    .get(articleId) as { id: string } | undefined;
+    .prepare(
+      'SELECT id, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+    )
+    .get(articleId) as { id: string; analysis_status: string } | undefined;
 
   if (existing) {
+    if (existing.analysis_status === 'ready') {
+      return;
+    }
     db.prepare(
-      'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
+      "UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ? AND analysis_status != 'ready'",
     ).run(status, message, now, articleId);
   } else {
     db.prepare(
@@ -170,33 +209,88 @@ function hasConflictingSameFeedGuid(
   return Boolean(articleGuid && candidateGuid && articleGuid !== candidateGuid);
 }
 
-function isEquivalentAnalysisText(
-  left: NormalizedArticleAnalysisText,
-  right: NormalizedArticleAnalysisText,
-): boolean {
-  return (
-    left.title === right.title &&
-    left.summary === right.summary &&
-    left.content === right.content
-  );
+function toArticleScore(cached: CachedAiMetadataRow): Partial<ArticleScore> {
+  return {
+    summary: cached.summary || '',
+    topics: parseCachedStringArray(cached.topics),
+    entities: parseCachedStringArray(cached.entities),
+    contentType: cached.content_type || '',
+    relevanceScore: clampScore(cached.ai_relevance_score),
+    noveltyScore: clampScore(cached.novelty_score),
+    qualityScore: clampScore(cached.quality_score),
+    likelyUserInterest: cached.likely_user_interest || '',
+    signals: parseCachedStringArray(cached.signals),
+    explanation: cached.explanation || '',
+  };
 }
 
 function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
-): Partial<ArticleScore> | null {
+  targetPrompt: NormalizedArticlePromptInput,
+  startedRevision: number,
+  startedModelScope: string,
+): { analysis: Partial<ArticleScore>; selfReused: boolean } | null {
   const db = getDb();
+
+  const selfRow = db
+    .prepare(
+      `
+        SELECT a.id AS article_id,
+               am.id AS metadata_id,
+               am.created_at,
+               am.processed_at,
+               a.feed_id, a.guid,
+               a.title AS article_title,
+               a.author AS article_author,
+               a.categories AS article_categories,
+               a.summary AS article_summary,
+               a.content AS article_content,
+               am.summary, am.topics, am.entities, am.content_type,
+               am.ai_relevance_score, am.novelty_score, am.quality_score,
+               am.likely_user_interest, am.signals, am.explanation
+        FROM article_ai_metadata am
+        JOIN articles a ON a.id = am.article_id
+        WHERE a.id = ?
+          AND am.analysis_status = 'ready'
+          AND am.processed_at IS NOT NULL
+      `,
+    )
+    .get(articleId) as CachedAiMetadataRow | undefined;
+
+  if (selfRow) {
+    const verifiedSelf = readVerifiedPromptSnapshot(articleId, {
+      metadataId: selfRow.metadata_id,
+      createdAt: Number(selfRow.created_at),
+      expectedRevision: startedRevision,
+      expectedModelScope: startedModelScope,
+      promptInput: targetPrompt,
+      db,
+    });
+    if (verifiedSelf) {
+      const reusable = toArticleScore(selfRow);
+      if (hasMeaningfulAnalysis(reusable)) {
+        return { analysis: reusable, selfReused: true };
+      }
+    }
+  }
+
   const strippedTitle = stripHtml(article.title || '');
   const strippedContent = stripHtml(article.content || '');
   const hasContentMatch = strippedContent.length > 100;
-  const targetText = normalizeArticleAnalysisText(article);
   const articleUrl = article.url || '';
 
   const candidates = db
     .prepare(
       `
-        SELECT a.feed_id, a.guid,
+        SELECT a.id AS article_id,
+               am.id AS metadata_id,
+               am.created_at,
+               am.processed_at,
+               a.feed_id, a.guid,
                a.title AS article_title,
+               a.author AS article_author,
+               a.categories AS article_categories,
                a.summary AS article_summary,
                a.content AS article_content,
                am.summary, am.topics, am.entities, am.content_type,
@@ -206,6 +300,7 @@ function findReusableAnalysis(
         JOIN articles a ON a.id = am.article_id
         WHERE a.id != ?
           AND am.analysis_status = 'ready'
+          AND am.processed_at IS NOT NULL
           AND (
             (? != '' AND a.url = ?)
             OR (
@@ -226,27 +321,41 @@ function findReusableAnalysis(
 
   for (const cached of candidates) {
     if (hasConflictingSameFeedGuid(article, cached)) continue;
-    const candidateText = normalizeArticleAnalysisText({
+    const candidatePrompt = normalizeArticlePromptInput({
       title: cached.article_title,
+      author: cached.article_author,
+      categories: cached.article_categories,
       summary: cached.article_summary,
       content: cached.article_content,
     });
-    if (!isEquivalentAnalysisText(targetText, candidateText)) continue;
+    if (!areNormalizedPromptInputsEqual(targetPrompt, candidatePrompt)) {
+      continue;
+    }
 
-    const reusable: Partial<ArticleScore> = {
-      summary: cached.summary || '',
-      topics: parseCachedStringArray(cached.topics),
-      entities: parseCachedStringArray(cached.entities),
-      contentType: cached.content_type || '',
-      relevanceScore: clampScore(cached.ai_relevance_score),
-      noveltyScore: clampScore(cached.novelty_score),
-      qualityScore: clampScore(cached.quality_score),
-      likelyUserInterest: cached.likely_user_interest || '',
-      signals: parseCachedStringArray(cached.signals),
-      explanation: cached.explanation || '',
-    };
+    const candidateSnapshot = readPersistedPromptSnapshotForRow(
+      cached.article_id,
+      {
+        metadataId: cached.metadata_id,
+        createdAt: Number(cached.created_at),
+        db,
+      },
+    );
+    if (candidateSnapshot) {
+      if (
+        candidateSnapshot.revision !== startedRevision ||
+        (candidateSnapshot.modelScope || '') !== startedModelScope ||
+        candidateSnapshot.promptHash !==
+          computeNormalizedPromptHash(candidatePrompt)
+      ) {
+        continue;
+      }
+    } else if (startedRevision > 0 || startedModelScope.length > 0) {
+      continue;
+    }
+
+    const reusable = toArticleScore(cached);
     if (hasMeaningfulAnalysis(reusable)) {
-      return reusable;
+      return { analysis: reusable, selfReused: false };
     }
   }
 
@@ -255,10 +364,16 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
+  options: { throwOnStaleRevision?: boolean } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const db = getDb();
 
   if (!isAiProcessingConfigured()) return;
+  const startedRevision = getAiConfigRevision(db);
+  const startedModelScope = getActiveAiModelScope(db);
+  const hasConfigDrifted = () =>
+    getAiConfigRevision(db) !== startedRevision ||
+    getActiveAiModelScope(db) !== startedModelScope;
 
   const selectArticle = db.prepare(
     `
@@ -284,27 +399,43 @@ export async function processArticle(
       articleId,
       'skipped',
       'Article does not contain readable text',
+      startedRevision,
     );
     return;
   }
 
+  const targetPromptInput = normalizeArticlePromptInput(article);
   let analysis: Partial<ArticleScore>;
   let model: string | undefined;
   let usage: Record<string, number> | undefined;
   let cached = false;
 
-  const reusable = findReusableAnalysis(articleId, article);
-  if (reusable && hasMeaningfulAnalysis(reusable)) {
-    analysis = reusable;
+  const reusable = findReusableAnalysis(
+    articleId,
+    article,
+    targetPromptInput,
+    startedRevision,
+    startedModelScope,
+  );
+  if (reusable && hasMeaningfulAnalysis(reusable.analysis)) {
+    if (reusable.selfReused) {
+      return { cached: true };
+    }
+    analysis = reusable.analysis;
     cached = true;
   } else {
     try {
       const client = await getConfiguredAiClient();
       if (!client) {
+        if (hasConfigDrifted()) {
+          if (options.throwOnStaleRevision) throw new StaleAiRevisionError();
+          return { staleAiRevision: true };
+        }
         markAnalysisFailed(
           articleId,
           'skipped',
           'AI provider configuration is incomplete',
+          startedRevision,
         );
         return;
       }
@@ -328,17 +459,29 @@ export async function processArticle(
         analysis = await client.analyzeArticle(input);
       }
     } catch (error) {
+      if (error instanceof StaleAiRevisionError) {
+        throw error;
+      }
+      if (hasConfigDrifted()) {
+        if (options.throwOnStaleRevision) throw new StaleAiRevisionError();
+        return { staleAiRevision: true };
+      }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message);
+      markAnalysisFailed(articleId, 'failed', message, startedRevision);
       throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
         cause: error,
       });
     }
   }
 
+  if (hasConfigDrifted()) {
+    if (options.throwOnStaleRevision) throw new StaleAiRevisionError();
+    return { staleAiRevision: true };
+  }
+
   if (!hasMeaningfulAnalysis(analysis)) {
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message);
+    markAnalysisFailed(articleId, 'failed', message, startedRevision);
     throw new Error(`AI analysis failed for ${articleId}: ${message}`);
   }
 
@@ -354,9 +497,12 @@ export async function processArticle(
   const likelyInterest = String(analysis.likelyUserInterest || '');
   const explanation = String(analysis.explanation || '');
 
-  const committed = db
-    .transaction(() => {
-      if (!isAiProcessingConfigured()) return false;
+  const commitState = db
+    .transaction((): 'committed' | 'aborted' | 'stale_revision' => {
+      if (!isAiProcessingConfigured()) return 'aborted';
+      if (hasConfigDrifted()) {
+        return 'stale_revision';
+      }
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current || shouldSkipArticleAnalysis(articleId, current)) {
@@ -365,20 +511,26 @@ export async function processArticle(
           'Skipped because article became hidden or inactive',
           { db },
         );
-        return false;
+        return 'aborted';
       }
+      const currentPromptInput = normalizeArticlePromptInput(current);
       if (
-        current.content !== article.content ||
-        current.summary !== article.summary
+        !areNormalizedPromptInputsEqual(currentPromptInput, targetPromptInput)
       ) {
         throw new Error(
           'Article content changed while AI analysis was running',
         );
       }
       const existing = db
-        .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
-        .get(articleId);
+        .prepare(
+          'SELECT id, created_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(articleId) as { id: string; created_at: number } | undefined;
+      let metadataId: string;
+      let metadataCreatedAt: number;
       if (existing) {
+        metadataId = existing.id;
+        metadataCreatedAt = Number(existing.created_at);
         db.prepare(
           `
           UPDATE article_ai_metadata
@@ -402,6 +554,8 @@ export async function processArticle(
           articleId,
         );
       } else {
+        metadataId = crypto.randomUUID();
+        metadataCreatedAt = now;
         db.prepare(
           `
           INSERT INTO article_ai_metadata (
@@ -412,7 +566,7 @@ export async function processArticle(
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
         `,
         ).run(
-          crypto.randomUUID(),
+          metadataId,
           articleId,
           aiSummary,
           topicsJson,
@@ -425,9 +579,19 @@ export async function processArticle(
           signalsJson,
           explanation,
           now,
-          now,
+          metadataCreatedAt,
         );
       }
+
+      recordPromptSnapshot(articleId, {
+        metadataId,
+        createdAt: metadataCreatedAt,
+        revision: startedRevision,
+        modelScope: startedModelScope,
+        promptInput: currentPromptInput,
+        now,
+        db,
+      });
 
       const readerState = db
         .prepare(
@@ -473,11 +637,15 @@ export async function processArticle(
         // queue is full. The worker will submit it when capacity returns.
         markArticleForRankingRefresh(articleId);
       }
-      return true;
+      return 'committed';
     })
     .immediate();
 
-  if (!committed) return;
+  if (commitState === 'stale_revision') {
+    if (options.throwOnStaleRevision) throw new StaleAiRevisionError();
+    return { staleAiRevision: true };
+  }
+  if (commitState !== 'committed') return;
   if (cached || model || usage) {
     return {
       ...(cached ? { cached: true } : {}),

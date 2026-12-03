@@ -849,4 +849,230 @@ describe('article enrichment', () => {
         .get(),
     ).toBe('Freshly analyzed short blurb');
   });
+
+  it('persists ai_prompt_snapshots across memory resets, refreshes visible diverged articles after disabled-AI upgrades while preserving hide_on_open ready rows, and gates feed re-poll churn on 1,600/2,200-char equivalence', async () => {
+    const { getConfiguredAiClient, isAiProcessingConfigured } =
+      await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { resetInMemoryPromptSnapshots } = await import('./prompt-snapshots');
+    const { applyArticleContentUpgrade } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const { enqueueAiBackfill, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { commitFetchedFeedResult } =
+      await import('#lib/server/feed/ingester.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-policy',
+      url: 'https://policy.example/rss',
+      now,
+    });
+
+    const prefix2300 = `${'Consistent technical lead covering memory-safe kernel drivers and DMA isolation. '.repeat(29)}`;
+    expect(prefix2300.length).toBeGreaterThan(2250);
+
+    insertTestArticle(db, {
+      id: 'art-snapshot',
+      feedId: 'feed-policy',
+      guid: 'guid-snapshot',
+      url: 'https://policy.example/snapshot',
+      title: 'Kernel Driver Report',
+      summary: 'Short intro.',
+      content: `<p>${prefix2300} Initial footer A.</p>`,
+      now,
+    });
+
+    let llmCalls = 0;
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: async (input: { content: string }) => {
+        llmCalls += 1;
+        return {
+          summary: input.content.includes('Completely rewritten lead')
+            ? 'Updated summary after disabled-AI body upgrade'
+            : `Summary #${llmCalls}`,
+          topics: ['kernel'],
+          relevanceScore: 0.88,
+        };
+      },
+    } as never);
+
+    // 1) Initial analysis records durable prompt snapshot; resetting in-memory cache still self-reuses with 0 LLM calls
+    await processArticle('art-snapshot');
+    expect(llmCalls).toBe(1);
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.86, combined_score = 85 WHERE id = 'art-snapshot'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+    resetInMemoryPromptSnapshots();
+    const selfReused = await processArticle('art-snapshot');
+    expect(selfReused).toEqual({ cached: true });
+    expect(llmCalls).toBe(1);
+
+    // 2) Feed GUID re-poll changing only text beyond 2,200 chars preserves ready AI metadata AND jev_score on analyzed articles,
+    // while still queueing initial AI analysis for unanalyzed articles on the same poll.
+    insertTestArticle(db, {
+      id: 'art-repoll-unanalyzed',
+      feedId: 'feed-policy',
+      guid: 'guid-unanalyzed',
+      url: 'https://policy.example/unanalyzed',
+      title: 'Unanalyzed Kernel Note',
+      summary: 'Short intro.',
+      content: `<p>${prefix2300} Initial footer U1.</p>`,
+      jevScore: 0.74,
+      now,
+    });
+
+    commitFetchedFeedResult({
+      feedId: 'feed-policy',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-snapshot',
+            url: 'https://policy.example/snapshot',
+            title: 'Kernel Driver Report',
+            summary: 'Short intro.',
+            content: `<p>${prefix2300} Extended appendix section added well past twenty-two hundred characters ${'extra words '.repeat(15)}</p>`,
+            categories: [],
+          },
+          {
+            guid: 'guid-unanalyzed',
+            url: 'https://policy.example/unanalyzed',
+            title: 'Unanalyzed Kernel Note',
+            summary: 'Short intro.',
+            content: `<p>${prefix2300} Extended appendix section added well past twenty-two hundred characters ${'extra words '.repeat(15)}</p>`,
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-snapshot'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Summary #1',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-snapshot'),
+    ).toEqual({ jev_score: 0.86 });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-snapshot'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-unanalyzed'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-repoll-unanalyzed'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+
+    // Clear the queued job from step 2 before testing disabled-AI divergence
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+
+    // 3) While AI is disabled, upgrading a visible ready article records divergence without clearing its summary;
+    // upgrading a hidden hide_on_open ready article never marks it stale on AI re-enable.
+    insertTestArticle(db, {
+      id: 'art-hoo-diverged',
+      feedId: 'feed-policy',
+      url: 'https://policy.example/hoo-diverged',
+      title: 'Hidden On Open Story',
+      summary: 'Short teaser.',
+      content: '<p>Short teaser.</p>',
+      jevScore: 0.91,
+      now,
+    });
+    db.prepare(
+      'UPDATE articles SET read = 1, read_at = ?, hidden = 1, hidden_at = ?, combined_score = 88 WHERE id = ?',
+    ).run(now, now, 'art-hoo-diverged');
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('hoo-div-hide', 'art-hoo-diverged', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-div', 'art-hoo-diverged', 'Preserved HOO summary.', '["kernel"]', 0.9, 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(isAiProcessingConfigured).mockReturnValue(false);
+    const disabledUpgrade = applyArticleContentUpgrade('art-snapshot', {
+      content: `<p>Completely rewritten lead section while AI was paused. ${prefix2300} ${'Expanded publisher conclusion paragraph after appendix. '.repeat(8)}</p>`,
+      interactive: true,
+      source: 'manual',
+    });
+    expect(disabledUpgrade.upgraded).toBe(true);
+    applyArticleContentUpgrade('art-hoo-diverged', {
+      content:
+        '<p>Completely expanded publisher body for a hidden hide_on_open article while AI was paused.</p>',
+      interactive: true,
+      source: 'manual',
+    });
+
+    // Ready summary stays visible while AI is disabled
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-snapshot'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Summary #1',
+    });
+
+    // Re-enabling AI backfills the diverged visible article (+ unanalyzed article), while leaving hide_on_open ready untouched
+    vi.mocked(isAiProcessingConfigured).mockReturnValue(true);
+    resetInMemoryPromptSnapshots();
+    const backfilled = enqueueAiBackfill({ now: now + 10 });
+    expect(backfilled).toBe(2);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hoo-diverged'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    await runDueJobs({ now: now + 20 });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-snapshot'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Updated summary after disabled-AI body upgrade',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-diverged'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved HOO summary.',
+    });
+  });
 });

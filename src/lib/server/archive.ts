@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
@@ -7,10 +8,39 @@ import {
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
+  retryAtFromHeader,
 } from './network';
+
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+};
+
+const publisherDiagnosticsStorage = new AsyncLocalStorage<{
+  failure: PublisherFetchFailure | null;
+}>();
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherDiagnosticsStorage.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
+  const store: { failure: PublisherFetchFailure | null } = { failure: null };
+  const value = await publisherDiagnosticsStorage.run(store, fn);
+  return { value, failure: store.failure };
+}
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -83,12 +113,36 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const retryAt = retryAtFromHeader(response.headers.get('retry-after'));
+      const retryable =
+        response.status === 408 ||
+        response.status === 425 ||
+        response.status === 429 ||
+        (response.status >= 500 && response.status <= 599);
+      recordPublisherFailure({
+        error: `Publisher returned HTTP ${response.status}`,
+        retryable,
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
       return null;
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
-  } catch {
+  } catch (err) {
+    const retryable =
+      err instanceof SafeFetchError ? err.code === 'dns_failure' : true;
+    const ssrfBlocked =
+      err instanceof SafeFetchError &&
+      (err.code === 'private_network' ||
+        err.code === 'invalid_url' ||
+        err.code === 'unsafe_redirect');
+    recordPublisherFailure({
+      error: err instanceof Error ? err.message : 'Network error',
+      retryable,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+    });
     return null;
   }
 }

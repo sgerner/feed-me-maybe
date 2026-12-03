@@ -1,4 +1,4 @@
-import { stripHtml } from '#lib/server/normalization.ts';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import type { ArticleAnalysisInput } from './types';
 
 export const ARTICLE_ANALYSIS_SIGNAL_TAGS = [
@@ -43,6 +43,7 @@ const MAX_TITLE_CHARS = 240;
 const MAX_META_CHARS = 160;
 const MAX_SUMMARY_CHARS = 520;
 const MAX_CONTENT_CHARS = 1600;
+export const MAX_RANKING_EXCERPT_CHARS = 2200;
 
 function truncatePlainText(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
@@ -50,6 +51,15 @@ function truncatePlainText(text: string, limit: number): string {
 
 function clipText(value: string, limit: number): string {
   return truncatePlainText(stripHtml(value), limit);
+}
+
+function coerceCategoriesList(
+  categories: string[] | string | null | undefined,
+): string[] {
+  if (Array.isArray(categories)) {
+    return categories.map((item) => String(item));
+  }
+  return parseJsonTextArray(categories);
 }
 
 function joinList(values: string[] | undefined, limit: number): string {
@@ -79,6 +89,29 @@ export type NormalizedArticleAnalysisText = {
   content: string;
 };
 
+export type NormalizedArticlePromptInput = {
+  title: string;
+  author: string;
+  categories: string;
+  summary: string;
+  content: string;
+};
+
+export type NormalizedArticleRankingInput = {
+  title: string;
+  author: string;
+  categories: string;
+  excerpt: string;
+};
+
+export type ArticlePromptEquivalenceCandidate = {
+  title?: string | null;
+  author?: string | null;
+  categories?: string[] | string | null;
+  summary?: string | null;
+  content?: string | null;
+};
+
 export function hasArticleAnalysisText(
   summary: string | null | undefined,
   content: string | null | undefined,
@@ -103,6 +136,94 @@ export function normalizeArticleAnalysisText(article: {
         : truncatePlainText(summary, MAX_SUMMARY_CHARS),
     content: content ? truncatePlainText(content, MAX_CONTENT_CHARS) : '',
   };
+}
+
+export function normalizeArticlePromptInput(
+  article: ArticlePromptEquivalenceCandidate,
+): NormalizedArticlePromptInput {
+  const text = normalizeArticleAnalysisText(article);
+  return {
+    title: text.title,
+    author: clipText(article.author || '', MAX_META_CHARS).toLowerCase(),
+    categories: joinList(
+      coerceCategoriesList(article.categories),
+      6,
+    ).toLowerCase(),
+    summary: text.summary,
+    content: text.content,
+  };
+}
+
+export function areNormalizedPromptInputsEqual(
+  left: NormalizedArticlePromptInput,
+  right: NormalizedArticlePromptInput,
+): boolean {
+  return (
+    left.title === right.title &&
+    left.author === right.author &&
+    left.categories === right.categories &&
+    left.summary === right.summary &&
+    left.content === right.content
+  );
+}
+
+export function areArticlePromptInputsEquivalent(
+  left: ArticlePromptEquivalenceCandidate,
+  right: ArticlePromptEquivalenceCandidate,
+): boolean {
+  return areNormalizedPromptInputsEqual(
+    normalizeArticlePromptInput(left),
+    normalizeArticlePromptInput(right),
+  );
+}
+
+export function normalizeRankingExcerpt(
+  summary: string | null | undefined,
+  content: string | null | undefined,
+): string {
+  const plain = stripHtml(content || summary || '');
+  return plain ? truncatePlainText(plain, MAX_RANKING_EXCERPT_CHARS) : '';
+}
+
+export function areRankingExcerptsEquivalent(
+  left: { summary?: string | null; content?: string | null },
+  right: { summary?: string | null; content?: string | null },
+): boolean {
+  return (
+    normalizeRankingExcerpt(left.summary, left.content) ===
+    normalizeRankingExcerpt(right.summary, right.content)
+  );
+}
+
+export function normalizeArticleRankingInput(
+  article: ArticlePromptEquivalenceCandidate,
+): NormalizedArticleRankingInput {
+  return {
+    title: truncatePlainText(
+      stripHtml(article.title || '').toLowerCase(),
+      MAX_TITLE_CHARS,
+    ),
+    author: clipText(article.author || '', MAX_META_CHARS).toLowerCase(),
+    categories: joinList(
+      coerceCategoriesList(article.categories),
+      6,
+    ).toLowerCase(),
+    excerpt: normalizeRankingExcerpt(article.summary, article.content),
+  };
+}
+
+export function areArticleRankingInputsEquivalent(
+  left: ArticlePromptEquivalenceCandidate,
+  right: ArticlePromptEquivalenceCandidate,
+): boolean {
+  const normLeft = normalizeArticleRankingInput(left);
+  const normRight = normalizeArticleRankingInput(right);
+  return (
+    normLeft.title === normRight.title &&
+    normLeft.author === normRight.author &&
+    normLeft.categories === normRight.categories &&
+    normLeft.excerpt === normRight.excerpt
+  );
 }
 
 export function buildArticleAnalysisPrompt(

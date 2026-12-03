@@ -9,15 +9,20 @@ import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
   getStoredPlainTextLength,
+  hasStoredFullArticleText,
 } from '#lib/server/feed/article-crawl.ts';
 import {
+  hasStoredArticleBody,
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
+  DEFAULT_RETRY_BASE_MS,
   doesCrawlPayloadMatchSettings,
+  enqueueArticleCrawl,
   normalizeCrawlSettings,
+  recoverIncompleteAiEnrichment,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -91,36 +96,63 @@ function isStoredGarbageContent(value: unknown): boolean {
 function hasStoredFullText(article: Record<string, unknown>): boolean {
   const contentHtml =
     typeof article.content === 'string' ? article.content : '';
-  const contentText = stripHtmlToText(contentHtml);
-  if (!contentText || isStoredGarbageContent(contentHtml)) {
+  if (
+    !hasStoredArticleBody(contentHtml) ||
+    isStoredGarbageContent(contentHtml)
+  ) {
     return false;
   }
-  const origin = resolveArticleBodyOrigin({
-    bodyOrigin: article.body_origin,
+  return hasStoredFullArticleText({
+    body_origin: article.body_origin,
     summary: typeof article.summary === 'string' ? article.summary : null,
     content: contentHtml,
   });
-  return origin === 'crawled' || origin === 'full';
 }
 
-function shouldExtractImmediatelyInAppMode(
+function parseCrawlRetryAt(
+  resultRaw: string | null | undefined,
+): number | undefined {
+  if (!resultRaw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(resultRaw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const retryAt = (parsed as { retryAt?: unknown }).retryAt;
+    return typeof retryAt === 'number' &&
+      Number.isFinite(retryAt) &&
+      retryAt > 0
+      ? retryAt
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type AppModeCrawlDecision =
+  | { action: 'extract_now' }
+  | { action: 'defer_cooldown'; scheduledAt: number; retryAt?: number }
+  | { action: 'skip' };
+
+function inspectAppModeCrawlDecision(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
-): boolean {
+  now: number,
+): AppModeCrawlDecision {
   const contentHtml =
     typeof article.content === 'string' ? article.content : '';
-  const contentText = stripHtmlToText(contentHtml);
+  const hasBody = hasStoredArticleBody(contentHtml);
   const garbageContent = isStoredGarbageContent(contentHtml);
 
-  if (article.saved && contentText.length > 0 && !garbageContent) {
-    return false;
+  if (article.saved && hasBody && !garbageContent) {
+    return { action: 'skip' };
   }
 
   const existingJobs = db
     .prepare(
       `
-        SELECT status, payload FROM jobs
+        SELECT status, payload, result, attempts, scheduled_at FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
@@ -130,13 +162,13 @@ function shouldExtractImmediatelyInAppMode(
     .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
     status: string;
     payload: string;
+    result: string | null;
+    attempts: number | null;
+    scheduled_at: number | null;
   }>;
 
   if (existingJobs.some((job) => job.status === 'processing')) {
-    return false;
-  }
-  if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
+    return { action: 'skip' };
   }
 
   const currentSettings = normalizeCrawlSettings({
@@ -147,15 +179,39 @@ function shouldExtractImmediatelyInAppMode(
     useProxy: Boolean(article.feed_use_proxy),
   });
 
+  const queuedJob = existingJobs.find((job) => job.status === 'queued');
+  if (queuedJob) {
+    const retryAt = parseCrawlRetryAt(queuedJob.result);
+    const scheduledAt =
+      typeof queuedJob.scheduled_at === 'number' &&
+      Number.isFinite(queuedJob.scheduled_at)
+        ? queuedJob.scheduled_at
+        : null;
+    const inRetryCooldown =
+      doesCrawlPayloadMatchSettings(queuedJob.payload, currentSettings) &&
+      ((retryAt !== undefined && retryAt > now) ||
+        (Number(queuedJob.attempts || 0) > 0 &&
+          scheduledAt !== null &&
+          scheduledAt > now));
+    if (inRetryCooldown) {
+      return {
+        action: 'defer_cooldown',
+        scheduledAt: Math.max(scheduledAt ?? 0, retryAt ?? 0),
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      };
+    }
+    return { action: 'extract_now' };
+  }
+
   const latestSettled = existingJobs.find(
     (job) => job.status === 'completed' || job.status === 'failed',
   );
   if (latestSettled && !garbageContent) {
     if (doesCrawlPayloadMatchSettings(latestSettled.payload, currentSettings)) {
-      return false;
+      return { action: 'skip' };
     }
     if (!article.feed_fetch_full_text) {
-      return false;
+      return { action: 'skip' };
     }
     const origin = resolveArticleBodyOrigin({
       bodyOrigin: article.body_origin,
@@ -163,17 +219,19 @@ function shouldExtractImmediatelyInAppMode(
       content: contentHtml,
     });
     if (latestSettled.status === 'failed' || origin !== 'crawled') {
-      return true;
+      return { action: 'extract_now' };
     }
-    return Boolean(currentSettings.cssSelector);
+    return currentSettings.cssSelector
+      ? { action: 'extract_now' }
+      : { action: 'skip' };
   }
 
   if (!article.feed_fetch_full_text) {
-    return false;
+    return { action: 'skip' };
   }
 
-  if (!contentText || garbageContent) {
-    return true;
+  if (!hasBody || garbageContent) {
+    return { action: 'extract_now' };
   }
 
   const origin = resolveArticleBodyOrigin({
@@ -181,7 +239,9 @@ function shouldExtractImmediatelyInAppMode(
     summary: typeof article.summary === 'string' ? article.summary : null,
     content: contentHtml,
   });
-  return shouldCrawlArticleBody(origin, currentSettings.cssSelector);
+  return shouldCrawlArticleBody(origin, currentSettings.cssSelector)
+    ? { action: 'extract_now' }
+    : { action: 'skip' };
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -224,7 +284,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('from'),
   );
 
-  if (!article.hidden && !article.rejected && !article.thumbs_down) {
+  const wasOpenable =
+    !article.hidden && !article.rejected && !article.thumbs_down;
+  if (wasOpenable) {
     recordInteraction(params.id, 'open');
   }
 
@@ -243,52 +305,98 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-      settleCrawl: true,
-      recordCrawlIfMissing: true,
-      source: 'app_open',
-    });
-    if (outcome.status !== 'upgraded') {
-      settleArticleCrawlJob(
-        params.id,
-        outcome.status === 'failed' ? 'failed' : 'completed',
-        {
+  if (effectiveMode === 'app') {
+    const now = Date.now();
+    const crawlDecision = inspectAppModeCrawlDecision(
+      db,
+      article,
+      params.id,
+      now,
+    );
+    if (crawlDecision.action === 'defer_cooldown') {
+      enqueueArticleCrawl(params.id, {
+        feedId: String(article.feed_id || ''),
+        cssSelector:
+          typeof article.feed_css_selector === 'string'
+            ? article.feed_css_selector
+            : null,
+        useProxy: Boolean(article.feed_use_proxy),
+        interactive: true,
+        now,
+        scheduledAt: crawlDecision.scheduledAt,
+        ...(crawlDecision.retryAt !== undefined
+          ? { retryAt: crawlDecision.retryAt }
+          : {}),
+      });
+      wakePoller();
+    } else if (crawlDecision.action === 'extract_now') {
+      const outcome = await crawlAndSaveArticleFullText(params.id, {
+        interactive: true,
+        settleCrawl: true,
+        recordCrawlIfMissing: true,
+        source: 'app_open',
+        now,
+      });
+      if (outcome.status === 'failed' && outcome.retryable) {
+        const retrySchedule = outcome.retryAt ?? now + DEFAULT_RETRY_BASE_MS;
+        enqueueArticleCrawl(params.id, {
           feedId: String(article.feed_id || ''),
-          recordIfMissing: true,
-          settings: {
-            cssSelector:
-              typeof article.feed_css_selector === 'string'
-                ? article.feed_css_selector
-                : null,
-            useProxy: Boolean(article.feed_use_proxy),
-          },
-          result: {
-            upgraded: outcome.upgraded,
-            status: outcome.status,
-            source: 'app_open',
-          },
-          ...(outcome.status === 'failed'
-            ? { errorMessage: outcome.error }
+          cssSelector:
+            typeof article.feed_css_selector === 'string'
+              ? article.feed_css_selector
+              : null,
+          useProxy: Boolean(article.feed_use_proxy),
+          interactive: true,
+          now,
+          scheduledAt: retrySchedule,
+          ...(outcome.retryAt !== undefined
+            ? { retryAt: outcome.retryAt }
             : {}),
-        },
-      );
-    }
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if ('body_origin' in article) {
-        article.body_origin = 'crawled';
+        });
+      } else if (outcome.status !== 'upgraded') {
+        settleArticleCrawlJob(
+          params.id,
+          outcome.status === 'failed' ? 'failed' : 'completed',
+          {
+            feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            now,
+            settings: {
+              cssSelector:
+                typeof article.feed_css_selector === 'string'
+                  ? article.feed_css_selector
+                  : null,
+              useProxy: Boolean(article.feed_use_proxy),
+            },
+            result: {
+              upgraded: outcome.upgraded,
+              status: outcome.status,
+              source: 'app_open',
+              ...(outcome.status === 'failed' && outcome.httpStatus
+                ? { httpStatus: outcome.httpStatus }
+                : {}),
+              ...(outcome.status === 'failed' && outcome.ssrfBlocked
+                ? { ssrfBlocked: true }
+                : {}),
+            },
+            ...(outcome.status === 'failed'
+              ? { errorMessage: outcome.error }
+              : {}),
+          },
+        );
       }
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
+      if (outcome.status === 'upgraded') {
+        article.content = outcome.content;
+        if ('body_origin' in article) {
+          article.body_origin = 'crawled';
+        }
+        if (!article.image_url && outcome.imageUrl) {
+          article.image_url = outcome.imageUrl;
+        }
+        refreshArticleUpgradeState(db, article, params.id);
       }
-      refreshArticleUpgradeState(db, article, params.id);
+      wakePoller();
     }
-    wakePoller();
   }
 
   let archiveFailed = false;
@@ -327,6 +435,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           const commitOutcome = applyArticleContentUpgrade(params.id, {
             content: archived.content,
             imageUrl: archived.imageUrl ?? null,
+            archiveUrl: archived.archiveUrl,
             interactive: true,
             source: 'archive',
             settleCrawl: true,
@@ -383,6 +492,12 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           },
         });
       }
+    }
+  }
+
+  if (wasOpenable && Boolean(article.hidden) && !article.ai_summary) {
+    if (recoverIncompleteAiEnrichment([params.id], { db }) > 0) {
+      wakePoller();
     }
   }
 

@@ -303,4 +303,170 @@ describe('articles/[id]/+page.server archive mode', () => {
     expect(archiveSpy).not.toHaveBeenCalled();
     expect(revisit.archiveFailed).toBe(false);
   });
+
+  it('prefers trimmed external_url for link-post archive upgrades, normalizes mirror and publisher footnote anchors, and preserves hide_on_open ready scores', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-linkpost-arch',
+      'https://aggregator.example/rss',
+      'Aggregator Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, external_url, title, summary, content,
+         heuristic_score, jev_score, combined_score, state_version,
+         fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 68, 0.91, 89, 0, ?, ?, ?)`,
+    ).run(
+      'art-linkpost-archive',
+      'feed-linkpost-arch',
+      'https://aggregator.example/items/99',
+      '  https://publisher.example/deep-dive  ',
+      'Linkpost Deep Dive',
+      'Aggregator commentary teaser.',
+      '<p>Aggregator commentary teaser.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, topics, ai_relevance_score, novelty_score,
+         quality_score, analysis_status, processed_at, created_at
+       ) VALUES ('meta-linkpost-arch', 'art-linkpost-archive', 'Preserved linkpost AI summary.', '["systems"]', 0.9, 0.85, 0.88, 'ready', ?, ?)`,
+    ).run(now - 1_000, now - 1_000);
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl: 'https://archive.ph/snap99',
+        title: 'Linkpost Deep Dive',
+        content:
+          '<article><p>Archived publisher investigation with citation<sup id="fnref1"><a href="https://archive.ph/snap99#fn1">1</a></sup> and detailed benchmark methodology across storage engines.</p><ol><li id="fn1">Primary benchmark dataset <a href="https://publisher.example/deep-dive#fnref1">↩</a></li></ol></article>',
+      });
+
+    const loaded = (await load({
+      params: { id: 'art-linkpost-archive' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-linkpost-archive?mode=archive',
+      ),
+    } as never)) as {
+      archiveFailed: boolean;
+      article: {
+        content: string;
+        read: number;
+        hidden: number;
+        ai_summary: string | null;
+        jev_score: number | null;
+        combined_score: number | null;
+      };
+    };
+
+    expect(archiveSpy).toHaveBeenCalledWith(
+      'https://publisher.example/deep-dive',
+      'Linkpost Deep Dive',
+      undefined,
+    );
+    expect(loaded.archiveFailed).toBe(false);
+    expect(loaded.article.read).toBe(1);
+    expect(loaded.article.hidden).toBe(1);
+    expect(loaded.article.ai_summary).toBe('Preserved linkpost AI summary.');
+    expect(loaded.article.jev_score).toBe(0.91);
+    expect(loaded.article.combined_score).toBeGreaterThanOrEqual(80);
+    expect(loaded.article.content).toContain('id="user-content-fnref1"');
+    expect(loaded.article.content).toContain('href="#user-content-fn1"');
+    expect(loaded.article.content).toContain('id="user-content-fn1"');
+    expect(loaded.article.content).toContain('href="#user-content-fnref1"');
+    expect(loaded.article.content).not.toContain('target="_blank"');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type IN ('ai_process', 'jev_process')",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+  });
+
+  it('queues retryable Retry-After publisher failures in app mode and defers synchronous extraction during cooldown', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const retryAt = now + 120_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at)
+       VALUES ('feed-cooldown', 'https://example.com/cooldown-rss', 'Cooldown Feed', 1, 1, 'app', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES ('art-cooldown', 'feed-cooldown', 'https://example.com/rate-limited', 'Rate Limited Story', 'Short teaser.', '<p>Short teaser.</p>', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const rateLimitError = new ProviderHttpError(
+      'Publisher rate limited',
+      429,
+      retryAt,
+    );
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockRejectedValueOnce(rateLimitError);
+
+    await load({
+      params: { id: 'art-cooldown' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-cooldown?mode=app'),
+    } as never);
+
+    expect(publisherSpy).toHaveBeenCalledTimes(1);
+    const queuedCrawl = db
+      .prepare(
+        `SELECT status, scheduled_at, payload, result
+         FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'art-cooldown'`,
+      )
+      .get() as {
+      status: string;
+      scheduled_at: number;
+      payload: string;
+      result: string;
+    };
+    expect(queuedCrawl.status).toBe('queued');
+    expect(queuedCrawl.scheduled_at).toBeGreaterThanOrEqual(retryAt);
+    expect(JSON.parse(queuedCrawl.payload)).toMatchObject({
+      articleId: 'art-cooldown',
+      interactive: true,
+    });
+    expect(JSON.parse(queuedCrawl.result)).toMatchObject({
+      retryAt: Math.round(retryAt),
+    });
+
+    // Reopening before Retry-After elapses defers to the queued job without hammering publisher
+    publisherSpy.mockClear();
+    await load({
+      params: { id: 'art-cooldown' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-cooldown?mode=app'),
+    } as never);
+    expect(publisherSpy).not.toHaveBeenCalled();
+  });
 });

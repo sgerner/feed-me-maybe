@@ -17,12 +17,13 @@ import {
   shouldBlockAiEnrichmentForExistingArticle,
 } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import { hasStoredArticleBody } from '#lib/server/feed/body-origin.ts';
 import {
   getEffectivePollIntervalMins,
   getGlobalPollIntervalMins,
 } from '#lib/server/feed-management.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import {
   getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
@@ -158,6 +159,7 @@ type QueueOptions = {
   now?: number;
   maxAttempts?: number;
   scheduledAt?: number | null;
+  retryAt?: number;
 };
 
 export type RetryDelayOptions = {
@@ -936,7 +938,7 @@ function enqueueJob(
       ) {
         const rawRetryFloor = supersedeProcessing
           ? undefined
-          : parseRetryAt(existingQueued.result.retryAt);
+          : mergeRetryAt(existingQueued.result.retryAt, options.retryAt);
         const boundedRetryFloor =
           rawRetryFloor !== undefined
             ? capSchedule
@@ -1029,15 +1031,39 @@ function enqueueJob(
       }
     }
 
+    const rawInitialRetryAt = parseRetryAt(options.retryAt);
+    const boundedInitialRetryAt =
+      rawInitialRetryAt !== undefined
+        ? capSchedule
+          ? Math.min(Math.round(rawInitialRetryAt), maxScheduledAt)
+          : Math.round(rawInitialRetryAt)
+        : undefined;
+    const effectiveInitialSchedule =
+      scheduledAt === null
+        ? null
+        : Math.max(scheduledAt, boundedInitialRetryAt ?? 0);
+    const initialResult =
+      boundedInitialRetryAt !== undefined
+        ? JSON.stringify({ retryAt: boundedInitialRetryAt })
+        : '{}';
+
     const id = crypto.randomUUID();
     db.prepare(
       `
         INSERT INTO jobs (
           id, type, status, payload, result, error_message, attempts,
           max_attempts, scheduled_at, created_at
-        ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+        ) VALUES (?, ?, 'queued', ?, ?, '', 0, ?, ?, ?)
       `,
-    ).run(id, type, JSON.stringify(payload), maxAttempts, scheduledAt, now);
+    ).run(
+      id,
+      type,
+      JSON.stringify(payload),
+      initialResult,
+      maxAttempts,
+      effectiveInitialSchedule,
+      now,
+    );
     return readJob(id) as JobRecord;
   });
 
@@ -1076,6 +1102,7 @@ export function enqueueArticleCrawl(
     useProxy?: boolean | number | null;
     now?: number;
     scheduledAt?: number | null;
+    retryAt?: number;
     force?: boolean;
     interactive?: boolean;
   } = {},
@@ -1115,8 +1142,7 @@ export function enqueueArticleCrawl(
       (!article.feed_enabled ||
         !article.feed_fetch_full_text ||
         article.hidden ||
-        (Boolean(article.saved) &&
-          stripHtml(article.content || '').length > 0)))
+        (Boolean(article.saved) && hasStoredArticleBody(article.content))))
   ) {
     return null;
   }
@@ -1149,6 +1175,7 @@ export function enqueueArticleCrawl(
     {
       now: options.now,
       scheduledAt: options.scheduledAt,
+      retryAt: options.retryAt,
       maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
     },
   );
@@ -1263,7 +1290,7 @@ export function enqueueArticleCrawlBatch(
         use_proxy: number | null;
       }>;
       for (const row of rows) {
-        if (Boolean(row.saved) && stripHtml(row.content || '').length > 0) {
+        if (Boolean(row.saved) && hasStoredArticleBody(row.content)) {
           continue;
         }
         eligibleCrawlById.set(row.id, {
@@ -1916,6 +1943,7 @@ export function enqueueAiBackfill(
   const now = options.now ?? Date.now();
   return db
     .transaction(() => {
+      markTrackedReadyRowsWithChangedPromptsStale(db, now);
       const candidates = db
         .prepare(
           `SELECT a.id, a.feed_id, a.summary, a.content, am.analysis_status
@@ -1926,11 +1954,21 @@ export function enqueueAiBackfill(
              AND (
                am.article_id IS NULL
                OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
              )
              AND (
                COALESCE(a.hidden, 0) = 0
                OR am.analysis_status IN ('pending', 'failed', 'skipped')
                OR COALESCE(a.saved, 0) = 1
+               OR ${buildInteractiveReaderUpgradeExistsSql('a')}
+               OR COALESCE(a.read, 0) = 1
+             )
+             AND (
+               COALESCE(a.hidden, 0) = 1
+               OR COALESCE(a.read, 0) = 0
+               OR COALESCE(a.saved, 0) = 1
+               OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
                OR ${buildInteractiveReaderUpgradeExistsSql('a')}
              )
              AND NOT EXISTS (
@@ -3062,6 +3100,7 @@ async function executeJob(
       ...(payload.interactive === true || payload.interactive === 1
         ? { interactive: true }
         : {}),
+      ...(payload.force === true || payload.force === 1 ? { force: true } : {}),
       now,
     });
     if (outcome.status === 'failed') {
@@ -3101,6 +3140,17 @@ async function executeJob(
     }
     const { processArticle } = await import('#lib/server/ai/processor.ts');
     const telemetry = await processArticle(articleId);
+    if (
+      telemetry &&
+      typeof telemetry === 'object' &&
+      (telemetry as { staleAiRevision?: unknown }).staleAiRevision === true
+    ) {
+      const staleError = new Error(
+        'AI configuration changed while analysis was in progress',
+      ) as Error & { staleAiRevision: true };
+      staleError.staleAiRevision = true;
+      throw staleError;
+    }
     getDb()
       .prepare(
         `UPDATE ranking_refresh_queue
@@ -3245,12 +3295,34 @@ async function runDueJobsInternal(
   };
   let jevExecutions = 0;
 
+  function requeueStaleAiJob(job: JobRecord, now: number): void {
+    getDb()
+      .prepare(
+        `UPDATE jobs
+         SET status = 'queued',
+             attempts = 0,
+             error_message = '',
+             scheduled_at = ?,
+             started_at = NULL
+         WHERE id = ? AND status = 'processing'`,
+      )
+      .run(now, job.id);
+  }
+
   async function processJob(job: JobRecord) {
     try {
       const output = await executeJob(job, getNow());
       completeJob(job, output, getNow());
       result.completed += 1;
     } catch (error) {
+      if (
+        job.type === AI_PROCESS_JOB_TYPE &&
+        Boolean((error as { staleAiRevision?: unknown })?.staleAiRevision)
+      ) {
+        requeueStaleAiJob(job, getNow());
+        result.retried += 1;
+        return;
+      }
       const disposition = failOrRetryJob(job, error, getNow());
       result[disposition] += 1;
       recordAppError({

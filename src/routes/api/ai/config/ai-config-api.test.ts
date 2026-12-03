@@ -664,4 +664,162 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('advances ai_config_revision on active provider/model changes, preserves ready summaries while backfilling unanalyzed articles, and requeues mid-flight stale worker jobs with attempts = 0', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { runDueJobs, enqueueAiProcess } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run('inactive-other', 'other-provider', 'other-model', now, now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('rev-feed', 'https://rev.example/rss', 'Revision Feed', now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-already-ready', 'rev-feed', 'https://rev.example/ready', 'Ready Story', 'Summary.', '<p>Already analyzed body.</p>', ?, ?, ?),
+              ('art-inflight', 'rev-feed', 'https://rev.example/inflight', 'Inflight Story', 'Summary.', '<p>Body analyzed across config switch.</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-already-ready', 'art-already-ready', 'Preserved v1 ready summary.', '["ai"]', 0.9, 'ready', ?, ?)`,
+    ).run(now - 5_000, now - 5_000);
+
+    const revBefore = getAiConfigRevision(db);
+    const savedV1 = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-v1' },
+    });
+    expect(savedV1.status).toBe(200);
+    const revV1 = getAiConfigRevision(db);
+    expect(revV1).toBe(revBefore + 1);
+
+    // Inactive row for another provider is preserved, and already-ready article is NOT re-queued
+    expect(
+      db
+        .prepare(
+          "SELECT enabled FROM provider_configs WHERE id = 'inactive-other'",
+        )
+        .get(),
+    ).toEqual({ enabled: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-already-ready'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    const inflightJob = enqueueAiProcess('art-inflight', {
+      feedId: 'rev-feed',
+      now,
+    });
+    expect(inflightJob).not.toBeNull();
+
+    let switchedMidFlight = false;
+    const seenModels: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          model?: string;
+        };
+        seenModels.push(parsed.model || '');
+        if (!switchedMidFlight) {
+          switchedMidFlight = true;
+          const savedV2 = await post({
+            providerId: 'test-provider',
+            modelId: 'test-model-v2',
+            config: {},
+          });
+          expect(savedV2.status).toBe(200);
+        }
+        const summaryText =
+          parsed.model === 'test-model-v2'
+            ? 'Fresh v2 summary'
+            : 'Stale v1 summary that must be discarded';
+        return Response.json({
+          id: 'cmpl-rev',
+          model: parsed.model,
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: summaryText,
+                  topics: ['revision'],
+                  entities: [],
+                  contentType: 'analysis',
+                  signals: ['primary_source'],
+                  relevanceScore: 0.85,
+                  noveltyScore: 0.8,
+                  qualityScore: 0.85,
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const runStart = Date.now() + 500;
+    const firstRun = await runDueJobs({ now: runStart, maxJobs: 1 });
+    expect(firstRun).toMatchObject({
+      processed: 1,
+      completed: 0,
+      retried: 1,
+      failed: 0,
+    });
+    expect(getAiConfigRevision(db)).toBe(revV1 + 1);
+
+    // Stale v1 output was NOT committed, and the job was requeued with attempts = 0
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM article_ai_metadata WHERE article_id = 'art-inflight'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      db
+        .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+        .get(inflightJob!.id),
+    ).toEqual({ status: 'queued', attempts: 0 });
+
+    // Next worker run completes cleanly with test-model-v2 while Ready Story stays untouched
+    const secondRun = await runDueJobs({ now: Date.now() + 1_000, maxJobs: 2 });
+    expect(secondRun.completed).toBe(1);
+    expect(seenModels).toEqual(['test-model', 'test-model-v2']);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-inflight'),
+    ).toEqual({
+      summary: 'Fresh v2 summary',
+      analysis_status: 'ready',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-already-ready'),
+    ).toEqual({
+      summary: 'Preserved v1 ready summary.',
+      analysis_status: 'ready',
+    });
+  });
 });

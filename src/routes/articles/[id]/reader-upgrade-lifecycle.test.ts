@@ -914,7 +914,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     // Simulate #188's `articles.body_origin` column being present and verify upgrades persist `'crawled'`
     db.exec(
-      "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT 'summary'",
+      "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT ''",
     );
 
     // Updating feed css_selector invalidates old crawl tombstone settings and retries extraction
@@ -942,5 +942,148 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         .prepare("SELECT body_origin FROM articles WHERE id = 'art-settings'")
         .get(),
     ).toEqual({ body_origin: 'crawled' });
+  });
+
+  it('recovers initial AI enrichment when opening unanalyzed hide_on_open full-RSS articles, supports forced shorter CSS-selector replacements, and protects saved rich-media bodies', async () => {
+    await configureAiProvider(true);
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { fetchSafe } = await import('#lib/server/network.ts');
+    const { crawlAndSaveArticleFullText } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const { enqueueArticleCrawl, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at)
+       VALUES ('feed-inline-full', 'https://example.com/inline-rss', 'Inline Full Feed', 1, 1, 'app', ?, ?)`,
+    ).run(now, now);
+
+    const inlineFullHtml = `<p>Lead paragraph.</p><p>${'Comprehensive inline RSS article body that already has full provenance without needing any publisher extraction. '.repeat(6)}</p>`;
+
+    // 1) Unanalyzed hide_on_open article with already-full RSS body queues 1 initial ai_process job and 0 jev_process jobs
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-inline-unanalyzed', 'feed-inline-full', 'https://example.com/inline-1', 'Inline Unanalyzed', 'Lead paragraph.', ?, 0.83, 81, ?, ?, ?)`,
+    ).run(inlineFullHtml, now, now, now);
+
+    // 2) Already-ready hide_on_open article with full RSS body queues 0 jobs and preserves scores/summary
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-inline-ready', 'feed-inline-full', 'https://example.com/inline-2', 'Inline Ready', 'Lead paragraph.', ?, 72, 0.92, 89, ?, ?, ?)`,
+    ).run(inlineFullHtml, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, novelty_score, quality_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-inline-ready', 'art-hoo-inline-ready', 'Preserved inline ready summary.', '["systems"]', 0.9, 0.85, 0.9, 'ready', ?, ?)`,
+    ).run(now - 2_000, now - 2_000);
+
+    let llmCalls = 0;
+    let jevCalls = 0;
+    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
+      if (String(rawUrl).includes('systemone')) {
+        jevCalls += 1;
+        return makeJevScoreResponse(0.75);
+      }
+      llmCalls += 1;
+      return makeLlmCompletionResponse({
+        summary: 'Generated summary for opened full-RSS hide_on_open article.',
+        topics: ['distributed-systems'],
+        contentType: 'analysis',
+        relevanceScore: 0.89,
+        noveltyScore: 0.81,
+        qualityScore: 0.87,
+      });
+    });
+
+    await load({
+      params: { id: 'art-hoo-inline-ready' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-hoo-inline-ready?mode=app'),
+    } as never);
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type IN ('ai_process', 'jev_process')",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    await load({
+      params: { id: 'art-hoo-inline-unanalyzed' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-hoo-inline-unanalyzed?mode=app',
+      ),
+    } as never);
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    await runDueJobs();
+    expect(llmCalls).toBe(1);
+    expect(jevCalls).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-inline-unanalyzed'),
+    ).toEqual({
+      summary: 'Generated summary for opened full-RSS hide_on_open article.',
+      analysis_status: 'ready',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hoo-inline-unanalyzed'),
+    ).toEqual({ jev_score: 0.83 });
+
+    // 3) Saved media-only post is protected from non-forced background crawl queueing
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-saved-comic', 'feed-inline-full', 'https://example.com/comic', 'Saved Webcomic', '', '<figure><img src="https://example.com/strip.png" alt=""></figure>', 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    expect(enqueueArticleCrawl('art-saved-comic', { now })).toBeNull();
+
+    // 4) Forced crawl (`force: true`) replaces bloated boilerplate with a shorter clean body and refreshes visible ready AI metadata
+    const bloatedBody = `<div class="nav-cruft">${'Navigation sidebar links and newsletter signup boilerplate text. '.repeat(12)}</div><p>Core technical note.</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, hidden, read, fetched_at, created_at, updated_at)
+       VALUES ('art-force-clean', 'feed-inline-full', 'https://example.com/force-clean', 'Clean Selector Story', 'Short summary.', ?, 0, 0, ?, ?, ?)`,
+    ).run(bloatedBody, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-force-clean', 'art-force-clean', 'Boilerplate-polluted summary.', 'ready', ?, ?)`,
+    ).run(now - 1_000, now - 1_000);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Selector Story',
+      content:
+        '<article><p>Concise clean selector-extracted article body without site navigation clutter.</p></article>',
+      imageUrl: undefined,
+    });
+
+    const forcedOutcome = await crawlAndSaveArticleFullText('art-force-clean', {
+      force: true,
+      now,
+    });
+    expect(forcedOutcome).toMatchObject({
+      status: 'upgraded',
+      upgraded: true,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-force-clean'),
+    ).toEqual({ analysis_status: 'pending' });
   });
 });

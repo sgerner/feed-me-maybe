@@ -1,9 +1,20 @@
+import { getAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import {
   isArticleEligibleForAiEnrichment,
   settlePendingAiMetadataIfIneligible,
 } from '#lib/server/ai/eligibility.ts';
+import { recordDisabledAiPromptDivergence } from '#lib/server/ai/prompt-snapshots.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areArticleRankingInputsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
+import {
+  hasStoredArticleBody,
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -502,12 +513,21 @@ export function commitFetchedFeedResult(options: {
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
+  const supportsBodyOrigin = hasArticleColumn('body_origin');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
-        .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
+        .prepare(
+          `SELECT enabled, fetch_full_text${hasFeedColumn('css_selector') ? ', css_selector' : ''} FROM feeds WHERE id = ?`,
+        )
         .get(feedId) as
-        { enabled: number | null; fetch_full_text: number | null } | undefined)
+        | {
+            enabled: number | null;
+            fetch_full_text: number | null;
+            css_selector?: string | null;
+          }
+        | undefined)
     : undefined;
+  const feedCssSelector = feedCrawlConfig?.css_selector ?? null;
   const queueFullTextCrawl = Boolean(
     fetchResult.items.length > 0 &&
     feedCrawlConfig?.enabled &&
@@ -544,6 +564,7 @@ export function commitFetchedFeedResult(options: {
       categories: string | null;
       external_url: string | null;
       comments_url: string | null;
+      body_origin: string | null;
     };
 
     const existingRows = db
@@ -565,7 +586,8 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
                  ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
-                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"}
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"},
+                 ${supportsBodyOrigin ? 'body_origin' : "'' AS body_origin"}
           FROM articles WHERE feed_id = ?
         `,
       )
@@ -887,6 +909,20 @@ export function commitFetchedFeedResult(options: {
         return storedContentById.get(existing.id) ?? null;
       };
 
+      const beforeTitle = existing.title;
+      const beforeAuthor = existing.author;
+      const beforeCategories = existing.categories;
+      const beforeSummary = existing.summary;
+      let beforeContentLoaded = false;
+      let beforeContent: string | null = null;
+      const ensureBeforeContent = (): string | null => {
+        if (!beforeContentLoaded) {
+          beforeContent = existing.has_content ? getStoredContent() : null;
+          beforeContentLoaded = true;
+        }
+        return beforeContent;
+      };
+
       const existingGuidBefore = normalizeGuid(existing.guid || undefined);
       const effectiveGuid = existingGuidBefore || guid;
       if (existing.url !== normalizedUrl) {
@@ -1121,7 +1157,12 @@ export function commitFetchedFeedResult(options: {
         needsUpdate = true;
       }
 
+      const itemContentSource = (
+        item as { contentSource?: 'content' | 'summary' | 'empty' | null }
+      ).contentSource;
+
       if (shouldUpgradeContent) {
+        ensureBeforeContent();
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
@@ -1135,6 +1176,16 @@ export function commitFetchedFeedResult(options: {
           params.push(upgradedSummary);
           existing.summary = upgradedSummary;
           existing.has_summary = 1;
+        }
+        if (supportsBodyOrigin) {
+          const nextOrigin = resolveArticleBodyOrigin({
+            summary: existing.summary,
+            content: upgradedContent ?? null,
+            contentSource: itemContentSource,
+          });
+          articleUpdates.push('body_origin = ?');
+          params.push(nextOrigin);
+          existing.body_origin = nextOrigin;
         }
         needsUpdate = true;
         rankingInputChanged = true;
@@ -1165,28 +1216,52 @@ export function commitFetchedFeedResult(options: {
                 .get(existing.id),
             );
         if (!hasPriorCrawl) {
-          const currentPlainLen = stripHtml(getStoredContent() || '').length;
-          const summaryPlainLen = stripHtml(existing.summary || '').length;
-          if (currentPlainLen <= summaryPlainLen) {
-            crawlCandidateIds.push(existing.id);
-            priorCrawlIds.add(existing.id);
-            preloadedCrawlCheckSet.add(existing.id);
+          const currentContent = getStoredContent();
+          if (!(existing.saved && hasStoredArticleBody(currentContent))) {
+            const origin = resolveArticleBodyOrigin({
+              bodyOrigin: existing.body_origin,
+              summary: existing.summary,
+              content: currentContent,
+              contentSource: shouldUpgradeContent
+                ? itemContentSource
+                : undefined,
+            });
+            if (shouldCrawlArticleBody(origin, feedCssSelector)) {
+              crawlCandidateIds.push(existing.id);
+              priorCrawlIds.add(existing.id);
+              preloadedCrawlCheckSet.add(existing.id);
+            }
           }
         }
       }
 
+      let shouldQueueAi = false;
       if (rankingInputChanged) {
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(existing.id);
-        db.prepare(
-          `DELETE FROM jobs
-           WHERE type = 'jev_process' AND status != 'processing'
-             AND CASE WHEN json_valid(payload) = 1
-                      THEN json_extract(payload, '$.articleId') END = ?`,
-        ).run(existing.id);
+        const beforeCandidate = {
+          title: beforeTitle,
+          author: beforeAuthor,
+          categories: beforeCategories,
+          summary: beforeSummary,
+          content: ensureBeforeContent(),
+        };
+        const afterCandidate = {
+          title: existing.title,
+          author: existing.author,
+          categories: existing.categories,
+          summary: existing.summary,
+          content: existing.has_content ? getStoredContent() : null,
+        };
+        const promptChanged = !areArticlePromptInputsEquivalent(
+          beforeCandidate,
+          afterCandidate,
+        );
+        const effectiveRankingChanged = !areArticleRankingInputsEquivalent(
+          beforeCandidate,
+          afterCandidate,
+        );
+        const allowBackgroundRefresh =
+          !existing.read || Boolean(existing.saved);
+
         if (
           shouldUpgradeContent &&
           existingVisible &&
@@ -1217,22 +1292,66 @@ export function commitFetchedFeedResult(options: {
             { db },
           );
         }
-        preferencesMod.updateHeuristicScore(existing.id);
-        refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
-      }
 
-      const shouldQueueAi =
-        queueAi &&
-        existingVisible &&
-        rankingInputChanged &&
-        (Boolean(existing.has_content) ||
+        const existingAiMeta = db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(existing.id) as { analysis_status: string } | undefined;
+        const existingAiStatus = existingAiMeta?.analysis_status ?? null;
+
+        if (
+          !queueAi &&
+          existingAiStatus === 'ready' &&
+          promptChanged &&
+          existingVisible &&
+          allowBackgroundRefresh
+        ) {
+          recordDisabledAiPromptDivergence(existing.id, beforeCandidate, {
+            revision: getAiConfigRevision(db),
+            db,
+          });
+        }
+
+        const hasTextForAi =
+          Boolean(existing.has_content) ||
           Boolean(existing.has_summary) ||
           hasArticleAnalysisText(
             rawBodies ? rawBodies.rawSummary : item.summary,
             rawBodies ? rawBodies.rawContent : item.content,
-          )) &&
-        isArticleEligibleForAiEnrichment(existing.id, { db });
+          );
+        shouldQueueAi =
+          queueAi &&
+          existingVisible &&
+          allowBackgroundRefresh &&
+          hasTextForAi &&
+          (existingAiStatus === 'ready'
+            ? promptChanged
+            : promptChanged || shouldUpgradeContent) &&
+          isArticleEligibleForAiEnrichment(existing.id, { db });
+
+        if (
+          allowBackgroundRefresh &&
+          (effectiveRankingChanged || shouldQueueAi)
+        ) {
+          db.prepare(
+            `UPDATE articles
+             SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+             WHERE id = ?`,
+          ).run(existing.id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'jev_process' AND status != 'processing'
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.articleId') END = ?`,
+          ).run(existing.id);
+          if (existingVisible) rankingArticleIds.add(existing.id);
+        }
+
+        preferencesMod.updateHeuristicScore(existing.id);
+        refreshCombinedScore(existing.id);
+      }
+
       if (shouldQueueAi) {
         db.prepare(
           `UPDATE article_ai_metadata
@@ -1273,6 +1392,7 @@ export function commitFetchedFeedResult(options: {
       'image_url',
       ...(supportsExternalUrl ? ['external_url'] : []),
       ...(supportsCommentsUrl ? ['comments_url'] : []),
+      ...(supportsBodyOrigin ? ['body_origin'] : []),
       'categories',
       'published_at',
       'fetched_at',
@@ -1326,6 +1446,13 @@ export function commitFetchedFeedResult(options: {
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
+      const initialBodyOrigin = resolveArticleBodyOrigin({
+        summary: sanitizedSummary,
+        content: sanitizedContent,
+        contentSource: (
+          item as { contentSource?: 'content' | 'summary' | 'empty' | null }
+        ).contentSource,
+      });
 
       pendingInsertRows.push([
         articleId,
@@ -1339,6 +1466,7 @@ export function commitFetchedFeedResult(options: {
         item.imageUrl || '',
         ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
         ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
+        ...(supportsBodyOrigin ? [initialBodyOrigin] : []),
         JSON.stringify(item.categories),
         storedPublishedAt,
         fetchedAt,
@@ -1380,6 +1508,7 @@ export function commitFetchedFeedResult(options: {
           : '[]',
         external_url: item.externalUrl || null,
         comments_url: item.commentsUrl || null,
+        body_origin: initialBodyOrigin,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);
