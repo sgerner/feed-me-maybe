@@ -89,7 +89,7 @@ describe('AI provider network restrictions', () => {
     expect(error.retryAt).toBeLessThanOrEqual(Date.now() + 90_000);
   });
 
-  it('normalizes decimal, padded, duplicate, HTTP-date, and epoch-second Retry-After headers with a 1-hour cap', async () => {
+  it('normalizes decimal, padded, duplicate, HTTP-date, and large Retry-After headers with a 1-hour cap', async () => {
     const now = Date.parse('2026-11-22T19:27:49.000Z'); // 1795375669000
 
     expect(retryAtFromHeader('120.5', now)).toBe(now + 120_500);
@@ -110,12 +110,14 @@ describe('AI provider network restrictions', () => {
       ),
     ).toBe(Date.parse('2026-11-22T19:30:00.000Z'));
 
-    // 10-digit Unix epoch seconds and 13-digit Unix epoch milliseconds (e.g. X-RateLimit-Reset)
-    expect(retryAtFromHeader('1795375729', now)).toBe(now + 60_000);
-    expect(retryAtFromHeader('1795375729.5', now)).toBe(now + 60_500);
-    expect(retryAtFromHeader(String(now + 60_000), now)).toBe(now + 60_000);
+    // Numeric Retry-After values are delays. Provider reset values can be epochs.
+    expect(retryAtFromHeader('1795375729', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('1795375729', now)).toBe(now + 60_000);
+    expect(parseRetryValue(String(now + 60_000), now)).toBe(now + 60_000);
 
-    // Clamps delays, HTTP-dates, epoch seconds, and epoch milliseconds exceeding maxDelayMs (1 hour)
+    // Clamp large delays and distant HTTP dates.
     expect(retryAtFromHeader('86400', now)).toBe(
       now + DEFAULT_MAX_RETRY_DELAY_MS,
     );
@@ -151,9 +153,12 @@ describe('AI provider network restrictions', () => {
     expect(
       retryAtFromHeader('Sun, 22 Nov 2026 19:26:49 GMT', now),
     ).toBeUndefined();
-    expect(retryAtFromHeader('1795375600', now)).toBeUndefined();
+    expect(retryAtFromHeader('1795375600', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('1795375600', now)).toBeUndefined();
 
-    // End-to-end through createAiClient: decimal and oversized epoch-second headers
+    // End-to-end through createAiClient: decimal and oversized delay headers
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -182,14 +187,14 @@ describe('AI provider network restrictions', () => {
     expect(decimalErr.retryAt).toBeGreaterThanOrEqual(beforeDecimal + 120_500);
     expect(decimalErr.retryAt).toBeLessThanOrEqual(Date.now() + 120_500);
 
-    const beforeEpoch = Date.now();
-    const epochErr = await client
+    const beforeLargeDelay = Date.now();
+    const largeDelayErr = await client
       .completeChat('System.', 'article text')
       .catch((err) => err);
-    expect(epochErr.retryAt).toBeGreaterThanOrEqual(
-      beforeEpoch + DEFAULT_MAX_RETRY_DELAY_MS,
+    expect(largeDelayErr.retryAt).toBeGreaterThanOrEqual(
+      beforeLargeDelay + DEFAULT_MAX_RETRY_DELAY_MS,
     );
-    expect(epochErr.retryAt).toBeLessThanOrEqual(
+    expect(largeDelayErr.retryAt).toBeLessThanOrEqual(
       Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
     );
   });
@@ -574,7 +579,7 @@ describe('AI provider network restrictions', () => {
   });
 
   it('throws redacted ProviderHttpError on HTTP 200 data.error and choices[0].error even with partial content', async () => {
-    const resetEpochMs = Date.now() + 120_000;
+    const resetLargeDelayMs = Date.now() + 120_000;
     vi.stubGlobal(
       'fetch',
       vi
@@ -598,7 +603,7 @@ describe('AI provider network restrictions', () => {
                   message: 'Upstream rate limit for my-custom-secret',
                   metadata: {
                     headers: {
-                      'X-RateLimit-Reset': String(resetEpochMs),
+                      'X-RateLimit-Reset': String(resetLargeDelayMs),
                     },
                   },
                 },
@@ -641,7 +646,7 @@ describe('AI provider network restrictions', () => {
     expect(rateErr).toBeInstanceOf(ProviderHttpError);
     expect(rateErr.status).toBe(429);
     expect(rateErr.permanent).toBe(false);
-    expect(rateErr.retryAt).toBe(resetEpochMs);
+    expect(rateErr.retryAt).toBe(resetLargeDelayMs);
     expect(rateErr.message).not.toContain('my-custom-secret');
 
     await expect(client.completeChat('System.', 'ok')).resolves.toBe(
