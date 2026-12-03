@@ -143,15 +143,6 @@
     selectedCount === 0 || batchRestoring || allSelectedRestoring,
   );
 
-  function setIndeterminate(node: HTMLInputElement, value: boolean) {
-    node.indeterminate = value;
-    return {
-      update(nextValue: boolean) {
-        node.indeterminate = nextValue;
-      },
-    };
-  }
-
   function offlineScope(): string {
     return String(pageStore.data.userId || 'admin');
   }
@@ -340,7 +331,11 @@
       const mapped: RecoveryArticle[] = hiddenOrRejected.map((item) => {
         const hideReason: HideReason = item.thumbs_down
           ? 'rejected'
-          : 'manual_hide';
+          : item.hide_reason === 'preference_model' ||
+              item.hide_reason === 'manual_hide' ||
+              item.hide_reason === 'hide_on_open'
+            ? item.hide_reason
+            : 'manual_hide';
         return {
           id: item.id,
           title: item.title,
@@ -799,6 +794,25 @@
     ]);
   }
 
+  function toOfflineRecoveryArticle(
+    article: RecoveryArticle,
+    hideReason: HideReason | null,
+  ): OfflineArticle {
+    return {
+      ...(article.cached ?? {}),
+      id: article.id,
+      title: article.title,
+      url: article.url,
+      feed_id: article.feedId ?? article.cached?.feed_id ?? null,
+      feed_title: article.feedTitle || article.cached?.feed_title || null,
+      read: Boolean(article.read),
+      saved: Boolean(article.saved),
+      hidden: Boolean(article.hidden),
+      thumbs_down: Boolean(article.rejected || article.thumbsDown),
+      hide_reason: hideReason,
+    };
+  }
+
   async function undoRestoreOperation(
     operationId: string,
     snapshotArticles: RecoveryArticle[],
@@ -836,6 +850,26 @@
         return;
       }
 
+      const revertedItems = snapshotArticles.filter((item) =>
+        revertedIds.has(item.id),
+      );
+      const scope = offlineScope();
+      await Promise.all(
+        revertedItems.map((item) => {
+          const reason = effectiveHideReason(item);
+          const revertType =
+            item.rejected || item.thumbsDown || reason === 'rejected'
+              ? 'thumbs_down'
+              : 'hide';
+          return applyMutationToCachedArticle(
+            scope,
+            item.id,
+            revertType,
+            toOfflineRecoveryArticle(item, reason),
+          ).catch(() => undefined);
+        }),
+      );
+
       const filtersChanged =
         selectedReason !== restoreFilters.reason ||
         selectedFeedId !== restoreFilters.feedId ||
@@ -844,9 +878,6 @@
         selectedIds.clear();
         await loadRecovery({ silent: true });
       } else {
-        const revertedItems = snapshotArticles.filter((item) =>
-          revertedIds.has(item.id),
-        );
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const merged = [
           ...articles,
@@ -984,11 +1015,16 @@
       };
 
       const scope = offlineScope();
-      for (const id of targetIds) {
-        void applyMutationToCachedArticle(scope, id, 'restore').catch(
-          () => undefined,
-        );
-      }
+      await Promise.all(
+        pendingArticles.map((item) =>
+          applyMutationToCachedArticle(
+            scope,
+            item.id,
+            'restore',
+            toOfflineRecoveryArticle(item, null),
+          ).catch(() => undefined),
+        ),
+      );
       void invalidate('app:reader-counts');
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
@@ -1322,7 +1358,7 @@
             type="checkbox"
             class="checkbox h-4 w-4"
             checked={allSelectableSelected}
-            use:setIndeterminate={partiallySelected}
+            indeterminate={partiallySelected}
             onchange={toggleSelectAllLoaded}
             disabled={batchRestoring}
           />

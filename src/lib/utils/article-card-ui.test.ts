@@ -4,14 +4,11 @@ import {
   canSwipeCardLeft,
   clampCardSwipeOffset,
   closeOpenOverflowMenus,
-  DEFAULT_OVERFLOW_MENU_HEIGHT,
   getCardSwipeIndicator,
   isWithinOverflowFocusScrollGuard,
   MAX_SWIPE_OFFSET,
   OVERFLOW_FOCUS_SCROLL_GUARD_MS,
-  OVERFLOW_MENU_MARGIN,
   resolveCardSwipeAction,
-  shouldFlipOverflowMenu,
   SWIPE_ACTION_THRESHOLD,
   SWIPE_LONG_LEFT_THRESHOLD,
   type OverflowMenuElementLike,
@@ -19,123 +16,6 @@ import {
 import { disclosureMenu, isDisclosureOpen } from './disclosure-menu';
 
 describe('article-card-ui utilities', () => {
-  describe('shouldFlipOverflowMenu', () => {
-    it('flips downward when an upward menu would clip inside #main-content and space exists below', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 180,
-          triggerBottom: 220,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(true);
-    });
-
-    it('keeps upward placement when enough room exists above the trigger', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 220,
-          triggerBottom: 260,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(false);
-    });
-
-    it('keeps upward placement near .mobile-core-nav at the bottom of #main-content', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 720,
-          triggerBottom: 760,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(false);
-
-      // Even in a short viewport where both directions are tight, a trigger right above
-      // .mobile-core-nav keeps upward placement when more space exists above than below.
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 170,
-          triggerBottom: 210,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 300,
-          obstructionTop: 236,
-        }),
-      ).toBe(false);
-    });
-
-    it('falls back to default menu height, clamps negative containerTop, and ignores non-obstructing bounds', () => {
-      // menuHeight <= 0 uses DEFAULT_OVERFLOW_MENU_HEIGHT (160) + OVERFLOW_MENU_MARGIN (8) = 168
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: DEFAULT_OVERFLOW_MENU_HEIGHT + OVERFLOW_MENU_MARGIN - 1,
-          triggerBottom: 207,
-          menuHeight: 0,
-          containerTop: -24,
-          containerBottom: 800,
-          obstructionTop: null,
-        }),
-      ).toBe(true);
-
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: DEFAULT_OVERFLOW_MENU_HEIGHT + OVERFLOW_MENU_MARGIN,
-          triggerBottom: 208,
-          menuHeight: 0,
-          containerTop: -24,
-          containerBottom: 800,
-          obstructionTop: 0,
-        }),
-      ).toBe(false);
-
-      // Explicit custom margin and omitted containerTop
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 109,
-          triggerBottom: 149,
-          menuHeight: 100,
-          containerBottom: 600,
-          margin: 12,
-        }),
-      ).toBe(true);
-    });
-
-    it('compares full <main> bounds in 360px-375px landscape viewports when unobstructed clearances are tight', () => {
-      // 740x360 / 640x360 landscape: top space (140) < 162 and unobstructed bottom (296 - 184 = 112) < 162,
-      // while full <main> bottom space (360 - 184 = 176) fits the 154px menu above .mobile-core-nav at z-index 35.
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 140,
-          triggerBottom: 184,
-          menuHeight: 154,
-          containerTop: 0,
-          containerBottom: 360,
-          obstructionTop: 296,
-        }),
-      ).toBe(true);
-
-      // 667x375 landscape: top space (148) < 162, full <main> bottom space (375 - 192 = 183) >= 162.
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 148,
-          triggerBottom: 192,
-          menuHeight: 154,
-          containerTop: 0,
-          containerBottom: 375,
-          obstructionTop: 311,
-        }),
-      ).toBe(true);
-    });
-  });
-
   describe('closeOpenOverflowMenus', () => {
     it('closes all open menus except the excluded menu', () => {
       const peerA: OverflowMenuElementLike = { open: true };
@@ -383,6 +263,40 @@ describe('article-card-ui utilities', () => {
           isBoostReview: true,
         }),
       ).toBeNull();
+
+      expect(canSwipeCardLeft({ canHide: false })).toBe(false);
+      expect(clampCardSwipeOffset(-90, { canHide: false })).toBe(0);
+      expect(clampCardSwipeOffset(100, { canHide: false })).toBe(80);
+      expect(
+        resolveCardSwipeAction({
+          dx: -160,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: true,
+          canDislike: false,
+        }),
+      ).toBe('hide');
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -80,
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          canHide: true,
+          canDislike: false,
+        })?.label,
+      ).toBe('Hide');
     });
 
     it('returns null for non-horizontal gestures, diagonal-vertical gestures, or sub-threshold swipes', () => {

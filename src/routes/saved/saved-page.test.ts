@@ -318,5 +318,134 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       'bm-02',
       'bm-01',
     ]);
+
+    db.prepare('UPDATE articles SET rejected = 1 WHERE id IN (?, ?)').run(
+      'bm-30',
+      'bm-05',
+    );
+    const savedInitial = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedInitial.articles.find((a) => a.id === 'bm-30')).toMatchObject({
+      id: 'bm-30',
+      feed_id: 'feed-paused',
+      rejected: 1,
+    });
+
+    const savedPage2AfterRejectRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: page2Url,
+    } as never);
+    const savedPage2AfterReject = (await savedPage2AfterRejectRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedPage2AfterReject.articles[0]).toMatchObject({
+      id: 'bm-05',
+      feed_id: 'feed-active',
+      rejected: 1,
+    });
+
+    const savedByIdRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/api/articles?saved=1&id=bm-05'),
+    } as never);
+    const savedById = (await savedByIdRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedById.articles).toEqual([
+      expect.objectContaining({
+        id: 'bm-05',
+        feed_id: 'feed-active',
+        rejected: 1,
+      }),
+    ]);
+  });
+
+  it('projects external_url and comments_url across /saved load and GET /api/articles?saved=1', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now() - 5_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-hn',
+      'https://news.ycombinator.com/rss',
+      'Hacker News',
+      1,
+      'tab',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, external_url, comments_url, title, summary, content,
+        saved, saved_at, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'saved-linkpost',
+      'feed-hn',
+      'https://publisher.example/post',
+      'https://publisher.example/post',
+      'https://news.ycombinator.com/item?id=99999',
+      'Aggregator Linkpost',
+      'Summary',
+      '<p>Body</p>',
+      1,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const loaded = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<Record<string, unknown>>;
+      snapshotAt: number;
+    };
+
+    expect(loaded.articles).toHaveLength(1);
+    expect(loaded.articles[0]).toMatchObject({
+      id: 'saved-linkpost',
+      feed_id: 'feed-hn',
+      external_url: 'https://publisher.example/post',
+      comments_url: 'https://news.ycombinator.com/item?id=99999',
+    });
+    expect('content' in loaded.articles[0]!).toBe(false);
+
+    const apiPageRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&page=1&limit=25&snapshotAt=${loaded.snapshotAt}`,
+      ),
+    } as never);
+    const apiPage = (await apiPageRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(apiPage.articles[0]).toMatchObject({
+      id: 'saved-linkpost',
+      external_url: 'https://publisher.example/post',
+      comments_url: 'https://news.ycombinator.com/item?id=99999',
+    });
+
+    const apiByIdRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/api/articles?saved=1&id=saved-linkpost'),
+    } as never);
+    const apiById = (await apiByIdRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(apiById.articles[0]).toMatchObject({
+      id: 'saved-linkpost',
+      external_url: 'https://publisher.example/post',
+      comments_url: 'https://news.ycombinator.com/item?id=99999',
+    });
   });
 });

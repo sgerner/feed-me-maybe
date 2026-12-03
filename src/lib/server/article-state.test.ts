@@ -557,7 +557,7 @@ describe('article state foundation', () => {
       read: true,
     });
 
-    // Newer server mutation blocks older offline replay with 409
+    // Newer server mutation in the same domain blocks older offline replay with 409
     const serverTime = Date.now();
     applyArticleState({
       articleIds: ['state-a'],
@@ -566,12 +566,12 @@ describe('article state foundation', () => {
     expect(() =>
       applyArticleState({
         articleIds: ['state-a'],
-        action: 'hide',
-        idempotencyKey: 'offline:stale-hide',
+        action: 'save',
+        idempotencyKey: 'offline:stale-save',
         queuedAt: serverTime - 5000,
       }),
     ).toThrow(ArticleStateError);
-    expect(getArticleState('state-a')?.hidden).toBe(false);
+    expect(getArticleState('state-a')?.saved).toBe(false);
 
     // Recovery kind=all excludes visible items and honors cursor pagination
     const now = Date.now();
@@ -1184,6 +1184,129 @@ describe('article state foundation', () => {
     );
   });
 
+  it('clears sibling jev_score on positive actions, reversals, state_change patches, and undo while preserving no-op revisions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-vis', 'https://vis.example.com/rss', 'Vis', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+         ('zf-pos-a', 'feed-state', 'https://example.com/zf-a', 'Go 1.24', 0.8, 50, 71, ?, ?, ?),
+         ('zf-pos-sib', 'feed-state', 'https://example.com/zf-sib', 'AI v2', 0.75, 50, 68, ?, ?, ?),
+         ('zf-pos-vis', 'feed-vis', 'https://vis.example.com/zf-v', 'OS 19', 0.72, 50, 66, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now - 90 * 86400000, now, now);
+
+    const resetScores = () => {
+      db.prepare(
+        "UPDATE articles SET jev_score = 0.8, combined_score = 71 WHERE id IN ('zf-pos-a', 'zf-pos-sib', 'zf-pos-vis')",
+      ).run();
+    };
+    const assertCohortCleared = () => {
+      for (const id of ['zf-pos-a', 'zf-pos-sib', 'zf-pos-vis']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+    };
+
+    let expectedRev = getRankingFeedbackRevision();
+
+    // Positive thumbs_up + repeated no-op thumbs_up + unthumbs_up
+    const liked = applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      visibleArticleIds: ['zf-pos-vis'],
+      idempotencyKey: 'like-zf-1',
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Replay same idempotencyKey and repeated identical action do not bump revision
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      idempotencyKey: 'like-zf-1',
+    });
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      idempotencyKey: 'like-zf-noop',
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    resetScores();
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'unthumbs_up',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+    expect(liked.operationId).toBeTruthy();
+
+    // Boost + undoArticleState clears sibling and visible cohort
+    resetScores();
+    const boosted = applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'boost',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    resetScores();
+    undoArticleState({
+      operationId: boosted.operationId,
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Repeating already-undone undo does not bump revision
+    undoArticleState({ operationId: boosted.operationId });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    // Save + state_change patch ({ saved: false }) + no-op state_change patch
+    resetScores();
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'save',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    resetScores();
+    applyArticleState(
+      ['zf-pos-a'],
+      { saved: false },
+      { visibleArticleIds: ['zf-pos-vis'] },
+    );
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Unchanged state_change patch is a no-op for revision
+    applyArticleState(['zf-pos-a'], { saved: false });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+  });
+
   it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState, undoArticleState } =
@@ -1318,11 +1441,22 @@ describe('article state foundation', () => {
     expect(executedSql.length).toBeLessThan(80);
     expect(
       (
-        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+        db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM ranking_refresh_queue WHERE article_id LIKE 'read-batch-%'",
+          )
+          .get() as {
           c: number;
         }
       ).c,
     ).toBe(500);
+    expect(
+      (
+        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+          c: number;
+        }
+      ).c,
+    ).toBe(502);
 
     // Trigger-populated saved_at on legacy saved rows matches stored after_state
     expect(readResult.changes[0].after.savedAt).toBeTypeOf('number');
@@ -1355,6 +1489,9 @@ describe('article state foundation', () => {
 
     // Paused-feed batch skips ranking_refresh_queue and wakePoller
     db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.75 WHERE feed_id = 'feed-state'",
+    ).run();
     vi.mocked(wakePoller).mockClear();
     const revBeforePaused = getRankingFeedbackRevision();
     applyArticleState({
@@ -1411,5 +1548,1049 @@ describe('article state foundation', () => {
       type: 'article.read',
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
+  });
+
+  it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const baseTime = Date.now();
+    const queuedAt = baseTime - 60_000;
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const postOffline = (
+      articleId: string,
+      type: 'save' | 'read' | 'hide' | 'restore',
+      idempotencyKey: string,
+      at = queuedAt,
+    ) =>
+      postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': idempotencyKey,
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({
+            articleId,
+            type,
+            queuedAt: at,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    // 1. SSR open (both normal and hide_on_open, plus trigger backfill) does not block save/read/hide/restore
+    for (const hideOnOpen of ['false', 'true'] as const) {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', ?, ?)",
+      ).run(hideOnOpen, baseTime);
+
+      for (const action of ['save', 'read', 'hide', 'restore'] as const) {
+        const id = `open-${hideOnOpen}-${action}`;
+        insertArticle.run(
+          id,
+          'feed-state',
+          `https://example.com/${id}`,
+          `Open ${hideOnOpen} ${action}`,
+          'Regular Author',
+          queuedAt - 1_000,
+          queuedAt - 1_000,
+          queuedAt - 1_000,
+        );
+        if (action === 'save') {
+          // Verify SQLite compatibility trigger backfill during open also does not cause a false 409
+          db.prepare(
+            'UPDATE articles SET saved = 1, saved_at = NULL WHERE id = ?',
+          ).run(id);
+          db.prepare('UPDATE articles SET saved_at = NULL WHERE id = ?').run(
+            id,
+          );
+        }
+
+        // SSR open occurs after queuedAt
+        recordInteraction(id, 'open');
+
+        const res = await postOffline(id, action, `key-${id}`);
+        expect(res.status).toBe(200);
+      }
+
+      expect(getArticleState(`open-${hideOnOpen}-save`)?.saved).toBe(true);
+      expect(getArticleState(`open-${hideOnOpen}-read`)?.read).toBe(true);
+      expect(getArticleState(`open-${hideOnOpen}-hide`)?.hidden).toBe(true);
+      expect(getArticleState(`open-${hideOnOpen}-restore`)?.hidden).toBe(false);
+    }
+
+    // 2. preference_model auto-hide occurring after queuedAt does not block save/read/hide/restore
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-noisy',
+      'https://noisy.example.com/feed.xml',
+      'Noisy Feed',
+      'marketing',
+      baseTime,
+      baseTime,
+    );
+    const insertCategorized = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 5; i += 1) {
+      const seedId = `noisy-seed-${i}`;
+      insertCategorized.run(
+        seedId,
+        'feed-noisy',
+        `https://noisy.example.com/${seedId}`,
+        `Sponsored Clickbait Roundup Webinar ${i}`,
+        'Noisy Auto Author',
+        '["clickbait","sponsored","webinar"]',
+        queuedAt - 5_000,
+        queuedAt - 5_000,
+        queuedAt - 5_000,
+      );
+      applyArticleState({ articleIds: [seedId], action: 'reject' });
+    }
+
+    for (const action of ['save', 'read', 'hide', 'restore'] as const) {
+      const id = `auto-hide-${action}`;
+      insertCategorized.run(
+        id,
+        'feed-noisy',
+        `https://noisy.example.com/${id}`,
+        `Sponsored Clickbait Roundup Webinar ${action}`,
+        'Noisy Auto Author',
+        '["clickbait","sponsored","webinar"]',
+        queuedAt - 1_000,
+        queuedAt - 1_000,
+        queuedAt - 1_000,
+      );
+
+      // Automatic preference_model hide runs after queuedAt
+      applyPreferenceModelToArticle(id);
+      expect(getArticleState(id)?.hidden).toBe(true);
+
+      const res = await postOffline(id, action, `key-${id}`);
+      expect(res.status).toBe(200);
+    }
+
+    expect(getArticleState('auto-hide-save')?.saved).toBe(true);
+    expect(getArticleState('auto-hide-read')?.read).toBe(true);
+    expect(getArticleState('auto-hide-hide')?.hidden).toBe(true);
+    expect(getArticleState('auto-hide-restore')?.hidden).toBe(false);
+  });
+
+  it('rejects offline actions with HTTP 409 when an explicit online mutation occurred after queuedAt', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const now = Date.now();
+    const staleQueuedAt = now - 30_000;
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const postStaleOffline = (articleId: string, type: string, key: string) =>
+      postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': key,
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({
+            articleId,
+            type,
+            queuedAt: staleQueuedAt,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    // 1. Explicit applyArticleState online mutation in same domain rejects with 409, orthogonal domain succeeds with 200
+    applyArticleState({ articleIds: ['state-a'], action: 'read' });
+    expect(
+      (await postStaleOffline('state-a', 'unread', 'conflict-state-a')).status,
+    ).toBe(409);
+    expect(
+      (await postStaleOffline('state-a', 'save', 'orthogonal-state-a')).status,
+    ).toBe(200);
+
+    // 2. Explicit online undoArticleState mutation rejects same-domain hide/restore with 409
+    insertArticle.run(
+      'explicit-undo',
+      'feed-state',
+      'https://example.com/explicit-undo',
+      'Explicit Undo',
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+    );
+    const initial = applyArticleState({
+      articleIds: ['explicit-undo'],
+      action: 'hide',
+      queuedAt: staleQueuedAt - 1_000,
+    });
+    // Backdate initial history before staleQueuedAt so only undo is newer
+    db.prepare(
+      'UPDATE article_state_history SET created_at = ? WHERE operation_id = ?',
+    ).run(staleQueuedAt - 1_000, initial.operationId);
+    db.prepare(
+      'UPDATE user_interactions SET timestamp = ? WHERE article_id = ?',
+    ).run(staleQueuedAt - 1_000, 'explicit-undo');
+    undoArticleState({ operationId: initial.operationId });
+    expect(
+      (await postStaleOffline('explicit-undo', 'hide', 'conflict-undo-hide'))
+        .status,
+    ).toBe(409);
+    expect(
+      (
+        await postStaleOffline(
+          'explicit-undo',
+          'restore',
+          'conflict-undo-restore',
+        )
+      ).status,
+    ).toBe(409);
+
+    // 3. Explicit recordInteraction (non-open, non-auto) online mutation rejects same-domain feedback with 409
+    recordInteraction('state-b', 'thumbs_up');
+    expect(
+      (await postStaleOffline('state-b', 'thumbs_down', 'conflict-state-b'))
+        .status,
+    ).toBe(409);
+
+    // 4. Explicit clearFeedArticles online mutation rejects save/hide/read domains with 409 while allowing orthogonal thumbs_up
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-guard',
+      'https://example.com/clear-guard.xml',
+      'Clear Guard',
+      now,
+      now,
+    );
+    insertArticle.run(
+      'cleared-guard-article',
+      'feed-clear-guard',
+      'https://example.com/cleared-guard',
+      'Cleared Guard',
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+    );
+    clearFeedArticles('feed-clear-guard');
+    expect(
+      (
+        await postStaleOffline(
+          'cleared-guard-article',
+          'save',
+          'conflict-cleared-save',
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await postStaleOffline(
+          'cleared-guard-article',
+          'hide',
+          'conflict-cleared-hide',
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await postStaleOffline(
+          'cleared-guard-article',
+          'unread',
+          'conflict-cleared-unread',
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await postStaleOffline(
+          'cleared-guard-article',
+          'thumbs_up',
+          'orthogonal-cleared-thumbs-up',
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  it('replays offline feedback with HTTP 200 after applyPreferenceModelToArticle, open, and orthogonal updates while keeping same-domain HTTP 409 guards and independent undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState, undoArticleState } =
+      await import('./article-state');
+    const {
+      applyPreferenceModelToArticle,
+      hasExplicitHide,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const { recordInteraction } = await import('./interactions');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+
+    const db = getDb();
+    const offlineActions = [
+      'save',
+      'thumbs_up',
+      'boost',
+      'thumbs_down',
+      'hide',
+      'restore',
+    ] as const;
+
+    const replayOffline = (
+      articleId: string,
+      type: string,
+      queuedAt: number,
+      keySuffix: string,
+    ) =>
+      postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': `key-${keySuffix}`,
+            'x-offline-queued-at': String(queuedAt),
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({ articleId, type, queuedAt }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    const seedNow = Date.now();
+    const insertTestArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, categories, author, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, 'Obituary remembrance article', '["Obituaries"]', ?, ?, ?, ?)`,
+    );
+
+    // Train preference memory so applyPreferenceModelToArticle auto-hides matching articles
+    insertTestArticle.run(
+      'auto-hide-train',
+      'https://example.com/auto-hide-train',
+      'Obituary: Notable Figure Dies',
+      'Disliked Author',
+      seedNow,
+      seedNow,
+      seedNow,
+    );
+    // Seed strong negative preference memory so auto-hide-hide and auto-hide-restore
+    // remain auto-hidden even after sibling save/thumbs_up/boost reconciliation (#147).
+    for (let i = 0; i < 7; i += 1) {
+      updatePreferenceMemoryFromInteraction('auto-hide-train', 'thumbs_down');
+    }
+
+    // 1. Offline replays succeed (HTTP 200) after applyPreferenceModelToArticle auto-hide
+    const autoQueuedAt = Date.now() - 10_000;
+    for (const type of offlineActions) {
+      const id = `auto-hide-${type}`;
+      insertTestArticle.run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: Auto Hide ${type}`,
+        'Disliked Author',
+        seedNow,
+        seedNow,
+        seedNow,
+      );
+      applyPreferenceModelToArticle(id);
+      expect(getArticleState(id)?.hidden).toBe(true);
+      expect(hasExplicitHide(id)).toBe(false);
+    }
+
+    for (const type of offlineActions) {
+      const id = `auto-hide-${type}`;
+      const res = await replayOffline(id, type, autoQueuedAt, `auto-${type}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { operationId: string };
+
+      if (type === 'hide') {
+        // Explicit offline hide over auto-hide preserves independent undo
+        expect(hasExplicitHide(id)).toBe(true);
+        const undone = undoArticleState({ operationId: body.operationId });
+        expect(undone.restoredArticleIds).toEqual([id]);
+        expect(getArticleState(id)?.hidden).toBe(true);
+        expect(hasExplicitHide(id)).toBe(false);
+      }
+    }
+    expect(getArticleState('auto-hide-save')?.saved).toBe(true);
+    expect(getArticleState('auto-hide-thumbs_up')?.thumbsUp).toBe(true);
+    expect(getArticleState('auto-hide-boost')).toMatchObject({
+      thumbsUp: true,
+      hidden: false,
+    });
+    expect(getArticleState('auto-hide-thumbs_down')).toMatchObject({
+      thumbsDown: true,
+      rejected: true,
+      hidden: true,
+    });
+    expect(getArticleState('auto-hide-restore')?.hidden).toBe(false);
+
+    // Verify user_preference_memory has not yet learned from Open Author
+    const learnedSave = db
+      .prepare(
+        "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:open_author'",
+      )
+      .get();
+    expect(learnedSave).toBeUndefined();
+
+    // 2. Offline replays succeed (HTTP 200) after open (with hide_on_open enabled and disabled)
+    for (const hideOnOpen of ['false', 'true'] as const) {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', ?, ?)",
+      ).run(hideOnOpen, Date.now());
+
+      for (const type of [...offlineActions, 'unread', 'read'] as const) {
+        const id = `open-${hideOnOpen}-${type}`;
+        const queuedAt = Date.now() - 10_000;
+        insertTestArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `Open ${hideOnOpen} ${type}`,
+          'Open Author',
+          seedNow,
+          seedNow,
+          seedNow,
+        );
+        recordInteraction(id, 'open');
+        const res = await replayOffline(
+          id,
+          type,
+          queuedAt,
+          `open-${hideOnOpen}-${type}`,
+        );
+        expect(res.status).toBe(200);
+      }
+    }
+    const openAuthorPref = db
+      .prepare(
+        "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:open_author'",
+      )
+      .get() as { evidence_count: number } | undefined;
+    expect(openAuthorPref?.evidence_count).toBeGreaterThan(0);
+
+    // 3. Offline replays succeed (HTTP 200) after orthogonal explicit server updates and unrelated column updates
+    const orthogonalCases: Array<{
+      id: string;
+      serverSetup: (id: string) => void;
+      offlineType: (typeof offlineActions)[number];
+    }> = [
+      {
+        id: 'orth-read-save',
+        serverSetup: (id) => recordInteraction(id, 'read'),
+        offlineType: 'save',
+      },
+      {
+        id: 'orth-save-thumbs_up',
+        serverSetup: (id) => recordInteraction(id, 'save'),
+        offlineType: 'thumbs_up',
+      },
+      {
+        id: 'orth-save-boost',
+        serverSetup: (id) => recordInteraction(id, 'save'),
+        offlineType: 'boost',
+      },
+      {
+        id: 'orth-read-thumbs_down',
+        serverSetup: (id) => recordInteraction(id, 'read'),
+        offlineType: 'thumbs_down',
+      },
+      {
+        id: 'orth-save-hide',
+        serverSetup: (id) => {
+          recordInteraction(id, 'save');
+          recordInteraction(id, 'unsave');
+        },
+        offlineType: 'hide',
+      },
+      {
+        id: 'orth-thumbs_up-restore',
+        serverSetup: (id) => {
+          applyPreferenceModelToArticle(id);
+          recordInteraction(id, 'thumbs_up');
+          db.prepare(
+            'UPDATE articles SET heuristic_score = 88, updated_at = ? WHERE id = ?',
+          ).run(Date.now() + 5_000, id);
+        },
+        offlineType: 'restore',
+      },
+    ];
+
+    for (const testCase of orthogonalCases) {
+      const queuedAt = Date.now() - 10_000;
+      insertTestArticle.run(
+        testCase.id,
+        `https://example.com/${testCase.id}`,
+        testCase.id,
+        'Disliked Author',
+        seedNow,
+        seedNow,
+        seedNow,
+      );
+      testCase.serverSetup(testCase.id);
+      const res = await replayOffline(
+        testCase.id,
+        testCase.offlineType,
+        queuedAt,
+        testCase.id,
+      );
+      expect(res.status).toBe(200);
+    }
+
+    // 4. Same-domain explicit server mutations still reject stale offline replays with HTTP 409
+    const conflictCases: Array<{
+      id: string;
+      serverAction: () => void;
+      offlineType: string;
+    }> = [
+      {
+        id: 'conf-save',
+        serverAction: () => recordInteraction('conf-save', 'unsave'),
+        offlineType: 'save',
+      },
+      {
+        id: 'conf-read',
+        serverAction: () => recordInteraction('conf-read', 'read'),
+        offlineType: 'unread',
+      },
+      {
+        id: 'conf-hide-restore',
+        serverAction: () => recordInteraction('conf-hide-restore', 'hide'),
+        offlineType: 'restore',
+      },
+      {
+        id: 'conf-like-dislike',
+        serverAction: () => recordInteraction('conf-like-dislike', 'thumbs_up'),
+        offlineType: 'thumbs_down',
+      },
+      {
+        id: 'conf-dislike-like',
+        serverAction: () =>
+          recordInteraction('conf-dislike-like', 'thumbs_down'),
+        offlineType: 'thumbs_up',
+      },
+      {
+        id: 'conf-hide-boost',
+        serverAction: () => recordInteraction('conf-hide-boost', 'hide'),
+        offlineType: 'boost',
+      },
+    ];
+
+    for (const conflictCase of conflictCases) {
+      const queuedAt = Date.now() - 10_000;
+      insertTestArticle.run(
+        conflictCase.id,
+        `https://example.com/${conflictCase.id}`,
+        conflictCase.id,
+        'Conflict Author',
+        seedNow,
+        seedNow,
+        seedNow,
+      );
+      if (conflictCase.id === 'conf-save') {
+        db.prepare('UPDATE articles SET saved = 1 WHERE id = ?').run(
+          conflictCase.id,
+        );
+      }
+      conflictCase.serverAction();
+      const res = await replayOffline(
+        conflictCase.id,
+        conflictCase.offlineType,
+        queuedAt,
+        conflictCase.id,
+      );
+      expect(res.status).toBe(409);
+    }
+  }, 15_000);
+
+  it('upgrades visible liked items to boost (online & offline), keeps boost on repeat thumbs_up, clears on unthumbs_up/reject, and restores thumbs_up on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      getArticleStateHistory,
+      undoArticleState,
+    } = await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertAi = db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES (?, 'Rust summary', '["rust"]', '[]', 'essay', 0.8, 0.8, 0.8, '[]', 'ready', ?)`,
+    );
+    insertAi.run('state-a', now);
+    insertAi.run('state-b', now);
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.85 WHERE id = 'state-b'",
+    ).run();
+
+    const likeRes = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    expect(likeRes.changes[0].after.thumbsUp).toBe(true);
+    expect(likeRes.changes[0].after.boosted).toBe(false);
+    const afterLikeTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterLikeTopic.strength).toBeCloseTo(0.36, 5);
+    expect(afterLikeTopic.evidence_count).toBe(1);
+
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.85 WHERE id = 'state-b'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    const revBeforeBoost = getRankingFeedbackRevision();
+
+    const boostRes = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'boost',
+    });
+    expect(boostRes.changes[0].changed).toBe(true);
+    expect(boostRes.changes[0].after.thumbsUp).toBe(true);
+    expect(boostRes.changes[0].after.boosted).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeBoost + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: null });
+
+    const afterBoostTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterBoostTopic.strength).toBeCloseTo(0.675, 5);
+    expect(afterBoostTopic.evidence_count).toBe(1);
+
+    const repeatLike = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    expect(repeatLike.changes[0].changed).toBe(false);
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+
+    const undoBoost = undoArticleState({ operationId: boostRes.operationId });
+    expect(undoBoost.restoredArticleIds).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: true,
+      boosted: false,
+      hidden: false,
+    });
+    const afterUndoBoostTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterUndoBoostTopic.strength).toBeCloseTo(0.36, 5);
+
+    const offlineBoostRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-offline-idempotency-key': 'offline-boost-upgrade',
+          [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+        },
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'boost',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(offlineBoostRes.status).toBe(200);
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+
+    applyArticleState({ articleIds: ['state-a'], action: 'unthumbs_up' });
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+    });
+
+    applyArticleState({ articleIds: ['state-a'], action: 'boost' });
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+    applyArticleState({ articleIds: ['state-a'], action: 'reject' });
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+      rejected: true,
+      hidden: true,
+    });
+    applyArticleState({ articleIds: ['state-a'], action: 'restore' });
+
+    db.prepare(
+      `INSERT INTO article_state_history
+        (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at)
+       VALUES ('legacy-hist-1', 'legacy-op-1', 'legacy-idem-1', 'state-b', 'read', ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'state-b',
+        read: false,
+        readAt: null,
+        saved: false,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: true,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 1,
+        updatedAt: now,
+      }),
+      JSON.stringify({
+        articleId: 'state-b',
+        read: true,
+        readAt: now,
+        saved: false,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: true,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 2,
+        updatedAt: now,
+      }),
+      now,
+    );
+    const legacyEntries = getArticleStateHistory({ articleId: 'state-b' });
+    expect(legacyEntries[0]?.before.boosted).toBe(false);
+    expect(legacyEntries[0]?.after.boosted).toBe(false);
+  });
+
+  it('reverses hide_on_open and retracts open preferences on unread, preserves other hides, and restores cleanly on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { getArticleHideReason } = await import('./preferences');
+    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-keep',
+      'https://example.com/clear-keep.xml',
+      'Clear Keep Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, hidden, hidden_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'open-unread-1',
+      'feed-state',
+      'https://example.com/open-unread-1',
+      'Open Unread Story',
+      'Open Unread Author',
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'model-unread-1',
+      'feed-state',
+      'https://example.com/model-unread-1',
+      'Model Hidden Candidate',
+      'Model Author',
+      1,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-model-unread-1', 'author:model_author', 'author', 'negative', 0.9, 1.5, 4, ?, '', ?)`,
+    ).run(now, now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-model-unread-1',
+      'model-unread-1',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    insertArticle.run(
+      'cleared-unread-1',
+      'feed-clear-keep',
+      'https://example.com/cleared-unread-1',
+      'Cleared Story',
+      'Cleared Author',
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    clearFeedArticles('feed-clear-keep');
+
+    recordInteraction('open-unread-1', 'open');
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+
+    const likeOpenOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      hidden: true,
+      thumbsUp: true,
+      boosted: false,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+    undoArticleState({ operationId: likeOpenOp.operationId });
+
+    const explicitHideOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'hide',
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('manual_hide');
+    expect(
+      undoArticleState({ operationId: explicitHideOp.operationId }).conflicts,
+    ).toEqual([]);
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+
+    const unreadOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'unread',
+    });
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBeNull();
+    const inboxLoaded = (await loadInbox({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/inbox'),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(inboxLoaded.articles.map((a) => a.id)).toContain('open-unread-1');
+
+    const undoUnread = undoArticleState({ operationId: unreadOp.operationId });
+    expect(undoUnread.restoredArticleIds).toEqual(['open-unread-1']);
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+
+    applyArticleState({ articleIds: ['model-unread-1'], action: 'read' });
+    applyArticleState({ articleIds: ['model-unread-1'], action: 'unread' });
+    expect(getArticleHideReason('model-unread-1')).toBe('preference_model');
+
+    applyArticleState({ articleIds: ['cleared-unread-1'], action: 'unread' });
+    expect(getArticleHideReason('cleared-unread-1')).toBe('cleared');
+    db.prepare(
+      "DELETE FROM user_preference_memory WHERE id = 'pref-model-unread-1'",
+    ).run();
+    db.prepare("DELETE FROM app_settings WHERE key = 'hide_on_open'").run();
+  });
+
+  it('retracts preference_model rows on restore, unhide, unreject, and boost, unhides rejected items on thumbs_up unless manually hidden, and restores age-decayed deltas on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
+    const oldTimestamp = now - fortyFiveDaysMs;
+
+    for (const action of ['restore', 'unhide', 'unreject', 'boost'] as const) {
+      const id = `auto-retract-${action}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, author, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Auto Retract ${action}`,
+        `Author ${action}`,
+        now - 1000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `i-${id}`,
+        id,
+        'hide',
+        now - 1000,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+
+      const op = applyArticleState({ articleIds: [id], action });
+      expect(getArticleState(id)?.hidden).toBe(false);
+
+      const undone = undoArticleState({ operationId: op.operationId });
+      expect(undone.restoredArticleIds).toEqual([id]);
+      expect(getArticleState(id)?.hidden).toBe(true);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative' AND label = ?",
+          )
+          .get(`author:author_${action}`),
+      ).toEqual({ count: 0 });
+    }
+
+    // Rejected item without active hide: thumbs_up clears hidden, removes from recovery, and reverses cleanly on undo
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'like-rej-solo',
+      'feed-state',
+      'https://example.com/like-rej-solo',
+      'Like Rej Solo',
+      'Rejected Solo Author',
+      now,
+      now,
+      now,
+    );
+    applyArticleState({ articleIds: ['like-rej-solo'], action: 'reject' });
+    const likeRejected = applyArticleState({
+      articleIds: ['like-rej-solo'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('like-rej-solo')).toMatchObject({
+      thumbsUp: true,
+      thumbsDown: false,
+      rejected: false,
+      hidden: false,
+    });
+    expect(
+      listRecoveryArticles({ reason: 'all' }).articles.map((a) => a.id),
+    ).not.toContain('like-rej-solo');
+    undoArticleState({ operationId: likeRejected.operationId });
+    expect(getArticleState('like-rej-solo')).toMatchObject({
+      thumbsUp: false,
+      thumbsDown: true,
+      rejected: true,
+      hidden: true,
+    });
+
+    // Age-decayed standalone save -> unsave -> undo -> second unsave leaves zero phantom weight
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'state-solo-save',
+      'feed-state',
+      'https://example.com/solo-save',
+      'Solo Save Article',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES ('state-solo-save', 'Aged summary', '["ocaml"]', '[]', 'essay', 0.8, 0.8, 0.8, '[]', 'ready', ?)`,
+    ).run(oldTimestamp);
+    applyArticleState({ articleIds: ['state-solo-save'], action: 'save' });
+    const soloSaveInteraction = db
+      .prepare(
+        "SELECT id FROM user_interactions WHERE article_id = 'state-solo-save' AND interaction_type = 'save'",
+      )
+      .get() as { id: string };
+    const soloSavePref = db
+      .prepare(
+        "SELECT id, strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml' AND polarity = 'positive'",
+      )
+      .get() as { id: string; strength: number };
+    db.prepare('UPDATE user_interactions SET timestamp = ? WHERE id = ?').run(
+      oldTimestamp,
+      soloSaveInteraction.id,
+    );
+    db.prepare(
+      'UPDATE user_preference_memory SET strength = 0.42, raw_mass = 0.42, created_at = ?, last_reinforced = ? WHERE id = ?',
+    ).run(oldTimestamp, oldTimestamp, soloSavePref.id);
+
+    const soloFirstUnsave = applyArticleState({
+      articleIds: ['state-solo-save'],
+      action: 'unsave',
+    });
+    expect(
+      db
+        .prepare('SELECT id FROM user_preference_memory WHERE id = ?')
+        .get(soloSavePref.id),
+    ).toBeUndefined();
+
+    undoArticleState({ operationId: soloFirstUnsave.operationId });
+    const restoredSoloPref = db
+      .prepare(
+        "SELECT id, strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml' AND polarity = 'positive'",
+      )
+      .get() as { id: string; strength: number; evidence_count: number };
+    expect(restoredSoloPref.id).toBe(soloSavePref.id);
+    expect(restoredSoloPref.strength).toBeCloseTo(0.21, 3);
+
+    applyArticleState({ articleIds: ['state-solo-save'], action: 'unsave' });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
   });
 });

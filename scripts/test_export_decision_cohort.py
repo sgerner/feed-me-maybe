@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -17,6 +18,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+from unittest import mock
 
 
 class ExporterModule(Protocol):
@@ -25,6 +27,8 @@ class ExporterModule(Protocol):
     def export_cohort(self, args: Namespace) -> dict[str, Any]: ...
 
     def iso_timestamp(self, epoch_ms: int | float | None) -> str | None: ...
+
+    def open_readonly(self, path: Path, immutable: bool = False) -> sqlite3.Connection: ...
 
     def parse_authors(self, raw_author: str) -> list[str]: ...
 
@@ -106,6 +110,7 @@ class TemporalExportTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / "fixture.sqlite"
         self.connection = sqlite3.connect(self.db_path)
+        self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.executescript(
             """
             CREATE TABLE feeds (
@@ -336,9 +341,459 @@ class TemporalExportTests(unittest.TestCase):
         )
 
     def test_export_does_not_modify_database(self) -> None:
+        wal_file = Path(f"{self.db_path}-wal")
         before = self.db_path.read_bytes()
+        before_wal = wal_file.read_bytes() if wal_file.exists() else b""
         self._export()
         self.assertEqual(self.db_path.read_bytes(), before)
+        if wal_file.exists():
+            self.assertEqual(wal_file.read_bytes(), before_wal)
+
+        # Detached online backup with WAL header bytes (2, 2) and explicit immutable=True.
+        writable_dir = Path(self.temp.name) / "writable-snap"
+        writable_dir.mkdir()
+        writable_snap = writable_dir / "snapshot.sqlite"
+        backup_conn = sqlite3.connect(writable_snap)
+        try:
+            self.connection.backup(backup_conn)
+        finally:
+            backup_conn.close()
+        self.assertEqual(list(writable_snap.read_bytes()[18:20]), [2, 2])
+        snap_before = writable_snap.read_bytes()
+
+        writable_result = exporter.export_cohort(
+            Namespace(
+                input=str(writable_snap),
+                immutable=True,
+                profile="temporal",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of="2026-10-13T03:05:00Z",
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        self.assertEqual(
+            {row["id"] for row in writable_result["rows"]},
+            {"new-open", "new-down-late-ai", "new-mixed"},
+        )
+        self.assertEqual(writable_snap.read_bytes(), snap_before)
+        self.assertEqual([p.name for p in writable_dir.iterdir()], ["snapshot.sqlite"])
+
+        # Read-only 0555 directories: WAL-header snapshots require explicit immutable mode,
+        # whereas rollback-header (1, 1) snapshots succeed under default mode=ro.
+        readonly_dir = Path(self.temp.name) / "readonly-snap"
+        readonly_dir.mkdir()
+        readonly_snap = readonly_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, readonly_snap)
+
+        empty_wal_dir = Path(self.temp.name) / "readonly-empty-wal"
+        empty_wal_dir.mkdir()
+        empty_wal_snap = empty_wal_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, empty_wal_snap)
+        Path(f"{empty_wal_snap}-wal").touch()
+
+        rollback_dir = Path(self.temp.name) / "readonly-rollback"
+        rollback_dir.mkdir()
+        rollback_snap = rollback_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, rollback_snap)
+        rollback_conn = sqlite3.connect(rollback_snap)
+        try:
+            rollback_conn.execute("PRAGMA journal_mode = DELETE")
+        finally:
+            rollback_conn.close()
+        self.assertEqual(list(rollback_snap.read_bytes()[18:20]), [1, 1])
+
+        cli_cohort_path = Path(self.temp.name) / "cli-immutable-cohort.json"
+
+        os.chmod(readonly_dir, 0o555)
+        os.chmod(empty_wal_dir, 0o555)
+        os.chmod(rollback_dir, 0o555)
+        try:
+            for unflagged_snap in (readonly_snap, empty_wal_snap):
+                with self.assertRaises(sqlite3.OperationalError):
+                    exporter.export_cohort(
+                        Namespace(
+                            input=str(unflagged_snap),
+                            profile="temporal",
+                            cutoff="2026-09-22T00:00:00Z",
+                            as_of="2026-10-13T03:05:00Z",
+                            max_per_label=40,
+                            current_limit=80,
+                        )
+                    )
+
+            ro_result = exporter.export_cohort(
+                Namespace(
+                    input=str(readonly_snap),
+                    immutable=True,
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in ro_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+            self.assertEqual(readonly_snap.read_bytes(), snap_before)
+            self.assertEqual([p.name for p in readonly_dir.iterdir()], ["snapshot.sqlite"])
+
+            empty_wal_result = exporter.export_cohort(
+                Namespace(
+                    input=str(empty_wal_snap),
+                    immutable=True,
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in empty_wal_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+
+            rollback_result = exporter.export_cohort(
+                Namespace(
+                    input=str(rollback_snap),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in rollback_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+            self.assertEqual([p.name for p in rollback_dir.iterdir()], ["snapshot.sqlite"])
+
+            cli_completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(EXPORTER_PATH),
+                    "--immutable",
+                    str(readonly_snap),
+                    str(cli_cohort_path),
+                    "--profile",
+                    "temporal",
+                    "--cutoff",
+                    "2026-09-22T00:00:00Z",
+                    "--as-of",
+                    "2026-10-13T03:05:00Z",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
+            self.assertEqual(cli_completed.returncode, 0)
+            cli_payload = json.loads(cli_cohort_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {row["id"] for row in cli_payload["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+        finally:
+            os.chmod(readonly_dir, 0o755)
+            os.chmod(empty_wal_dir, 0o755)
+            os.chmod(rollback_dir, 0o755)
+
+    def test_live_wal_database_with_truncated_or_absent_wal_sees_subsequent_commits(self) -> None:
+        # 1. Live WAL database whose -wal was just truncated to 0 bytes before open_readonly()
+        #    and receives a WAL commit immediately afterwards.
+        live_dir = Path(self.temp.name) / "live-truncated-wal"
+        live_dir.mkdir()
+        live_db = live_dir / "live.db"
+        live_wal = Path(f"{live_db}-wal")
+        writer = sqlite3.connect(live_db)
+        try:
+            self.connection.backup(writer)
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            self.assertTrue(live_wal.is_file())
+            self.assertEqual(live_wal.stat().st_size, 0)
+
+            real_open_readonly = exporter.open_readonly
+
+            def open_then_writer_commits(path: Path, immutable: bool = False) -> sqlite3.Connection:
+                self.assertFalse(immutable)
+                self.assertEqual(live_wal.stat().st_size, 0)
+                conn = real_open_readonly(path, immutable=immutable)
+                writer.execute(
+                    """INSERT INTO articles
+                       (id, feed_id, url, image_url, title, author, summary, content,
+                        categories, published_at, fetched_at, heuristic_score,
+                        combined_score, jev_score)
+                       VALUES ('truncated-wal-live-open', 'feed',
+                               'https://example.test/truncated-wal',
+                               'https://example.test/truncated-wal.jpg',
+                               'Post-truncate live WAL candidate', 'WAL Writer',
+                               'live summary', 'live body', '["science"]',
+                               ?, ?, 60, 66, 0.74)""",
+                    (self.cutoff + 45_000, self.cutoff + 50_000),
+                )
+                writer.execute(
+                    "INSERT INTO user_interactions "
+                    "VALUES ('truncated-wal-evt', 'truncated-wal-live-open', 'open', ?, '{}')",
+                    (self.cutoff + 140_000,),
+                )
+                writer.commit()
+                self.assertGreater(live_wal.stat().st_size, 0)
+                return conn
+
+            with mock.patch.object(exporter, "open_readonly", side_effect=open_then_writer_commits):
+                live_result = exporter.export_cohort(
+                    Namespace(
+                        input=str(live_db),
+                        profile="temporal",
+                        cutoff="2026-09-22T00:00:00Z",
+                        as_of="2026-10-13T03:05:00Z",
+                        max_per_label=40,
+                        current_limit=80,
+                    )
+                )
+            self.assertIn("truncated-wal-live-open", {row["id"] for row in live_result["rows"]})
+
+            # Truncating again to 0 bytes on the live DB still exports cleanly and allows
+            # subsequent commits without locking errors.
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertEqual(live_wal.stat().st_size, 0)
+            after_second_truncate = exporter.export_cohort(
+                Namespace(
+                    input=str(live_db),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertIn(
+                "truncated-wal-live-open",
+                {row["id"] for row in after_second_truncate["rows"]},
+            )
+        finally:
+            writer.close()
+
+        # 2. WAL-mode database whose -wal file is absent when open_readonly() runs and
+        #    receives a live writer commit immediately afterwards.
+        absent_dir = Path(self.temp.name) / "live-absent-wal"
+        absent_dir.mkdir()
+        absent_db = absent_dir / "absent.db"
+        absent_wal = Path(f"{absent_db}-wal")
+        seed_writer = sqlite3.connect(absent_db)
+        try:
+            self.connection.backup(seed_writer)
+            seed_writer.execute("PRAGMA journal_mode = WAL")
+            seed_writer.commit()
+        finally:
+            seed_writer.close()
+        self.assertEqual(list(absent_db.read_bytes()[18:20]), [2, 2])
+        self.assertFalse(absent_wal.exists())
+
+        late_writer: sqlite3.Connection | None = None
+        try:
+            real_open_readonly = exporter.open_readonly
+
+            def open_absent_then_commit(path: Path, immutable: bool = False) -> sqlite3.Connection:
+                nonlocal late_writer
+                self.assertFalse(immutable)
+                self.assertFalse(absent_wal.exists())
+                conn = real_open_readonly(path, immutable=immutable)
+                late_writer = sqlite3.connect(absent_db)
+                late_writer.execute("PRAGMA wal_autocheckpoint = 0")
+                late_writer.execute(
+                    """INSERT INTO articles
+                       (id, feed_id, url, image_url, title, author, summary, content,
+                        categories, published_at, fetched_at, heuristic_score,
+                        combined_score, jev_score)
+                       VALUES ('absent-wal-live-open', 'feed',
+                               'https://example.test/absent-wal',
+                               'https://example.test/absent-wal.jpg',
+                               'Post-absent live WAL candidate', 'WAL Writer',
+                               'absent summary', 'absent body', '["science"]',
+                               ?, ?, 62, 68, 0.77)""",
+                    (self.cutoff + 48_000, self.cutoff + 52_000),
+                )
+                late_writer.execute(
+                    "INSERT INTO user_interactions "
+                    "VALUES ('absent-wal-evt', 'absent-wal-live-open', 'open', ?, '{}')",
+                    (self.cutoff + 150_000,),
+                )
+                late_writer.commit()
+                self.assertTrue(absent_wal.is_file())
+                self.assertGreater(absent_wal.stat().st_size, 0)
+                return conn
+
+            with mock.patch.object(exporter, "open_readonly", side_effect=open_absent_then_commit):
+                absent_result = exporter.export_cohort(
+                    Namespace(
+                        input=str(absent_db),
+                        profile="temporal",
+                        cutoff="2026-09-22T00:00:00Z",
+                        as_of="2026-10-13T03:05:00Z",
+                        max_per_label=40,
+                        current_limit=80,
+                    )
+                )
+            self.assertIn("absent-wal-live-open", {row["id"] for row in absent_result["rows"]})
+        finally:
+            if late_writer is not None:
+                late_writer.close()
+
+        if shutil.which("node"):
+            cohort_json = live_dir / "live-cohort.json"
+            cohort_json.write_text(json.dumps(live_result), encoding="utf-8")
+            verify_shared_reader = """
+import assert from 'node:assert/strict';
+import { isObject, readCohortFile } from './scripts/evaluation-common.ts';
+
+const parsed = readCohortFile(process.argv[1], {
+  parseBaseline: (raw) => (isObject(raw) ? raw : null),
+});
+assert.ok(parsed.rows.some((row) => row.id === 'truncated-wal-live-open'));
+"""
+            subprocess.run(
+                [
+                    "node",
+                    "--experimental-strip-types",
+                    "--input-type=module",
+                    "-e",
+                    verify_shared_reader,
+                    str(cohort_json),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
+
+    def test_file_copy_backup_reads_uncheckpointed_wal_frames(self) -> None:
+        source_dir = Path(self.temp.name) / "wal-source"
+        source_dir.mkdir()
+        source_db = source_dir / "live.db"
+        writer = sqlite3.connect(source_db)
+        try:
+            self.connection.backup(writer)
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.execute(
+                """INSERT INTO articles
+                   (id, feed_id, url, image_url, title, author, summary, content,
+                    categories, published_at, fetched_at, heuristic_score,
+                    combined_score, jev_score)
+                   VALUES ('wal-only-open', 'feed', 'https://example.test/wal',
+                           'https://example.test/wal.jpg', 'Uncheckpointed WAL candidate',
+                           'WAL Author', 'wal summary', 'wal body', '["science"]',
+                           ?, ?, 58, 64, 0.71)""",
+                (self.cutoff + 35_000, self.cutoff + 40_000),
+            )
+            writer.execute(
+                "INSERT INTO user_interactions "
+                "VALUES ('wal-only-evt', 'wal-only-open', 'open', ?, '{}')",
+                (self.cutoff + 120_000,),
+            )
+            writer.commit()
+
+            copy_dir = Path(self.temp.name) / "wal-file-copy"
+            copy_dir.mkdir()
+            copied_db = copy_dir / "feed-me-maybe.db"
+            copied_wal = Path(f"{copied_db}-wal")
+            shutil.copy2(source_db, copied_db)
+            shutil.copy2(f"{source_db}-wal", copied_wal)
+            self.assertGreater(copied_wal.stat().st_size, 0)
+        finally:
+            writer.close()
+
+        db_before = copied_db.read_bytes()
+        wal_before = copied_wal.read_bytes()
+        result = exporter.export_cohort(
+            Namespace(
+                input=str(copied_db),
+                profile="temporal",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of="2026-10-13T03:05:00Z",
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        ids = {row["id"] for row in result["rows"]}
+        self.assertIn("wal-only-open", ids)
+        self.assertEqual(copied_db.read_bytes(), db_before)
+        self.assertEqual(copied_wal.read_bytes(), wal_before)
+
+    def test_validate_schema_requires_all_queried_article_columns(self) -> None:
+        all_article_cols = [
+            "id TEXT PRIMARY KEY",
+            "feed_id TEXT NOT NULL",
+            "url TEXT",
+            "image_url TEXT",
+            "title TEXT",
+            "author TEXT",
+            "summary TEXT",
+            "content TEXT",
+            "categories TEXT",
+            "published_at INTEGER",
+            "fetched_at INTEGER",
+            "heuristic_score REAL",
+            "combined_score REAL",
+            "jev_score REAL",
+        ]
+        required_checked = (
+            "url",
+            "image_url",
+            "author",
+            "heuristic_score",
+            "combined_score",
+            "jev_score",
+        )
+        for missing_col in required_checked:
+            with self.subTest(missing_col=missing_col):
+                bad_path = Path(self.temp.name) / f"missing-{missing_col}.sqlite"
+                kept_defs = [
+                    col_def for col_def in all_article_cols if col_def.split()[0] != missing_col
+                ]
+                conn = sqlite3.connect(bad_path)
+                try:
+                    conn.executescript(
+                        f"""
+                        CREATE TABLE feeds (
+                          id TEXT PRIMARY KEY, title TEXT, url TEXT, category TEXT
+                        );
+                        CREATE TABLE articles ({", ".join(kept_defs)});
+                        CREATE TABLE user_interactions (
+                          id TEXT PRIMARY KEY, article_id TEXT NOT NULL,
+                          interaction_type TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                          metadata TEXT
+                        );
+                        """
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                with mock.patch.object(
+                    exporter,
+                    "candidate_select",
+                    side_effect=AssertionError("candidate_select should not be called"),
+                ):
+                    with self.assertRaisesRegex(ValueError, rf"articles\.{missing_col}"):
+                        exporter.export_cohort(
+                            Namespace(
+                                input=str(bad_path),
+                                profile="temporal",
+                                cutoff="2026-09-22T00:00:00Z",
+                                as_of="2026-10-13T03:05:00Z",
+                                max_per_label=40,
+                                current_limit=80,
+                            )
+                        )
 
     def test_profile_alignment_normalization_gating_and_no_cap(self) -> None:
         self.connection.execute(
@@ -484,91 +939,6 @@ class TemporalExportTests(unittest.TestCase):
         sys_pref = next(p for p in cur_pos if p["value"] == "topic:systems")
         self.assertEqual(sys_pref["evidence_count"], 3)
         self.assertAlmostEqual(sys_pref["strength"], 0.6, places=2)
-
-    def test_current_and_temporal_align_on_asymmetric_saturation_and_decay(self) -> None:
-        day_ms = 24 * 60 * 60 * 1000
-        boost_ts = self.cutoff - 90 * day_ms
-        read_ts = self.cutoff - 1_000
-
-        # 8 boosts + 3 thumbs_down right before cutoff on topic:ai -> retains positive 1.0
-        for idx in range(8):
-            aid = f"asym-pos-{idx}"
-            self._article(aid, read_ts - 5_000, f"Asym Pos {idx}")
-            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
-            self._interaction(aid, "boost", read_ts - 3_000 + idx)
-        for idx in range(3):
-            aid = f"asym-neg-{idx}"
-            self._article(aid, read_ts - 5_000, f"Asym Neg {idx}")
-            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
-            self._interaction(aid, "thumbs_down", read_ts - 2_000 + idx)
-
-        # 8 boosts 90 days before cutoff + 1 read at cutoff on topic:compilers
-        # -> 0.25 + 0.015 = 0.265
-        for idx in range(8):
-            aid = f"decay-comp-{idx}"
-            self._article(aid, boost_ts - 5_000, f"Compiler {idx}")
-            self._metadata(aid, ["compilers"], "comp summary", boost_ts - 4_000)
-            self._interaction(aid, "boost", boost_ts)
-        self._article("decay-comp-read", read_ts - 2_000, "Compiler Read")
-        self._metadata("decay-comp-read", ["compilers"], "comp summary", read_ts - 1_500)
-        self._interaction("decay-comp-read", "read", read_ts)
-
-        # Mirror into user_preference_memory with raw_mass column for current-mode parity
-        self.connection.execute("ALTER TABLE user_preference_memory ADD COLUMN raw_mass REAL")
-        self.connection.execute(
-            """INSERT INTO user_preference_memory
-               (id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced)
-               VALUES
-               ('cur-ai-pos', 'topic', 'topic:ai', 'positive', 1.0, ?, 8, ?),
-               ('cur-ai-neg', 'topic', 'topic:ai', 'negative', 1.0, ?, 3, ?),
-               ('cur-comp-pos', 'topic', 'topic:compilers', 'positive', ?, ?, 9, ?)""",
-            (
-                8 * 0.45 * 1.5,
-                read_ts,
-                3 * 0.30 * 1.5,
-                read_ts,
-                0.25 + 0.01 * 1.5,
-                (8 * 0.45 * 1.5) * 0.25 + 0.01 * 1.5,
-                read_ts,
-            ),
-        )
-        self._article("unlabeled-cur", self.cutoff - 500, "Unlabeled story")
-        self.connection.commit()
-
-        before_bytes = self.db_path.read_bytes()
-        temporal = self._export()
-        current = exporter.export_cohort(
-            Namespace(
-                input=str(self.db_path),
-                profile="current",
-                cutoff=exporter.iso_timestamp(self.cutoff),
-                as_of=exporter.iso_timestamp(self.cutoff),
-                max_per_label=40,
-                current_limit=80,
-            )
-        )
-        self.assertEqual(self.db_path.read_bytes(), before_bytes)
-
-        temp_pos = {
-            p["value"]: p
-            for p in temporal["rows"][0]["state"]["reader_profile"]["positive_preferences"]
-        }
-        cur_pos = {
-            p["value"]: p
-            for p in current["rows"][0]["state"]["reader_profile"]["positive_preferences"]
-        }
-        self.assertEqual(
-            temp_pos["topic:ai"],
-            {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8},
-        )
-        self.assertEqual(
-            cur_pos["topic:ai"],
-            {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8},
-        )
-        self.assertAlmostEqual(temp_pos["topic:compilers"]["strength"], 0.265, places=2)
-        self.assertAlmostEqual(cur_pos["topic:compilers"]["strength"], 0.265, places=2)
-        self.assertEqual(temp_pos["topic:compilers"]["evidence_count"], 9)
-        self.assertEqual(cur_pos["topic:compilers"]["evidence_count"], 9)
 
     def test_current_candidate_filters_guard_optional_columns_and_rated_interactions(self) -> None:
         fresh_ts = self.as_of - 1_000
@@ -753,6 +1123,156 @@ class TemporalExportTests(unittest.TestCase):
         self.assertEqual(current["provenance"]["profileMode"], "current")
         self.assertNotIn("Boosted Source", cur_avoided)
         self.assertIn("Undone Boost Source", cur_avoided)
+
+    def test_current_and_temporal_align_on_asymmetric_saturation_and_decay(self) -> None:
+        day_ms = 24 * 60 * 60 * 1000
+        boost_ts = self.cutoff - 90 * day_ms
+        read_ts = self.cutoff - 1_000
+
+        for idx in range(8):
+            aid = f"asym-pos-{idx}"
+            self._article(aid, read_ts - 5_000, f"Asym Pos {idx}")
+            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
+            self._interaction(aid, "boost", read_ts - 3_000 + idx)
+        for idx in range(3):
+            aid = f"asym-neg-{idx}"
+            self._article(aid, read_ts - 5_000, f"Asym Neg {idx}")
+            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
+            self._interaction(aid, "thumbs_down", read_ts - 2_000 + idx)
+
+        for idx in range(8):
+            aid = f"decay-comp-{idx}"
+            self._article(aid, boost_ts - 5_000, f"Compiler {idx}")
+            self._metadata(aid, ["compilers"], "comp summary", boost_ts - 4_000)
+            self._interaction(aid, "boost", boost_ts)
+        self._article("decay-comp-read", read_ts - 2_000, "Compiler Read")
+        self._metadata("decay-comp-read", ["compilers"], "comp summary", read_ts - 1_500)
+        self._interaction("decay-comp-read", "read", read_ts)
+
+        self.connection.execute("ALTER TABLE user_preference_memory ADD COLUMN raw_mass REAL")
+        self.connection.execute(
+            """INSERT INTO user_preference_memory
+               (id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced)
+               VALUES
+               ('cur-ai-pos', 'topic', 'topic:ai', 'positive', 1.0, ?, 8, ?),
+               ('cur-ai-neg', 'topic', 'topic:ai', 'negative', 1.0, ?, 3, ?),
+               ('cur-comp-pos', 'topic', 'topic:compilers', 'positive', ?, ?, 9, ?)""",
+            (
+                8 * 0.45 * 1.5,
+                read_ts,
+                3 * 0.30 * 1.5,
+                read_ts,
+                0.25 + 0.01 * 1.5,
+                (8 * 0.45 * 1.5) * 0.25 + 0.01 * 1.5,
+                read_ts,
+            ),
+        )
+        self._article("unlabeled-cur", self.cutoff - 500, "Unlabeled story")
+        self.connection.commit()
+
+        before_bytes = self.db_path.read_bytes()
+        temporal = self._export()
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff=exporter.iso_timestamp(self.cutoff),
+                as_of=exporter.iso_timestamp(self.cutoff),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+        temp_pos = {
+            p["value"]: p
+            for p in temporal["rows"][0]["state"]["reader_profile"]["positive_preferences"]
+        }
+        cur_pos = {
+            p["value"]: p
+            for p in current["rows"][0]["state"]["reader_profile"]["positive_preferences"]
+        }
+        self.assertEqual(
+            temp_pos["topic:ai"],
+            {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8},
+        )
+        self.assertEqual(
+            cur_pos["topic:ai"],
+            {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8},
+        )
+        self.assertAlmostEqual(temp_pos["topic:compilers"]["strength"], 0.265, places=2)
+        self.assertAlmostEqual(cur_pos["topic:compilers"]["strength"], 0.265, places=2)
+        self.assertEqual(temp_pos["topic:compilers"]["evidence_count"], 9)
+        self.assertEqual(cur_pos["topic:compilers"]["evidence_count"], 9)
+
+    def test_training_reset_provenance_markers_respect_profile_snapshot(self) -> None:
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("pre-reset-feed", "Pre Reset Source", "https://prereset.test/rss", "tech"),
+        )
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("post-reset-feed", "Post Reset Source", "https://postreset.test/rss", "tech"),
+        )
+        hide_ts = self.cutoff - 5_000
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at, hidden)
+               VALUES ('reset-before-cutoff', 'pre-reset-feed', 'https://prereset.test/1',
+                       'Reset before cutoff', 'Writer', 's', 'c', '[]', ?, ?, 1)""",
+            (hide_ts - 1_000, hide_ts - 500),
+        )
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at, hidden)
+               VALUES ('reset-after-cutoff', 'post-reset-feed', 'https://postreset.test/1',
+                       'Reset after cutoff', 'Writer', 's', 'c', '[]', ?, ?, 1)""",
+            (hide_ts - 1_000, hide_ts - 500),
+        )
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, 'hide', ?, ?)",
+            (
+                "hide-reset-before",
+                "reset-before-cutoff",
+                hide_ts,
+                json.dumps({"training_reset_at": self.cutoff - 1_000}),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, 'hide', ?, ?)",
+            (
+                "hide-reset-after",
+                "reset-after-cutoff",
+                hide_ts,
+                json.dumps({"training_reset_at": self.cutoff + 50_000}),
+            ),
+        )
+        self._article("cur-unlabeled-after-reset", self.as_of - 1_000, "Fresh unlabeled card")
+        self.connection.commit()
+
+        temporal = self._export()
+        row = next(r for r in temporal["rows"] if r["id"] == "new-open")
+        temporal_avoided = {s["source"] for s in row["state"]["reader_profile"]["avoided_sources"]}
+        self.assertNotIn("Pre Reset Source", temporal_avoided)
+        self.assertIn("Post Reset Source", temporal_avoided)
+
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of=exporter.iso_timestamp(self.as_of),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        cur_avoided = {
+            s["source"] for s in current["rows"][0]["state"]["reader_profile"]["avoided_sources"]
+        }
+        self.assertNotIn("Pre Reset Source", cur_avoided)
+        self.assertNotIn("Post Reset Source", cur_avoided)
 
 
 class EvaluatorMetricTests(unittest.TestCase):

@@ -847,6 +847,171 @@ describe('preference learning model', () => {
     }
   });
 
+  it('batches scoring and unread auto-hide exemptions in applyPreferenceModelToArticles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyPreferenceModelToArticles,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-batch-pref',
+      'https://example.com/batch-pref',
+      'Batch',
+      now,
+      now,
+    );
+
+    const insArt = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, summary, categories, read, saved, hidden, thumbs_up, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-batch-pref', ?, ?, 'Sponsored sweepstakes giveaway', '["sweepstakes_spam","casino_promo"]', ?, ?, ?, ?, 50, ?, ?, ?)`,
+    );
+
+    insArt.run(
+      'bp-train',
+      'https://example.com/bp-train',
+      'Sweepstakes Giveaway Promo',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      updatePreferenceMemoryFromInteraction('bp-train', 'thumbs_down');
+    }
+
+    insArt.run(
+      'bp-unread',
+      'https://example.com/bp-unread',
+      'Sweepstakes Giveaway Alert',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-read',
+      'https://example.com/bp-read',
+      'Sweepstakes Giveaway Read',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-saved',
+      'https://example.com/bp-saved',
+      'Sweepstakes Giveaway Saved',
+      0,
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-upvoted',
+      'https://example.com/bp-upvoted',
+      'Sweepstakes Giveaway Upvoted',
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-restored-history',
+      'https://example.com/bp-restored-history',
+      'Sweepstakes Giveaway History Restored',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-already-hidden',
+      'https://example.com/bp-already-hidden',
+      'Sweepstakes Giveaway Already Hidden',
+      0,
+      0,
+      1,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO article_state_history
+        (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at, undone_at)
+       VALUES ('ash-bp-1', 'op-bp-1', 'idem-bp-1', 'bp-restored-history', 'restore', '{}', '{}', ?, NULL)`,
+    ).run(now);
+
+    const hiddenIds = applyPreferenceModelToArticles(
+      [
+        'bp-unread',
+        'bp-read',
+        'bp-saved',
+        'bp-upvoted',
+        'bp-restored-history',
+        'bp-already-hidden',
+      ],
+      { db, now },
+    );
+
+    expect([...hiddenIds]).toEqual(['bp-unread']);
+
+    const states = db
+      .prepare(
+        `SELECT id, hidden, heuristic_score FROM articles
+         WHERE id IN ('bp-unread', 'bp-read', 'bp-saved', 'bp-upvoted', 'bp-restored-history', 'bp-already-hidden')
+         ORDER BY id`,
+      )
+      .all() as Array<{ id: string; hidden: number; heuristic_score: number }>;
+    const byId = new Map(states.map((row) => [row.id, row]));
+
+    expect(byId.get('bp-unread')?.hidden).toBe(1);
+    expect(byId.get('bp-unread')?.heuristic_score).toBeLessThan(40);
+    expect(byId.get('bp-read')?.hidden).toBe(0);
+    expect(byId.get('bp-read')?.heuristic_score).toBeLessThan(40);
+    expect(byId.get('bp-saved')?.hidden).toBe(0);
+    expect(byId.get('bp-upvoted')?.hidden).toBe(0);
+    expect(byId.get('bp-restored-history')?.hidden).toBe(0);
+    expect(byId.get('bp-already-hidden')?.hidden).toBe(1);
+
+    const autoHideInteractions = db
+      .prepare(
+        "SELECT article_id, metadata FROM user_interactions WHERE article_id LIKE 'bp-%' AND interaction_type = 'hide'",
+      )
+      .all() as Array<{ article_id: string; metadata: string }>;
+    expect(autoHideInteractions).toEqual([
+      {
+        article_id: 'bp-unread',
+        metadata: '{"auto":true,"reason":"preference_model"}',
+      },
+    ]);
+  });
+
   it('decays eight boosts to 50% at 45 days and 25% at 90 days, and increments gently on a subsequent read', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
@@ -1003,7 +1168,6 @@ describe('preference learning model', () => {
     expect(prefState.adjustment).toBeGreaterThan(0);
     expect(prefState.totalNegativeEvidence).toBe(0);
 
-    // Also verify undoing two of three boosts after 45 days leaves one boost of decayed strength
     db.prepare('DELETE FROM user_preference_memory').run();
     vi.useFakeTimers();
     try {
@@ -1057,9 +1221,9 @@ describe('preference learning model', () => {
       db.prepare(
         'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
       ).run(
-        'feed-batch-pref',
-        'https://example.com/batch.xml',
-        'Batch',
+        'feed-batch-pref-2',
+        'https://example.com/batch2.xml',
+        'Batch2',
         baseNow,
         baseNow,
       );
@@ -1070,7 +1234,7 @@ describe('preference learning model', () => {
           'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
         ).run(
           id,
-          'feed-batch-pref',
+          'feed-batch-pref-2',
           `https://example.com/${id}`,
           `Batch Item ${i}`,
           'Summary',
@@ -1107,7 +1271,6 @@ describe('preference learning model', () => {
       expect(scoredRows[0]?.heuristic_score).toBeGreaterThan(50);
       expect(scoredRows[1]?.heuristic_score).toBeGreaterThan(50);
 
-      // Verify 90-day decay + batch read stays bounded and batch partial undo preserves decayed strength
       db.prepare('DELETE FROM user_preference_memory').run();
       const threeBoosts = updatePreferenceMemoryFromInteractions([
         { articleId: 'batch-pref-1', type: 'boost' },
@@ -1154,5 +1317,190 @@ describe('preference learning model', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('exempts read and cleared articles from new auto-hides and guards cleared, hide_on_open, and remaining auto-hides during reconciliation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyPreferenceModelToArticle,
+      isArticleExemptFromAutoHide,
+      reconcileAutoHiddenArticles,
+      reconcileAutoHiddenArticlesWithDetails,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_interactions').run();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-guards', 'https://example.com/guards.xml', 'Guards', now, now);
+
+    const seed = (
+      id: string,
+      opts: {
+        read?: number;
+        saved?: number;
+        hidden?: number;
+        clearedAt?: number | null;
+        categories?: string[];
+      } = {},
+    ) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, hidden, cleared_at, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-guards', ?, ?, 'Obituary notice.', ?, ?, ?, ?, ?, 50, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: Subject ${id}`,
+        JSON.stringify(opts.categories ?? ['Obituaries']),
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.hidden ?? 0,
+        opts.clearedAt ?? null,
+        now,
+        now,
+        now,
+      );
+    };
+
+    seed('train-1');
+    seed('train-2');
+    seed('train-3');
+    updatePreferenceMemoryFromInteraction('train-1', 'thumbs_down');
+    updatePreferenceMemoryFromInteraction('train-2', 'thumbs_down');
+    updatePreferenceMemoryFromInteraction('train-3', 'thumbs_down');
+
+    seed('unread-target');
+    seed('read-exempt', { read: 1 });
+    seed('saved-exempt', { saved: 1 });
+    seed('cleared-exempt', { clearedAt: now });
+
+    expect(isArticleExemptFromAutoHide('unread-target')).toBe(false);
+    expect(isArticleExemptFromAutoHide('read-exempt')).toBe(true);
+    expect(isArticleExemptFromAutoHide('saved-exempt')).toBe(true);
+    expect(isArticleExemptFromAutoHide('cleared-exempt')).toBe(true);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, 1, 1, ?, ?)',
+    ).run('unread-target', now, now);
+
+    applyPreferenceModelToArticle('unread-target');
+    applyPreferenceModelToArticle('read-exempt');
+    applyPreferenceModelToArticle('saved-exempt');
+    applyPreferenceModelToArticle('cleared-exempt');
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('unread-target'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('unread-target'),
+    ).toBeUndefined();
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('read-exempt'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('saved-exempt'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('cleared-exempt'),
+    ).toEqual({ hidden: 0 });
+
+    db.prepare('UPDATE articles SET heuristic_score = 50 WHERE id = ?').run(
+      'unread-target',
+    );
+    const stayDetails = reconcileAutoHiddenArticlesWithDetails();
+    expect(stayDetails.unhiddenArticleIds).toEqual([]);
+    expect(stayDetails.remainingAutoHiddenIds).toContain('unread-target');
+    expect(
+      (
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .get('unread-target') as { heuristic_score: number }
+      ).heuristic_score,
+    ).toBeLessThan(35);
+
+    seed('cleared-with-stale-model', {
+      read: 1,
+      hidden: 1,
+      clearedAt: now,
+    });
+    seed('open-with-stale-model', { read: 1, hidden: 1 });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'stale-model-cleared',
+      'cleared-with-stale-model',
+      'hide',
+      now - 20,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'stale-model-open',
+      'open-with-stale-model',
+      'hide',
+      now - 20,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'active-hide-on-open',
+      'open-with-stale-model',
+      'hide',
+      now - 10,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    expect(reconcileAutoHiddenArticles()).toBe(1);
+
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('unread-target'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('cleared-with-stale-model'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('open-with-stale-model'),
+    ).toEqual({ hidden: 1 });
+
+    // Opening articles before disliking them does not cancel negative evidence 1-for-1
+    for (const id of [
+      'open-then-dislike-1',
+      'open-then-dislike-2',
+      'open-then-dislike-3',
+    ]) {
+      seed(id, { read: 1 });
+      updatePreferenceMemoryFromInteraction(id, 'open');
+      updatePreferenceMemoryFromInteraction(id, 'thumbs_down');
+    }
+    seed('open-then-dislike-candidate');
+    applyPreferenceModelToArticle('open-then-dislike-candidate');
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('open-then-dislike-candidate'),
+    ).toEqual({ hidden: 1 });
   });
 });

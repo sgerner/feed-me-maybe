@@ -174,21 +174,59 @@ function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
   const revision = getRankingFeedbackRevision();
+  const notResetMeta = (column: string) =>
+    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.training_reset_at'), 0) = 0`;
   const stats = db
     .prepare(
       `SELECT
-         (SELECT COUNT(*) FROM user_interactions) AS interaction_count,
-         (SELECT COALESCE(MAX(rowid), 0) FROM user_interactions) AS interaction_max_rowid,
-         (SELECT COUNT(*) FROM user_preference_memory WHERE evidence_count > 0) AS pref_count,
-         (SELECT COALESCE(MAX(last_reinforced), 0) FROM user_preference_memory WHERE evidence_count > 0) AS pref_last_reinforced`,
+         ui.interaction_count,
+         ui.interaction_max_rowid,
+         ui.undone_count,
+         ui.undone_max_at,
+         ui.undone_sum_at,
+         pm.pref_count,
+         pm.pref_last_reinforced
+       FROM (
+         SELECT
+           COUNT(*) AS interaction_count,
+           COALESCE(MAX(rowid), 0) AS interaction_max_rowid,
+           COALESCE(SUM(CASE WHEN undone_at != 0 THEN 1 ELSE 0 END), 0) AS undone_count,
+           COALESCE(MAX(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_max_at,
+           COALESCE(SUM(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_sum_at
+         FROM (
+           SELECT
+             rowid,
+             CAST(
+               COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                   '$.undone_at'
+                 ),
+                 0
+               ) AS INTEGER
+             ) AS undone_at
+           FROM user_interactions
+           WHERE ${notResetMeta('metadata')}
+         )
+       ) ui,
+       (
+         SELECT
+           COUNT(*) AS pref_count,
+           COALESCE(MAX(last_reinforced), 0) AS pref_last_reinforced
+         FROM user_preference_memory
+         WHERE evidence_count > 0
+       ) pm`,
     )
     .get() as {
     interaction_count: number;
     interaction_max_rowid: number;
+    undone_count: number;
+    undone_max_at: number;
+    undone_sum_at: number;
     pref_count: number;
     pref_last_reinforced: number;
   };
-  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.pref_count}:${stats.pref_last_reinforced}`;
+  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.undone_count}:${stats.undone_max_at}:${stats.undone_sum_at}:${stats.pref_count}:${stats.pref_last_reinforced}`;
 
   if (
     readerProfileCache &&
@@ -248,6 +286,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_down, 0) = 0
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(
@@ -261,6 +300,7 @@ function getReaderProfile(): Record<string, unknown> {
             SELECT 1 FROM user_interactions ui_neg
             WHERE ui_neg.article_id = a.id
               AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
+              AND ${notResetMeta('ui_neg.metadata')}
               AND COALESCE(
                 json_extract(
                   CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{}' END,
@@ -294,6 +334,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('thumbs_down', 'hide')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_up, 0) = 0
           AND COALESCE(
             json_extract(

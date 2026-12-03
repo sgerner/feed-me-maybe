@@ -195,7 +195,7 @@ function queryFeedStreamNeighbors(
     };
   }
 
-  const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
+  const whereParts = ['a.hidden = 0', 'a.cleared_at IS NULL', 'a.feed_id = ?'];
   const whereParams: Array<string | number> = [feedId];
   if (options.unreadOnly) {
     whereParts.push('(a.read = 0 OR a.id = ?)');

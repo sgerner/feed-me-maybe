@@ -49,8 +49,10 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
@@ -59,7 +61,13 @@ import {
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
-import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
+import { matchesOfflineVisibility } from './state';
+import {
+  OFFLINE_CACHE_VERSION,
+  type CachedArticle,
+  type OfflineJsonValue,
+  type OfflineMutation,
+} from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
   return {
@@ -333,6 +341,144 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('persists hide_reason and boosted on cached articles and clears hide_on_open when marked unread offline', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'open-hidden-cached',
+        url: 'https://example.com/open-hidden',
+        title: 'Open Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        boosted: false,
+        hide_reason: 'hide_on_open',
+      },
+      {
+        id: 'model-hidden-cached',
+        url: 'https://example.com/model-hidden',
+        title: 'Model Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        boosted: false,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'open-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle(
+      'reader',
+      'model-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle('reader', 'open-hidden-cached', 'boost');
+
+    const cached = await getCachedArticles('reader');
+    const openItem = cached.find((item) => item.id === 'open-hidden-cached');
+    const modelItem = cached.find((item) => item.id === 'model-hidden-cached');
+
+    expect(openItem).toMatchObject({
+      read: false,
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      hide_reason: null,
+    });
+    expect(modelItem).toMatchObject({
+      read: false,
+      hidden: true,
+      boosted: false,
+      hide_reason: 'preference_model',
+    });
+  });
+
+  it('reverts IndexedDB visibility and hide_reason when undoing /recovery restores without changing OFFLINE_CACHE_VERSION', async () => {
+    expect(OFFLINE_CACHE_VERSION).toBe('v1');
+
+    await cacheArticles('reader', [
+      {
+        id: 'rec-manual',
+        feed_id: 'feed-1',
+        url: 'https://example.com/rec-manual',
+        title: 'Manual hidden story',
+        read: false,
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+    ]);
+
+    await applyMutationToCachedArticle('reader', 'rec-manual', 'restore');
+    await applyMutationToCachedArticle('reader', 'rec-rejected', 'restore', {
+      id: 'rec-rejected',
+      feed_id: 'feed-1',
+      url: 'https://example.com/rec-rejected',
+      title: 'Rejected recovery story',
+      read: false,
+      hidden: false,
+      thumbs_down: false,
+    });
+
+    const afterRestore = await getCachedArticles('reader');
+    expect(
+      afterRestore
+        .filter((item) => matchesOfflineVisibility(item, 'visible'))
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['rec-manual', 'rec-rejected']);
+
+    await applyMutationToCachedArticle('reader', 'rec-manual', 'hide', {
+      id: 'rec-manual',
+      feed_id: 'feed-1',
+      url: 'https://example.com/rec-manual',
+      title: 'Manual hidden story',
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+    await applyMutationToCachedArticle(
+      'reader',
+      'rec-rejected',
+      'thumbs_down',
+      {
+        id: 'rec-rejected',
+        feed_id: 'feed-1',
+        url: 'https://example.com/rec-rejected',
+        title: 'Rejected recovery story',
+        hidden: true,
+        thumbs_down: true,
+        hide_reason: 'rejected',
+      },
+    );
+
+    const afterUndo = await getCachedArticles('reader');
+    expect(
+      afterUndo.filter((item) => matchesOfflineVisibility(item, 'visible')),
+    ).toEqual([]);
+    expect(
+      afterUndo
+        .filter((item) => matchesOfflineVisibility(item, 'hidden'))
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['rec-manual', 'rec-rejected']);
+    expect(
+      afterUndo
+        .filter((item) => matchesOfflineVisibility(item, 'rejected'))
+        .map((item) => item.id),
+    ).toEqual(['rec-rejected']);
+    expect(afterUndo.find((item) => item.id === 'rec-manual')).toMatchObject({
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+    expect(afterUndo.find((item) => item.id === 'rec-rejected')).toMatchObject({
+      hidden: true,
+      thumbs_down: true,
+      hide_reason: 'rejected',
+    });
   });
 
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
@@ -632,5 +778,182 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked', async () => {
+    const outbox = memory.stores.get('outbox')!;
+    const conflictSave: OfflineMutation = {
+      id: 'mut-conflict-save',
+      idempotencyKey: 'key-conflict-save',
+      scope: 'reader',
+      articleId: 'art-conflict',
+      type: 'save',
+      dedupeKey: 'art-conflict:save',
+      sequence: 1,
+      queuedAt: 10,
+      attempts: 1,
+      nextAttemptAt: 10,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    const blockedHide: OfflineMutation = {
+      id: 'mut-blocked-hide',
+      idempotencyKey: 'key-blocked-hide',
+      scope: 'reader',
+      articleId: 'art-conflict',
+      type: 'thumbs_down',
+      dedupeKey: 'art-conflict:hide',
+      sequence: 2,
+      queuedAt: 20,
+      attempts: 1,
+      nextAttemptAt: 20,
+      state: 'blocked',
+      blockedStatus: 400,
+    };
+    const conflictUnsave: OfflineMutation = {
+      id: 'mut-conflict-unsave',
+      idempotencyKey: 'key-conflict-unsave',
+      scope: 'reader',
+      articleId: 'art-server-saved',
+      type: 'unsave',
+      dedupeKey: 'art-server-saved:save',
+      sequence: 3,
+      queuedAt: 30,
+      attempts: 1,
+      nextAttemptAt: 30,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    const processingRead: OfflineMutation = {
+      id: 'mut-processing-read',
+      idempotencyKey: 'key-processing-read',
+      scope: 'reader',
+      articleId: 'art-server-saved',
+      type: 'read',
+      dedupeKey: 'art-server-saved:read',
+      sequence: 4,
+      queuedAt: 40,
+      attempts: 0,
+      nextAttemptAt: 40,
+      state: 'processing',
+      processingAt: 40,
+    };
+    outbox.set(conflictSave.id, conflictSave);
+    outbox.set(blockedHide.id, blockedHide);
+    outbox.set(conflictUnsave.id, conflictUnsave);
+    outbox.set(processingRead.id, processingRead);
+
+    // 1. cacheArticles preserves authoritative server flags despite conflict/blocked outbox entries
+    await cacheArticles('reader', [
+      {
+        id: 'art-conflict',
+        url: 'https://example.com/art-conflict',
+        title: 'Authoritative Unsaved Visible',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: true,
+        thumbs_down: false,
+      },
+    ]);
+    expect(await getCachedArticles('reader')).toMatchObject([
+      {
+        id: 'art-conflict',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: true,
+        thumbs_down: false,
+      },
+    ]);
+
+    // 2. cacheSavedArticles drops stale optimistic save on conflict and keeps server-saved article despite conflicted unsave, while honoring processing read
+    const staleOptimistic = cachedArticle('art-conflict', 50);
+    memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
+
+    await cacheSavedArticles('reader', [
+      {
+        id: 'art-server-saved',
+        url: 'https://example.com/art-server-saved',
+        title: 'Server Saved',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'art-server-saved',
+        saved: true,
+        read: true,
+        hidden: false,
+      },
+    ]);
+
+    // 3. cacheOfflineSnapshot resets stale optimistic flags and omits ghost conflicted articles
+    const ghostConflict: OfflineMutation = {
+      id: 'mut-ghost-conflict',
+      idempotencyKey: 'key-ghost-conflict',
+      scope: 'reader',
+      articleId: 'art-ghost',
+      type: 'hide',
+      dedupeKey: 'art-ghost:hide',
+      sequence: 5,
+      queuedAt: 50,
+      attempts: 1,
+      nextAttemptAt: 50,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    outbox.set(ghostConflict.id, ghostConflict);
+    const ghostCached = cachedArticle('art-ghost', 55);
+    ghostCached.saved = false;
+    ghostCached.hidden = true;
+    memory.stores.get('articles')!.set(ghostCached.key, ghostCached);
+    memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
+
+    let tickingClock = 10_000;
+    const nowSpy = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => ++tickingClock);
+    try {
+      await cacheOfflineSnapshot('reader', {
+        articles: [
+          {
+            id: 'art-conflict',
+            url: 'https://example.com/art-conflict',
+            title: 'Snapshot Authoritative',
+            read: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+        ],
+        savedArticles: [],
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const afterSnapshot = await getCachedArticles('reader');
+    expect(afterSnapshot).toMatchObject([
+      {
+        id: 'art-conflict',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+      {
+        id: 'art-server-saved',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+    expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
+    expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
 });

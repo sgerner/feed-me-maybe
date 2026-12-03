@@ -12,6 +12,8 @@ import {
 
 type Database = ReturnType<typeof getDb>;
 
+const initializedConnections = new WeakSet<Database>();
+
 type Migration = {
   version: number;
   name: string;
@@ -754,6 +756,34 @@ const migrations: Migration[] = [
   },
   {
     version: 14,
+    name: 'article_job_lookup_index',
+    apply: (db) => {
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+         ON jobs(
+           type,
+           CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END,
+           status
+         )`,
+      ).run();
+    },
+  },
+  {
+    version: 15,
+    name: 'articles_comments_url',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET comments_url = url
+        WHERE (comments_url IS NULL OR comments_url = '')
+          AND url LIKE '%reddit.com/%/comments/%'
+      `);
+    },
+  },
+  {
+    version: 18,
     name: 'separate_bounded_strength_and_raw_mass',
     apply: (db) => {
       ensureColumn(db, 'user_preference_memory', 'raw_mass', 'REAL');
@@ -762,12 +792,57 @@ const migrations: Migration[] = [
          SET raw_mass = MAX(0, COALESCE(raw_mass, 0), COALESCE(strength, 0)),
              strength = MAX(0, MIN(1, COALESCE(strength, 0)))`,
       ).run();
+      ensureColumn(db, 'user_preference_memory_archive', 'raw_mass', 'REAL');
       db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('ranking_rebuild_pending', 'true', ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-                                         updated_at = excluded.updated_at`,
+        `UPDATE user_preference_memory_archive
+         SET raw_mass = MAX(0, COALESCE(raw_mass, 0), COALESCE(strength, 0)),
+             strength = MAX(0, MIN(1, COALESCE(strength, 0)))`,
+      ).run();
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('ranking_rebuild_pending', 'true', ?) ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at",
       ).run(Date.now());
+    },
+  },
+  {
+    version: 19,
+    name: 'articles_boosted_state',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
+      db.prepare(
+        `UPDATE articles
+         SET boosted = 1
+         WHERE thumbs_up = 1
+           AND COALESCE(thumbs_down, 0) = 0
+           AND COALESCE(rejected, 0) = 0
+           AND EXISTS (
+             SELECT 1 FROM user_interactions ui
+             WHERE ui.article_id = articles.id
+               AND ui.interaction_type = 'boost'
+               AND COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.undone_at'
+                 ),
+                 0
+               ) = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM user_interactions later
+                 WHERE later.article_id = articles.id
+                   AND later.interaction_type IN ('unthumbs_up', 'thumbs_down', 'reject')
+                   AND COALESCE(
+                     json_extract(
+                       CASE WHEN json_valid(later.metadata) THEN later.metadata ELSE '{}' END,
+                       '$.undone_at'
+                     ),
+                     0
+                   ) = 0
+                   AND (
+                     later.timestamp > ui.timestamp
+                     OR (later.timestamp = ui.timestamp AND later.rowid > ui.rowid)
+                   )
+               )
+           )`,
+      ).run();
     },
   },
 ];
@@ -825,12 +900,13 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
 
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, boosted INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
   ).run();
   // Feed clearing is a non-destructive hide operation. Keep a marker so these
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
@@ -941,6 +1017,15 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
   ).run();
   db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.articleId') END,
+       status
+     )`,
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',
   ).run();
   db.prepare(
@@ -970,7 +1055,19 @@ export function initializeDatabase(): void {
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
 
+  initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);
+}
+
+/**
+ * Initialize schema and migrations at most once per SQLite connection handle.
+ * Safe on hot request paths where startup hooks may not have run (e.g. direct
+ * route handler invocation in tests or standalone scripts).
+ */
+export function ensureDatabaseInitialized(): void {
+  const db = getDb();
+  if (initializedConnections.has(db)) return;
+  initializeDatabase();
 }
 
 /**

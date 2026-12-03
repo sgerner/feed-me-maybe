@@ -7,7 +7,8 @@ of reading the mutable ``user_preference_memory`` table. Current mode reproduces
 the present profile builder and selects a recent, still-unlabeled candidate pool.
 
 Only Python's standard library is used. The SQLite connection is opened in
-read-only/query-only mode; only the requested JSON output path is written.
+read-only/query-only mode by default (pass ``--immutable`` for detached snapshots
+on read-only mounts); only the requested JSON output path is written.
 """
 
 from __future__ import annotations
@@ -311,9 +312,10 @@ def article_features(row: sqlite3.Row, implicit: bool) -> list[tuple[str, str, f
     return [(kind, label, weight) for (kind, label), weight in features.items()]
 
 
-def open_readonly(path: Path) -> sqlite3.Connection:
+def open_readonly(path: Path, immutable: bool = False) -> sqlite3.Connection:
     absolute = path.expanduser().resolve()
-    uri = "file:" + quote(str(absolute), safe="/:") + "?mode=ro"
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    uri = "file:" + quote(str(absolute), safe="/:") + query
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only = ON")
@@ -339,19 +341,25 @@ def validate_schema(connection: sqlite3.Connection) -> dict[str, set[str]]:
         "articles": {
             "id",
             "feed_id",
+            "url",
+            "image_url",
             "title",
+            "author",
             "summary",
             "content",
             "categories",
             "published_at",
             "fetched_at",
+            "heuristic_score",
+            "combined_score",
+            "jev_score",
         },
         "feeds": {"id", "title", "url", "category"},
         "user_interactions": {"article_id", "interaction_type", "timestamp"},
     }
-    missing = [
+    missing = sorted(
         f"{table}.{column}" for table, cols in required.items() for column in cols - tables[table]
-    ]
+    )
     missing_tables = [
         table for table in ("articles", "feeds", "user_interactions") if not tables[table]
     ]
@@ -462,6 +470,16 @@ def active_interaction_sql(alias: str, timestamp_ms: int) -> str:
         '$.undone_at') AS INTEGER) > {int(timestamp_ms)}, 1)"""
 
 
+def active_profile_interaction_sql(alias: str, timestamp_ms: int) -> str:
+    metadata = f"{alias}.metadata" if alias else "metadata"
+    safe_meta = f"CASE WHEN json_valid({metadata}) THEN {metadata} ELSE '{{}}' END"
+    return (
+        f"{active_interaction_sql(alias, timestamp_ms)} AND "
+        f"COALESCE(NULLIF(CAST(json_extract({safe_meta}, '$.training_reset_at') AS INTEGER), 0)"
+        f" > {int(timestamp_ms)}, 1)"
+    )
+
+
 def source_counts(
     connection: sqlite3.Connection,
     before_ms: int,
@@ -489,13 +507,13 @@ def source_counts(
             WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
               AND ui.timestamp {comparator} ?
               {current_pos_guard}
-              AND {active_interaction_sql("ui", before_ms)}
+              AND {active_profile_interaction_sql("ui", before_ms)}
               AND NOT EXISTS (
                 SELECT 1 FROM user_interactions ui_neg
                 WHERE ui_neg.article_id = a.id
                   AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
                   AND ui_neg.timestamp {comparator} ?
-                  AND {active_interaction_sql("ui_neg", before_ms)}
+                  AND {active_profile_interaction_sql("ui_neg", before_ms)}
                   AND (ui_neg.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                        CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{{}}' END,
                        '$.auto'), 0) = 0)
@@ -510,7 +528,7 @@ def source_counts(
             JOIN feeds f ON f.id = a.feed_id
             WHERE ui.interaction_type IN ('thumbs_down', 'hide') AND ui.timestamp {comparator} ?
               {current_neg_guard}
-              AND {active_interaction_sql("ui", before_ms)}
+              AND {active_profile_interaction_sql("ui", before_ms)}
               AND (ui.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                    CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{{}}' END,
                    '$.auto'), 0) = 0)
@@ -519,7 +537,7 @@ def source_counts(
                 WHERE ui_pos.article_id = a.id
                   AND ui_pos.interaction_type IN ('thumbs_up', 'boost')
                   AND ui_pos.timestamp {comparator} ?
-                  AND {active_interaction_sql("ui_pos", before_ms)}
+                  AND {active_profile_interaction_sql("ui_pos", before_ms)}
               )
             GROUP BY f.id ORDER BY interaction_count DESC, source ASC LIMIT 5""",
         (before_ms, before_ms),
@@ -614,7 +632,7 @@ def interaction_features(
               JOIN feeds f ON f.id = a.feed_id
               {ai_join}
               WHERE ui.timestamp < ?
-                AND {active_interaction_sql("ui", cutoff_ms)}
+                AND {active_profile_interaction_sql("ui", cutoff_ms)}
               ORDER BY ui.timestamp ASC, ui.rowid ASC"""
     params = (cutoff_ms, cutoff_ms) if ai_join else (cutoff_ms,)
     return connection.execute(sql, params).fetchall()
@@ -986,161 +1004,179 @@ def candidate_select(
 
 def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
     input_path = Path(args.input)
-    connection = open_readonly(input_path)
-    tables = validate_schema(connection)
-    cutoff_ms = parse_timestamp(args.cutoff)
-    as_of_ms = (
-        parse_timestamp(args.as_of)
-        if args.as_of
-        else int(dt.datetime.now(dt.UTC).timestamp() * 1000)
-    )
-    mode = args.profile
-    temporal = mode == "temporal"
-    selected, sample_stats = candidate_select(
-        connection,
-        tables,
-        as_of_ms=as_of_ms,
-        cutoff_ms=cutoff_ms if temporal else None,
-        max_per_label=args.max_per_label,
-        current_limit=args.current_limit,
-    )
+    connection = open_readonly(input_path, immutable=bool(getattr(args, "immutable", False)))
+    try:
+        tables = validate_schema(connection)
+        cutoff_ms = parse_timestamp(args.cutoff)
+        as_of_ms = (
+            parse_timestamp(args.as_of)
+            if args.as_of
+            else int(dt.datetime.now(dt.UTC).timestamp() * 1000)
+        )
+        mode = args.profile
+        temporal = mode == "temporal"
+        selected, sample_stats = candidate_select(
+            connection,
+            tables,
+            as_of_ms=as_of_ms,
+            cutoff_ms=cutoff_ms if temporal else None,
+            max_per_label=args.max_per_label,
+            current_limit=args.current_limit,
+        )
 
-    history: list[sqlite3.Row] = []
-    history_types: Counter[str] = Counter()
-    if temporal:
-        history = interaction_features(connection, tables, cutoff_ms)
-        history_types.update(str(row["interaction_type"]) for row in history)
-    current_profile = (
-        None if temporal else profile_from_current_memory(connection, tables, as_of_ms)
-    )
-    history_ids = {str(event["article_id"]) for event in history}
-    profile_cache: dict[str, tuple[dict[str, Any], int, int]] = {}
-
-    rows: list[dict[str, Any]] = []
-    profile_stats = {
-        "profile_history_interactions": len(history),
-        "profile_events_used": 0,
-        "unique_profile_articles": len({str(row["article_id"]) for row in history}),
-        "profile_memory_features": 0,
-    }
-    for article in selected:
+        history: list[sqlite3.Row] = []
+        history_types: Counter[str] = Counter()
         if temporal:
-            # Newly ingested holdout articles normally have no training history,
-            # so reconstruct the shared frozen profile only once. Preserve
-            # candidate exclusion for imported records with earlier events.
-            excluded_id = str(article["id"]) if str(article["id"]) in history_ids else ""
-            if excluded_id not in profile_cache:
-                profile_cache[excluded_id] = temporal_profile(history, excluded_id, cutoff_ms)
-            reader_profile, used, features = profile_cache[excluded_id]
-            profile_stats["profile_events_used"] = max(profile_stats["profile_events_used"], used)
-            profile_stats["profile_memory_features"] = max(
-                profile_stats["profile_memory_features"], features
-            )
-            label = 0 if article["has_down"] else 1
-            first_action = int(article["first_action_at"])
-            snapshot_ms = first_action
-            label_context = {
-                "firstActionAt": iso_timestamp(first_action),
-                "firstActionType": str(article["first_action_type"] or "unknown"),
-                "mixedOpenAndDown": bool(article["has_open"] and article["has_down"]),
-                "feedId": article["feed_id"],
-                "feed": compact_text(article["feed_title"], 120),
-            }
-        else:
-            reader_profile = current_profile or {}
-            label = None
-            snapshot_ms = as_of_ms
-            label_context = None
-        state = state_for_article(article, reader_profile=reader_profile, snapshot_ms=snapshot_ms)
-        row = {
-            "id": str(article["id"]),
-            "label": label,
-            "state": state,
-            "baseline": baseline_for(article),
-            "imageUrl": article["image_url"],
-        }
-        if label_context is not None:
-            row["labelContext"] = label_context
-        rows.append(row)
+            history = interaction_features(connection, tables, cutoff_ms)
+            history_types.update(str(row["interaction_type"]) for row in history)
+        current_profile = (
+            None if temporal else profile_from_current_memory(connection, tables, as_of_ms)
+        )
+        history_ids = {str(event["article_id"]) for event in history}
+        profile_cache: dict[str, tuple[dict[str, Any], int, int]] = {}
 
-    metadata = {
-        "profileMode": mode,
-        "inputSnapshot": str(input_path.resolve()),
-        "readOnly": True,
-        "exportedAtUtc": iso_timestamp(as_of_ms),
-        "cutoffUtc": iso_timestamp(cutoff_ms),
-        "stateSnapshotSemantics": (
-            (
-                "profile is frozen at cutoff; candidate state uses first post-cutoff label "
-                "timestamp; article text fields are read from the supplied snapshot and may "
-                "have been edited after either time"
+        rows: list[dict[str, Any]] = []
+        profile_stats = {
+            "profile_history_interactions": len(history),
+            "profile_events_used": 0,
+            "unique_profile_articles": len({str(row["article_id"]) for row in history}),
+            "profile_memory_features": 0,
+        }
+        for article in selected:
+            if temporal:
+                # Newly ingested holdout articles normally have no training history,
+                # so reconstruct the shared frozen profile only once. Preserve
+                # candidate exclusion for imported records with earlier events.
+                excluded_id = str(article["id"]) if str(article["id"]) in history_ids else ""
+                if excluded_id not in profile_cache:
+                    profile_cache[excluded_id] = temporal_profile(history, excluded_id, cutoff_ms)
+                reader_profile, used, features = profile_cache[excluded_id]
+                profile_stats["profile_events_used"] = max(
+                    profile_stats["profile_events_used"], used
+                )
+                profile_stats["profile_memory_features"] = max(
+                    profile_stats["profile_memory_features"], features
+                )
+                label = 0 if article["has_down"] else 1
+                first_action = int(article["first_action_at"])
+                snapshot_ms = first_action
+                label_context = {
+                    "firstActionAt": iso_timestamp(first_action),
+                    "firstActionType": str(article["first_action_type"] or "unknown"),
+                    "mixedOpenAndDown": bool(article["has_open"] and article["has_down"]),
+                    "feedId": article["feed_id"],
+                    "feed": compact_text(article["feed_title"], 120),
+                }
+            else:
+                reader_profile = current_profile or {}
+                label = None
+                snapshot_ms = as_of_ms
+                label_context = None
+            state = state_for_article(
+                article, reader_profile=reader_profile, snapshot_ms=snapshot_ms
             )
-            if temporal
-            else "profile and article metadata reflect the supplied snapshot as of exportedAtUtc"
-        ),
-        "profileReconstruction": (
-            (
-                "Replayed only pre-cutoff interactions; excludes the candidate's own history; "
-                "interaction-derived AI features require processed_at <= that interaction and "
-                "< cutoff"
-            )
-            if temporal
-            else "Mirrors current user_preference_memory and all-time source counts from jev.ts"
-        ),
-        "labelSemantics": (
-            (
-                "label=1 when an article's first post-cutoff open/down event set has open and "
-                "no thumbs_down; label=0 when any thumbs_down exists (down overrides mixed "
-                "open/down). Open is a weak positive; absent open is not a negative. The "
-                "database has no impression/rank log."
-            )
-            if temporal
-            else (
-                "No label assigned; candidates are eligible active articles with no "
-                "open/read/thumbs_down/thumbs_up/boost interaction and are intended for "
-                "prospective follow-up."
-            )
-        ),
-        "baselineSemantics": (
-            "baseline values come from the current stored snapshot and are descriptive only in "
-            "temporal mode; Jev/combined scores may use future profile feedback or be stale. "
-            "aiComposite = 0.7*relevance + 0.2*quality + 0.1*novelty."
-        ),
-        "aiMetadataPolicy": (
-            (
-                "Temporal history requires processed_at <= each interaction and before cutoff; "
-                "candidate metadata is included only when processed_at <= its first labeling "
-                "event."
-            )
-            if temporal
-            else "Current candidate metadata is included as stored in the snapshot."
-        ),
-        "selection": sample_stats,
-        "samplingPolicy": (
-            "deterministic SHA-256 article-id sample within each label; "
-            "all negatives retained when below cap"
-        ),
-        "profileStats": profile_stats,
-        "profileInteractionTypeCounts": dict(sorted(history_types.items())),
-        "rowCount": len(rows),
-        "database": {
-            "sqliteVersion": sqlite3.sqlite_version,
-            "articleCount": int(
-                connection.execute("SELECT COUNT(*) AS n FROM articles").fetchone()["n"]
+            row = {
+                "id": str(article["id"]),
+                "label": label,
+                "state": state,
+                "baseline": baseline_for(article),
+                "imageUrl": article["image_url"],
+            }
+            if label_context is not None:
+                row["labelContext"] = label_context
+            rows.append(row)
+
+        metadata = {
+            "profileMode": mode,
+            "inputSnapshot": str(input_path.resolve()),
+            "readOnly": True,
+            "exportedAtUtc": iso_timestamp(as_of_ms),
+            "cutoffUtc": iso_timestamp(cutoff_ms),
+            "stateSnapshotSemantics": (
+                (
+                    "profile is frozen at cutoff; candidate state uses first post-cutoff label "
+                    "timestamp; article text fields are read from the supplied snapshot and may "
+                    "have been edited after either time"
+                )
+                if temporal
+                else (
+                    "profile and article metadata reflect the supplied snapshot as of exportedAtUtc"
+                )
             ),
-            "interactionCount": int(
-                connection.execute("SELECT COUNT(*) AS n FROM user_interactions").fetchone()["n"]
+            "profileReconstruction": (
+                (
+                    "Replayed only pre-cutoff interactions; excludes the candidate's own history; "
+                    "interaction-derived AI features require processed_at <= that interaction and "
+                    "< cutoff"
+                )
+                if temporal
+                else "Mirrors current user_preference_memory and all-time source counts from jev.ts"
             ),
-        },
-    }
-    connection.close()
-    return {"provenance": metadata, "rows": rows}
+            "labelSemantics": (
+                (
+                    "label=1 when an article's first post-cutoff open/down event set has open and "
+                    "no thumbs_down; label=0 when any thumbs_down exists (down overrides mixed "
+                    "open/down). Open is a weak positive; absent open is not a negative. The "
+                    "database has no impression/rank log."
+                )
+                if temporal
+                else (
+                    "No label assigned; candidates are eligible active articles with no "
+                    "open/read/thumbs_down/thumbs_up/boost interaction and are intended for "
+                    "prospective follow-up."
+                )
+            ),
+            "baselineSemantics": (
+                "baseline values come from the current stored snapshot and are descriptive only in "
+                "temporal mode; Jev/combined scores may use future profile feedback or be stale. "
+                "aiComposite = 0.7*relevance + 0.2*quality + 0.1*novelty."
+            ),
+            "aiMetadataPolicy": (
+                (
+                    "Temporal history requires processed_at <= each interaction and before cutoff; "
+                    "candidate metadata is included only when processed_at <= its first labeling "
+                    "event."
+                )
+                if temporal
+                else "Current candidate metadata is included as stored in the snapshot."
+            ),
+            "selection": sample_stats,
+            "samplingPolicy": (
+                "deterministic SHA-256 article-id sample within each label; "
+                "all negatives retained when below cap"
+            ),
+            "profileStats": profile_stats,
+            "profileInteractionTypeCounts": dict(sorted(history_types.items())),
+            "rowCount": len(rows),
+            "database": {
+                "sqliteVersion": sqlite3.sqlite_version,
+                "articleCount": int(
+                    connection.execute("SELECT COUNT(*) AS n FROM articles").fetchone()["n"]
+                ),
+                "interactionCount": int(
+                    connection.execute("SELECT COUNT(*) AS n FROM user_interactions").fetchone()[
+                        "n"
+                    ]
+                ),
+            },
+        }
+        return {"provenance": metadata, "rows": rows}
+    finally:
+        connection.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="SQLite production snapshot path (opened read-only)")
     parser.add_argument("output", help="JSON output path, or '-' for stdout")
+    parser.add_argument(
+        "--immutable",
+        action="store_true",
+        help=(
+            "Open with SQLite immutable=1 for a detached snapshot that cannot change "
+            "(skips locking/sidecars on read-only mounts; ignores any -wal file)"
+        ),
+    )
     parser.add_argument("--profile", choices=("current", "temporal"), default="temporal")
     parser.add_argument(
         "--cutoff",
