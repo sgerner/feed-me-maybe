@@ -23,7 +23,6 @@ export function installOfflineSync(
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryExpiredSession = true;
   let sawBlockedReplay = false;
-  let pendingForcedSnapshot = false;
 
   const refreshSnapshot = (force = false) => {
     void refreshCachedSnapshot(normalizedScope, {
@@ -53,9 +52,6 @@ export function installOfflineSync(
   };
 
   const replay = (forceSnapshot = false) => {
-    if (forceSnapshot) {
-      pendingForcedSnapshot = true;
-    }
     if (
       replaying ||
       navigator.onLine === false ||
@@ -63,8 +59,6 @@ export function installOfflineSync(
     ) {
       return;
     }
-    const consumeForcedSnapshot = pendingForcedSnapshot;
-    pendingForcedSnapshot = false;
     replaying = true;
     clearRetryTimer();
     void (async () => {
@@ -89,19 +83,17 @@ export function installOfflineSync(
           !statusAfterReplay.needsSignIn,
         );
         refreshSnapshot(
-          consumeForcedSnapshot ||
+          forceSnapshot ||
             result.synced > 0 ||
             result.conflicts > 0 ||
             hasNonAuthBlocked,
         );
-      } catch {
-        if (consumeForcedSnapshot) {
-          pendingForcedSnapshot = true;
-        }
       } finally {
         replaying = false;
       }
-    })();
+    })().catch(() => {
+      replaying = false;
+    });
   };
   const handleOnline = () => {
     clearRetryTimer();
@@ -109,10 +101,6 @@ export function installOfflineSync(
       retryExpiredSession = true;
     }
     replay(true);
-  };
-  const handleOffline = () => {
-    clearRetryTimer();
-    pendingForcedSnapshot = true;
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -155,7 +143,6 @@ export function installOfflineSync(
   };
 
   window.addEventListener('online', handleOnline);
-  window.addEventListener('offline', handleOffline);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
@@ -163,7 +150,6 @@ export function installOfflineSync(
 
   return () => {
     window.removeEventListener('online', handleOnline);
-    window.removeEventListener('offline', handleOffline);
     unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();

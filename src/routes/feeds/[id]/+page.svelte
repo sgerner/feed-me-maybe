@@ -8,7 +8,7 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
-  import { retryFeedCrawls, syncFeed } from '#lib/feeds.ts';
+  import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -63,7 +63,7 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
-      health?: {
+      feedHealth?: {
         crawlFailureCount?: number;
         crawlPendingCount?: number;
         lastCrawlError?: string;
@@ -87,8 +87,8 @@
     { value: 'oldest', label: 'Oldest' },
   ];
 
-  let articles = $state<FeedArticle[]>(untrack(() => pageData.articles));
-  let feed = $state<FeedData>(untrack(() => pageData.feed));
+  let articles = $state<FeedArticle[]>([]);
+  let feed = $state<FeedData>({ error_count: 0 });
   let showSettings = $state(false);
   let saving = $state(false);
   let deleting = $state(false);
@@ -98,27 +98,17 @@
   type SaveSettingsField = 'url' | 'poll_interval_mins' | 'css_selector';
 
   // Settings form state
-  let title = $state(untrack(() => String(pageData.feed.title ?? '')));
-  let feedUrl = $state(untrack(() => pageData.feed.url ?? ''));
+  let title = $state('');
+  let feedUrl = $state('');
   let saveError = $state('');
   let saveErrorField = $state<SaveSettingsField | null>(null);
-  let category = $state(untrack(() => String(pageData.feed.category ?? '')));
-  let enabled = $state(untrack(() => Boolean(pageData.feed.enabled)));
-  let openMode = $state(untrack(() => pageData.feed.open_mode ?? ''));
-  let pollInterval = $state(
-    untrack(() =>
-      pageData.feed.poll_interval_mins == null
-        ? ''
-        : String(pageData.feed.poll_interval_mins),
-    ),
-  );
-  let useProxy = $state(untrack(() => Boolean(pageData.feed.use_proxy)));
-  let fetchFullText = $state(
-    untrack(() => Boolean(pageData.feed.fetch_full_text)),
-  );
-  let cssSelector = $state(
-    untrack(() => String(pageData.feed.css_selector ?? '')),
-  );
+  let category = $state('');
+  let enabled = $state(true);
+  let openMode = $state('');
+  let pollInterval = $state('');
+  let useProxy = $state(false);
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
@@ -166,11 +156,34 @@
 
   let syncing = $state(false);
   let retryingCrawls = $state(false);
+  let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
   let saveButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
+
+  async function handleRetryCrawls() {
+    if (retryingCrawls) return;
+    const focusGuard = createFocusGuard(retryCrawlsButtonEl);
+    retryingCrawls = true;
+    try {
+      const queued = await retryFailedCrawls({ feedId: pageData.feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawls = false;
+      if (focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.restore([() => retryCrawlsButtonEl, () => refreshButtonEl]);
+      }
+    }
+  }
 
   const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
     ' ',
@@ -185,19 +198,6 @@
     'PageUp',
     'PageDown',
   ];
-
-  async function handleRetryCrawls() {
-    if (retryingCrawls || syncing) return;
-    retryingCrawls = true;
-    try {
-      const result = await retryFeedCrawls(pageData.feedId);
-      if (result) {
-        await refreshAll();
-      }
-    } finally {
-      retryingCrawls = false;
-    }
-  }
 
   function inferSaveErrorField(
     explicitField: unknown,
@@ -715,29 +715,43 @@
         </p>
       {/if}
 
-      {#if Number(pageData.health?.crawlFailureCount || 0) > 0}
-        <div class="mt-3 flex flex-wrap items-center gap-2 text-xs">
-          <span class="text-warning-300">
-            {pageData.health?.crawlFailureCount} failed full-text {pageData
-              .health?.crawlFailureCount === 1
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+        <p class="mt-3 break-words text-xs text-warning-300">
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+            {pageData.feedHealth?.crawlFailureCount} failed full-text {pageData
+              .feedHealth?.crawlFailureCount === 1
               ? 'crawl'
-              : 'crawls'}{pageData.health?.lastCrawlError
-              ? ` · ${pageData.health.lastCrawlError}`
-              : ''}
-          </span>
-          <button
-            type="button"
-            class="btn preset-filled-surface-200-800 btn-sm px-2.5 py-1 text-xs"
-            disabled={retryingCrawls || syncing}
-            onclick={handleRetryCrawls}
-          >
-            {retryingCrawls ? 'Queuing…' : 'Retry crawls'}
-          </button>
-        </div>
+              : 'crawls'}
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 && Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            <span aria-hidden="true"> · </span>
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            {pageData.feedHealth?.crawlPendingCount} full-text {pageData
+              .feedHealth?.crawlPendingCount === 1
+              ? 'crawl'
+              : 'crawls'} pending
+          {/if}
+          {#if pageData.feedHealth?.lastCrawlError}
+            <span class="block text-surface-300"
+              >{pageData.feedHealth.lastCrawlError}</span
+            >
+          {/if}
+        </p>
       {/if}
     {/snippet}
 
     {#snippet actions()}
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+        <SpinnerButton
+          bind:buttonEl={retryCrawlsButtonEl}
+          baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
+          busy={retryingCrawls}
+          label="Retry failed crawls"
+          busyLabel="Retrying crawls…"
+          onclick={handleRetryCrawls}
+        />
+      {/if}
       <SpinnerButton
         bind:buttonEl={refreshButtonEl}
         baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"

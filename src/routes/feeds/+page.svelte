@@ -6,7 +6,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     importOpmlWithToasts,
-    retryFeedCrawls,
+    retryFailedCrawls,
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -38,7 +38,7 @@
     health_stale?: boolean;
     crawl_failure_count?: number;
     crawl_pending_count?: number;
-    last_crawl_error?: string;
+    last_crawl_error?: string | null;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -71,20 +71,24 @@
   let savingCategory = $state(false);
   let retryingCrawlFeedId = $state<string | null>(null);
 
+  const openAddFeed = getContext<() => void>('openAddFeed');
+
   async function handleRetryFeedCrawls(feedId: string) {
     if (retryingCrawlFeedId) return;
     retryingCrawlFeedId = feedId;
     try {
-      const result = await retryFeedCrawls(feedId);
-      if (result) {
-        await refreshAll();
+      const queued = await retryFailedCrawls({ feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
       }
     } finally {
       retryingCrawlFeedId = null;
     }
   }
-
-  const openAddFeed = getContext<() => void>('openAddFeed');
 
   $effect(() => {
     const validIds = new Set(data.feeds.map((feed) => feed.id));
@@ -1086,9 +1090,11 @@
                       class="flex items-center justify-between gap-2 text-xs"
                     >
                       <span class="min-w-0 truncate text-surface-300">
-                        Category: {feed.category?.trim() ||
-                          'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
-                          · {feed.saved_count} saved{/if}
+                        Category: {feed.category?.trim() || 'Unsorted'}{Number(
+                          feed.saved_count || 0,
+                        ) > 0
+                          ? ` · ${feed.saved_count} saved`
+                          : ''}
                       </span>
                       <button
                         id="feed-edit-category-{feed.id}"
@@ -1146,12 +1152,9 @@
 
                 {#if Number(feed.crawl_failure_count || 0) > 0}
                   <div
-                    class="mt-3 flex items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-xs"
+                    class="mt-3 flex items-center justify-between gap-2 text-xs"
                   >
-                    <p
-                      class="min-w-0 truncate text-warning-300"
-                      title={feed.last_crawl_error || undefined}
-                    >
+                    <p class="min-w-0 line-clamp-2 text-warning-300">
                       {feed.crawl_failure_count} failed {feed.crawl_failure_count ===
                       1
                         ? 'crawl'
@@ -1161,12 +1164,15 @@
                     </p>
                     <button
                       type="button"
-                      class="btn preset-tonal min-h-6 shrink-0 px-2.5 py-1 text-xs"
+                      class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+                      aria-label={retryingCrawlFeedId === feed.id
+                        ? `Retrying crawls for ${feedLabel(feed)}`
+                        : `Retry crawls for ${feedLabel(feed)}`}
                       disabled={retryingCrawlFeedId !== null}
                       onclick={() => void handleRetryFeedCrawls(feed.id)}
                     >
                       {retryingCrawlFeedId === feed.id
-                        ? 'Queuing…'
+                        ? 'Retrying crawls'
                         : 'Retry crawls'}
                     </button>
                   </div>

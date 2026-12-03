@@ -55,7 +55,6 @@ vi.mock('#lib/offline/index.ts', () => ({
   activateOfflineUser: vi.fn(async () => undefined),
   applyMutationToArticle: vi.fn((a) => a),
   OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
-  cancelScheduledOfflineArticleBodyRefresh: vi.fn(),
   dismissBlockedOfflineMutations: vi.fn(async () => undefined),
   clearOfflinePrivateData: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => undefined),
@@ -73,7 +72,9 @@ vi.mock('#lib/offline/index.ts', () => ({
     synced: 0,
   })),
   reconcileCachedFeed: vi.fn(async () => undefined),
+  refreshOfflineArticleBodies: vi.fn(async () => 0),
   scheduleOfflineArticleBodyRefresh: vi.fn(),
+  cancelScheduledOfflineArticleBodyRefresh: vi.fn(),
 }));
 vi.mock('#lib/components/PWABanner.svelte', () => ({
   default: () => {},

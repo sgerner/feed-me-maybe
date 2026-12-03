@@ -18,6 +18,7 @@ import {
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  getArticleCrawlBatchDelayMs,
   MAX_RETRY_DELAY_MS,
   normalizeCrawlSettings,
   type AiProcessJobPayload,
@@ -49,7 +50,6 @@ export const MAX_RESUME_RECONCILE_ARTICLES = 500;
 export type ResumeFeedsOptions = {
   now?: number;
   enqueueFetch?: boolean;
-  enqueueCrawl?: boolean;
   db?: Database.Database;
 };
 
@@ -219,7 +219,6 @@ export function reconcileResumedFeeds(
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const enqueueFetch = options.enqueueFetch !== false;
-  const enqueueCrawl = options.enqueueCrawl !== false;
   const serializedFeedIds = JSON.stringify(uniqueFeedIds);
 
   const feedbackRevision = getRankingFeedbackRevision(db);
@@ -437,17 +436,7 @@ export function reconcileResumedFeeds(
     }
 
     if (row.allow_enrichment === 1) {
-      const hasProtectedSavedBody =
-        row.saved === 1 &&
-        (row.body_origin === 'crawled' ||
-          stripHtml(row.content || '').length >
-            stripHtml(row.summary || '').length);
-      if (
-        enqueueCrawl &&
-        row.fetch_full_text === 1 &&
-        row.has_any_crawl_job === 0 &&
-        !hasProtectedSavedBody
-      ) {
+      if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
           useProxy: row.use_proxy,
@@ -467,6 +456,8 @@ export function reconcileResumedFeeds(
                 );
               })();
         if (shouldCrawl) {
+          const scheduledAt =
+            now + getArticleCrawlBatchDelayMs(crawlJobsQueued);
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
             type: ARTICLE_CRAWL_JOB_TYPE,
@@ -475,9 +466,12 @@ export function reconcileResumedFeeds(
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
               useProxy: crawlSettings.useProxy,
+              ...(crawlSettings.cssSelector && row.body_origin === 'full'
+                ? { force: true }
+                : {}),
             } satisfies ArticleCrawlJobPayload),
             maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-            scheduledAt: now,
+            scheduledAt,
             createdAt: now,
           });
           crawlJobsQueued += 1;

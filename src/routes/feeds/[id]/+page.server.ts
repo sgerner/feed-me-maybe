@@ -38,7 +38,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 
   return {
     feed,
-    health: getFeedHealth(feedId, snapshotAt),
+    feedHealth: getFeedHealth(feedId, snapshotAt),
     articles: articlePage.articles,
     page: articlePage.page,
     totalPages: articlePage.totalPages,

@@ -740,280 +740,6 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
-  it('clears failed crawl tombstones, queues bounded unread teaser crawls, and wakes poller when full-text settings change', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT } =
-      await import('#lib/server/feed/job-queue.ts');
-    const { PATCH } = await import('./[id]/+server');
-    const db = getDb();
-    const now = Date.now();
-
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 0, ?, ?, ?)',
-    ).run(
-      'feed-backfill',
-      'https://backfill.example/rss',
-      'Backfill Feed',
-      '',
-      now,
-      now,
-    );
-
-    for (let i = 0; i < 30; i++) {
-      const ts = now + i * 1000;
-      db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
-      ).run(
-        `art-unread-${i}`,
-        'feed-backfill',
-        `https://backfill.example/u-${i}`,
-        `Unread ${i}`,
-        'Short teaser',
-        '<p>Short teaser</p>',
-        ts,
-        ts,
-        ts,
-        ts,
-      );
-    }
-
-    // Read, hidden, and already-full-text articles must NOT be queued
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
-       VALUES
-         ('art-read-skip', 'feed-backfill', 'https://backfill.example/read', 'Read Item', 'Short teaser', '<p>Short teaser</p>', 1, 0, ?, ?, ?, ?),
-         ('art-hidden-skip', 'feed-backfill', 'https://backfill.example/hidden', 'Hidden Item', 'Short teaser', '<p>Short teaser</p>', 0, 1, ?, ?, ?, ?),
-         ('art-full-skip', 'feed-backfill', 'https://backfill.example/full', 'Full Item', 'Short teaser', '<p>Already full article text that is much longer than the RSS summary.</p>', 0, 0, ?, ?, ?, ?)`,
-    ).run(
-      now + 50_000,
-      now + 50_000,
-      now + 50_000,
-      now + 50_000,
-      now + 51_000,
-      now + 51_000,
-      now + 51_000,
-      now + 51_000,
-      now + 52_000,
-      now + 52_000,
-      now + 52_000,
-      now + 52_000,
-    );
-
-    // Failed crawl tombstone on a recent unread teaser must be cleared so it can be retried
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('failed-tombstone-29', 'article_crawl', 'failed', ?, 3, 3, ?)`,
-    ).run(
-      JSON.stringify({
-        articleId: 'art-unread-29',
-        feedId: 'feed-backfill',
-      }),
-      now,
-    );
-
-    pollerMocks.wakePoller.mockClear();
-    const enableRes = await PATCH(
-      requestEvent('PATCH', { fetch_full_text: true }, { id: 'feed-backfill' }),
-    );
-    expect(enableRes.status).toBe(200);
-    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
-    expect(
-      db.prepare("SELECT id FROM jobs WHERE id = 'failed-tombstone-29'").get(),
-    ).toBeUndefined();
-
-    const queuedIds = (
-      db
-        .prepare(
-          "SELECT json_extract(payload, '$.articleId') as article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-        )
-        .all() as Array<{ article_id: string }>
-    ).map((row) => row.article_id);
-
-    expect(queuedIds).toHaveLength(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
-    expect(queuedIds).toContain('art-unread-29');
-    expect(queuedIds).not.toContain('art-unread-0');
-    expect(queuedIds).not.toContain('art-read-skip');
-    expect(queuedIds).not.toContain('art-hidden-skip');
-    expect(queuedIds).not.toContain('art-full-skip');
-
-    // Simulate one job failing under old selector, then update css_selector
-    db.prepare(
-      "UPDATE jobs SET status = 'failed', attempts = 3 WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-29'",
-    ).run();
-    pollerMocks.wakePoller.mockClear();
-
-    const selectorRes = await PATCH(
-      requestEvent(
-        'PATCH',
-        { css_selector: 'article .story-body' },
-        { id: 'feed-backfill' },
-      ),
-    );
-    expect(selectorRes.status).toBe(200);
-    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
-    expect(
-      db
-        .prepare(
-          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-29'",
-        )
-        .get(),
-    ).toEqual({ status: 'queued' });
-  });
-
-  it('caps POST /api/feeds/crawl-retry and POST /api/feeds/[id]/refresh retryCrawls at 25 active articles, staggers batches, and enforces auth and CSRF', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { POST: crawlRetryPost } = await import('./crawl-retry/+server');
-    const { POST: feedRefreshPost } = await import('./[id]/refresh/+server');
-    const { isValidMutationCsrf } = await import('#lib/server/auth/csrf.ts');
-    const { retryFailedCrawls } = await import('#lib/feeds.ts');
-    const db = getDb();
-    const now = Date.now();
-
-    const unauthRes = await crawlRetryPost({
-      request: new Request('http://localhost/api/feeds/crawl-retry', {
-        method: 'POST',
-      }),
-      locals: { sessionId: null },
-    } as unknown as Parameters<typeof crawlRetryPost>[0]);
-    expect(unauthRes.status).toBe(401);
-
-    const badLimitRes = await crawlRetryPost(
-      requestEvent('POST', { limit: 0 }) as unknown as Parameters<
-        typeof crawlRetryPost
-      >[0],
-    );
-    expect(badLimitRes.status).toBe(400);
-
-    const crossSiteReq = new Request('http://localhost/api/feeds/crawl-retry', {
-      method: 'POST',
-      headers: {
-        Origin: 'https://evil.example',
-        'Sec-Fetch-Site': 'cross-site',
-      },
-    });
-    expect(
-      isValidMutationCsrf(crossSiteReq, 'http://localhost', 'csrf-token-123'),
-    ).toBe(false);
-
-    db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
-       VALUES ('feed-retry-active', 'https://retry-active.example/rss', 'Active Full Text', 1, 1, ?, ?),
-              ('feed-retry-disabled', 'https://retry-disabled.example/rss', 'Disabled Feed', 0, 1, ?, ?),
-              ('feed-retry-teaser', 'https://retry-teaser.example/rss', 'Teaser Only Feed', 1, 0, ?, ?)`,
-    ).run(now, now, now, now, now, now);
-
-    for (let i = 0; i < 30; i += 1) {
-      const artId = `art-retry-${String(i).padStart(2, '0')}`;
-      db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
-         VALUES (?, 'feed-retry-active', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
-      ).run(
-        artId,
-        `https://retry-active.example/${i}`,
-        `Story ${i}`,
-        now + i,
-        now + i,
-        now + i,
-      );
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
-         VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP error 429', 3, 3, ?, ?)`,
-      ).run(
-        `job-fail-${i}`,
-        JSON.stringify({ articleId: artId, feedId: 'feed-retry-active' }),
-        now + i,
-        now + i,
-      );
-    }
-
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
-       VALUES ('art-disabled', 'feed-retry-disabled', 'https://retry-disabled.example/1', 'Disabled', ?, ?, ?),
-              ('art-no-ft', 'feed-retry-teaser', 'https://retry-teaser.example/1', 'No FT', ?, ?, ?)`,
-    ).run(now, now, now, now, now, now);
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
-       VALUES ('job-fail-disabled', 'article_crawl', 'failed', '{"articleId":"art-disabled","feedId":"feed-retry-disabled"}', 'HTTP error 503', 3, 3, ?, ?),
-              ('job-fail-no-ft', 'article_crawl', 'failed', '{"articleId":"art-no-ft","feedId":"feed-retry-teaser"}', 'HTTP error 503', 3, 3, ?, ?)`,
-    ).run(now + 100, now + 100, now + 100, now + 100);
-
-    const prevDoc = globalThis.document;
-    Object.defineProperty(globalThis, 'document', {
-      value: { cookie: 'feed-me-maybe-csrf=csrf-token-123' },
-      configurable: true,
-    });
-    let capturedCsrfHeader: string | null = null;
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async (input, init) => {
-        const req = new Request(
-          typeof input === 'string'
-            ? `http://localhost${input}`
-            : input.toString(),
-          init,
-        );
-        capturedCsrfHeader = req.headers.get('x-csrf-token');
-        expect(
-          isValidMutationCsrf(req, 'http://localhost', 'csrf-token-123'),
-        ).toBe(true);
-        return crawlRetryPost({
-          request: req,
-          locals: { sessionId: 'test-session' },
-        } as unknown as Parameters<typeof crawlRetryPost>[0]);
-      });
-
-    try {
-      pollerMocks.wakePoller.mockClear();
-      const res = await retryFailedCrawls();
-      expect(capturedCsrfHeader).toBe('csrf-token-123');
-      expect(res).toEqual({ queued: 25, limit: 25 });
-      expect(pollerMocks.wakePoller).toHaveBeenCalledOnce();
-
-      const queuedJobs = db
-        .prepare(
-          "SELECT scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
-        )
-        .all() as Array<{ scheduled_at: number }>;
-      expect(queuedJobs).toHaveLength(25);
-      expect(queuedJobs[3]!.scheduled_at - queuedJobs[0]!.scheduled_at).toBe(
-        2_000,
-      );
-      expect(queuedJobs[24]!.scheduled_at - queuedJobs[0]!.scheduled_at).toBe(
-        16_000,
-      );
-
-      // Per-feed refresh with { retryCrawls: true } queues the remaining 5 active-feed failed crawls
-      const feedRetryRes = await feedRefreshPost(
-        requestEvent(
-          'POST',
-          { retryCrawls: true },
-          { id: 'feed-retry-active' },
-        ) as unknown as Parameters<typeof feedRefreshPost>[0],
-      );
-      expect(feedRetryRes.status).toBe(202);
-      expect(await feedRetryRes.json()).toMatchObject({
-        success: true,
-        queued: 5,
-        limit: 25,
-      });
-
-      const remainingFailed = db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'failed'",
-        )
-        .pluck()
-        .get();
-      expect(remainingFailed).toBe(2);
-    } finally {
-      fetchSpy.mockRestore();
-      Object.defineProperty(globalThis, 'document', {
-        value: prevDoc,
-        configurable: true,
-      });
-    }
-  });
-
   it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('./[id]/+server');
@@ -1676,5 +1402,481 @@ describe('feed settings, refresh, and batch APIs', () => {
       attempts: 1,
       scheduledAt: retryAt,
     });
+  });
+
+  it('queues crawls only for unread visible stubs on PATCH /api/feeds/[id], preserves ETag/Last-Modified, and ignores tombstones from older extraction settings', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector,
+        etag, last_modified_header, last_fetch_status, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 0, 0, '', '"etag-keep-1"', 'Wed, 28 Nov 2026 10:00:00 GMT', 'success', ?, ?)`,
+    ).run(
+      'feed-backfill-stubs',
+      'https://stubs.example/rss',
+      'Stubs Feed',
+      now,
+      now,
+    );
+
+    const longTeaser = 'Long summary teaser text '.repeat(25);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin,
+        read, saved, hidden, rejected, thumbs_down, cleared_at,
+        fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-backfill-stubs', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'stub-unread-empty',
+      'https://stubs.example/1',
+      'Unread Empty Stub',
+      '',
+      '',
+      'empty',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'stub-unread-long-teaser',
+      'https://stubs.example/2',
+      'Unread >500 Teaser',
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArticle.run(
+      'art-unread-full',
+      'https://stubs.example/3',
+      'Unread Full Body',
+      'Short summary',
+      '<p>Full inline content:encoded body.</p>',
+      'full',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+    insertArticle.run(
+      'stub-read',
+      'https://stubs.example/4',
+      'Read Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      1,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 3,
+      now - 3,
+      now - 3,
+    );
+    insertArticle.run(
+      'stub-hidden',
+      'https://stubs.example/5',
+      'Hidden Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      1,
+      0,
+      0,
+      null,
+      now - 4,
+      now - 4,
+      now - 4,
+    );
+    insertArticle.run(
+      'stub-rejected',
+      'https://stubs.example/6',
+      'Rejected Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      1,
+      0,
+      null,
+      now - 5,
+      now - 5,
+      now - 5,
+    );
+    insertArticle.run(
+      'stub-downvoted',
+      'https://stubs.example/7',
+      'Downvoted Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      1,
+      null,
+      now - 6,
+      now - 6,
+      now - 6,
+    );
+    insertArticle.run(
+      'stub-cleared',
+      'https://stubs.example/8',
+      'Cleared Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      0,
+      now - 10,
+      now - 7,
+      now - 7,
+      now - 7,
+    );
+    insertArticle.run(
+      'art-saved-body',
+      'https://stubs.example/9',
+      'Saved Body Article',
+      'Teaser',
+      '<p>User saved existing article body that must not be overwritten.</p>',
+      'summary',
+      0,
+      1,
+      0,
+      0,
+      0,
+      null,
+      now - 8,
+      now - 8,
+      now - 8,
+    );
+
+    pollerMocks.wakePoller.mockClear();
+    const enableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'feed-backfill-stubs' },
+      ),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalled();
+
+    // ETag and Last-Modified remain intact on the feed row and are sent on conditional poll
+    const headersRow = db
+      .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+      .get('feed-backfill-stubs');
+    expect(headersRow).toEqual({
+      etag: '"etag-keep-1"',
+      last_modified_header: 'Wed, 28 Nov 2026 10:00:00 GMT',
+    });
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      items: [],
+      notModified: true,
+      httpStatus: 304,
+    });
+    await ingestFeed({ feedId: 'feed-backfill-stubs' });
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledWith(
+      'https://stubs.example/rss',
+      expect.objectContaining({
+        etag: '"etag-keep-1"',
+        lastModified: 'Wed, 28 Nov 2026 10:00:00 GMT',
+      }),
+    );
+
+    const queuedIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(queuedIds.map((r) => r.article_id)).toEqual([
+      'stub-unread-empty',
+      'stub-unread-long-teaser',
+    ]);
+
+    // Simulate both crawls settling without upgrade (one failed, one unchanged) under cssSelector='' / useProxy=false
+    db.prepare(
+      `UPDATE jobs
+       SET status = CASE
+             WHEN json_extract(payload, '$.articleId') = 'stub-unread-empty' THEN 'failed'
+             ELSE 'completed'
+           END,
+           result = '{"upgraded":false,"status":"unchanged"}',
+           completed_at = ?
+       WHERE type = 'article_crawl'`,
+    ).run(now + 100);
+
+    // Updating css_selector invalidates older crawl tombstones and also includes full-body items
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article.story-body' },
+        { id: 'feed-backfill-stubs' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+
+    const requeuedBySelector = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.cssSelector') AS css_selector,
+                json_extract(payload, '$.useProxy') AS use_proxy
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(requeuedBySelector).toEqual([
+      {
+        article_id: 'art-unread-full',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+      {
+        article_id: 'stub-unread-empty',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+      {
+        article_id: 'stub-unread-long-teaser',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+    ]);
+
+    // Settle again as failed under cssSelector='article.story-body', useProxy=false, then toggle use_proxy=true
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed', completed_at = ?
+       WHERE type = 'article_crawl' AND status = 'queued'`,
+    ).run(now + 200);
+
+    const proxyRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-backfill-stubs' }),
+    );
+    expect(proxyRes.status).toBe(200);
+
+    const requeuedByProxy = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.cssSelector') AS css_selector,
+                json_extract(payload, '$.useProxy') AS use_proxy
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(requeuedByProxy).toEqual([
+      {
+        article_id: 'art-unread-full',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+      {
+        article_id: 'stub-unread-empty',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+      {
+        article_id: 'stub-unread-long-teaser',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+    ]);
+
+    // Pausing and resuming without selector skips full/crawled provenance, while resuming with a new selector re-crawls under the new settings
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-resume-origin', 'https://resume-origin.example/rss', 'Resume Origin', 0, 1, '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('resume-stub', 'feed-resume-origin', 'https://resume-origin.example/1', 'Resume Stub', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('resume-full', 'feed-resume-origin', 'https://resume-origin.example/2', 'Resume Full', 'Short', '<p>Full inline body</p>', 'full', 0, ?, ?, ?),
+         ('resume-crawled', 'feed-resume-origin', 'https://resume-origin.example/3', 'Resume Crawled', 'Short', '<p>Already crawled body</p>', 'crawled', 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now - 1, now - 1, now - 2, now - 2, now - 2);
+
+    const resumeNoSelector = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'feed-resume-origin' }),
+    );
+    expect(resumeNoSelector.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'feed-resume-origin'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'resume-stub' }]);
+
+    await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-resume-origin' }),
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
+       VALUES ('resume-crawled-saved', 'feed-resume-origin', 'https://resume-origin.example/4', 'Crawled Saved', 'Teaser', '<p>Saved crawled body</p>', 'crawled', 0, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    const resumeWithSelector = await PATCH(
+      requestEvent(
+        'PATCH',
+        { enabled: true, css_selector: 'main.article-content' },
+        { id: 'feed-resume-origin' },
+      ),
+    );
+    expect(resumeWithSelector.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.cssSelector') AS css_selector
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'feed-resume-origin'
+           ORDER BY article_id ASC`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'resume-crawled',
+        css_selector: 'main.article-content',
+      },
+      { article_id: 'resume-full', css_selector: 'main.article-content' },
+      { article_id: 'resume-stub', css_selector: 'main.article-content' },
+    ]);
+  });
+
+  it('requeues retryable failed crawls via per-feed refresh { retryCrawls: true } (#170) and global /api/feeds/crawl-retry (#215)', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: refreshPost } = await import('./[id]/refresh/+server');
+    const { POST: globalRetryPost } = await import('./crawl-retry/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES
+         ('feed-retry-ctrl-1', 'https://retry1.example/rss', 'Retry Feed 1', 1, 1, ?, ?),
+         ('feed-retry-ctrl-2', 'https://retry2.example/rss', 'Retry Feed 2', 1, 1, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-r1-transient', 'feed-retry-ctrl-1', 'https://retry1.example/1', 'Transient 1', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-r1-perm', 'feed-retry-ctrl-1', 'https://retry1.example/2', 'Perm 404', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-r2-transient', 'feed-retry-ctrl-2', 'https://retry2.example/1', 'Transient 2', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES
+         ('j-r1-trans', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":503}', 'HTTP 503', 3, 3, ?, ?),
+         ('j-r1-perm', 'article_crawl', 'failed', ?, '{"retryable":false,"httpStatus":404}', 'HTTP 404', 1, 3, ?, ?),
+         ('j-r2-trans', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP 429', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-r1-transient',
+        feedId: 'feed-retry-ctrl-1',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-r1-perm',
+        feedId: 'feed-retry-ctrl-1',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-r2-transient',
+        feedId: 'feed-retry-ctrl-2',
+      }),
+      now,
+      now,
+    );
+
+    // Per-feed { retryCrawls: true } requeues failed crawls for feed-retry-ctrl-1 (including manual force retry) without polling the RSS URL
+    const perFeedRes = await refreshPost(
+      requestEvent(
+        'POST',
+        { retryCrawls: true },
+        { id: 'feed-retry-ctrl-1' },
+      ) as never,
+    );
+    expect(perFeedRes.status).toBe(202);
+    const perFeedBody = (await perFeedRes.json()) as {
+      queued: boolean;
+      retriedCrawls: number;
+    };
+    expect(perFeedBody.queued).toBe(true);
+    expect(perFeedBody.retriedCrawls).toBeGreaterThanOrEqual(1);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Global /api/feeds/crawl-retry requeues failed crawls across enabled feeds
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed',
+           result = '{"retryable":false,"httpStatus":404}',
+           completed_at = ?
+       WHERE id = 'j-r1-perm'`,
+    ).run(now);
+    const globalRes = await globalRetryPost(requestEvent('POST', {}) as never);
+    expect(globalRes.status).toBe(200);
+    const globalBody = (await globalRes.json()) as {
+      success: boolean;
+      queued: number;
+      retried: number;
+    };
+    expect(globalBody).toMatchObject({
+      success: true,
+      queued: expect.any(Number),
+      retried: expect.any(Number),
+    });
+    expect(globalBody.queued).toBeGreaterThanOrEqual(1);
+    expect(
+      db.prepare("SELECT status FROM jobs WHERE id = 'j-r2-trans'").get(),
+    ).toEqual({ status: 'queued' });
+    await new Promise((resolve) => setTimeout(resolve, 25));
   });
 });

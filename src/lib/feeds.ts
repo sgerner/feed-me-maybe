@@ -45,6 +45,7 @@ export type OpmlImportResult = {
   updated: number;
   unchanged: number;
   errors: string[];
+  warnings?: string[];
   updatedFeeds?: UpdatedOpmlFeed[];
 };
 
@@ -232,6 +233,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
         updated?: unknown;
         unchanged?: unknown;
         errors?: unknown;
+        warnings?: unknown;
         updatedFeeds?: unknown;
       } | null;
       if (!raw || typeof raw !== 'object') {
@@ -255,6 +257,11 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
             (message): message is string => typeof message === 'string',
           )
         : [];
+      const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
       const updatedFeeds = parseUpdatedFeeds(raw.updatedFeeds);
 
       await options.onSuccess?.({
@@ -263,6 +270,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
         updated,
         unchanged,
         errors,
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(updatedFeeds.length > 0 ? { updatedFeeds } : {}),
       });
     } catch (error) {
@@ -316,7 +324,17 @@ export function importOpmlWithToasts(
               run: options.onInspectErrors,
             }
           : undefined;
-      addToast(summary.message, summary.tone, 3000, action);
+      const hasSelectorWarnings =
+        result.errors.length === 0 &&
+        Boolean(result.warnings && result.warnings.length > 0);
+      addToast(
+        hasSelectorWarnings
+          ? `${summary.message} ${result.warnings![0]}`
+          : summary.message,
+        hasSelectorWarnings ? 'warning' : summary.tone,
+        3000,
+        action,
+      );
 
       if (result.added + result.updated > 0 || result.imported > 0) {
         await reconcileOpmlOfflineCache(options.userScope, result);
@@ -475,83 +493,67 @@ export async function syncFeed(
   }
 }
 
-export async function retryFailedCrawls(): Promise<
-  { queued: number; limit: number } | false
-> {
-  if (isOffline()) return false;
+export async function retryFailedCrawls(
+  input: string | { feedId?: string } = {},
+): Promise<{ queuedCount: number } | false> {
+  const options = typeof input === 'string' ? { feedId: input } : input;
+  if (isOffline()) {
+    addToast('Reconnect to retry failed full-text crawls', 'warning');
+    return false;
+  }
   try {
-    const res = await fetchWithCsrf('/api/feeds/crawl-retry', {
+    const endpoint = options.feedId
+      ? `/api/feeds/${encodeURIComponent(options.feedId)}/refresh`
+      : '/api/feeds/crawl-retry';
+    const body = options.feedId ? { retryCrawls: true } : {};
+    const res = await fetchWithCsrf(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-      timeoutMs: null,
+      body: JSON.stringify(body),
     });
     if (res.status === 401) {
       await redirectToLoginOnUnauthorized();
       return false;
     }
-    const data = (await res.json().catch(() => ({}))) as {
-      queued?: number;
-      limit?: number;
-      error?: string;
-    };
+    const payload = (await res.json().catch(() => null)) as {
+      queuedCount?: unknown;
+      retriedCrawls?: unknown;
+      retried?: unknown;
+      queued?: unknown;
+      error?: unknown;
+    } | null;
     if (!res.ok) {
-      addToast(data.error || 'Failed to retry article crawls', 'error');
-      return false;
+      throw new Error(
+        typeof payload?.error === 'string' && payload.error
+          ? payload.error
+          : 'Failed to retry full-text crawls',
+      );
     }
-    const queued = Number(data.queued ?? 0);
-    const limit = Number(data.limit ?? 25);
+    const rawCount =
+      payload?.queuedCount ??
+      payload?.retriedCrawls ??
+      payload?.retried ??
+      (typeof payload?.queued === 'number' ? payload.queued : 0);
+    const queuedCount =
+      typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.floor(rawCount)
+        : 0;
+    if (queuedCount > 0) {
+      addToast(
+        `Queued ${queuedCount} full-text ${queuedCount === 1 ? 'crawl' : 'crawls'} for retry`,
+        'success',
+      );
+    } else {
+      addToast('No eligible failed full-text crawls to retry', 'info');
+    }
+    return { queuedCount };
+  } catch (error) {
     addToast(
-      queued > 0
-        ? `Queued ${queued} failed article ${queued === 1 ? 'crawl' : 'crawls'} for retry`
-        : 'No failed article crawls available to retry',
-      queued > 0 ? 'success' : 'info',
+      error instanceof Error && error.message
+        ? error.message
+        : 'Failed to retry full-text crawls',
+      'error',
     );
-    return { queued, limit };
-  } catch {
-    addToast('Failed to retry article crawls', 'error');
-    return false;
-  }
-}
-
-export async function retryFeedCrawls(
-  feedId: string,
-): Promise<{ queued: number; limit: number } | false> {
-  if (isOffline()) return false;
-  try {
-    const res = await fetchWithCsrf(
-      `/api/feeds/${encodeURIComponent(feedId)}/refresh`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ retryCrawls: true }),
-        timeoutMs: null,
-      },
-    );
-    if (res.status === 401) {
-      await redirectToLoginOnUnauthorized();
-      return false;
-    }
-    const data = (await res.json().catch(() => ({}))) as {
-      queued?: number;
-      limit?: number;
-      error?: string;
-    };
-    if (!res.ok) {
-      addToast(data.error || 'Failed to retry article crawls', 'error');
-      return false;
-    }
-    const queued = Number(data.queued ?? 0);
-    const limit = Number(data.limit ?? 25);
-    addToast(
-      queued > 0
-        ? `Queued ${queued} failed article ${queued === 1 ? 'crawl' : 'crawls'} for retry`
-        : 'No failed article crawls available to retry',
-      queued > 0 ? 'success' : 'info',
-    );
-    return { queued, limit };
-  } catch {
-    addToast('Failed to retry article crawls', 'error');
     return false;
   }
 }

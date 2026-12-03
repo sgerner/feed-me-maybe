@@ -44,6 +44,7 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
@@ -835,7 +836,6 @@
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
-    let hasConnectedOnce = false;
     let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
@@ -931,6 +931,8 @@
       scheduleReconnect();
     }
 
+    let hasConnectedOnce = false;
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
@@ -949,6 +951,51 @@
           window.dispatchEvent(
             new CustomEvent('feed-me-maybe:sse-reconnected'),
           );
+          if (cachedReader?.open && cachedArticle?.id) {
+            const targetId = cachedArticle.id;
+            void fetchWithCsrf('/api/offline/articles', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: [targetId] }),
+            })
+              .then((res) =>
+                res.ok
+                  ? (res.json() as Promise<{
+                      articles?: Array<{
+                        id?: string;
+                        content?: string | null;
+                        body_origin?: string | null;
+                        image_url?: string | null;
+                      }>;
+                    }>)
+                  : null,
+              )
+              .then((payload) => {
+                const found = Array.isArray(payload?.articles)
+                  ? payload.articles.find((entry) => entry?.id === targetId)
+                  : null;
+                if (
+                  found &&
+                  cachedReader?.open &&
+                  cachedArticle?.id === targetId &&
+                  typeof found.content === 'string' &&
+                  found.content
+                ) {
+                  cachedArticle = {
+                    ...cachedArticle,
+                    content: found.content,
+                    body_origin:
+                      typeof found.body_origin === 'string'
+                        ? found.body_origin
+                        : cachedArticle.body_origin,
+                    ...(found.image_url && !cachedArticle.image_url
+                      ? { image_url: found.image_url }
+                      : {}),
+                  };
+                }
+              })
+              .catch(() => {});
+          }
         }
       };
 
@@ -995,6 +1042,7 @@
             cachedArticle = {
               ...cachedArticle,
               content: detail.content,
+              body_origin: detail.bodyOrigin ?? 'crawled',
               ...(detail.imageUrl && !cachedArticle.image_url
                 ? { image_url: detail.imageUrl }
                 : {}),
