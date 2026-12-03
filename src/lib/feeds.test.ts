@@ -4,11 +4,17 @@ const mocks = vi.hoisted(() => ({
   goto: vi.fn<() => Promise<void>>(async () => undefined),
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
+  reconcileCachedFeed: vi.fn<() => Promise<void>>(async () => undefined),
+  refreshOfflineArticleBodies: vi.fn<() => Promise<boolean>>(async () => true),
 }));
 
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
+vi.mock('#lib/offline/index.ts', () => ({
+  reconcileCachedFeed: mocks.reconcileCachedFeed,
+  refreshOfflineArticleBodies: mocks.refreshOfflineArticleBodies,
+}));
 
 import {
   buildFeedFirstPageHref,
@@ -19,6 +25,7 @@ import {
   importOpmlWithToasts,
   isErroredFeed,
   openOpmlImportPicker,
+  reconcileOpmlOfflineCache,
   resolveFeedDisplayStatus,
   syncFeed,
   syncFeeds,
@@ -120,18 +127,33 @@ describe('shared OPML import client helpers', () => {
     expect(setBusy).toHaveBeenNthCalledWith(2, false);
   });
 
-  it('emits success, info, warning, and error toasts and refreshes only when feeds were imported', async () => {
+  it('emits a single structured summary toast with optional View errors action, reconciles offline cache, and refreshes only when feeds were added or updated', async () => {
     const { inputs } = setupMockDocument();
-    const onImported = vi.fn(async () => undefined);
+    const callOrder: string[] = [];
+    mocks.reconcileCachedFeed.mockImplementation(async () => {
+      callOrder.push('reconcileCachedFeed');
+    });
+    mocks.refreshOfflineArticleBodies.mockImplementation(async () => {
+      callOrder.push('refreshOfflineArticleBodies');
+      return true;
+    });
+    const onImported = vi.fn(async () => {
+      callOrder.push('onImported');
+    });
+    const onResult = vi.fn();
+    const onInspectErrors = vi.fn();
 
     const runScenario = async (payload: unknown) => {
       let busy = false;
       mocks.fetchWithCsrf.mockResolvedValueOnce(Response.json(payload));
       importOpmlWithToasts({
+        userScope: 'admin',
         isBusy: () => busy,
         setBusy: (next) => {
           busy = next;
         },
+        onResult,
+        onInspectErrors,
         onImported,
       });
       const input = inputs.at(-1)!;
@@ -140,46 +162,115 @@ describe('shared OPML import client helpers', () => {
       expect(busy).toBe(false);
     };
 
-    // Singular success
-    await runScenario({ imported: 1, errors: [] });
+    // Added + updated success -> reconciles updated feed in IndexedDB, refreshes offline bodies, then calls onImported
+    await runScenario({
+      imported: 2,
+      added: 1,
+      updated: 1,
+      unchanged: 4,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-updated-1',
+          enabled: true,
+          title: 'Updated Feed Title',
+          openMode: 'tab',
+        },
+      ],
+    });
     expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith('/api/opml/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ opml: '<opml version="1.0"/>' }),
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'Imported 1 feed.',
+      'OPML imported: 1 added, 1 updated, 4 unchanged.',
       'success',
+      3000,
+      undefined,
     );
+    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+      'admin',
+      'feed-updated-1',
+      {
+        type: 'update',
+        enabled: true,
+        title: 'Updated Feed Title',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
+    expect(callOrder).toEqual([
+      'reconcileCachedFeed',
+      'refreshOfflineArticleBodies',
+      'onImported',
+    ]);
     expect(onImported).toHaveBeenCalledTimes(1);
 
-    // Plural with partial error -> warning + refresh
+    // Partial success with multiple errors -> single warning toast + View errors ToastAction, full errors preserved in onResult
+    mocks.addToast.mockClear();
     await runScenario({
       imported: 2,
-      errors: ['Error importing https://bad.example/rss: Invalid URL'],
+      added: 2,
+      updated: 0,
+      unchanged: 1,
+      errors: [
+        'Error importing https://bad1.example/rss: Invalid URL',
+        'Error importing https://bad2.example/rss: Blocked private IP',
+      ],
     });
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'Imported 2 feeds. Error importing https://bad.example/rss: Invalid URL',
+      'OPML import partially succeeded: 2 added, 0 updated, 1 unchanged, 2 failed.',
       'warning',
+      3000,
+      { label: 'View errors', run: onInspectErrors },
     );
+    expect(onResult).toHaveBeenLastCalledWith({
+      imported: 2,
+      added: 2,
+      updated: 0,
+      unchanged: 1,
+      errors: [
+        'Error importing https://bad1.example/rss: Invalid URL',
+        'Error importing https://bad2.example/rss: Blocked private IP',
+      ],
+    });
     expect(onImported).toHaveBeenCalledTimes(2);
 
-    // Zero imported, no errors -> info, no refresh
-    await runScenario({ imported: 0, errors: [] });
-    expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'No new feeds were imported.',
-      'info',
-    );
-    expect(onImported).toHaveBeenCalledTimes(2);
-
-    // Zero imported, with errors -> error, no refresh
+    // Zero added/updated, 3 unchanged, no errors -> info, no offline sync or refresh
+    mocks.reconcileCachedFeed.mockClear();
+    mocks.refreshOfflineArticleBodies.mockClear();
     await runScenario({
       imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 3,
+      errors: [],
+    });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'No changes needed: 0 added, 0 updated, 3 unchanged.',
+      'info',
+      3000,
+      undefined,
+    );
+    expect(mocks.reconcileCachedFeed).not.toHaveBeenCalled();
+    expect(mocks.refreshOfflineArticleBodies).not.toHaveBeenCalled();
+    expect(onImported).toHaveBeenCalledTimes(2);
+
+    // Zero added/updated, with errors -> single error toast + View errors action, no refresh
+    await runScenario({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 0,
       errors: ['Error importing https://bad.example/rss: Blocked'],
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'No new feeds were imported. Error importing https://bad.example/rss: Blocked',
+      'OPML import failed: 0 added, 0 updated, 0 unchanged, 1 failed.',
       'error',
+      3000,
+      { label: 'View errors', run: onInspectErrors },
     );
     expect(onImported).toHaveBeenCalledTimes(2);
   });
@@ -274,13 +365,19 @@ describe('shared OPML import client helpers', () => {
     await runInline(async () =>
       Response.json({
         imported: 3,
-        errors: ['Bad outline', 42],
+        added: 2,
+        updated: 1,
+        unchanged: 4,
+        errors: ['Bad outline 1', 42, 'Bad outline 2'],
       }),
     );
     expect(onStart).toHaveBeenCalledTimes(1);
     expect(onSuccess).toHaveBeenCalledWith({
       imported: 3,
-      errors: ['Bad outline'],
+      added: 2,
+      updated: 1,
+      unchanged: 4,
+      errors: ['Bad outline 1', 'Bad outline 2'],
     });
 
     // Non-JSON HTTP 500 error triggers onHttpError(undefined)
@@ -819,5 +916,49 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
       'Feed sync canceled because this feed changed',
       'info',
     );
+  });
+
+  it('aborts in-flight syncFeed when OPML import disables a feed and reconciles offline cache', async () => {
+    vi.useFakeTimers();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-opml-disabled', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const inFlightDisabled = syncFeed('feed-disabled-by-opml');
+    await vi.advanceTimersByTimeAsync(100);
+
+    await reconcileOpmlOfflineCache('admin', {
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-disabled-by-opml',
+          enabled: false,
+          title: 'Disabled via OPML',
+          openMode: 'reader',
+        },
+      ],
+    });
+
+    await expect(inFlightDisabled).resolves.toBe('canceled');
+    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+      'admin',
+      'feed-disabled-by-opml',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Disabled via OPML',
+        openMode: 'reader',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
   });
 });
