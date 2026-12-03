@@ -213,6 +213,7 @@ describe('Database initialization', () => {
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
         expect.objectContaining({ name: 'body_origin' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -307,7 +308,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]);
+      expect(versions).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -317,6 +318,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -554,11 +562,11 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 15 with single body_origin provenance', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'feed-db-v15-upgrade-'));
+  it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 16 with single body_origin provenance', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-db-v16-upgrade-'));
     const previousUrl = process.env.DATABASE_URL;
     try {
-      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 16, 22, 162)
+      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 17, 22, 162)
       //    plus #166 content_source and #110 content_extracted columns and ambiguous rows.
       const legacyPath = join(directory, 'legacy-v13.db');
       const { closeDb, registerDbFunctions } = await import('./index');
@@ -575,7 +583,7 @@ describe('Database initialization', () => {
           DELETE FROM schema_migrations WHERE version >= 14;
           INSERT INTO schema_migrations (version, name, applied_at) VALUES
             (14, 'sibling_pr_138_migration', ${now}),
-            (16, 'sibling_pr_187_migration', ${now}),
+            (17, 'sibling_pr_187_migration', ${now}),
             (22, 'sibling_pr_92_migration', ${now}),
             (162, 'sibling_pr_162_migration', ${now});
           ALTER TABLE articles ADD COLUMN content_source TEXT DEFAULT '';
@@ -809,6 +817,7 @@ describe('Database initialization', () => {
       expect(appliedVersions).toContain(14);
       expect(appliedVersions).toContain(15);
       expect(appliedVersions).toContain(16);
+      expect(appliedVersions).toContain(17);
       expect(appliedVersions).toContain(22);
       expect(appliedVersions).toContain(162);
 
@@ -983,5 +992,46 @@ describe('Database initialization', () => {
       .pluck()
       .all();
     expect(remainingJobIds).toEqual(['newest-stub-marker']);
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });

@@ -10,9 +10,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/feed/fetcher.ts', () => ({
-  fetchFeed: vi.fn(),
-}));
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    fetchFeed: vi.fn(),
+  };
+});
 vi.mock('#lib/server/sources/reddit.ts', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('#lib/server/sources/reddit.ts')>();
@@ -146,6 +151,57 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         field: 'url',
       });
     }
+  });
+
+  it('normalizes schemeless domains and Reddit shorthands on preview and multi-stream subscribe while rejecting unsafe schemes and localhost', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { fetchRedditSource } = await import('#lib/server/sources/reddit.ts');
+
+    for (const rejectedShorthand of [
+      'javascript:alert(1)',
+      'ftp://example.com/feed.xml',
+      'localhost:3000/rss.xml',
+    ]) {
+      const rejectedRes = await sendPreview({ url: rejectedShorthand });
+      expect(rejectedRes.status).toBe(400);
+    }
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://bare.example.com/rss.xml',
+      title: 'Bare Domain Feed',
+      format: 'rss',
+      items: [],
+    });
+    const barePreview = await sendPreview({ url: 'bare.example.com' });
+    expect(barePreview.status).toBe(200);
+    const bareBody = (await barePreview.json()) as FeedPreviewResponse;
+    expect(bareBody.requestedUrl).toBe('https://bare.example.com/');
+    expect(bareBody.candidates[0]?.url).toBe(
+      'https://bare.example.com/rss.xml',
+    );
+
+    vi.mocked(fetchRedditSource).mockResolvedValueOnce({
+      success: true,
+      title: 'r/typescript',
+      items: [],
+    });
+    const redditShorthandPreview = await sendPreview({ url: 'r/typescript' });
+    expect(redditShorthandPreview.status).toBe(200);
+    const redditBody =
+      (await redditShorthandPreview.json()) as FeedPreviewResponse;
+    expect(redditBody.sourceType).toBe('reddit');
+    expect(redditBody.candidates[0]?.url).toBe(
+      'https://www.reddit.com/r/typescript',
+    );
+
+    const multiCreate = await sendCreate({
+      urls: ['bare.example.com/rss.xml', 'r/typescript'],
+      category: 'Dev',
+    });
+    expect(multiCreate.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    expect(fetchRedditSource).toHaveBeenCalledTimes(1);
   });
 
   it('returns preview metadata, 30-day cadence, dormant state, and up to 5 headlines with zero DB writes, jobs, broadcasts, or webhooks', async () => {
@@ -550,6 +606,8 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
           linkTitle: 'Release Notes',
           mimeType: 'application/atom+xml',
           format: 'atom',
+          useProxy: true,
+          autoEnabledProxy: true,
           fetchResult: releasesResult,
         },
         {
@@ -623,12 +681,18 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         url: string;
         title: string;
         category: string;
+        use_proxy: number;
       }>;
     };
     expect(createdPayload.feeds).toHaveLength(2);
-    expect(createdPayload.feeds.map((f) => f.url)).toEqual([
-      'https://pub.example.com/essays.xml',
-      'https://pub.example.com/releases.atom',
+    expect(
+      createdPayload.feeds.map((f) => ({
+        url: f.url,
+        use_proxy: f.use_proxy,
+      })),
+    ).toEqual([
+      { url: 'https://pub.example.com/essays.xml', use_proxy: 0 },
+      { url: 'https://pub.example.com/releases.atom', use_proxy: 1 },
     ]);
     expect(
       createdPayload.feeds.every((f) => f.category === 'Engineering'),
@@ -826,6 +890,363 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     expect(crawlJobs).toEqual([
       { css_selector: 'article .post-body', status: 'queued' },
       { css_selector: 'article .post-body', status: 'queued' },
+    ]);
+  });
+
+  it('preserves lazy sanitization getters in consolidated preview cache and protects distinct stream link titles across polls', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { attachLazySanitizedBodies, fetchFeed, getRawFetchedItemBodies } =
+      await import('#lib/server/feed/fetcher.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    let lazyGetterEvaluations = 0;
+    const lazyItem = attachLazySanitizedBodies(
+      {
+        guid: 'lazy-1',
+        url: 'https://shared.example.com/posts/1',
+        title: 'Lazy Post',
+        publishedAt: new Date(nowMs - DAY_MS),
+        categories: [],
+      },
+      {
+        rawSummary: '<p>Summary body</p>',
+        summaryBase: 'https://shared.example.com',
+        rawContent: '<p>Full HTML content</p>',
+        contentBase: 'https://shared.example.com',
+      },
+    );
+    const origDescriptor = Object.getOwnPropertyDescriptor(
+      lazyItem,
+      'content',
+    )!;
+    Object.defineProperty(lazyItem, 'content', {
+      ...origDescriptor,
+      get() {
+        lazyGetterEvaluations += 1;
+        return origDescriptor.get?.call(this);
+      },
+    });
+
+    const mainFetch = {
+      success: true,
+      subscriptionUrl: 'https://shared.example.com/posts.xml',
+      title: 'Shared Site Title',
+      format: 'rss' as const,
+      items: [lazyItem],
+    };
+    const commentsFetch = {
+      success: true,
+      subscriptionUrl: 'https://shared.example.com/comments.atom',
+      title: 'Shared Site Title',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...mainFetch,
+      discoveredFeeds: [
+        {
+          url: 'https://shared.example.com/posts.xml',
+          linkTitle: 'Main Articles',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: mainFetch,
+        },
+        {
+          url: 'https://shared.example.com/comments.atom',
+          linkTitle: 'Reader Comments',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: commentsFetch,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({ url: 'https://shared.example.com' });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(
+      previewBody.candidates.map((c) => ({
+        url: c.url,
+        title: c.title,
+        hasStreamTitle: c.hasStreamTitle,
+      })),
+    ).toEqual([
+      {
+        url: 'https://shared.example.com/posts.xml',
+        title: 'Main Articles',
+        hasStreamTitle: true,
+      },
+      {
+        url: 'https://shared.example.com/comments.atom',
+        title: 'Reader Comments',
+        hasStreamTitle: true,
+      },
+    ]);
+
+    // Previewing and cloning into/out of the consolidated cache must NOT eagerly evaluate lazy content getters
+    expect(lazyGetterEvaluations).toBe(0);
+    const cachedPosts = getCachedFeedPreview(
+      'https://shared.example.com/posts.xml',
+      'https://proxy.example.workers.dev',
+      Date.now(),
+    );
+    expect(cachedPosts).not.toBeNull();
+    expect(lazyGetterEvaluations).toBe(0);
+    const cachedItem = cachedPosts!.fetchResult.items[0]!;
+    expect(
+      typeof Object.getOwnPropertyDescriptor(cachedItem, 'content')?.get,
+    ).toBe('function');
+    expect(getRawFetchedItemBodies(cachedItem)).toEqual({
+      rawSummary: '<p>Summary body</p>',
+      summaryBase: 'https://shared.example.com',
+      rawContent: '<p>Full HTML content</p>',
+      contentBase: 'https://shared.example.com',
+    });
+
+    // Confirm both streams within TTL -> stream-specific <link title> saved with custom_title = 1
+    const createRes = await sendCreate({
+      urls: [
+        'https://shared.example.com/posts.xml',
+        'https://shared.example.com/comments.atom',
+      ],
+      discover: false,
+    });
+    expect(createRes.status).toBe(201);
+    const createdBody = (await createRes.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        title: string;
+        custom_title: number;
+      }>;
+    };
+    expect(
+      createdBody.feeds.map((f) => ({
+        url: f.url,
+        title: f.title,
+        custom_title: f.custom_title,
+      })),
+    ).toEqual([
+      {
+        url: 'https://shared.example.com/posts.xml',
+        title: 'Main Articles',
+        custom_title: 1,
+      },
+      {
+        url: 'https://shared.example.com/comments.atom',
+        title: 'Reader Comments',
+        custom_title: 1,
+      },
+    ]);
+
+    // Subsequent background poll returning shared <channel><title> does not clobber stream title
+    const commentsFeedId = createdBody.feeds[1]!.id;
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://shared.example.com/comments.atom',
+      title: 'Shared Site Title',
+      format: 'atom',
+      items: [],
+    });
+    const ingestRes = await ingestFeed({
+      feedId: commentsFeedId,
+      force: true,
+    });
+    expect(ingestRes.success).toBe(true);
+    expect(fetchFeed).toHaveBeenCalledTimes(2);
+    const refreshedRow = db
+      .prepare('SELECT title, custom_title FROM feeds WHERE id = ?')
+      .get(commentsFeedId) as { title: string; custom_title: number };
+    expect(refreshedRow).toEqual({
+      title: 'Reader Comments',
+      custom_title: 1,
+    });
+  });
+
+  it('recovers from stale preview cache expiry using direct stream fetches (discover: false), per-candidate proxy fallback, and stream titles', async () => {
+    const startMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(startMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const jsonStream = {
+      success: true,
+      subscriptionUrl: 'https://negotiated.example.com/feed',
+      title: 'Negotiated Site',
+      format: 'json' as const,
+      items: [
+        {
+          guid: 'j-1',
+          url: 'https://negotiated.example.com/1',
+          title: 'JSON Item 1',
+          categories: [],
+        },
+      ],
+    };
+    const blockedRssStream = {
+      success: true,
+      subscriptionUrl: 'https://negotiated.example.com/releases.xml',
+      title: 'Negotiated Site',
+      format: 'rss' as const,
+      items: [
+        {
+          guid: 'r-1',
+          url: 'https://negotiated.example.com/r1',
+          title: 'Release 1',
+          categories: [],
+        },
+      ],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...jsonStream,
+      discoveredFeeds: [
+        {
+          url: 'https://negotiated.example.com/feed',
+          linkTitle: 'JSON Dispatch',
+          mimeType: 'application/feed+json',
+          format: 'json',
+          useProxy: false,
+          autoEnabledProxy: false,
+          fetchResult: jsonStream,
+        },
+        {
+          url: 'https://negotiated.example.com/releases.xml',
+          linkTitle: 'Security Advisories',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          useProxy: true,
+          autoEnabledProxy: true,
+          fetchResult: blockedRssStream,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://negotiated.example.com',
+    });
+    expect(previewRes.status).toBe(200);
+
+    // Let the 5-minute preview cache expire before the user clicks Add feeds
+    vi.advanceTimersByTime(PREVIEW_CACHE_TTL_MS + 5_000);
+    expect(
+      getCachedFeedPreview(
+        'https://negotiated.example.com/feed',
+        'https://proxy.example.workers.dev',
+        Date.now(),
+      ),
+    ).toBeNull();
+
+    const observedCalls: Array<{
+      url: string;
+      discover?: boolean;
+      proxyBaseUrl?: string;
+    }> = [];
+    vi.mocked(fetchFeed).mockImplementation(async (url, opts) => {
+      observedCalls.push({
+        url,
+        discover: opts?.discover,
+        proxyBaseUrl: opts?.proxyBaseUrl,
+      });
+      // If discover were true, a content-negotiated endpoint serving HTML + <link rel="alternate">
+      // would return multiple discoveredFeeds and break confirmation.
+      if (opts?.discover !== false) {
+        return {
+          ...jsonStream,
+          discoveredFeeds: [
+            {
+              url: 'https://negotiated.example.com/feed',
+              mimeType: 'application/feed+json',
+              format: 'json',
+              fetchResult: jsonStream,
+            },
+            {
+              url: 'https://negotiated.example.com/releases.xml',
+              mimeType: 'application/rss+xml',
+              format: 'rss',
+              fetchResult: blockedRssStream,
+            },
+          ],
+        };
+      }
+      if (url === 'https://negotiated.example.com/feed') {
+        return jsonStream;
+      }
+      if (url === 'https://negotiated.example.com/releases.xml') {
+        if (!opts?.proxyBaseUrl) {
+          return {
+            success: false,
+            items: [],
+            httpStatus: 403,
+            error: 'Direct fetch blocked by WAF',
+          };
+        }
+        return blockedRssStream;
+      }
+      return { success: false, items: [], error: 'Unexpected URL' };
+    });
+
+    const staleConfirmRes = await sendCreate({
+      urls: [
+        'https://negotiated.example.com/feed',
+        'https://negotiated.example.com/releases.xml',
+      ],
+      discover: false,
+      candidateTitles: {
+        'https://negotiated.example.com/feed': 'JSON Dispatch',
+        'https://negotiated.example.com/releases.xml': 'Security Advisories',
+      },
+      category: 'Security',
+    });
+    expect(staleConfirmRes.status).toBe(201);
+    const staleBody = (await staleConfirmRes.json()) as {
+      feeds: Array<{
+        url: string;
+        title: string;
+        custom_title: number;
+        use_proxy: number;
+        category: string;
+      }>;
+    };
+    expect(staleBody.feeds).toMatchObject([
+      {
+        url: 'https://negotiated.example.com/feed',
+        title: 'JSON Dispatch',
+        custom_title: 1,
+        use_proxy: 0,
+        category: 'Security',
+      },
+      {
+        url: 'https://negotiated.example.com/releases.xml',
+        title: 'Security Advisories',
+        custom_title: 1,
+        use_proxy: 1,
+        category: 'Security',
+      },
+    ]);
+    expect(observedCalls).toEqual([
+      {
+        url: 'https://negotiated.example.com/feed',
+        discover: false,
+        proxyBaseUrl: undefined,
+      },
+      {
+        url: 'https://negotiated.example.com/releases.xml',
+        discover: false,
+        proxyBaseUrl: undefined,
+      },
+      {
+        url: 'https://negotiated.example.com/releases.xml',
+        discover: false,
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      },
     ]);
   });
 });

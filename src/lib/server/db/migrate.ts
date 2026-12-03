@@ -753,12 +753,37 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 15,
-    name: 'article_body_origin_provenance',
+    version: 14,
+    name: 'article_job_lookup_index',
     apply: (db) => {
       db.prepare(
-        "DELETE FROM schema_migrations WHERE version = 14 AND name = 'article_body_origin_provenance'",
+        `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+         ON jobs(
+           type,
+           CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END,
+           status
+         )`,
       ).run();
+    },
+  },
+  {
+    version: 15,
+    name: 'articles_comments_url',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET comments_url = url
+        WHERE (comments_url IS NULL OR comments_url = '')
+          AND url LIKE '%reddit.com/%/comments/%'
+      `);
+    },
+  },
+  {
+    version: 16,
+    name: 'article_body_origin_provenance',
+    apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
 
       if (hasColumn(db, 'articles', 'content_source')) {
@@ -903,6 +928,9 @@ function runVersionedMigrations(): void {
   db.prepare(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)',
   ).run();
+  db.prepare(
+    "DELETE FROM schema_migrations WHERE name = 'article_body_origin_provenance' AND version != 16",
+  ).run();
 
   for (const migration of migrations) {
     const applied = db
@@ -949,6 +977,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
@@ -1057,6 +1086,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.articleId') END,
+       status
+     )`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

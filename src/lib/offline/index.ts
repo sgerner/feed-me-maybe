@@ -3,6 +3,7 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
@@ -13,10 +14,13 @@ export {
   scheduleOfflineArticleBodyRefresh,
 } from './store';
 export {
+  dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
+  OFFLINE_OUTBOX_CHANGE_EVENT,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
+  type OfflineOutboxChangeDetail,
 } from './outbox';
 export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
