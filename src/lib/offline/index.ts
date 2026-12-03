@@ -17,13 +17,16 @@ export {
 } from './store';
 export {
   clearSupersededOfflineMutations,
+  dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   isOfflineQueueDrained,
+  OFFLINE_OUTBOX_CHANGE_EVENT,
   removeOfflineMutationsForArticles,
   resetPendingOfflineMutations,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
+  type OfflineOutboxChangeDetail,
 } from './outbox';
 export { installOfflineSync } from './sync';
 export {

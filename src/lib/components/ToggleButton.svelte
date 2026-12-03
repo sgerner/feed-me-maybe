@@ -1,6 +1,9 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type { HTMLButtonAttributes } from 'svelte/elements';
+  import type {
+    HTMLButtonAttributes,
+    MouseEventHandler,
+  } from 'svelte/elements';
   import {
     createToggleLabelInvariant,
     resolveToggleButtonContract,
@@ -8,7 +11,12 @@
 
   type BaseButtonAttributes = Omit<
     HTMLButtonAttributes,
-    'type' | 'aria-pressed' | 'aria-label' | 'aria-labelledby' | 'children'
+    | 'type'
+    | 'disabled'
+    | 'aria-pressed'
+    | 'aria-label'
+    | 'aria-labelledby'
+    | 'children'
   >;
 
   interface Props extends BaseButtonAttributes {
@@ -16,6 +24,9 @@
     label: string;
     accessibleLabel?: string;
     iconOnly?: boolean;
+    busy?: boolean;
+    disabled?: boolean;
+    buttonEl?: HTMLButtonElement | null;
     labelClass?: string;
     pressedClass?: string;
     unpressedClass?: string;
@@ -28,12 +39,18 @@
     label,
     accessibleLabel,
     iconOnly = false,
+    busy = false,
+    disabled = false,
+    buttonEl = $bindable<HTMLButtonElement | null>(null),
     labelClass,
     pressedClass = '',
     unpressedClass = '',
     contextKey,
     icon,
     class: className = '',
+    onclick,
+    'aria-busy': ariaBusyProp,
+    'aria-disabled': ariaDisabledProp,
     ...restProps
   }: Props = $props();
 
@@ -46,6 +63,16 @@
       accessibleLabel,
       iconOnly,
     }),
+  );
+
+  const isBusy = $derived(
+    Boolean(busy) || ariaBusyProp === true || ariaBusyProp === 'true',
+  );
+  const isInactive = $derived(
+    isBusy ||
+      Boolean(disabled) ||
+      ariaDisabledProp === true ||
+      ariaDisabledProp === 'true',
   );
 
   $effect.pre(() => {
@@ -62,14 +89,30 @@
       .filter(Boolean)
       .join(' '),
   );
+
+  const handleClick: MouseEventHandler<HTMLButtonElement> = (event) => {
+    if (
+      isInactive ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    onclick?.(event);
+  };
 </script>
 
 <button
   {...restProps}
+  bind:this={buttonEl}
   type="button"
   class={resolvedClass || undefined}
   aria-pressed={contract.ariaPressed}
   aria-label={contract.ariaLabel}
+  aria-disabled={isInactive}
+  aria-busy={isBusy}
+  onclick={handleClick}
 >
   {#if icon}
     {@render icon()}

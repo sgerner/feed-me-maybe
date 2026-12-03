@@ -5,14 +5,22 @@ import { describe, expect, it } from 'vitest';
 import { renderContent } from './format';
 import {
   clampSpeechRate,
+  clearActiveSpeechBlockState,
   DEFAULT_SPEECH_RATE,
   extractReaderSpeechBlocks,
   findInitialSpeechBlockIndex,
+  formatPausedSpeechStatus,
+  formatSpeechJumpMenuLabels,
+  formatSpeechJumpToolbarLabel,
   formatSpeechRate,
+  formatSpokenBlockDescription,
+  isScrollViewportAtCompletion,
   isSpeechSkipIgnoredTarget,
   MAX_SPEECH_CHUNK_LENGTH,
   parseStoredSpeechRate,
+  READER_SPEECH_DESCRIPTION_ID,
   resolveReaderSpeechShortcut,
+  setActiveSpeechBlockState,
   splitTextIntoSpeechChunks,
   type ReaderSpeechShortcutContext,
 } from './reader-tts';
@@ -158,6 +166,96 @@ describe('extractReaderSpeechBlocks', () => {
   });
 });
 
+describe('spoken block ARIA state and label helpers', () => {
+  it('syncs aria-current="step" and token-safe aria-describedby without clobbering existing tokens or aria-current="location"', () => {
+    const { document } = parseHTML(
+      `<article>
+        <p id="plain-p">Plain paragraph.</p>
+        <p id="annotated-p" aria-describedby="fn-1 note-2">Annotated paragraph.</p>
+        <a id="outline-link" href="#sec-1" aria-current="location">Section 1</a>
+      </article>`,
+    );
+    const plainP = document.getElementById('plain-p')!;
+    const annotatedP = document.getElementById('annotated-p')!;
+    const outlineLink = document.getElementById('outline-link')!;
+
+    setActiveSpeechBlockState(plainP);
+    setActiveSpeechBlockState(plainP);
+    expect(plainP.getAttribute('data-tts-active')).toBe('true');
+    expect(plainP.getAttribute('aria-current')).toBe('step');
+    expect(plainP.getAttribute('aria-describedby')).toBe(
+      READER_SPEECH_DESCRIPTION_ID,
+    );
+
+    clearActiveSpeechBlockState(plainP);
+    expect(plainP.hasAttribute('data-tts-active')).toBe(false);
+    expect(plainP.hasAttribute('aria-current')).toBe(false);
+    expect(plainP.hasAttribute('aria-describedby')).toBe(false);
+
+    setActiveSpeechBlockState(annotatedP);
+    expect(annotatedP.getAttribute('aria-current')).toBe('step');
+    expect(annotatedP.getAttribute('aria-describedby')).toBe(
+      `fn-1 note-2 ${READER_SPEECH_DESCRIPTION_ID}`,
+    );
+
+    clearActiveSpeechBlockState(annotatedP);
+    expect(annotatedP.hasAttribute('data-tts-active')).toBe(false);
+    expect(annotatedP.hasAttribute('aria-current')).toBe(false);
+    expect(annotatedP.getAttribute('aria-describedby')).toBe('fn-1 note-2');
+
+    clearActiveSpeechBlockState(outlineLink);
+    expect(outlineLink.getAttribute('aria-current')).toBe('location');
+  });
+
+  it('formats active descriptions, silences live status while speaking, and includes block counts in jump labels', () => {
+    expect(formatSpokenBlockDescription('idle', 0, 5)).toBe('');
+    expect(formatSpokenBlockDescription('speaking', 0, 5)).toBe(
+      'Currently reading aloud, block 1 of 5',
+    );
+    expect(formatSpokenBlockDescription('paused', 2, 5)).toBe(
+      'Paused reading aloud, block 3 of 5',
+    );
+
+    expect(
+      formatPausedSpeechStatus('speaking', 1, 4, {
+        text: 'Spoken paragraph',
+        isTitle: false,
+      }),
+    ).toBe('');
+    expect(
+      formatPausedSpeechStatus('idle', 1, 4, {
+        text: 'Spoken paragraph',
+        isTitle: false,
+      }),
+    ).toBe('');
+    expect(
+      formatPausedSpeechStatus('paused', 1, 4, {
+        text: 'Core Principles',
+        isTitle: false,
+      }),
+    ).toBe('Paused reading aloud, block 2 of 4: Core Principles');
+
+    const longText = 'word '.repeat(30).trim();
+    const truncatedStatus = formatPausedSpeechStatus('paused', 0, 3, {
+      text: longText,
+      isTitle: false,
+    });
+    expect(truncatedStatus).toMatch(
+      /^Paused reading aloud, block 1 of 3: word .*…$/,
+    );
+
+    expect(formatSpeechJumpToolbarLabel(0, 0)).toBe('Jump to spoken block');
+    expect(formatSpeechJumpToolbarLabel(1, 8)).toBe(
+      'Jump to spoken block (2 of 8)',
+    );
+    expect(formatSpeechJumpMenuLabels(1, 8)).toEqual({
+      visibleLabel: 'Jump (2/8)',
+      ariaLabel: 'Jump (2/8) to spoken block',
+      title: 'Jump to spoken block (2 of 8)',
+    });
+  });
+});
+
 describe('findInitialSpeechBlockIndex', () => {
   function attachRect(
     el: HTMLElement,
@@ -177,12 +275,13 @@ describe('findInitialSpeechBlockIndex', () => {
       }) as DOMRect;
   }
 
-  it('starts at index 0 (headline) when #main-content is at the top, and selects the block near viewport center when scrolled', () => {
+  it('starts at index 0 when near the top (including 25px and 60px offsets) and selects the topmost prose block below the top reading margin when scrolled', () => {
     const { document } = parseHTML(
       `<article>
         <h1 id="title">Article Title</h1>
         <div id="content">
-          <p id="p1">Intro paragraph.</p>
+          <p id="p0">Clipped upper paragraph.</p>
+          <p id="p1">Topmost readable paragraph.</p>
           <p id="p2">${'Centered paragraph sentence. '.repeat(90)}</p>
           <p id="p3">Following paragraph.</p>
         </div>
@@ -190,6 +289,7 @@ describe('findInitialSpeechBlockIndex', () => {
     );
     const titleEl = document.getElementById('title')!;
     const contentEl = document.getElementById('content')!;
+    const p0 = document.getElementById('p0')!;
     const p1 = document.getElementById('p1')!;
     const p2 = document.getElementById('p2')!;
     const p3 = document.getElementById('p3')!;
@@ -203,32 +303,142 @@ describe('findInitialSpeechBlockIndex', () => {
 
     // Unscrolled at top of #main-content: starts at title (index 0)
     attachRect(titleEl, { top: 140, bottom: 190 });
-    attachRect(p1, { top: 220, bottom: 320 });
-    attachRect(p2, { top: 350, bottom: 540 });
-    attachRect(p3, { top: 570, bottom: 680 });
+    attachRect(p0, { top: 210, bottom: 260 });
+    attachRect(p1, { top: 280, bottom: 350 });
+    attachRect(p2, { top: 380, bottom: 560 });
+    attachRect(p3, { top: 590, bottom: 700 });
 
     const unscrolledMain = {
       scrollTop: 0,
+      scrollHeight: 2000,
       clientHeight: 800,
       getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
     };
     expect(findInitialSpeechBlockIndex(blocks, unscrolledMain)).toBe(0);
 
-    // Scrolled partway down: viewport center is 400 -> selects first chunk of p2
+    // Minor 25px scroll nudge: title remains visible near top -> starts at index 0 (not centerY p2)
+    attachRect(titleEl, { top: 115, bottom: 165 });
+    attachRect(p0, { top: 185, bottom: 235 });
+    attachRect(p1, { top: 255, bottom: 325 });
+    attachRect(p2, { top: 355, bottom: 535 });
+    attachRect(p3, { top: 565, bottom: 675 });
+    expect(
+      findInitialSpeechBlockIndex(blocks, {
+        ...unscrolledMain,
+        scrollTop: 25,
+      }),
+    ).toBe(0);
+
+    // Minor 60px scroll nudge with visible title: still starts at index 0
+    attachRect(titleEl, { top: 80, bottom: 130 });
+    attachRect(p0, { top: 150, bottom: 200 });
+    attachRect(p1, { top: 220, bottom: 290 });
+    attachRect(p2, { top: 320, bottom: 500 });
+    expect(
+      findInitialSpeechBlockIndex(blocks, {
+        ...unscrolledMain,
+        scrollTop: 60,
+      }),
+    ).toBe(0);
+
+    // 60px scroll on compact header where title scrolled into top margin: selects topmost prose block (p0), not midpoint p2
+    attachRect(titleEl, { top: -20, bottom: 24 });
+    attachRect(p0, { top: 48, bottom: 130 });
+    attachRect(p1, { top: 155, bottom: 240 });
+    attachRect(p2, { top: 360, bottom: 540 });
+    const firstP0Index = blocks.findIndex((b) => b.element === p0);
+    expect(
+      findInitialSpeechBlockIndex(blocks, {
+        ...unscrolledMain,
+        scrollTop: 60,
+      }),
+    ).toBe(firstP0Index);
+
+    // Scrolled partway down: skips p0 clipped inside top reading margin (bottom 24 <= 40) and selects topmost prose p1 (not midpoint p2)
     attachRect(titleEl, { top: -480, bottom: -430 });
+    attachRect(p0, { top: -80, bottom: 24 });
     attachRect(p1, { top: 80, bottom: 210 });
     attachRect(p2, { top: 360, bottom: 560 });
     attachRect(p3, { top: 590, bottom: 710 });
 
     const scrolledMain = {
       scrollTop: 620,
+      scrollHeight: 2000,
       clientHeight: 800,
       getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
     };
-    const firstP2Index = blocks.findIndex((b) => b.element === p2);
+    const firstP1Index = blocks.findIndex((b) => b.element === p1);
     expect(findInitialSpeechBlockIndex(blocks, scrolledMain)).toBe(
-      firstP2Index,
+      firstP1Index,
     );
+  });
+
+  it('restarts at index 0 when scroll progress reaches completion or completed option is set', () => {
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="title">Completed Essay</h1>
+        <div id="content">
+          <p id="p1">Opening paragraph.</p>
+          <p id="p2">Middle paragraph.</p>
+          <p id="p3">Final paragraph at the bottom.</p>
+        </div>
+      </article>`,
+    );
+    const titleEl = document.getElementById('title')!;
+    const contentEl = document.getElementById('content')!;
+    const p1 = document.getElementById('p1')!;
+    const p2 = document.getElementById('p2')!;
+    const p3 = document.getElementById('p3')!;
+
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: 'Completed Essay',
+      titleElement: titleEl,
+    });
+
+    attachRect(titleEl, { top: -1150, bottom: -1100 });
+    attachRect(p1, { top: -980, bottom: -840 });
+    attachRect(p2, { top: 120, bottom: 320 });
+    attachRect(p3, { top: 360, bottom: 560 });
+
+    const atBottomMain = {
+      scrollTop: 1200,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
+    };
+
+    expect(isScrollViewportAtCompletion(atBottomMain)).toBe(true);
+    expect(
+      isScrollViewportAtCompletion({
+        ...atBottomMain,
+        scrollTop: 600,
+      }),
+    ).toBe(false);
+    expect(
+      isScrollViewportAtCompletion(
+        {
+          ...atBottomMain,
+          scrollTop: 600,
+        },
+        100,
+      ),
+    ).toBe(true);
+
+    expect(findInitialSpeechBlockIndex(blocks, atBottomMain)).toBe(0);
+    expect(
+      findInitialSpeechBlockIndex(
+        blocks,
+        { ...atBottomMain, scrollTop: 950 },
+        { completed: true },
+      ),
+    ).toBe(0);
+    expect(
+      findInitialSpeechBlockIndex(
+        blocks,
+        { ...atBottomMain, scrollTop: 950 },
+        { readingProgress: 100 },
+      ),
+    ).toBe(0);
   });
 });
 
@@ -424,9 +634,12 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
     ).toBeNull();
   });
 
-  it('styles [data-tts-active="true"] in app.css and documents speech shortcuts in KeyboardShortcuts.svelte', () => {
+  it('styles [data-tts-active="true"] with an inset :focus-visible outline and responsive speech bar in app.css and documents speech shortcuts in KeyboardShortcuts.svelte', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
     expect(css).toMatch(/\.prose-glass \[data-tts-active=['"]true['"]\]/);
+    expect(css).toMatch(
+      /\.prose-glass \[data-tts-active=['"]true['"]\]:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/,
+    );
 
     const shortcutsModal = readFileSync(
       resolve(process.cwd(), 'src/lib/components/KeyboardShortcuts.svelte'),
@@ -437,5 +650,20 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
     expect(shortcutsModal).toContain("key: ','");
     expect(shortcutsModal).toContain("key: '.'");
     expect(shortcutsModal).toContain('speech, and article triage shortcuts');
+
+    // Tablet (<1024px) stacks .reader-action-bar-tts and elevates --fmm-reader-toast-bottom; >=1024px uses single row
+    expect(css).toContain('--fmm-reader-toast-bottom');
+    expect(css).toContain(
+      'max-width: min(56rem, calc(100vw - var(--fmm-sidebar-width) - 4rem))',
+    );
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*1024px\)\s*\{[\s\S]*?\.reader-action-bar-tts\s*\{[\s\S]*?flex-direction:\s*row;/,
+    );
+
+    const layoutSvelte = readFileSync(
+      resolve(process.cwd(), 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+    expect(layoutSvelte).toContain('bottom-[var(--fmm-reader-toast-bottom)]');
   });
 });

@@ -1,0 +1,1655 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { parseHTML } from 'linkedom';
+import { compile } from 'svelte/compiler';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
+
+interface ReaderBundleModule {
+  mount: (
+    component: unknown,
+    options: {
+      target: Element;
+      props?: Record<string, unknown>;
+      context?: Map<unknown, unknown>;
+    },
+  ) => Record<string, unknown>;
+  unmount: (component: Record<string, unknown>) => Promise<void> | void;
+  flushSync: (fn?: () => void) => void;
+  tick: () => Promise<void>;
+  settled: () => Promise<void>;
+  createPageProps: (initial: Record<string, unknown>) => {
+    data: Record<string, unknown>;
+    setArticle: (next: Record<string, unknown>) => void;
+  };
+  setMockUrl: (href: string) => void;
+  Page: unknown;
+}
+
+interface MockUtterance {
+  text: string;
+  rate: number;
+  lang: string;
+  onstart: (() => void) | null;
+  onpause: (() => void) | null;
+  onresume: (() => void) | null;
+  onend: (() => void) | null;
+  onerror: ((event?: { error?: string }) => void) | null;
+}
+
+type ReaderTestMocks = {
+  fetchWithCsrf: ReturnType<typeof vi.fn>;
+  goto: ReturnType<typeof vi.fn>;
+  refreshAll: ReturnType<typeof vi.fn>;
+  invalidate: ReturnType<typeof vi.fn>;
+  addToast: ReturnType<typeof vi.fn>;
+};
+
+declare global {
+  var __readerFocusTestMocks: ReaderTestMocks | undefined;
+}
+
+const GLOBAL_DOM_KEYS = [
+  'window',
+  'document',
+  'navigator',
+  'localStorage',
+  'sessionStorage',
+  'location',
+  'Element',
+  'HTMLElement',
+  'HTMLButtonElement',
+  'HTMLDetailsElement',
+  'HTMLMediaElement',
+  'SVGElement',
+  'Node',
+  'Text',
+  'Comment',
+  'DocumentFragment',
+  'Event',
+  'CustomEvent',
+  'SpeechSynthesisUtterance',
+  'getComputedStyle',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+] as const;
+
+function createStorageMock(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+function createSampleArticle(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'art-1',
+    url: 'https://example.com/articles/art-1',
+    title: 'Accessible Reader Controls',
+    author: 'Ada Lovelace',
+    summary: '<p>Short summary text.</p>',
+    content:
+      '<p>First paragraph of the article.</p><p>Second paragraph of the article.</p>',
+    feed_id: 'feed-1',
+    feed_title: 'Systems Weekly',
+    saved: false,
+    read: false,
+    thumbs_up: false,
+    thumbs_down: false,
+    hidden: false,
+    explicitly_hidden: false,
+    rejected: false,
+    archive_url: 'https://archive.example/art-1',
+    ...overrides,
+  };
+}
+
+function installReaderDom() {
+  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of GLOBAL_DOM_KEYS) {
+    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body><main id="main-content" tabindex="-1"></main></body></html>',
+  );
+  const { window, document, Event, CustomEvent } = parsed;
+
+  Object.defineProperty(window.Node.prototype, 'firstChild', {
+    configurable: true,
+    get(this: { childNodes?: unknown[] } | null) {
+      return this?.childNodes?.[0] ?? null;
+    },
+  });
+  Object.defineProperty(window.Node.prototype, 'nextSibling', {
+    configurable: true,
+    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
+      const parent = this?.parentNode;
+      if (!parent) return null;
+      const siblings = parent.childNodes;
+      const index = siblings.indexOf(this);
+      return index >= 0 ? (siblings[index + 1] ?? null) : null;
+    },
+  });
+
+  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
+    addEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => void;
+    removeEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ) => void;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const listenerMap = new WeakMap<
+    EventListener,
+    WeakMap<object, EventListener>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    listenerOptions?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, listenerOptions);
+    }
+    let byTarget = listenerMap.get(listener);
+    if (!byTarget) {
+      byTarget = new WeakMap();
+      listenerMap.set(listener, byTarget);
+    }
+    let wrapped = byTarget.get(this);
+    if (!wrapped) {
+      wrapped = (ev: Event) => listener.call(this, ev);
+      byTarget.set(this, wrapped);
+    }
+    const capture =
+      typeof listenerOptions === 'object'
+        ? Boolean(listenerOptions?.capture)
+        : listenerOptions;
+    return origAdd.call(this, type, wrapped, capture);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    listenerOptions?: boolean | EventListenerOptions,
+  ) {
+    const wrapped =
+      typeof listener === 'function'
+        ? (listenerMap.get(listener)?.get(this) ?? listener)
+        : listener;
+    const capture =
+      typeof listenerOptions === 'object'
+        ? Boolean(listenerOptions?.capture)
+        : listenerOptions;
+    return origRemove.call(this, type, wrapped, capture);
+  };
+
+  // Track real browser focus behavior: focusing a disconnected or natively
+  // disabled control fails, and unmounting/disabling the active element drops
+  // document.activeElement to BODY.
+  let focusedElement: Element | null = null;
+  const setFocusedElement = (next: Element | null) => {
+    const prev = focusedElement;
+    focusedElement = next;
+    if (prev && prev !== next) {
+      prev.dispatchEvent(new Event('blur'));
+    }
+  };
+  const htmlProto = window.HTMLElement.prototype as unknown as {
+    focus: (opts?: FocusOptions) => void;
+    blur: () => void;
+  };
+  htmlProto.focus = function (this: Element) {
+    if (!document.contains(this)) return;
+    if ((this as HTMLButtonElement).disabled || this.hasAttribute('disabled')) {
+      return;
+    }
+    setFocusedElement(this);
+  };
+  htmlProto.blur = function (this: Element) {
+    if (focusedElement === this) {
+      setFocusedElement(null);
+    }
+  };
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      if (
+        focusedElement &&
+        document.contains(focusedElement) &&
+        !(focusedElement as HTMLButtonElement).disabled &&
+        !focusedElement.hasAttribute('disabled')
+      ) {
+        return focusedElement;
+      }
+      return document.body;
+    },
+  });
+
+  // Polyfill <details open> property reflection in LinkeDOM
+  const detailsProto = (
+    (window as unknown as { HTMLDetailsElement?: { prototype: object } })
+      .HTMLDetailsElement ?? window.HTMLElement
+  ).prototype as { open?: boolean };
+  if (!Object.getOwnPropertyDescriptor(detailsProto, 'open')) {
+    Object.defineProperty(detailsProto, 'open', {
+      configurable: true,
+      get(this: Element) {
+        return this.hasAttribute('open');
+      },
+      set(this: Element, value: boolean) {
+        if (value) {
+          this.setAttribute('open', '');
+        } else {
+          this.removeAttribute('open');
+        }
+      },
+    });
+  }
+
+  const computedStyleStub = () => ({
+    getPropertyValue: () => '',
+    opacity: '1',
+    transform: 'none',
+    scrollMarginTop: '40px',
+  });
+  const elemProto = window.Element.prototype as unknown as {
+    animate?: () => {
+      cancel: () => void;
+      finish: () => void;
+      onfinish: null;
+      finished: Promise<void>;
+    };
+    scrollIntoView?: () => void;
+    scrollTo?: () => void;
+    getBoundingClientRect?: () => DOMRect;
+  };
+  elemProto.animate ??= () => ({
+    cancel() {},
+    finish() {},
+    onfinish: null,
+    finished: Promise.resolve(),
+  });
+  elemProto.scrollIntoView ??= () => {};
+  elemProto.scrollTo ??= () => {};
+  elemProto.getBoundingClientRect ??= () =>
+    ({
+      top: 100,
+      bottom: 160,
+      left: 0,
+      right: 640,
+      width: 640,
+      height: 60,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  let currentOnSpeak: ((utterance: MockUtterance) => void) | undefined;
+  const utterances: MockUtterance[] = [];
+  class MockSpeechSynthesisUtterance implements MockUtterance {
+    text: string;
+    rate = 1;
+    lang = '';
+    onstart: (() => void) | null = null;
+    onpause: (() => void) | null = null;
+    onresume: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((event?: { error?: string }) => void) | null = null;
+
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  const speechSynthesis = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    cancel: vi.fn(() => {
+      speechSynthesis.speaking = false;
+      speechSynthesis.paused = false;
+      speechSynthesis.pending = false;
+    }),
+    speak: vi.fn((utterance: MockUtterance) => {
+      utterances.push(utterance);
+      speechSynthesis.speaking = true;
+      speechSynthesis.paused = false;
+      currentOnSpeak?.(utterance);
+    }),
+    pause: vi.fn(() => {
+      speechSynthesis.paused = true;
+    }),
+    resume: vi.fn(() => {
+      speechSynthesis.paused = false;
+      speechSynthesis.speaking = true;
+    }),
+  };
+
+  const localStorage = createStorageMock();
+  const sessionStorage = createStorageMock();
+  const locationObj = new URL('http://localhost/articles/art-1');
+
+  Object.assign(window, {
+    getComputedStyle: computedStyleStub,
+    speechSynthesis,
+    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+    localStorage,
+    sessionStorage,
+    location: locationObj,
+    matchMedia: () => ({ matches: true }),
+  });
+
+  const applyGlobals = () => {
+    const overrides: Record<string, unknown> = {
+      window,
+      document,
+      navigator: { onLine: true, clipboard: { writeText: vi.fn() } },
+      localStorage,
+      sessionStorage,
+      location: locationObj,
+      Element: window.Element,
+      HTMLElement: window.HTMLElement,
+      HTMLButtonElement:
+        (window as unknown as { HTMLButtonElement?: unknown })
+          .HTMLButtonElement ?? window.HTMLElement,
+      HTMLDetailsElement:
+        (window as unknown as { HTMLDetailsElement?: unknown })
+          .HTMLDetailsElement ?? window.HTMLElement,
+      HTMLMediaElement:
+        (window as unknown as { HTMLMediaElement?: unknown })
+          .HTMLMediaElement ?? class HTMLMediaElement {},
+      SVGElement: window.SVGElement,
+      Node: window.Node,
+      Text: window.Text,
+      Comment: window.Comment,
+      DocumentFragment: window.DocumentFragment,
+      Event,
+      CustomEvent,
+      SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+      getComputedStyle: computedStyleStub,
+      requestAnimationFrame: (cb: FrameRequestCallback) =>
+        setTimeout(() => cb(Date.now()), 0),
+      cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+        clearTimeout(id),
+    };
+    for (const [key, value] of Object.entries(overrides)) {
+      Object.defineProperty(globalThis, key, {
+        value,
+        configurable: true,
+        writable: true,
+      });
+    }
+  };
+
+  applyGlobals();
+
+  const mainEl = document.getElementById(
+    'main-content',
+  ) as unknown as HTMLElement;
+
+  return {
+    window: window as unknown as Window & typeof globalThis,
+    document: document as unknown as Document,
+    Event: Event as unknown as typeof globalThis.Event,
+    mainEl,
+    utterances,
+    speechSynthesis,
+    localStorage,
+    applyGlobals,
+    prepareMount(
+      options: { onSpeak?: (utterance: MockUtterance) => void } = {},
+    ) {
+      applyGlobals();
+      focusedElement = null;
+      currentOnSpeak = options.onSpeak;
+      utterances.length = 0;
+      speechSynthesis.speaking = false;
+      speechSynthesis.paused = false;
+      speechSynthesis.pending = false;
+      speechSynthesis.cancel.mockClear();
+      speechSynthesis.speak.mockClear();
+      speechSynthesis.pause.mockClear();
+      speechSynthesis.resume.mockClear();
+      localStorage.clear();
+      sessionStorage.clear();
+      mainEl.innerHTML = '';
+      const target = document.createElement('div') as unknown as HTMLElement;
+      mainEl.appendChild(target);
+      return target;
+    },
+    restore() {
+      for (const key of GLOBAL_DOM_KEYS) {
+        const desc = savedDescriptors.get(key);
+        if (desc) {
+          Object.defineProperty(globalThis, key, desc);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    },
+  };
+}
+
+function deferredResponse() {
+  let resolvePromise!: (response: Response) => void;
+  let rejectPromise!: (reason?: unknown) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolvePromise = res;
+    rejectPromise = rej;
+  });
+  return { promise, resolve: resolvePromise, reject: rejectPromise };
+}
+
+describe('Reader speech and toolbar focus retention', () => {
+  let tempDir = '';
+  let bundlePath = '';
+  let mod: ReaderBundleModule;
+  let suiteDom: ReturnType<typeof installReaderDom>;
+  const cleanupFns: Array<() => Promise<void> | void> = [];
+
+  beforeAll(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fmm-reader-focus-test-'));
+    bundlePath = join(tempDir, 'reader-focus-bundle.mjs');
+    const pagePath = resolve(
+      process.cwd(),
+      'src/routes/articles/[id]/+page.svelte',
+    );
+    const stateHelperPath = join(tempDir, 'state-helper.svelte.ts');
+    writeFileSync(
+      stateHelperPath,
+      `
+        let currentUrl = $state(new URL('http://localhost/articles/art-1'));
+        export const page = {
+          get url() {
+            return currentUrl;
+          },
+          data: {
+            userId: 'admin',
+            sessionId: 'test-session',
+          },
+        };
+        export function setMockUrl(href: string) {
+          currentUrl = new URL(href);
+        }
+        export function createPageProps(initial: Record<string, unknown>) {
+          let article = $state(initial);
+          return {
+            get data() {
+              return { article };
+            },
+            setArticle(next: Record<string, unknown>) {
+              article = next;
+            },
+          };
+        }
+      `,
+      'utf8',
+    );
+
+    const wrapperSource = `
+      import { mount, unmount, flushSync, tick, settled } from 'svelte';
+      import { createPageProps, setMockUrl } from ${JSON.stringify(stateHelperPath)};
+      import Page from ${JSON.stringify(pagePath)};
+      export { mount, unmount, flushSync, tick, settled, createPageProps, setMockUrl, Page };
+    `;
+
+    const result = await build({
+      stdin: {
+        contents: wrapperSource,
+        resolveDir: process.cwd(),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'browser',
+      conditions: ['browser', 'svelte'],
+      plugins: [
+        {
+          name: 'reader-virtual-mocks',
+          setup(builder) {
+            builder.onResolve({ filter: /^\$app\/state$/ }, () => ({
+              path: stateHelperPath,
+            }));
+            builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
+              path: 'virtual:app-navigation',
+              namespace: 'virtual',
+            }));
+            builder.onResolve({ filter: /^#lib\/client\/csrf\.ts$/ }, () => ({
+              path: 'virtual:csrf',
+              namespace: 'virtual',
+            }));
+            builder.onResolve({ filter: /^#lib\/offline\/index\.ts$/ }, () => ({
+              path: 'virtual:offline',
+              namespace: 'virtual',
+            }));
+            builder.onResolve(
+              { filter: /^#lib\/stores\/toast\.svelte\.ts$/ },
+              () => ({
+                path: 'virtual:toast',
+                namespace: 'virtual',
+              }),
+            );
+
+            builder.onLoad(
+              { filter: /^virtual:app-navigation$/, namespace: 'virtual' },
+              () => ({
+                contents: `
+                  export const beforeNavigate = () => {};
+                  export const goto = (...args) => globalThis.__readerFocusTestMocks.goto(...args);
+                  export const refreshAll = (...args) => globalThis.__readerFocusTestMocks.refreshAll(...args);
+                  export const invalidate = (...args) => globalThis.__readerFocusTestMocks.invalidate(...args);
+                `,
+                loader: 'js',
+              }),
+            );
+            builder.onLoad(
+              { filter: /^virtual:csrf$/, namespace: 'virtual' },
+              () => ({
+                contents: `
+                  export const fetchWithCsrf = (...args) => globalThis.__readerFocusTestMocks.fetchWithCsrf(...args);
+                `,
+                loader: 'js',
+              }),
+            );
+            builder.onLoad(
+              { filter: /^virtual:offline$/, namespace: 'virtual' },
+              () => ({
+                contents: `
+                  export const advanceServerStateWatermark = async () => {};
+                  export const cacheArticles = async () => {};
+                  export const clearSupersededOfflineMutations = async () => 0;
+                  export const getCachedArticles = async () => [];
+                  export const applyMutationToCachedArticle = async () => {};
+                  export const enqueueOfflineMutation = async () => {};
+                `,
+                loader: 'js',
+              }),
+            );
+            builder.onLoad(
+              { filter: /^virtual:toast$/, namespace: 'virtual' },
+              () => ({
+                contents: `
+                  export const addToast = (...args) => globalThis.__readerFocusTestMocks.addToast(...args);
+                `,
+                loader: 'js',
+              }),
+            );
+          },
+        },
+        {
+          name: 'svelte-client-compiler',
+          setup(builder) {
+            builder.onLoad({ filter: /\.svelte\.ts$/ }, (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const compiled = compile(
+                `<script module lang="ts">${source}</script>`,
+                {
+                  filename: args.path,
+                  generate: 'client',
+                },
+              );
+              return {
+                contents: compiled.js.code,
+                loader: 'js',
+                resolveDir: args.path.startsWith(tempDir)
+                  ? process.cwd()
+                  : dirname(args.path),
+              };
+            });
+            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const compiled = compile(source, {
+                filename: args.path,
+                generate: 'client',
+                css: 'injected',
+              });
+              return {
+                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
+                loader: 'js',
+                resolveDir: args.path.startsWith(tempDir)
+                  ? process.cwd()
+                  : dirname(args.path),
+              };
+            });
+          },
+        },
+      ],
+    });
+
+    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
+    suiteDom = installReaderDom();
+    mod = (await import(pathToFileURL(bundlePath).href)) as ReaderBundleModule;
+  });
+
+  afterEach(async () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    globalThis.__readerFocusTestMocks = undefined;
+  });
+
+  afterAll(() => {
+    suiteDom?.restore();
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  async function mountReader(
+    options: {
+      mode?: 'app' | 'archive';
+      article?: Record<string, unknown>;
+      speechRate?: string;
+      onSpeak?: (utterance: MockUtterance) => void;
+    } = {},
+  ) {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    const target = suiteDom.prepareMount({ onSpeak: options.onSpeak });
+    if (options.speechRate) {
+      suiteDom.localStorage.setItem(
+        'feed-me-maybe:speech-rate',
+        options.speechRate,
+      );
+    }
+
+    const mocks: ReaderTestMocks = {
+      fetchWithCsrf: vi.fn(),
+      goto: vi.fn(async () => undefined),
+      refreshAll: vi.fn(async () => undefined),
+      invalidate: vi.fn(async () => undefined),
+      addToast: vi.fn(),
+    };
+    globalThis.__readerFocusTestMocks = mocks;
+
+    const modeQuery = options.mode === 'archive' ? '?mode=archive' : '';
+    mod.setMockUrl(`http://localhost/articles/art-1${modeQuery}`);
+
+    let shortcutViewHandler: {
+      onShortcut?: (event: Record<string, unknown>) => boolean;
+    } | null = null;
+    const shortcutShell = {
+      registerViewHandler: (handler: {
+        onShortcut?: (event: Record<string, unknown>) => boolean;
+      }) => {
+        shortcutViewHandler = handler;
+        return () => {
+          shortcutViewHandler = null;
+        };
+      },
+      focusMainContent: () => {
+        suiteDom.mainEl.focus();
+      },
+    };
+
+    const props = mod.createPageProps(createSampleArticle(options.article));
+    const instance = mod.mount(mod.Page, {
+      target,
+      props,
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell]]),
+    });
+    mod.flushSync();
+
+    let unmounted = false;
+    const unmountInstance = async () => {
+      if (unmounted) return;
+      unmounted = true;
+      suiteDom.applyGlobals();
+      await mod.unmount(instance);
+      target.remove();
+    };
+
+    cleanupFns.push(async () => {
+      await unmountInstance();
+    });
+
+    async function flushUi() {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+      await new Promise((resolveTimer) => setTimeout(resolveTimer, 0));
+      mod.flushSync();
+      await mod.tick();
+      await mod.settled();
+      mod.flushSync();
+    }
+
+    function clickAndFocus(el: HTMLElement) {
+      el.focus();
+      const ev = new suiteDom.Event('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(ev);
+      mod.flushSync();
+      return ev;
+    }
+
+    function openMoreMenu() {
+      const details = target.querySelector(
+        '[data-reader-more]',
+      ) as HTMLDetailsElement;
+      expect(details).not.toBeNull();
+      details.setAttribute('open', '');
+      details.dispatchEvent(new suiteDom.Event('toggle'));
+      mod.flushSync();
+      return details;
+    }
+
+    function pressShortcut(key: string, shiftKey = false) {
+      const event = {
+        key,
+        shiftKey,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+        repeat: false,
+        defaultPrevented: false,
+        target: suiteDom.document.activeElement,
+        preventDefault: vi.fn(),
+      };
+      shortcutViewHandler?.onShortcut?.(event);
+      mod.flushSync();
+      return event;
+    }
+
+    return {
+      ...suiteDom,
+      target,
+      mocks,
+      props,
+      flushUi,
+      clickAndFocus,
+      openMoreMenu,
+      pressShortcut,
+      unmountInstance,
+    };
+  }
+
+  it.each(['app', 'archive'] as const)(
+    'moves focus across speech start, stop, utterance.onend, and utterance.onerror in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({ mode });
+      await ctx.flushUi();
+
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      expect(readAloudBtn).not.toBeNull();
+
+      // Start speech from Read article aloud -> moves focus to Pause reading aloud
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      const pauseToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      expect(pauseToolbarBtn).not.toBeNull();
+      expect(ctx.document.activeElement).toBe(pauseToolbarBtn);
+
+      // Stop speech from Stop reading aloud -> restores focus to Read article aloud
+      const stopBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Stop reading aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(stopBtn);
+      await ctx.flushUi();
+
+      const restoredReadAloud = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      expect(restoredReadAloud).not.toBeNull();
+      expect(ctx.document.activeElement).toBe(restoredReadAloud);
+
+      // Restart speech, open [data-reader-more], focus Pause inside #reader-more-actions,
+      // then finish final block via utterance.onend -> restores focus to Listen inside open menu
+      ctx.clickAndFocus(restoredReadAloud);
+      await ctx.flushUi();
+
+      const details = ctx.openMoreMenu();
+      const morePauseBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      expect(morePauseBtn).not.toBeNull();
+      morePauseBtn.focus();
+      expect(ctx.document.activeElement).toBe(morePauseBtn);
+
+      // Advance utterances until playback finishes via utterance.onend
+      while (ctx.utterances.length > 0) {
+        const current = ctx.utterances[ctx.utterances.length - 1]!;
+        const countBefore = ctx.utterances.length;
+        current.onend?.();
+        mod.flushSync();
+        if (ctx.utterances.length === countBefore) break;
+      }
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(true);
+      const moreListenBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      expect(moreListenBtn).not.toBeNull();
+      expect(ctx.document.activeElement).toBe(moreListenBtn);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'preserves native button semantics on Listen/Pause/Resume/Stop and manages overflow menu focus transitions in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({ mode });
+      await ctx.flushUi();
+
+      const summary = ctx.target.querySelector(
+        'summary[aria-label="More reader actions"]',
+      ) as HTMLElement;
+      expect(summary).not.toBeNull();
+
+      const assertNativeActionButton = (btn: Element | null, label: string) => {
+        expect(btn, `Expected ${label} button`).not.toBeNull();
+        expect(btn!.tagName.toUpperCase()).toBe('BUTTON');
+        expect(btn!.getAttribute('type')).toBe('button');
+        expect(btn!.hasAttribute('role')).toBe(false);
+        expect(btn!.hasAttribute('aria-pressed')).toBe(false);
+        expect(btn!.hasAttribute('disabled')).toBe(false);
+        expect(btn!.hasAttribute('aria-disabled')).toBe(false);
+      };
+
+      const idleToolbarBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      );
+      assertNativeActionButton(idleToolbarBtn, 'Read article aloud');
+
+      // 1. Activate Listen from open #reader-more-actions -> closes menu and focuses <summary>
+      const details = ctx.openMoreMenu();
+      const moreListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(moreListen, 'Listen to article');
+
+      ctx.clickAndFocus(moreListen);
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+
+      // 2. While speaking, toolbar & overflow Pause and Stop are native action buttons (no aria-pressed)
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+        ),
+        'Toolbar Pause',
+      );
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Stop reading aloud"]',
+        ),
+        'Toolbar Stop',
+      );
+
+      ctx.openMoreMenu();
+      const morePause = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      const moreStop = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Stop reading aloud"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(morePause, 'Overflow Pause');
+      assertNativeActionButton(moreStop, 'Overflow Stop');
+
+      // Clicking Pause -> Resume inside open #reader-more-actions keeps menu open & retains button focus
+      ctx.clickAndFocus(morePause);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(true);
+      const moreResume = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Resume reading aloud"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(moreResume, 'Overflow Resume');
+      expect(ctx.document.activeElement).toBe(moreResume);
+      assertNativeActionButton(
+        ctx.target.querySelector(
+          '.reader-tts-controls button[aria-label="Resume reading aloud"]',
+        ),
+        'Toolbar Resume',
+      );
+
+      ctx.clickAndFocus(moreResume);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(true);
+      expect(ctx.document.activeElement).toBe(moreResume);
+
+      // 3. Clicking Stop inside open #reader-more-actions closes menu and focuses <summary>
+      ctx.clickAndFocus(moreStop);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+      expect(ctx.target.querySelector('.reader-tts-controls')).toBeNull();
+
+      // 4. If #reader-more-actions remains open while focus sits on Stop or Jump and playback ends
+      //    (utterance.onerror or natural completion), focus restores to Listen inside the open menu
+      const readAloudAgain = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudAgain);
+      await ctx.flushUi();
+
+      ctx.openMoreMenu();
+      const focusedMoreStop = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Stop reading aloud"]',
+      ) as HTMLButtonElement;
+      focusedMoreStop.focus();
+      expect(ctx.document.activeElement).toBe(focusedMoreStop);
+
+      ctx.utterances[ctx.utterances.length - 1]?.onerror?.({
+        error: 'audio-busy',
+      });
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(true);
+      const restoredMoreListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(restoredMoreListen, 'Restored Listen');
+      expect(ctx.document.activeElement).toBe(restoredMoreListen);
+
+      // 5. While #reader-more-actions remains open with focus on Jump (X/Y) or Next,
+      //    natural playback completion via utterance.onend keeps menu open and restores focus to Listen
+      const readAloudForJump = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudForJump);
+      await ctx.flushUi();
+
+      ctx.openMoreMenu();
+      const moreJumpBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label$="to spoken block"]',
+      ) as HTMLButtonElement;
+      expect(moreJumpBtn).not.toBeNull();
+      moreJumpBtn.focus();
+      expect(ctx.document.activeElement).toBe(moreJumpBtn);
+
+      while (ctx.utterances.length > 0) {
+        const current = ctx.utterances[ctx.utterances.length - 1]!;
+        const countBefore = ctx.utterances.length;
+        current.onend?.();
+        mod.flushSync();
+        if (ctx.utterances.length === countBefore) break;
+      }
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(true);
+      const afterJumpEndListen = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Listen to article"]',
+      ) as HTMLButtonElement;
+      assertNativeActionButton(afterJumpEndListen, 'Post-Jump Restored Listen');
+      expect(ctx.document.activeElement).toBe(afterJumpEndListen);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'preserves focus and spoken-block ARIA state across desktop and tablet layout transitions and disconnected Jump fallbacks in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({
+        mode,
+        article: {
+          content:
+            '<p>Desktop and tablet paragraph one.</p><p>Desktop and tablet paragraph two.</p>',
+        },
+      });
+      await ctx.flushUi();
+
+      const setViewport = (width: number, height: number) => {
+        Object.defineProperty(globalThis.window, 'innerWidth', {
+          value: width,
+          configurable: true,
+          writable: true,
+        });
+        Object.defineProperty(globalThis.window, 'innerHeight', {
+          value: height,
+          configurable: true,
+          writable: true,
+        });
+        globalThis.window.dispatchEvent(new ctx.Event('resize'));
+        mod.flushSync();
+      };
+
+      // Start on Desktop (1280x800, single-row .reader-action-bar-tts)
+      setViewport(1280, 800);
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      const ttsControlsBefore = ctx.target.querySelector(
+        '.reader-tts-controls',
+      ) as HTMLElement;
+      const pauseToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      const nextToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      expect(ctx.document.activeElement).toBe(pauseToolbarBtn);
+
+      // Advance to first prose paragraph (block 2 of 3) and transition Desktop -> Tablet (768x1024, stacked two-row)
+      ctx.clickAndFocus(nextToolbarBtn);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(nextToolbarBtn);
+
+      setViewport(768, 1024);
+      await ctx.flushUi();
+
+      const paragraphs = Array.from(
+        ctx.target.querySelectorAll('.prose p'),
+      ) as HTMLElement[];
+      const descEl = ctx.document.getElementById(
+        'reader-tts-active-block-state',
+      )!;
+      const statusEl = ctx.document.getElementById('reader-tts-status')!;
+
+      // Persistent DOM keeps exact control instance focused and preserves spoken-block ARIA state
+      expect(ctx.target.querySelectorAll('.reader-tts-controls').length).toBe(
+        1,
+      );
+      expect(ctx.target.querySelector('.reader-tts-controls')).toBe(
+        ttsControlsBefore,
+      );
+      expect(ctx.document.activeElement).toBe(nextToolbarBtn);
+      expect(paragraphs[0]!.getAttribute('data-tts-active')).toBe('true');
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 2 of 3');
+
+      // Pause on Tablet, Jump to spoken block, then transition Tablet (768x1024) -> Desktop (1280x800)
+      ctx.clickAndFocus(pauseToolbarBtn);
+      await ctx.flushUi();
+      const jumpToolbarBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Jump to spoken block (2 of 3)"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(jumpToolbarBtn);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+
+      setViewport(1280, 800);
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(descEl.textContent).toBe('Paused reading aloud, block 2 of 3');
+      expect(statusEl.textContent?.trim()).toBe(
+        'Paused reading aloud, block 2 of 3: Desktop and tablet paragraph one.',
+      );
+
+      // If active prose block disconnects before overflow Jump, closeReaderMore falls back to <summary>
+      paragraphs[0]!.remove();
+      const summary = ctx.target.querySelector(
+        'summary[aria-label="More reader actions"]',
+      ) as HTMLElement;
+      const details = ctx.openMoreMenu();
+      const overflowJump = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Jump (2/3) to spoken block"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(overflowJump);
+      await ctx.flushUi();
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(summary);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'syncs spoken-block ARIA state, polite paused status, and toolbar/overflow Jump focus in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({
+        mode,
+        article: {
+          content:
+            '<p id="prose-1" aria-describedby="existing-note">First paragraph of the article.</p><p id="prose-2">Second paragraph of the article.</p>',
+        },
+      });
+      await ctx.flushUi();
+
+      const descEl = ctx.document.getElementById(
+        'reader-tts-active-block-state',
+      )!;
+      const statusEl = ctx.document.getElementById('reader-tts-status')!;
+      const titleEl = ctx.target.querySelector('article h1') as HTMLElement;
+      const paragraphs = Array.from(
+        ctx.target.querySelectorAll('.prose p'),
+      ) as HTMLElement[];
+      expect(paragraphs.length).toBe(2);
+      // Verify pre-existing aria-describedby token preservation
+      paragraphs[0]!.setAttribute('aria-describedby', 'existing-note');
+
+      expect(descEl.textContent).toBe('');
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Start speech -> block 1 of 3 (title) carries aria-current="step" & aria-describedby
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      expect(titleEl.getAttribute('data-tts-active')).toBe('true');
+      expect(titleEl.getAttribute('aria-current')).toBe('step');
+      expect(titleEl.getAttribute('aria-describedby')).toBe(
+        'reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 1 of 3');
+      // Polite status stays silent during continuous speaking
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Advance to block 2 of 3 (first prose paragraph with pre-existing aria-describedby)
+      const nextBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(nextBtn);
+      await ctx.flushUi();
+
+      expect(titleEl.hasAttribute('data-tts-active')).toBe(false);
+      expect(titleEl.hasAttribute('aria-current')).toBe(false);
+      expect(titleEl.hasAttribute('aria-describedby')).toBe(false);
+
+      expect(paragraphs[0]!.getAttribute('data-tts-active')).toBe('true');
+      expect(paragraphs[0]!.getAttribute('aria-current')).toBe('step');
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'existing-note reader-tts-active-block-state',
+      );
+      expect(descEl.textContent).toBe('Currently reading aloud, block 2 of 3');
+
+      // Pause -> updates #reader-tts-active-block-state AND polite #reader-tts-status
+      const pauseBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(pauseBtn);
+      await ctx.flushUi();
+
+      expect(descEl.textContent).toBe('Paused reading aloud, block 2 of 3');
+      expect(statusEl.textContent?.trim()).toBe(
+        'Paused reading aloud, block 2 of 3: First paragraph of the article.',
+      );
+
+      // Toolbar Jump to spoken block (2 of 3) -> focuses active prose paragraph with temporary tabindex="-1"
+      const toolbarJump = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Jump to spoken block (2 of 3)"]',
+      ) as HTMLButtonElement;
+      expect(toolbarJump).not.toBeNull();
+      ctx.clickAndFocus(toolbarJump);
+      await ctx.flushUi();
+
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('tabindex')).toBe('-1');
+
+      // Moving focus away cleans up temporary tabindex="-1" via one-time blur listener
+      const resumeBtn = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Resume reading aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(resumeBtn);
+      await ctx.flushUi();
+      expect(paragraphs[0]!.hasAttribute('tabindex')).toBe(false);
+      expect(statusEl.textContent?.trim()).toBe('');
+
+      // Overflow Jump (2/3) -> closes menu WITHOUT focusing <summary> and focuses spoken block directly
+      const details = ctx.openMoreMenu();
+      const moreJump = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Jump (2/3) to spoken block"]',
+      ) as HTMLButtonElement;
+      expect(moreJump).not.toBeNull();
+      expect(moreJump.textContent?.trim()).toBe('Jump (2/3)');
+      ctx.clickAndFocus(moreJump);
+      await ctx.flushUi();
+
+      expect(details.hasAttribute('open')).toBe(false);
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.getAttribute('tabindex')).toBe('-1');
+
+      // Stopping speech while user is reading/focused on the jumped prose block preserves prose focus
+      // and cleans up spoken-block ARIA tokens without clobbering existing-note
+      ctx.pressShortcut('P', true);
+      await ctx.flushUi();
+
+      expect(ctx.document.activeElement).toBe(paragraphs[0]);
+      expect(paragraphs[0]!.hasAttribute('data-tts-active')).toBe(false);
+      expect(paragraphs[0]!.hasAttribute('aria-current')).toBe(false);
+      expect(paragraphs[0]!.getAttribute('aria-describedby')).toBe(
+        'existing-note',
+      );
+      expect(descEl.textContent).toBe('');
+      expect(statusEl.textContent?.trim()).toBe('');
+    },
+  );
+
+  it('restores focus to Read article aloud when utterance.onerror fires immediately on startSpeech', async () => {
+    const syncErrCtx = await mountReader({
+      onSpeak: (utterance) => {
+        utterance.onerror?.({ error: 'synthesis-failed' });
+      },
+    });
+    await syncErrCtx.flushUi();
+
+    const readAloudSync = syncErrCtx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    syncErrCtx.clickAndFocus(readAloudSync);
+    await syncErrCtx.flushUi();
+
+    const restoredSync = syncErrCtx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(syncErrCtx.document.activeElement).toBe(restoredSync);
+    expect(syncErrCtx.mocks.addToast).toHaveBeenCalledWith(
+      'Text-to-speech playback stopped unexpectedly',
+      'info',
+    );
+
+    // Also verify utterance.onerror firing after DOM flush before/after tick
+    const asyncErrCtx = await mountReader();
+    await asyncErrCtx.flushUi();
+
+    const readAloudAsync = asyncErrCtx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    asyncErrCtx.clickAndFocus(readAloudAsync);
+    // Fire onerror right after flushSync (while readAloudAsync is already unmounted)
+    asyncErrCtx.utterances[0]?.onerror?.({ error: 'audio-hardware' });
+    await asyncErrCtx.flushUi();
+
+    const restoredAsync = asyncErrCtx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(asyncErrCtx.document.activeElement).toBe(restoredAsync);
+  });
+
+  it('leaves focus untouched when shortcuts p or Shift+P fire from #main-content or on route/article cleanup', async () => {
+    const ctx = await mountReader();
+    await ctx.flushUi();
+
+    ctx.mainEl.focus();
+    expect(ctx.document.activeElement).toBe(ctx.mainEl);
+
+    ctx.pressShortcut('p', false);
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(ctx.mainEl);
+
+    ctx.pressShortcut('P', true);
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(ctx.mainEl);
+
+    // Focus toolbar Pause, then switch article -> stopSpeech({ restoreFocus: false }) skips restoration
+    const readAloudBtn = ctx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    ctx.clickAndFocus(readAloudBtn);
+    await ctx.flushUi();
+
+    const pauseBtn = ctx.target.querySelector(
+      '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    expect(ctx.document.activeElement).toBe(pauseBtn);
+
+    const backLink = ctx.target.querySelector(
+      'a[aria-label="Back to article list"]',
+    ) as HTMLAnchorElement;
+    ctx.props.setArticle(
+      createSampleArticle({ id: 'art-2', title: 'Next Story' }),
+    );
+    backLink.focus();
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(backLink);
+  });
+
+  it.each(['app', 'archive'] as const)(
+    'retains focus and blocks inactive clicks at block and speed playback limits in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({ mode, speechRate: '1' });
+      await ctx.flushUi();
+
+      const readAloudBtn = ctx.target.querySelector(
+        'button[aria-label="Read article aloud"]',
+      ) as HTMLButtonElement;
+      ctx.clickAndFocus(readAloudBtn);
+      await ctx.flushUi();
+
+      const prevToolbar = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Previous spoken block"]',
+      ) as HTMLButtonElement;
+      const nextToolbar = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      const decToolbar = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Decrease speech speed"]',
+      ) as HTMLButtonElement;
+      const incToolbar = ctx.target.querySelector(
+        '.reader-tts-controls button[aria-label="Increase speech speed"]',
+      ) as HTMLButtonElement;
+
+      // Initial block is 0 -> Previous is aria-disabled="true", without native disabled
+      expect(prevToolbar.hasAttribute('disabled')).toBe(false);
+      expect(prevToolbar.getAttribute('aria-disabled')).toBe('true');
+      const speakCountAtStart = ctx.speechSynthesis.speak.mock.calls.length;
+      const blockedPrevEvent = ctx.clickAndFocus(prevToolbar);
+      expect(blockedPrevEvent.defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(prevToolbar);
+      expect(ctx.speechSynthesis.speak).toHaveBeenCalledTimes(
+        speakCountAtStart,
+      );
+
+      // Step Next to final block (title -> p1 -> p2 = index 2) -> Next becomes aria-disabled="true" & keeps focus
+      ctx.clickAndFocus(nextToolbar);
+      ctx.clickAndFocus(nextToolbar);
+      await ctx.flushUi();
+      expect(nextToolbar.hasAttribute('disabled')).toBe(false);
+      expect(nextToolbar.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(nextToolbar);
+
+      const speakCountAtEnd = ctx.speechSynthesis.speak.mock.calls.length;
+      expect(ctx.clickAndFocus(nextToolbar).defaultPrevented).toBe(true);
+      expect(ctx.speechSynthesis.speak).toHaveBeenCalledTimes(speakCountAtEnd);
+
+      // Step Previous back to index 0 -> Previous becomes aria-disabled="true" & keeps focus
+      ctx.clickAndFocus(prevToolbar);
+      ctx.clickAndFocus(prevToolbar);
+      await ctx.flushUi();
+      expect(prevToolbar.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(prevToolbar);
+
+      // Decrease speed from 1x -> 0.75x (MIN_SPEECH_RATE) -> keeps focus & blocks extra click
+      ctx.clickAndFocus(decToolbar);
+      await ctx.flushUi();
+      expect(decToolbar.hasAttribute('disabled')).toBe(false);
+      expect(decToolbar.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(decToolbar);
+      expect(ctx.clickAndFocus(decToolbar).defaultPrevented).toBe(true);
+
+      // Increase speed up to 2x (MAX_SPEECH_RATE) -> keeps focus & blocks extra click
+      for (let i = 0; i < 5; i++) {
+        ctx.clickAndFocus(incToolbar);
+      }
+      await ctx.flushUi();
+      expect(incToolbar.hasAttribute('disabled')).toBe(false);
+      expect(incToolbar.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(incToolbar);
+      expect(ctx.clickAndFocus(incToolbar).defaultPrevented).toBe(true);
+
+      // Overflow menu Previous/Next/Slower/Faster controls also retain focus at limits
+      ctx.openMoreMenu();
+      const morePrev = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Previous spoken block"]',
+      ) as HTMLButtonElement;
+      const moreNext = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Next spoken block"]',
+      ) as HTMLButtonElement;
+      const moreSlower = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Slower speech speed"]',
+      ) as HTMLButtonElement;
+      const moreFaster = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Faster speech speed"]',
+      ) as HTMLButtonElement;
+
+      expect(morePrev.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.clickAndFocus(morePrev).defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(morePrev);
+
+      ctx.clickAndFocus(moreNext);
+      ctx.clickAndFocus(moreNext);
+      await ctx.flushUi();
+      expect(moreNext.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(moreNext);
+
+      expect(moreFaster.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.clickAndFocus(moreFaster).defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(moreFaster);
+
+      for (let i = 0; i < 5; i++) {
+        ctx.clickAndFocus(moreSlower);
+      }
+      await ctx.flushUi();
+      expect(moreSlower.getAttribute('aria-disabled')).toBe('true');
+      expect(ctx.document.activeElement).toBe(moreSlower);
+      expect(ctx.clickAndFocus(moreSlower).defaultPrevented).toBe(true);
+    },
+  );
+
+  it.each(['app', 'archive'] as const)(
+    'retains focus on Save, Read, Like, Dislike, and Hide across in-flight requests and 200/500 responses in %s mode',
+    async (mode) => {
+      const ctx = await mountReader({ mode });
+      await ctx.flushUi();
+
+      const saveBtn = ctx.target.querySelector(
+        'button[aria-label="Save article"]',
+      ) as HTMLButtonElement;
+      const readBtn = ctx.target.querySelector(
+        'button[aria-label="Read article"]',
+      ) as HTMLButtonElement;
+
+      // 1. Save in-flight -> aria-busy="true", aria-disabled="true", focus retained, duplicate clicks blocked
+      const saveReq = deferredResponse();
+      ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => saveReq.promise);
+
+      ctx.clickAndFocus(saveBtn);
+      expect(ctx.document.activeElement).toBe(saveBtn);
+      expect(saveBtn.hasAttribute('disabled')).toBe(false);
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(readBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(readBtn.getAttribute('aria-busy')).toBe('false');
+
+      // Duplicate clicks on Save, Read, Like, Dislike, and Hide while pending are blocked
+      expect(ctx.clickAndFocus(saveBtn).defaultPrevented).toBe(true);
+      ctx.openMoreMenu();
+      const likeBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Like article"]',
+      ) as HTMLButtonElement;
+      const dislikeBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Dislike and hide article"]',
+      ) as HTMLButtonElement;
+      const hideBtn = ctx.target.querySelector(
+        '#reader-more-actions button[aria-label="Hide article"]',
+      ) as HTMLButtonElement;
+
+      expect(ctx.clickAndFocus(likeBtn).defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(likeBtn);
+      expect(ctx.clickAndFocus(dislikeBtn).defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(dislikeBtn);
+      expect(ctx.clickAndFocus(hideBtn).defaultPrevented).toBe(true);
+      expect(ctx.document.activeElement).toBe(hideBtn);
+      expect(ctx.mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      // Refocus saveBtn and resolve 200
+      saveBtn.focus();
+      saveReq.resolve(
+        Response.json({
+          operationId: 'op-save',
+          changes: [
+            {
+              changed: true,
+              after: {
+                read: false,
+                saved: true,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      );
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // 2. Read toggle 500 error -> reverts state and keeps focus on Read article
+      const readErrReq = deferredResponse();
+      ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => readErrReq.promise);
+      ctx.clickAndFocus(readBtn);
+      expect(ctx.document.activeElement).toBe(readBtn);
+      expect(readBtn.getAttribute('aria-busy')).toBe('true');
+      expect(readBtn.getAttribute('aria-disabled')).toBe('true');
+
+      readErrReq.resolve(
+        new Response(JSON.stringify({ error: 'Server error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(readBtn);
+      expect(readBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(readBtn.getAttribute('aria-busy')).toBe('false');
+      expect(readBtn.getAttribute('aria-disabled')).toBe('false');
+    },
+  );
+
+  it('retains focus on Fetch full text across 500, 422, and 200 responses (including active speech stop and user tab-away)', async () => {
+    // 1. 500 error then 422 alreadyFullText
+    const ctx = await mountReader();
+    await ctx.flushUi();
+
+    const fetchBtn = ctx.target.querySelector(
+      'button[aria-label="Fetch full text"], button.btn.preset-tonal',
+    ) as HTMLButtonElement;
+    expect(fetchBtn).not.toBeNull();
+
+    const req500 = deferredResponse();
+    ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => req500.promise);
+    ctx.clickAndFocus(fetchBtn);
+    expect(ctx.document.activeElement).toBe(fetchBtn);
+    expect(fetchBtn.hasAttribute('disabled')).toBe(false);
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('true');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+
+    req500.resolve(
+      new Response(JSON.stringify({ error: 'Upstream timeout' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(fetchBtn);
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(ctx.target.querySelector('[role="alert"]')?.textContent).toContain(
+      'Upstream timeout',
+    );
+
+    // 422 alreadyFullText -> marks loaded, keeps focus, blocks subsequent clicks
+    const req422 = deferredResponse();
+    ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => req422.promise);
+    ctx.clickAndFocus(fetchBtn);
+    req422.resolve(
+      new Response(JSON.stringify({ alreadyFullText: true }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(fetchBtn);
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(fetchBtn.textContent?.trim()).toBe('Full text loaded');
+    expect(ctx.clickAndFocus(fetchBtn).defaultPrevented).toBe(true);
+
+    // 2. 200 response while speech is actively playing -> stops speech via signature effect
+    //    WITHOUT stealing focus away from Fetch full text
+    const speechCtx = await mountReader();
+    await speechCtx.flushUi();
+
+    const readAloudBtn = speechCtx.target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    speechCtx.clickAndFocus(readAloudBtn);
+    await speechCtx.flushUi();
+
+    const speechFetchBtn = speechCtx.target.querySelector(
+      'button.btn.preset-tonal',
+    ) as HTMLButtonElement;
+    const req200 = deferredResponse();
+    speechCtx.mocks.fetchWithCsrf.mockImplementationOnce(() => req200.promise);
+    speechCtx.clickAndFocus(speechFetchBtn);
+
+    req200.resolve(
+      Response.json({
+        content:
+          '<p>Expanded publisher paragraph one.</p><p>Expanded publisher paragraph two.</p>',
+      }),
+    );
+    await speechCtx.flushUi();
+
+    expect(speechCtx.target.querySelector('.reader-tts-controls')).toBeNull();
+    expect(speechCtx.document.activeElement).toBe(speechFetchBtn);
+    expect(speechFetchBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(speechFetchBtn.getAttribute('aria-busy')).toBe('false');
+
+    // 3. User tabs away to Save article while Fetch full text is in flight -> does not steal focus
+    const tabAwayCtx = await mountReader();
+    await tabAwayCtx.flushUi();
+
+    const tabFetchBtn = tabAwayCtx.target.querySelector(
+      'button.btn.preset-tonal',
+    ) as HTMLButtonElement;
+    const tabSaveBtn = tabAwayCtx.target.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLButtonElement;
+    const reqTabAway = deferredResponse();
+    tabAwayCtx.mocks.fetchWithCsrf.mockImplementationOnce(
+      () => reqTabAway.promise,
+    );
+
+    tabAwayCtx.clickAndFocus(tabFetchBtn);
+    tabSaveBtn.focus();
+    expect(tabAwayCtx.document.activeElement).toBe(tabSaveBtn);
+
+    reqTabAway.resolve(
+      Response.json({ content: '<p>Full text after tabbing away.</p>' }),
+    );
+    await tabAwayCtx.flushUi();
+    expect(tabAwayCtx.document.activeElement).toBe(tabSaveBtn);
+  });
+});

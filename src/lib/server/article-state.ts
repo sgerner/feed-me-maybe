@@ -17,10 +17,6 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
-import {
-  offlineMutationGroup,
-  type OfflineMutationGroup,
-} from '#lib/offline/state.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -721,218 +717,154 @@ type ArticleStateMutationInput = {
   expectedStateVersion?: number;
 };
 
-const HISTORY_ACTIONS_BY_GROUP: Record<
-  OfflineMutationGroup,
-  readonly ArticleStateAction[]
-> = {
-  read: ['read', 'unread'],
-  save: ['save', 'unsave'],
-  hide: ['hide', 'unhide', 'reject', 'unreject', 'restore'],
-  thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost'],
-};
+type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
 
-const INTERACTION_TYPES_BY_GROUP: Record<
-  OfflineMutationGroup,
-  readonly string[]
-> = {
-  read: ['read', 'unread'],
-  save: ['save', 'unsave'],
-  hide: ['hide', 'unhide', 'restore', 'unreject', 'thumbs_down'],
-  thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost'],
-};
+const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
+  {
+    read: ['read', 'unread'],
+    save: ['save', 'unsave'],
+    hide: ['hide', 'unhide', 'unreject', 'restore', 'thumbs_down', 'boost'],
+    thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost', 'thumbs_down'],
+    reject: ['thumbs_down', 'unreject', 'unhide', 'restore', 'boost'],
+  };
 
-function stateMutationGroupsForAction(
+function domainsForAction(
   action: HistoryAction,
   patch: ArticleStatePatch = {},
-): OfflineMutationGroup[] {
-  if (action === 'state_change') {
-    const groups: OfflineMutationGroup[] = [];
-    if (patch.read !== undefined) groups.push('read');
-    if (patch.saved !== undefined) groups.push('save');
-    if (patch.hidden !== undefined || patch.rejected !== undefined) {
-      groups.push('hide');
-    }
-    return groups;
-  }
-  if (action === 'reject' || action === 'unreject') {
-    return [offlineMutationGroup('thumbs_down')];
-  }
-  return [offlineMutationGroup(action)];
-}
-
-function historyStateChangeTouchesGroup(
-  before: ArticleState,
-  after: ArticleState,
-  group: OfflineMutationGroup,
-): boolean {
-  switch (group) {
+): Set<ArticleStateDomain> {
+  switch (action) {
     case 'read':
-      return before.read !== after.read || before.readAt !== after.readAt;
+    case 'unread':
+      return new Set(['read']);
     case 'save':
-      return before.saved !== after.saved || before.savedAt !== after.savedAt;
+    case 'unsave':
+      return new Set(['save']);
     case 'hide':
-      return (
-        before.hidden !== after.hidden ||
-        before.hiddenAt !== after.hiddenAt ||
-        before.rejected !== after.rejected ||
-        before.rejectedAt !== after.rejectedAt ||
-        before.thumbsDown !== after.thumbsDown
-      );
+      return new Set(['hide']);
+    case 'unhide':
+    case 'unreject':
+    case 'restore':
+      return new Set(['hide', 'reject']);
     case 'thumbs_up':
-      return before.thumbsUp !== after.thumbsUp;
+    case 'unthumbs_up':
+      return new Set(['thumbs_up']);
+    case 'reject':
+    case 'boost':
+      return new Set(['hide', 'thumbs_up', 'reject']);
+    case 'state_change': {
+      const domains = new Set<ArticleStateDomain>();
+      if (patch.read !== undefined) domains.add('read');
+      if (patch.saved !== undefined) domains.add('save');
+      if (patch.hidden !== undefined) domains.add('hide');
+      if (patch.rejected !== undefined) {
+        domains.add('reject');
+        domains.add('thumbs_up');
+      }
+      return domains;
+    }
   }
 }
 
-function latestArticleColumnMutationMap(
-  chunk: string[],
-  beforeStates: Map<string, ArticleState>,
-  group: OfflineMutationGroup,
-  explicitRecordIds: Set<string>,
-): Map<string, number> {
-  const result = new Map<string, number>();
-  if (group === 'thumbs_up' || !chunk.length) return result;
-  if (group === 'save') {
-    for (const articleId of chunk) {
-      result.set(articleId, Number(beforeStates.get(articleId)?.savedAt || 0));
-    }
-    return result;
+function domainsForHistoryRow(row: {
+  action: HistoryAction;
+  before_state: string;
+  after_state: string;
+}): Set<ArticleStateDomain> {
+  if (row.action !== 'state_change') {
+    return domainsForAction(row.action);
   }
-
-  const db = getDb();
-  const placeholders = chunk.map(() => '?').join(', ');
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-
-  if (group === 'read') {
-    const rows = db
-      .prepare(
-        `SELECT id, read_at, cleared_at FROM articles WHERE id IN (${placeholders})`,
-      )
-      .all(...chunk) as Array<{
-      id: string;
-      read_at: number | null;
-      cleared_at: number | null;
-    }>;
-    const openCheckCandidates: string[] = [];
-    const readAtById = new Map<string, number>();
-    for (const row of rows) {
-      const readAt = Number(row.read_at || 0);
-      if (!readAt) continue;
-      if (row.cleared_at != null && !explicitRecordIds.has(row.id)) continue;
-      readAtById.set(row.id, readAt);
-      if (!explicitRecordIds.has(row.id)) {
-        openCheckCandidates.push(row.id);
-      }
+  const domains = new Set<ArticleStateDomain>();
+  try {
+    const before = parseState(row.before_state);
+    const after = parseState(row.after_state);
+    if (before.read !== after.read) domains.add('read');
+    if (before.saved !== after.saved) domains.add('save');
+    if (before.hidden !== after.hidden) domains.add('hide');
+    if (before.thumbsUp !== after.thumbsUp) domains.add('thumbs_up');
+    if (
+      before.rejected !== after.rejected ||
+      before.thumbsDown !== after.thumbsDown
+    ) {
+      domains.add('reject');
+      domains.add('thumbs_up');
     }
-    const openedIds = new Set<string>();
-    if (openCheckCandidates.length > 0) {
-      const openPlaceholders = openCheckCandidates.map(() => '?').join(', ');
-      const openRows = db
-        .prepare(
-          `SELECT DISTINCT ui.article_id
-           FROM user_interactions ui
-           JOIN articles a ON a.id = ui.article_id
-           WHERE ui.article_id IN (${openPlaceholders})
-             AND ui.interaction_type = 'open'
-             AND ui.timestamp >= COALESCE(a.read_at, 0)`,
-        )
-        .all(...openCheckCandidates) as Array<{ article_id: string }>;
-      for (const row of openRows) {
-        openedIds.add(row.article_id);
-      }
-    }
-    for (const [id, readAt] of readAtById) {
-      if (openedIds.has(id) && !explicitRecordIds.has(id)) continue;
-      result.set(id, readAt);
-    }
-    return result;
+  } catch {
+    // Ignore unparseable legacy state_change rows when computing domain overlaps.
   }
-
-  const rows = db
-    .prepare(
-      `SELECT id, hidden_at, rejected_at, cleared_at FROM articles WHERE id IN (${placeholders})`,
-    )
-    .all(...chunk) as Array<{
-    id: string;
-    hidden_at: number | null;
-    rejected_at: number | null;
-    cleared_at: number | null;
-  }>;
-  const hiddenCandidates = rows
-    .filter((row) => Number(row.hidden_at || 0) > 0)
-    .map((row) => row.id);
-  const explicitlyHiddenIds =
-    hiddenCandidates.length > 0
-      ? getExplicitlyHiddenArticleIds(hiddenCandidates)
-      : new Set<string>();
-  const nonExplicitHiddenIds = hiddenCandidates.filter(
-    (id) => !explicitlyHiddenIds.has(id),
-  );
-  const autoHiddenIds = new Set<string>();
-  if (nonExplicitHiddenIds.length > 0) {
-    const autoPlaceholders = nonExplicitHiddenIds.map(() => '?').join(', ');
-    const autoRows = db
-      .prepare(
-        `SELECT DISTINCT article_id
-         FROM user_interactions
-         WHERE article_id IN (${autoPlaceholders})
-           AND interaction_type = 'hide'
-           AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-           AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
-      )
-      .all(...nonExplicitHiddenIds) as Array<{ article_id: string }>;
-    for (const row of autoRows) {
-      autoHiddenIds.add(row.article_id);
-    }
-  }
-  for (const row of rows) {
-    const rejectedAt = Number(row.rejected_at || 0);
-    const rawHiddenAt = Number(row.hidden_at || 0);
-    if (!rawHiddenAt) {
-      result.set(row.id, rejectedAt);
-      continue;
-    }
-    if (!explicitlyHiddenIds.has(row.id)) {
-      if (row.cleared_at != null || autoHiddenIds.has(row.id)) {
-        result.set(row.id, rejectedAt);
-        continue;
-      }
-    }
-    result.set(row.id, Math.max(rejectedAt, rawHiddenAt));
-  }
-  return result;
+  return domains;
 }
 
-function latestServerGroupMutationMap(
+function latestServerStateMutationMap(
   articleIds: string[],
-  beforeStates: Map<string, ArticleState>,
-  group: OfflineMutationGroup,
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
 ): Map<string, number> {
   const latestById = new Map<string, number>();
-  if (!articleIds.length) return latestById;
-  const db = getDb();
-  const groupActions = HISTORY_ACTIONS_BY_GROUP[group];
-  const actionPlaceholders = groupActions.map(() => '?').join(', ');
-  const interactionTypes = INTERACTION_TYPES_BY_GROUP[group];
+  const targetDomains = domainsForAction(action, patch);
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (targetDomains.size === 0 || !uniqueIds.length) return latestById;
+
+  const matchingHistoryActions = ARTICLE_STATE_ACTIONS.filter((candidate) => {
+    for (const domain of domainsForAction(candidate)) {
+      if (targetDomains.has(domain)) return true;
+    }
+    return false;
+  });
+  const actionPlaceholders = matchingHistoryActions.map(() => '?').join(', ');
+  const interactionTypes = [
+    ...new Set(
+      [...targetDomains].flatMap((domain) => DOMAIN_INTERACTION_TYPES[domain]),
+    ),
+  ];
   const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const db = getDb();
 
   for (
     let offset = 0;
-    offset < articleIds.length;
+    offset < uniqueIds.length;
     offset += SELECT_IN_CHUNK_SIZE
   ) {
-    const chunk = articleIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
+    const chunk = uniqueIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
-    const explicitRecordIds = new Set<string>();
 
-    const historyRows = db
+    if (matchingHistoryActions.length > 0) {
+      const historyRows = db
+        .prepare(
+          `SELECT article_id,
+                  MAX(
+                    MAX(
+                      CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
+                      COALESCE(undone_at, 0)
+                    )
+                  ) AS latest
+           FROM article_state_history
+           WHERE article_id IN (${placeholders})
+             AND action IN (${actionPlaceholders})
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...matchingHistoryActions) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      for (const row of historyRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
+      }
+    }
+
+    const stateChangeRows = db
       .prepare(
         `SELECT article_id, idempotency_key, action, before_state, after_state, created_at, undone_at
          FROM article_state_history
          WHERE article_id IN (${placeholders})
-           AND (action IN (${actionPlaceholders}) OR action = 'state_change')`,
+           AND action = 'state_change'`,
       )
-      .all(...chunk, ...groupActions) as Array<{
+      .all(...chunk) as Array<{
       article_id: string;
       idempotency_key: string;
       action: HistoryAction;
@@ -941,88 +873,86 @@ function latestServerGroupMutationMap(
       created_at: number;
       undone_at: number | null;
     }>;
-
-    for (const row of historyRows) {
-      if (row.action === 'state_change') {
-        const before = parseState(row.before_state);
-        const after = parseState(row.after_state);
-        if (!historyStateChangeTouchesGroup(before, after, group)) continue;
+    for (const row of stateChangeRows) {
+      const rowDomains = domainsForHistoryRow(row);
+      let overlaps = false;
+      for (const domain of rowDomains) {
+        if (targetDomains.has(domain)) {
+          overlaps = true;
+          break;
+        }
       }
-      explicitRecordIds.add(row.article_id);
-      const createdAt = row.idempotency_key.startsWith('offline:')
+      if (!overlaps) continue;
+      const createdTimestamp = row.idempotency_key.startsWith('offline:')
         ? 0
         : Number(row.created_at || 0);
-      const undoneAt = Number(row.undone_at || 0);
+      const undoneTimestamp = Number(row.undone_at || 0);
       latestById.set(
         row.article_id,
-        Math.max(latestById.get(row.article_id) || 0, createdAt, undoneAt),
+        Math.max(
+          latestById.get(row.article_id) || 0,
+          createdTimestamp,
+          undoneTimestamp,
+        ),
       );
     }
 
-    const interactionRows = db
-      .prepare(
-        `SELECT article_id,
-                COUNT(*) AS matched,
-                MAX(
-                  COALESCE(
-                    json_extract(${safeMeta}, '$.queued_at'),
-                    timestamp
-                  )
-                ) AS latest
-         FROM user_interactions
-         WHERE article_id IN (${placeholders})
-           AND interaction_type IN (${interactionPlaceholders})
-           AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
-           ${group === 'hide' ? `AND COALESCE(json_extract(${safeMeta}, '$.boost'), 0) = 0` : ''}
-         GROUP BY article_id`,
-      )
-      .all(...chunk, ...interactionTypes) as Array<{
-      article_id: string;
-      matched: number;
-      latest: number | null;
-    }>;
-
-    for (const row of interactionRows) {
-      if (Number(row.matched || 0) > 0) {
-        explicitRecordIds.add(row.article_id);
+    if (interactionTypes.length > 0) {
+      const interactionRows = db
+        .prepare(
+          `SELECT article_id,
+                  MAX(
+                    COALESCE(
+                      json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.queued_at'),
+                      timestamp
+                    )
+                  ) AS latest
+           FROM user_interactions
+           WHERE article_id IN (${placeholders})
+             AND interaction_type IN (${interactionPlaceholders})
+             AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...interactionTypes) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      for (const row of interactionRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
       }
-      latestById.set(
-        row.article_id,
-        Math.max(latestById.get(row.article_id) || 0, Number(row.latest || 0)),
-      );
     }
 
-    const columnMap = latestArticleColumnMutationMap(
-      chunk,
-      beforeStates,
-      group,
-      explicitRecordIds,
-    );
-    for (const [id, columnLatest] of columnMap) {
-      latestById.set(id, Math.max(latestById.get(id) || 0, columnLatest));
-    }
-  }
-
-  return latestById;
-}
-
-function latestServerStateMutationMap(
-  articleIds: string[],
-  beforeStates: Map<string, ArticleState>,
-  action: HistoryAction,
-  patch: ArticleStatePatch = {},
-): Map<string, number> {
-  const latestById = new Map<string, number>();
-  for (const group of stateMutationGroupsForAction(action, patch)) {
-    const groupMap = latestServerGroupMutationMap(
-      articleIds,
-      beforeStates,
-      group,
-    );
-    for (const [id, latest] of groupMap) {
-      latestById.set(id, Math.max(latestById.get(id) || 0, latest));
+    if (
+      targetDomains.has('read') ||
+      targetDomains.has('hide') ||
+      targetDomains.has('save')
+    ) {
+      const clearedRows = db
+        .prepare(
+          `SELECT id AS article_id, COALESCE(cleared_at, 0) AS latest
+           FROM articles
+           WHERE id IN (${placeholders})
+             AND cleared_at IS NOT NULL`,
+        )
+        .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
+      for (const row of clearedRows) {
+        latestById.set(
+          row.article_id,
+          Math.max(
+            latestById.get(row.article_id) || 0,
+            Number(row.latest || 0),
+          ),
+        );
+      }
     }
   }
+
   return latestById;
 }
 
@@ -1306,7 +1236,6 @@ export function applyArticleState(
     if (input.queuedAt !== undefined && Number.isFinite(input.queuedAt)) {
       const latestMap = latestServerStateMutationMap(
         articleIds,
-        beforeStates,
         input.action,
         input.patch,
       );
