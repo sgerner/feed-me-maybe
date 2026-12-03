@@ -32,22 +32,6 @@
     var(--color-primary-300) 88%,
     white 12%
   );
-  --fmm-mark-bg: color-mix(in oklch, var(--color-warning-300) 86%, white 14%);
-  --fmm-mark-fg: color-mix(
-    in oklch,
-    var(--color-surface-950) 40%,
-    oklch(14% 0 0) 60%
-  );
-  --fmm-mark-badge-bg: color-mix(
-    in oklch,
-    var(--color-surface-950) 55%,
-    oklch(14% 0 0) 45%
-  );
-  --fmm-mark-badge-fg: color-mix(
-    in oklch,
-    var(--color-warning-200) 78%,
-    white 22%
-  );
 }
 
 html {
@@ -65,22 +49,6 @@ body {
 ::selection {
   color: var(--color-surface-950);
   background: color-mix(in oklch, var(--color-primary-300) 80%, transparent);
-}
-
-mark {
-  border-radius: 2px;
-  background-color: var(--fmm-mark-bg);
-  padding: 0.05em 0.28em;
-  color: var(--fmm-mark-fg);
-  font-weight: 600;
-  text-shadow: none;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
-}
-
-.article-source-badge mark {
-  background-color: var(--fmm-mark-badge-bg);
-  color: var(--fmm-mark-badge-fg);
 }
 
 :where(

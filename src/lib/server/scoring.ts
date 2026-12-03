@@ -23,7 +23,15 @@ export type ScoreSignals = {
   hasAiAnalysis: boolean;
 };
 
-export function clamp(value: number, min: number, max: number): number {
+export type CombinedScoreRow = {
+  jev_score: number | null;
+  has_ai_analysis: number;
+  ai_relevance_score: number;
+  quality_score: number;
+  novelty_score: number;
+};
+
+function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
@@ -64,14 +72,6 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
   );
 }
 
-export type CombinedScoreRow = {
-  jev_score: number | null;
-  has_ai_analysis: number;
-  ai_relevance_score: number;
-  quality_score: number;
-  novelty_score: number;
-};
-
 export function computeCombinedScoreFromRow(
   heuristic: number,
   row: CombinedScoreRow,
@@ -89,6 +89,22 @@ export function computeCombinedScoreFromRow(
         : Number(row.jev_score),
     hasAiAnalysis: row.has_ai_analysis === 1,
   });
+}
+
+export function buildLegacyAiCombinedScoreSql(
+  heuristicExpr: string,
+  relevanceExpr: string,
+  qualityExpr: string,
+  noveltyExpr: string,
+): string {
+  return `ROUND(MAX(0, MIN(100,
+    COALESCE(${heuristicExpr}, ${DEFAULT_HEURISTIC_SCORE}) * ${LEGACY_HEURISTIC_SCORE_WEIGHT} +
+    (
+      COALESCE(${relevanceExpr}, 0) * ${AI_RELEVANCE_SCORE_WEIGHT} +
+      COALESCE(${qualityExpr}, 0) * ${AI_QUALITY_SCORE_WEIGHT} +
+      COALESCE(${noveltyExpr}, 0) * ${AI_NOVELTY_SCORE_WEIGHT}
+    ) * ${LEGACY_AI_COMPOSITE_WEIGHT * 100}
+  )))`;
 }
 
 /** Recompute the active ranking score after either model or user-state data changes. */
@@ -110,10 +126,7 @@ export function refreshCombinedScore(
       `,
     )
     .get(articleId) as
-    | ({
-        heuristic_score: number | null;
-      } & CombinedScoreRow)
-    | undefined;
+    (CombinedScoreRow & { heuristic_score: number | null }) | undefined;
 
   if (!row) return null;
 
@@ -127,51 +140,4 @@ export function refreshCombinedScore(
     articleId,
   );
   return combined;
-}
-
-/**
- * Clear persisted provider ranking scores across all articles and recompute
- * legacy combined scores in a single SQL pass when switching ranking providers.
- */
-export function clearProviderScoresAndRefreshCombinedScores(
-  db = getDb(),
-): void {
-  db.prepare(
-    `
-      WITH ready_ai AS MATERIALIZED (
-        SELECT
-          article_id,
-          COALESCE(ai_relevance_score, 0) * ${AI_RELEVANCE_SCORE_WEIGHT} +
-            COALESCE(quality_score, 0) * ${AI_QUALITY_SCORE_WEIGHT} +
-            COALESCE(novelty_score, 0) * ${AI_NOVELTY_SCORE_WEIGHT} AS ai_composite
-        FROM article_ai_metadata
-        WHERE analysis_status = 'ready'
-      )
-      UPDATE articles
-      SET jev_score = NULL,
-          jev_processed_at = NULL,
-          jev_error = '',
-          ranking_refreshed_at = NULL,
-          combined_score = (
-            SELECT CAST(
-              ROUND(
-                MAX(
-                  0,
-                  MIN(
-                    100,
-                    MAX(0, MIN(100, COALESCE(articles.heuristic_score, ${DEFAULT_HEURISTIC_SCORE}))) * ${LEGACY_HEURISTIC_SCORE_WEIGHT} +
-                      MAX(0, MIN(1, ready_ai.ai_composite)) * 100 * ${LEGACY_AI_COMPOSITE_WEIGHT}
-                  )
-                )
-              ) AS INTEGER
-            )
-            FROM ready_ai
-            WHERE ready_ai.article_id = articles.id
-          )
-      WHERE jev_score IS NOT NULL
-         OR jev_processed_at IS NOT NULL
-         OR jev_error != ''
-         OR ranking_refreshed_at IS NOT NULL
-    `,
-  ).run();
 }

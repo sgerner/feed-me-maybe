@@ -92,7 +92,6 @@ export const articles = sqliteTable(
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
-    boosted: integer('boosted', { mode: 'boolean' }).notNull().default(false),
     thumbsDown: integer('thumbs_down', { mode: 'boolean' })
       .notNull()
       .default(false),
@@ -150,13 +149,13 @@ export const articles = sqliteTable(
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
         ),
-      index('idx_articles_feed_recovery_uncleared_order')
-        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
-      index('idx_articles_recovery_uncleared_order')
-        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
@@ -365,7 +364,6 @@ export const userPreferenceMemory = sqliteTable(
     type: text('type').notNull(), // topic, entity, signal, author, content_type, negative_filter
     polarity: text('polarity').notNull().default('positive'), // positive, negative
     strength: real('strength').notNull().default(0.5),
-    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull().default(1),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),

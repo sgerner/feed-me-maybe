@@ -31,7 +31,6 @@ from urllib.parse import quote
 
 DEFAULT_CUTOFF = "2026-09-22T00:00:00Z"
 HALF_LIFE_MS = 45 * 24 * 60 * 60 * 1000
-NET_MASS_EPSILON = 1e-9
 AI_COMPOSITE_WEIGHTS = (0.7, 0.2, 0.1)
 SIGNAL_WEIGHTS = {
     "official_announcement": 1.25,
@@ -373,14 +372,11 @@ def profile_from_current_memory(
     connection: sqlite3.Connection, tables: dict[str, set[str]], as_of_ms: int
 ) -> dict[str, Any]:
     rows: list[sqlite3.Row] = []
-    has_raw_mass = "raw_mass" in tables["user_preference_memory"]
     if tables["user_preference_memory"]:
-        raw_mass_expr = "raw_mass" if has_raw_mass else "NULL AS raw_mass"
         rows = connection.execute(
-            f"""SELECT type, label, polarity, strength, {raw_mass_expr},
-                       evidence_count, last_reinforced
-                FROM user_preference_memory
-                WHERE evidence_count > 0"""
+            """SELECT type, label, polarity, strength, evidence_count, last_reinforced
+               FROM user_preference_memory
+               WHERE evidence_count > 0"""
         ).fetchall()
 
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -397,25 +393,15 @@ def profile_from_current_memory(
                 "label": label,
                 "positive": 0.0,
                 "negative": 0.0,
-                "positive_mass": 0.0,
-                "negative_mass": 0.0,
                 "positive_evidence_count": 0,
                 "negative_evidence_count": 0,
             },
         )
         age_days = max(0.0, (as_of_ms - int(row["last_reinforced"] or 0)) / (24 * 60 * 60 * 1000))
-        decay = math.pow(0.5, age_days / 45.0)
-        base_strength = float(row["strength"] or 0)
-        raw_mass_val = row["raw_mass"]
-        base_mass = max(
-            base_strength, float(base_strength if raw_mass_val is None else raw_mass_val)
-        )
-        decayed_strength = max(0.0, min(1.0, base_strength * decay))
-        decayed_mass = max(decayed_strength, max(0.0, base_mass) * decay)
+        decayed = max(0.0, min(1.0, float(row["strength"] or 0) * math.pow(0.5, age_days / 45.0)))
         evidence = max(0, int(row["evidence_count"] or 0))
         polarity = "negative" if row["polarity"] == "negative" else "positive"
-        current[polarity] = max(float(current[polarity]), decayed_strength)
-        current[f"{polarity}_mass"] += decayed_mass
+        current[polarity] += decayed
         current[f"{polarity}_evidence_count"] += evidence
 
     return format_profile(
@@ -434,14 +420,6 @@ def active_interaction_sql(alias: str, timestamp_ms: int) -> str:
     return f"""COALESCE(CAST(json_extract(
         CASE WHEN json_valid({metadata}) THEN {metadata} ELSE '{{}}' END,
         '$.undone_at') AS INTEGER) > {int(timestamp_ms)}, 1)"""
-
-
-def active_profile_interaction_sql(alias: str, timestamp_ms: int) -> str:
-    metadata = f"{alias}.metadata" if alias else "metadata"
-    return f"""{active_interaction_sql(alias, timestamp_ms)}
-        AND COALESCE(CAST(json_extract(
-            CASE WHEN json_valid({metadata}) THEN {metadata} ELSE '{{}}' END,
-            '$.training_reset_at') AS INTEGER) > {int(timestamp_ms)}, 1)"""
 
 
 def source_counts(
@@ -471,13 +449,13 @@ def source_counts(
             WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
               AND ui.timestamp {comparator} ?
               {current_pos_guard}
-              AND {active_profile_interaction_sql("ui", before_ms)}
+              AND {active_interaction_sql("ui", before_ms)}
               AND NOT EXISTS (
                 SELECT 1 FROM user_interactions ui_neg
                 WHERE ui_neg.article_id = a.id
                   AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
                   AND ui_neg.timestamp {comparator} ?
-                  AND {active_profile_interaction_sql("ui_neg", before_ms)}
+                  AND {active_interaction_sql("ui_neg", before_ms)}
                   AND (ui_neg.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                        CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{{}}' END,
                        '$.auto'), 0) = 0)
@@ -492,7 +470,7 @@ def source_counts(
             JOIN feeds f ON f.id = a.feed_id
             WHERE ui.interaction_type IN ('thumbs_down', 'hide') AND ui.timestamp {comparator} ?
               {current_neg_guard}
-              AND {active_profile_interaction_sql("ui", before_ms)}
+              AND {active_interaction_sql("ui", before_ms)}
               AND (ui.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                    CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{{}}' END,
                    '$.auto'), 0) = 0)
@@ -501,7 +479,7 @@ def source_counts(
                 WHERE ui_pos.article_id = a.id
                   AND ui_pos.interaction_type IN ('thumbs_up', 'boost')
                   AND ui_pos.timestamp {comparator} ?
-                  AND {active_profile_interaction_sql("ui_pos", before_ms)}
+                  AND {active_interaction_sql("ui_pos", before_ms)}
               )
             GROUP BY f.id ORDER BY interaction_count DESC, source ASC LIMIT 5""",
         (before_ms, before_ms),
@@ -529,47 +507,23 @@ def format_profile(
 ) -> dict[str, Any]:
     preferences = []
     for item in grouped.values():
-        pos_mass = float(item.get("positive_mass", item["positive"]))
-        neg_mass = float(item.get("negative_mass", item["negative"]))
-        net_mass = pos_mass - neg_mass
-        if abs(net_mass) <= NET_MASS_EPSILON:
-            continue
-        dominant = "positive" if net_mass > 0 else "negative"
-        dominant_strength = float(item[dominant])
-        effective_strength = min(1.0, dominant_strength, abs(net_mass))
-        if effective_strength < 0.08:
-            continue
-        evidence_count = (
-            item["positive_evidence_count"]
-            if dominant == "positive"
-            else item["negative_evidence_count"]
-        )
-        preferences.append(
-            {
-                **item,
-                "dominant": dominant,
-                "effective_strength": effective_strength,
-                "net_mass": net_mass,
-                "evidence_count": evidence_count,
-            }
-        )
+        net = item["positive"] - item["negative"]
+        if abs(net) >= 0.08:
+            evidence_count = (
+                item["positive_evidence_count"] if net >= 0 else item["negative_evidence_count"]
+            )
+            preferences.append({**item, "net": net, "evidence_count": evidence_count})
     positive = sorted(
-        (p for p in preferences if p["dominant"] == "positive"),
-        key=lambda p: (p["effective_strength"], abs(p["net_mass"])),
-        reverse=True,
+        (p for p in preferences if p["net"] > 0), key=lambda p: p["net"], reverse=True
     )[:14]
-    negative = sorted(
-        (p for p in preferences if p["dominant"] == "negative"),
-        key=lambda p: (p["effective_strength"], abs(p["net_mass"])),
-        reverse=True,
-    )[:14]
+    negative = sorted((p for p in preferences if p["net"] < 0), key=lambda p: p["net"])[:14]
 
     def serialize(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
             {
                 "type": item["type"],
                 "value": item["label"],
-                "strength": round(min(1.0, float(item["effective_strength"])), 3),
+                "strength": round(min(1.0, abs(float(item["net"]))), 3),
                 "evidence_count": int(item["evidence_count"]),
             }
             for item in items
@@ -613,7 +567,7 @@ def interaction_features(
               JOIN feeds f ON f.id = a.feed_id
               {ai_join}
               WHERE ui.timestamp < ?
-                AND {active_profile_interaction_sql("ui", cutoff_ms)}
+                AND {active_interaction_sql("ui", cutoff_ms)}
               ORDER BY ui.timestamp ASC, ui.rowid ASC"""
     params = (cutoff_ms, cutoff_ms) if ai_join else (cutoff_ms,)
     return connection.execute(sql, params).fetchall()
@@ -693,20 +647,14 @@ def temporal_profile(
                 existing = memory.get(key)
                 if existing:
                     age = max(0.0, (timestamp - int(existing["last_reinforced"])) / HALF_LIFE_MS)
-                    decay = math.pow(0.5, age)
-                    decayed_strength = max(0.0, min(1.0, float(existing["strength"]) * decay))
-                    existing_mass = max(float(existing["strength"]), float(existing["raw_mass"]))
-                    decayed_mass = max(decayed_strength, existing_mass * decay)
-                    strength = min(1.0, max(0.0, decayed_strength + contribution))
-                    raw_mass = max(strength, decayed_mass + contribution)
+                    decayed = max(0.0, float(existing["strength"]) * math.pow(0.5, age))
+                    strength = max(0.0, decayed + contribution)
                     evidence = int(existing["evidence_count"]) + 1
                 else:
-                    raw_mass = max(0.02, contribution)
-                    strength = min(1.0, raw_mass)
+                    strength = max(0.02, contribution)
                     evidence = 1
                 memory[key] = {
                     "strength": strength,
-                    "raw_mass": raw_mass,
                     "evidence_count": evidence,
                     "last_reinforced": timestamp,
                 }
@@ -729,21 +677,14 @@ def temporal_profile(
                 "label": label,
                 "positive": 0.0,
                 "negative": 0.0,
-                "positive_mass": 0.0,
-                "negative_mass": 0.0,
                 "positive_evidence_count": 0,
                 "negative_evidence_count": 0,
             },
         )
         age_days = max(0.0, (cutoff_ms - int(item["last_reinforced"])) / HALF_LIFE_MS)
-        decay = math.pow(0.5, age_days)
-        base_strength = float(item["strength"])
-        base_mass = max(base_strength, float(item["raw_mass"]))
-        decayed_strength = max(0.0, min(1.0, base_strength * decay))
-        decayed_mass = max(decayed_strength, max(0.0, base_mass) * decay)
+        decayed = max(0.0, min(1.0, float(item["strength"]) * math.pow(0.5, age_days)))
         evidence = max(0, int(item["evidence_count"]))
-        current[polarity] = max(float(current[polarity]), decayed_strength)
-        current[f"{polarity}_mass"] += decayed_mass
+        current[polarity] += decayed
         current[f"{polarity}_evidence_count"] += evidence
 
     def ranked_sources(counts: Counter[str]) -> list[dict[str, Any]]:

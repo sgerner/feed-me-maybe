@@ -693,23 +693,15 @@
    */
   function applyActionToRecord(article, type) {
     if (type === 'read') article.read = true;
-    else if (type === 'unread') {
-      article.read = false;
-      if (article.hide_reason === 'hide_on_open') {
-        article.hidden = false;
-        article.hide_reason = null;
-      }
-    } else if (type === 'save') article.saved = true;
+    else if (type === 'unread') article.read = false;
+    else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
     else if (type === 'hide') {
       article.hidden = true;
-      if (!article.rejected && !article.thumbs_down) {
-        article.explicitly_hidden = true;
-        article.hide_reason = 'manual_hide';
-      }
+      article.hide_reason =
+        article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
     } else if (type === 'restore') {
       article.hidden = false;
-      article.explicitly_hidden = false;
       article.thumbs_down = false;
       article.rejected = false;
       article.hide_reason = null;
@@ -845,7 +837,7 @@
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
     const isHidden = Boolean(
-      article.hidden || article.rejected || article.thumbs_down,
+      article.hidden || article.thumbs_down || article.rejected,
     );
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
@@ -908,7 +900,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.rejected && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1143,13 +1135,7 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (
-      autoRead &&
-      !article.read &&
-      !article.hidden &&
-      !article.rejected &&
-      !article.thumbs_down
-    ) {
+    if (autoRead && !article.read) {
       if (scope) {
         article.read = true;
       }
@@ -1205,7 +1191,7 @@
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = [...digests].sort(
+    const rawPayload = digests.sort(
       (left, right) => right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
@@ -1304,18 +1290,79 @@
           if (searchLabel) {
             searchLabel.hidden = false;
           }
-          const needle = query ? query.value.trim().toLowerCase() : '';
-          const filtered = visible.filter((article) =>
-            [
+          const rawSearch = query ? query.value.trim() : '';
+          /** @type {string[]} */
+          const searchTerms = [];
+          /** @type {string | null} */
+          let categoryOperator = null;
+          /** @type {'unread' | 'saved' | 'read' | null} */
+          let stateOperator = null;
+          const tokenRegex = /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g;
+          for (const match of rawSearch.matchAll(tokenRegex)) {
+            const token = match[0];
+            if (!token.startsWith('"')) {
+              const catMatch = /^category:([\s\S]+)$/i.exec(token);
+              if (catMatch) {
+                let rawCat = catMatch[1].trim();
+                if (
+                  rawCat.length >= 2 &&
+                  rawCat.startsWith('"') &&
+                  rawCat.endsWith('"')
+                ) {
+                  rawCat = rawCat.slice(1, -1).replace(/""/g, '"');
+                }
+                if (rawCat.trim()) {
+                  categoryOperator = rawCat.trim().toLowerCase();
+                  continue;
+                }
+              }
+              const lowerToken = token.toLowerCase();
+              if (
+                lowerToken === 'is:unread' ||
+                lowerToken === 'status:unread'
+              ) {
+                stateOperator = 'unread';
+                continue;
+              }
+              if (lowerToken === 'is:saved' || lowerToken === 'status:saved') {
+                stateOperator = 'saved';
+                continue;
+              }
+              if (lowerToken === 'is:read' || lowerToken === 'status:read') {
+                stateOperator = 'read';
+                continue;
+              }
+            }
+            searchTerms.push(token);
+          }
+          const needle = searchTerms.join(' ').trim().toLowerCase();
+          const basePool =
+            stateOperator === 'saved'
+              ? ownArticles.filter((article) => article.saved)
+              : visible;
+          const filtered = basePool.filter((article) => {
+            if (
+              categoryOperator &&
+              String(article.feed_category || '')
+                .trim()
+                .toLowerCase() !== categoryOperator
+            ) {
+              return false;
+            }
+            if (stateOperator === 'unread' && article.read) return false;
+            if (stateOperator === 'read' && !article.read) return false;
+            if (!needle) return true;
+            return [
               article.title,
               article.feed_title,
+              article.feed_category,
               readableText(article.content || article.summary),
             ].some((value) =>
               String(value || '')
                 .toLowerCase()
                 .includes(needle),
-            ),
-          );
+            );
+          });
           if (status) {
             status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
           }
@@ -1332,7 +1379,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.rejected || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,
@@ -1351,10 +1398,23 @@
             renderCurrentRoute,
           );
         } else {
+          const categoryFilter = (
+            new URLSearchParams(location.search).get('category') || ''
+          )
+            .trim()
+            .toLowerCase();
+          const categoryVisible = categoryFilter
+            ? visible.filter(
+                (article) =>
+                  String(article.feed_category || '')
+                    .trim()
+                    .toLowerCase() === categoryFilter,
+              )
+            : visible;
           renderArticles(
             path === '/inbox'
-              ? visible.filter((article) => !article.read)
-              : visible,
+              ? categoryVisible.filter((article) => !article.read)
+              : categoryVisible,
             database,
             scope,
             renderCurrentRoute,

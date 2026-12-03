@@ -14,6 +14,9 @@
     describeRecoveryEmptyState,
     effectiveHideReason,
     EMPTY_COUNTS,
+    mapCachedToRecoveryArticle,
+    matchesActiveReason,
+    matchesOfflineRecoveryQuery,
     parseRecoveryUrlFilters,
     projectOfflineRecovery,
     REASON_OPTIONS,
@@ -656,8 +659,10 @@
           saved: article.saved,
           hidden: article.hidden,
           rejected: article.rejected,
+          thumbs_up: article.thumbsUp,
           thumbs_down: article.thumbsDown,
           hide_reason: effectiveHideReason(article),
+          state_changed_at: article.stateChangedAt,
         },
       );
     }
@@ -763,7 +768,7 @@
         articles = merged;
         adjustLocalCounts(revertedItems, 1);
 
-        if (!nextCursor) {
+        if (!nextCursor && merged.length <= PAGE_LIMIT) {
           void loadRecovery({ silent: true });
         }
       }
@@ -1026,19 +1031,85 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
+      const isStillHiddenOrRejected =
+        updated.cleared_at == null &&
+        Boolean(updated.hidden || updated.thumbs_down || updated.rejected);
       if (offlineFallback) {
-        if (!updated.hidden && !updated.thumbs_down && !updated.rejected) {
+        if (!isStillHiddenOrRejected) {
           selectedIds.delete(updated.id);
         }
         void loadCachedRecoveryFallback();
         return;
       }
-      if (!updated.hidden && !updated.thumbs_down && !updated.rejected) {
-        const existing = articles.find((item) => item.id === updated.id);
+      const existing = articles.find((item) => item.id === updated.id);
+      if (!isStillHiddenOrRejected) {
         selectedIds.delete(updated.id);
-        articles = articles.filter((item) => item.id !== updated.id);
         if (existing) {
+          articles = articles.filter((item) => item.id !== updated.id);
           adjustLocalCounts([existing], -1);
+          if (
+            articles.length === 0 &&
+            nextCursor &&
+            navigator.onLine !== false
+          ) {
+            void loadRecovery({ append: true, silent: true });
+          }
+        }
+        return;
+      }
+      const metaList: SearchFeedMetadata[] = [
+        ...layoutFeedMetadata(),
+        ...feeds.map((feed) => ({
+          id: feed.id,
+          title: feed.title,
+          enabled: feed.enabled,
+        })),
+      ];
+      const feedMetaById = new Map(
+        metaList.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
+      );
+      const candidate = mapCachedToRecoveryArticle(updated, feedMetaById);
+      const matchesQueryAndFeed = matchesOfflineRecoveryQuery(
+        candidate,
+        {
+          feedId: selectedFeedId,
+          appliedQuery,
+        },
+        metaList,
+      );
+      const matchesReason = matchesActiveReason(
+        effectiveHideReason(candidate),
+        selectedReason,
+      );
+
+      if (existing) {
+        const reasonChanged =
+          effectiveHideReason(existing) !== effectiveHideReason(candidate);
+        if (!matchesQueryAndFeed) {
+          selectedIds.delete(updated.id);
+          articles = articles.filter((item) => item.id !== updated.id);
+          adjustLocalCounts([existing], -1);
+          return;
+        }
+        if (reasonChanged) {
+          adjustLocalCounts([existing], -1);
+          adjustLocalCounts([candidate], 1);
+        }
+        if (!matchesReason) {
+          selectedIds.delete(updated.id);
+          articles = articles.filter((item) => item.id !== updated.id);
+          return;
+        }
+        articles = articles.map((item) =>
+          item.id === updated.id ? { ...item, ...candidate } : item,
+        );
+        return;
+      }
+
+      if (matchesQueryAndFeed) {
+        adjustLocalCounts([candidate], 1);
+        if (matchesReason) {
+          articles = [...articles, candidate].sort(compareRecoveryOrder);
         }
       }
     };
@@ -1252,167 +1323,178 @@
       {/if}
     </div>
   {:else}
-    <!-- Batch Selection & Restore Bar -->
-    <div
-      class="glass-card mb-3 flex flex-wrap items-center justify-between gap-3 px-4 py-3 md:px-5"
-      role="region"
-      aria-label="Batch selection actions"
-    >
-      <div class="flex flex-wrap items-center gap-3">
-        <label
-          class="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-surface-100"
-          for="select-all-recovery"
-        >
-          <input
-            id="select-all-recovery"
-            bind:this={selectAllInputEl}
-            type="checkbox"
-            class="checkbox h-4 w-4"
-            checked={allSelectableSelected}
-            indeterminate={partiallySelected}
-            onchange={toggleSelectAllLoaded}
-            disabled={batchRestoring}
-          />
-          <span>
-            {#if articles.length > MAX_BATCH_RESTORE}
-              Select first {MAX_BATCH_RESTORE} loaded
-            {:else}
-              Select all loaded ({selectableArticles.length})
-            {/if}
-          </span>
-        </label>
-        {#if selectedCount > 0}
-          <span class="text-xs text-surface-300">
-            {selectedCount} selected{#if selectedCount >= MAX_BATCH_RESTORE}
-              (limit reached){/if}
-          </span>
-          <button
-            id="clear-recovery-selection"
-            type="button"
-            class="text-xs text-secondary-300 underline underline-offset-2 hover:text-secondary-200 {batchRestoring
-              ? 'cursor-not-allowed'
-              : ''}"
-            aria-disabled={batchRestoring}
-            onclick={(event) => {
-              if (guardAriaDisabledClick(event, batchRestoring)) return;
-              void clearSelection(event.currentTarget);
-            }}
-          >
-            <span class={batchRestoring ? 'opacity-65' : undefined}>Clear</span>
-          </button>
-        {/if}
-      </div>
-
-      <button
-        id="batch-restore-button"
-        bind:this={batchRestoreButtonEl}
-        type="button"
-        class="btn preset-filled-secondary-500 text-sm {isBatchRestoreInactive
-          ? 'cursor-not-allowed'
-          : ''}"
-        aria-busy={batchRestoring}
-        aria-disabled={isBatchRestoreInactive}
-        onclick={(event) => {
-          if (guardAriaDisabledClick(event, isBatchRestoreInactive)) return;
-          void restoreSelected(event.currentTarget);
-        }}
+    <div class="relative">
+      <!-- Batch Selection & Restore Bar -->
+      <div
+        class="sticky -top-3 z-20 -mt-2 mb-3 pt-2 md:-top-8 md:pt-3"
+        style="background: linear-gradient(to bottom, var(--body-background-color-dark, var(--color-surface-950)) 82%, transparent);"
       >
-        <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
-          {#if batchRestoring}
-            Restoring {selectedCount}…
-          {:else if selectedCount > 0}
-            Restore selected ({selectedCount})
-          {:else}
-            Restore selected
-          {/if}
-        </span>
-      </button>
-    </div>
-
-    <div class="space-y-3">
-      {#each articles as article (article.id)}
-        {@const reason = effectiveHideReason(article)}
-        {@const badge = reasonBadge(reason)}
-        {@const isSelected = selectedIds.has(article.id)}
-        {@const isRowPending = Boolean(restoring[article.id]) || batchRestoring}
-        <article
-          class="glass-card flex flex-col gap-4 p-4 transition md:flex-row md:items-center md:justify-between md:p-5 {isSelected
-            ? 'border-secondary-400/40 bg-secondary-500/[0.06]'
-            : ''}"
+        <div
+          class="glass-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 shadow-lg md:px-5"
+          style="background-color: var(--color-surface-950);"
+          role="region"
+          aria-label="Batch selection actions"
         >
-          <div class="flex min-w-0 items-start gap-3.5">
-            <div class="pt-0.5">
+          <div class="flex flex-wrap items-center gap-3">
+            <label
+              class="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-surface-100"
+              for="select-all-recovery"
+            >
               <input
-                id="select-{article.id}"
+                id="select-all-recovery"
+                bind:this={selectAllInputEl}
                 type="checkbox"
                 class="checkbox h-4 w-4"
-                checked={isSelected}
-                disabled={isRowPending ||
-                  (!isSelected && selectedCount >= MAX_BATCH_RESTORE)}
-                aria-label="Select {article.title}"
-                onchange={() => toggleRowSelection(article.id)}
+                checked={allSelectableSelected}
+                indeterminate={partiallySelected}
+                onchange={toggleSelectAllLoaded}
+                disabled={batchRestoring}
               />
-            </div>
-            <div class="min-w-0 flex-1">
-              <div
-                class="mb-2 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+              <span>
+                {#if articles.length > MAX_BATCH_RESTORE}
+                  Select first {MAX_BATCH_RESTORE} loaded
+                {:else}
+                  Select all loaded ({selectableArticles.length})
+                {/if}
+              </span>
+            </label>
+            {#if selectedCount > 0}
+              <span class="text-xs text-surface-300">
+                {selectedCount} selected{#if selectedCount >= MAX_BATCH_RESTORE}
+                  (limit reached){/if}
+              </span>
+              <button
+                id="clear-recovery-selection"
+                type="button"
+                class="text-xs text-secondary-300 underline underline-offset-2 hover:text-secondary-200 {batchRestoring
+                  ? 'cursor-not-allowed'
+                  : ''}"
+                aria-disabled={batchRestoring}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, batchRestoring)) return;
+                  void clearSelection(event.currentTarget);
+                }}
               >
-                <span
-                  data-hide-reason={reason}
-                  class="rounded-full px-2.5 py-0.5 font-medium {badge.classes}"
+                <span class={batchRestoring ? 'opacity-65' : undefined}
+                  >Clear</span
                 >
-                  {badge.label}
-                </span>
-                <span>{article.feedTitle || 'Unknown source'}</span>
-                <span>·</span>
-                <span>{relativeTime(article.stateChangedAt)}</span>
+              </button>
+            {/if}
+          </div>
+
+          <button
+            id="batch-restore-button"
+            bind:this={batchRestoreButtonEl}
+            type="button"
+            class="btn preset-filled-secondary-500 text-sm {isBatchRestoreInactive
+              ? 'cursor-not-allowed'
+              : ''}"
+            aria-busy={batchRestoring}
+            aria-disabled={isBatchRestoreInactive}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, isBatchRestoreInactive)) return;
+              void restoreSelected(event.currentTarget);
+            }}
+          >
+            <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
+              {#if batchRestoring}
+                Restoring {selectedCount}…
+              {:else if selectedCount > 0}
+                Restore selected ({selectedCount})
+              {:else}
+                Restore selected
+              {/if}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <div class="space-y-3">
+        {#each articles as article (article.id)}
+          {@const reason = effectiveHideReason(article)}
+          {@const badge = reasonBadge(reason)}
+          {@const isSelected = selectedIds.has(article.id)}
+          {@const isRowPending =
+            Boolean(restoring[article.id]) || batchRestoring}
+          <article
+            class="glass-card flex scroll-mt-28 flex-col gap-4 p-4 transition md:flex-row md:items-center md:justify-between md:p-5 {isSelected
+              ? 'border-secondary-400/40 bg-secondary-500/[0.06]'
+              : ''}"
+          >
+            <div class="flex min-w-0 items-start gap-3.5">
+              <div class="pt-0.5">
+                <input
+                  id="select-{article.id}"
+                  type="checkbox"
+                  class="checkbox h-4 w-4 scroll-mt-28"
+                  checked={isSelected}
+                  disabled={isRowPending ||
+                    (!isSelected && selectedCount >= MAX_BATCH_RESTORE)}
+                  aria-label="Select {article.title}"
+                  onchange={() => toggleRowSelection(article.id)}
+                />
               </div>
+              <div class="min-w-0 flex-1">
+                <div
+                  class="mb-2 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+                >
+                  <span
+                    data-hide-reason={reason}
+                    class="rounded-full px-2.5 py-0.5 font-medium {badge.classes}"
+                  >
+                    {badge.label}
+                  </span>
+                  <span>{article.feedTitle || 'Unknown source'}</span>
+                  <span>·</span>
+                  <span>{relativeTime(article.stateChangedAt)}</span>
+                </div>
+                <a
+                  id="recovery-title-{article.id}"
+                  class="block font-semibold text-surface-100 no-underline transition hover:text-primary-300"
+                  href={recoveryArticleHref(article.id)}
+                  onauxclick={(e) => {
+                    if (e.button === 1) writeRecoveryReaderQueue();
+                  }}
+                  onclick={(e) => void openRecoveryArticle(e, article)}
+                  >{article.title}</a
+                >
+              </div>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2 pl-7 md:pl-0">
               <a
-                id="recovery-title-{article.id}"
-                class="block font-semibold text-surface-100 no-underline transition hover:text-primary-300"
+                class="btn preset-tonal no-underline"
                 href={recoveryArticleHref(article.id)}
                 onauxclick={(e) => {
                   if (e.button === 1) writeRecoveryReaderQueue();
                 }}
                 onclick={(e) => void openRecoveryArticle(e, article)}
-                >{article.title}</a
+                aria-label="Review {article.title}">Review</a
               >
+              <button
+                type="button"
+                class="btn preset-filled-secondary-500 {isRowPending
+                  ? 'cursor-not-allowed'
+                  : ''}"
+                id="restore-{article.id}"
+                aria-label={restoring[article.id]
+                  ? `Restoring… ${article.title}`
+                  : `Restore ${article.title}`}
+                aria-busy={Boolean(restoring[article.id])}
+                aria-disabled={isRowPending}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, isRowPending)) return;
+                  void restoreSingle(article, event.currentTarget);
+                }}
+              >
+                <span class={isRowPending ? 'opacity-65' : undefined}>
+                  {restoring[article.id] ? 'Restoring…' : 'Restore'}
+                </span>
+              </button>
             </div>
-          </div>
-
-          <div class="flex shrink-0 items-center gap-2 pl-7 md:pl-0">
-            <a
-              class="btn preset-tonal no-underline"
-              href={recoveryArticleHref(article.id)}
-              onauxclick={(e) => {
-                if (e.button === 1) writeRecoveryReaderQueue();
-              }}
-              onclick={(e) => void openRecoveryArticle(e, article)}
-              aria-label="Review {article.title}">Review</a
-            >
-            <button
-              type="button"
-              class="btn preset-filled-secondary-500 {isRowPending
-                ? 'cursor-not-allowed'
-                : ''}"
-              id="restore-{article.id}"
-              aria-label={restoring[article.id]
-                ? `Restoring… ${article.title}`
-                : `Restore ${article.title}`}
-              aria-busy={Boolean(restoring[article.id])}
-              aria-disabled={isRowPending}
-              onclick={(event) => {
-                if (guardAriaDisabledClick(event, isRowPending)) return;
-                void restoreSingle(article, event.currentTarget);
-              }}
-            >
-              <span class={isRowPending ? 'opacity-65' : undefined}>
-                {restoring[article.id] ? 'Restoring…' : 'Restore'}
-              </span>
-            </button>
-          </div>
-        </article>
-      {/each}
+          </article>
+        {/each}
+      </div>
     </div>
   {/if}
 

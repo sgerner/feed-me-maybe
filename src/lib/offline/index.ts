@@ -9,8 +9,16 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
+  reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
+  syncOfflineFeedUpdates,
+  type ReconcileCachedFeedAction,
+  type ReconcileCachedFeedUpdateEntry,
+  type SyncOfflineFeedActionOptions,
 } from './store';
 export {
   dismissBlockedOfflineMutations,
@@ -25,16 +33,16 @@ export {
 export { installOfflineSync } from './sync';
 export {
   applyMutationToArticle,
-  canRecordArticleOpen,
-  isHiddenOrRejectedOfflineArticle,
-  isRejectedOfflineArticle,
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   resolveOfflineHideReason,
+  type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
 } from './state';
 export type {
+  GetCachedArticlesOptions,
   OfflineArticle,
-  OfflineArticleHideReason,
+  OfflineArticleSort,
   OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,

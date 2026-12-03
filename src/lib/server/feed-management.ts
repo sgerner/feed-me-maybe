@@ -8,11 +8,6 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
-import { buildAutoHiddenWhereClause } from '#lib/server/feed/articles.ts';
-import {
-  buildActiveModelAutoHidePredicateSql,
-  interactionSetMetadataSql,
-} from '#lib/server/interaction-helpers.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
@@ -282,6 +277,72 @@ function buildFeedHealthFromRow(
   };
 }
 
+export function reconcileFeedFetchStatus(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  return db
+    .prepare(
+      `
+        UPDATE feeds
+        SET last_fetch_status = CASE
+              WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+              WHEN last_fetch_at IS NULL THEN 'never'
+              ELSE COALESCE(
+                (
+                  SELECT l.status FROM feed_fetch_logs l
+                  WHERE l.feed_id = feeds.id
+                    AND l.status IN ('success', 'error')
+                  ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
+                  LIMIT 1
+                ),
+                'success'
+              )
+            END,
+            updated_at = ?
+        WHERE id IN (${placeholders})
+          AND last_fetch_status IN ('pending', 'fetching')
+          AND NOT EXISTS (
+            SELECT 1 FROM feed_fetch_logs l
+            WHERE l.feed_id = feeds.id
+              AND l.status IN ('pending', 'fetching')
+          )
+      `,
+    )
+    .run(now, ...uniqueIds).changes;
+}
+
+export function cancelActiveFetchLogsForFeeds(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const canceled = db
+    .prepare(
+      `
+        UPDATE feed_fetch_logs
+        SET status = 'canceled',
+            completed_at = COALESCE(completed_at, ?)
+        WHERE feed_id IN (${placeholders})
+          AND status IN ('pending', 'fetching')
+      `,
+    )
+    .run(now, ...uniqueIds).changes;
+  reconcileFeedFetchStatus(uniqueIds, now, db);
+  return canceled;
+}
+
 export function getFeedHealth(
   feedId: string,
   now = Date.now(),
@@ -313,7 +374,7 @@ export function getLatestFeedFetchLog(
                error_message, started_at, completed_at, created_at
         FROM feed_fetch_logs
         WHERE feed_id = ?
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, rowid DESC
         LIMIT 1
       `,
     )
@@ -365,20 +426,6 @@ export function clearFeedArticles(feedId: string): {
          WHERE feed_id = ? AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
       )
       .run(now, now, now, now, feedId);
-    db.prepare(
-      `UPDATE articles
-       SET read = 1, read_at = COALESCE(read_at, ?),
-           cleared_at = COALESCE(cleared_at, ?), updated_at = ?, state_version = state_version + 1
-       WHERE feed_id = ? AND COALESCE(saved, 0) = 0 AND (${buildAutoHiddenWhereClause('articles')})`,
-    ).run(now, now, now, feedId);
-    db.prepare(
-      `UPDATE user_interactions
-       SET metadata = ${interactionSetMetadataSql(['undone_at'])}
-       WHERE article_id IN (
-         SELECT id FROM articles WHERE feed_id = ? AND cleared_at IS NOT NULL
-       )
-         AND ${buildActiveModelAutoHidePredicateSql()}`,
-    ).run(now, feedId);
     cancelQueuedWorkForClearedArticles(feedId, db);
     db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(now, feedId);
     return {

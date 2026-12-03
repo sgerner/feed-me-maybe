@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -64,7 +65,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const savedSelectColumns = `
       a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url, a.categories,
       a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.rejected,
-      a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,
+      a.thumbs_up, a.thumbs_down, a.cleared_at,
       (${hideReasonExpr}) as hide_reason,
       (${stateChangedExpr}) as state_changed_at,
       f.title as feed_title, f.category as feed_category,
@@ -144,13 +145,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   }
 
   let whereClause = feedId
-    ? 'a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0'
-    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0';
+    ? 'a.hidden = 0 AND a.thumbs_down = 0'
+    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
   const params: unknown[] = [];
 
-  const category = url.searchParams.get('category');
+  const category = normalizeCategory(url.searchParams.get('category'));
   if (category) {
-    whereClause += ' AND TRIM(f.category) = ?';
+    whereClause += ' AND normalize_category(f.category) = ?';
     params.push(category);
   }
 

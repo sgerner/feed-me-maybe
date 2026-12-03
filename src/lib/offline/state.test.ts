@@ -27,6 +27,61 @@ describe('offline article visibility', () => {
     ).toBe(true);
   });
 
+  it('filters cached articles by category option case-insensitively while excluding paused and cleared unsaved items', () => {
+    const engineeringArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      saved: false,
+    };
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Tech' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false, feed_category: null },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, feed_enabled: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: true },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, hidden: true },
+        { filter: 'hidden', category: 'Engineering' },
+      ),
+    ).toBe(true);
+  });
+
   it('restores hidden and rejected cached articles and coalesces rejection intent', () => {
     const restored = applyMutationToArticle(
       {
@@ -64,86 +119,14 @@ describe('offline article visibility', () => {
       read: false,
     });
     const liked = applyMutationToArticle(base, 'thumbs_up');
-    expect(liked).toMatchObject({
-      thumbs_up: true,
-      boosted: false,
-      thumbs_down: false,
-      hidden: false,
-    });
+    expect(liked).toMatchObject({ thumbs_up: true, thumbs_down: false });
     expect(applyMutationToArticle(liked, 'unthumbs_up')).toMatchObject({
       thumbs_up: false,
-      boosted: false,
     });
-    const boosted = applyMutationToArticle(base, 'boost');
-    expect(boosted).toMatchObject({
+    expect(applyMutationToArticle(base, 'boost')).toMatchObject({
       thumbs_up: true,
-      boosted: true,
       thumbs_down: false,
       hidden: false,
-    });
-    // Repeat thumbs_up on boosted article preserves boosted=true, while thumbs_down clears it
-    expect(applyMutationToArticle(boosted, 'thumbs_up')).toMatchObject({
-      thumbs_up: true,
-      boosted: true,
-    });
-    expect(applyMutationToArticle(boosted, 'thumbs_down')).toMatchObject({
-      thumbs_up: false,
-      boosted: false,
-      thumbs_down: true,
-      hidden: true,
-      hide_reason: 'rejected',
-    });
-
-    // Unread rolls back hide_on_open but preserves manual_hide
-    expect(
-      applyMutationToArticle(
-        {
-          ...base,
-          thumbs_down: false,
-          rejected: false,
-          hide_reason: 'hide_on_open' as const,
-        },
-        'unread',
-      ),
-    ).toMatchObject({ read: false, hidden: false, hide_reason: null });
-    expect(
-      applyMutationToArticle(
-        {
-          ...base,
-          thumbs_down: false,
-          rejected: false,
-          hide_reason: 'manual_hide' as const,
-        },
-        'unread',
-      ),
-    ).toMatchObject({ read: false, hidden: true, hide_reason: 'manual_hide' });
-
-    // Thumbs-up clears preference_model hide but preserves manual_hide
-    expect(
-      applyMutationToArticle(
-        {
-          ...base,
-          thumbs_down: false,
-          rejected: false,
-          hide_reason: 'preference_model' as const,
-        },
-        'thumbs_up',
-      ),
-    ).toMatchObject({ thumbs_up: true, hidden: false, hide_reason: null });
-    expect(
-      applyMutationToArticle(
-        {
-          ...base,
-          thumbs_down: false,
-          rejected: false,
-          hide_reason: 'manual_hide' as const,
-        },
-        'thumbs_up',
-      ),
-    ).toMatchObject({
-      thumbs_up: true,
-      hidden: true,
-      hide_reason: 'manual_hide',
     });
 
     expect(mutationDedupeKey('article-1', 'thumbs_up')).toBe(
@@ -155,6 +138,46 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-1', 'read')).toBe(
       mutationDedupeKey('article-1', 'unread'),
     );
+  });
+
+  it('filters cached articles by feed_category when category options are provided', () => {
+    const techArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'Tech',
+    };
+    const newsArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'News',
+    };
+    const uncategorized = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: null,
+    };
+
+    expect(matchesOfflineVisibility(techArticle, { category: 'Tech' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(techArticle, { category: '\u3000tech\u00A0' }),
+    ).toBe(true);
+    expect(matchesOfflineVisibility(newsArticle, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: '' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, feed_category: 'Tech' },
+        { filter: 'hidden', category: 'Tech' },
+      ),
+    ).toBe(true);
   });
 
   it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {

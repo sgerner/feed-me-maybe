@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
-  import { invalidateAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     formatPreferenceLabel,
@@ -17,9 +16,7 @@
     displayType?: string;
     strength: number;
     evidence_count: number;
-    opposing_evidence_count?: number;
     last_reinforced?: number;
-    archived_at?: number;
     explanation?: string;
   };
 
@@ -39,12 +36,8 @@
   let pending = $state(false);
   let failed = $state(false);
   let preferences = $derived((pageData?.preferences ?? []) as PreferenceItem[]);
-  let archivedPreferences = $derived(
-    (pageData?.archivedPreferences ?? []) as PreferenceItem[],
-  );
   let polarityFilter = $state<'all' | 'positive' | 'negative'>('all');
   let showPhrases = $state(false);
-  let showArchived = $state(false);
   let phraseLimit = $state(12);
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
@@ -109,19 +102,14 @@
         body: JSON.stringify({ key, value: 'true' }),
       });
       if (!response.ok) throw new Error('Preference update failed');
+      preferences = id
+        ? preferences.filter((preference) => preference.id !== id)
+        : [];
       confirmingDeleteId = null;
       confirmingReset = false;
-      msg =
-        key === 'restore_training'
-          ? 'Archived preferences restored.'
-          : key.startsWith('restore_pref_')
-            ? 'Preference restored.'
-            : id
-              ? 'Preference removed.'
-              : 'Training data reset.';
-      await invalidateAll();
+      msg = id ? 'Preference removed.' : 'Training data reset.';
       await tick();
-      if (id && key.startsWith('delete_pref_')) {
+      if (id) {
         const nextPref =
           preferences[Math.min(oldIndex, preferences.length - 1)];
         const nextTarget = nextPref
@@ -133,11 +121,9 @@
       }
     } catch {
       failed = true;
-      msg = key.startsWith('restore_')
-        ? 'Could not restore preference.'
-        : id
-          ? 'Could not remove preference.'
-          : 'Could not reset training data.';
+      msg = id
+        ? 'Could not remove preference.'
+        : 'Could not reset training data.';
     } finally {
       pending = false;
     }
@@ -396,10 +382,9 @@
           {(p.strength * 100).toFixed(0)}% decayed strength · {p.evidence_count}
           {p.evidence_count === 1
             ? 'interaction'
-            : 'interactions'}{p.opposing_evidence_count &&
-          p.opposing_evidence_count > 0
-            ? ` · ${p.opposing_evidence_count} opposing`
-            : ''}{reinforcedAgo ? ` · reinforced ${reinforcedAgo}` : ''}
+            : 'interactions'}{reinforcedAgo
+            ? ` · reinforced ${reinforcedAgo}`
+            : ''}
         </span>
       </div>
     </div>
@@ -483,9 +468,8 @@
         Reset learned preferences and ranking feedback?
       </h3>
       <p class="text-xs leading-relaxed text-surface-300">
-        This archives learned preferences and clears training history while
-        keeping reading status, saved articles, manual hides, and reactions
-        intact.
+        This clears interaction history used for learning, while reading status,
+        saved articles, and article reactions stay intact.
       </p>
       <div class="flex flex-wrap items-center gap-2">
         <button
@@ -533,74 +517,3 @@
     </button>
   {/if}
 </div>
-
-{#if archivedPreferences.length > 0}
-  <section
-    class="mt-6 rounded-2xl border border-surface-200/10 bg-surface-900/20 p-4"
-    aria-labelledby="archived-preferences-heading"
-  >
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h3
-          id="archived-preferences-heading"
-          class="text-sm font-semibold text-surface-100"
-        >
-          Archived Preferences ({archivedPreferences.length})
-        </h3>
-        <p class="mt-0.5 text-xs text-surface-300">
-          Removed or reset preferences that can be restored if needed.
-        </p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="btn preset-tonal px-3 py-1.5 text-xs"
-          onclick={() => updateTraining('restore_training')}
-          disabled={pending}
-        >
-          Restore all
-        </button>
-        <button
-          type="button"
-          class="btn preset-tonal px-3 py-1.5 text-xs"
-          aria-expanded={showArchived}
-          onclick={() => (showArchived = !showArchived)}
-        >
-          {showArchived
-            ? 'Hide archived'
-            : `Show ${archivedPreferences.length} archived`}
-        </button>
-      </div>
-    </div>
-
-    {#if showArchived}
-      <div class="mt-4 space-y-2">
-        {#each archivedPreferences as item (item.id)}
-          {@const itemLabel =
-            item.displayLabel || formatPreferenceLabel(item.label, item.type)}
-          {@const itemType =
-            item.displayType || formatPreferenceType(item.type, item.polarity)}
-          <div
-            class="flex flex-wrap items-center justify-between gap-3 rounded border border-surface-200/10 px-3 py-2 text-xs"
-          >
-            <div class="min-w-0 flex-1">
-              <span class="font-semibold text-surface-100">{itemLabel}</span>
-              <span class="ml-2 text-surface-300">
-                {itemType} · {(item.strength * 100).toFixed(0)}% strength
-              </span>
-            </div>
-            <button
-              type="button"
-              class="btn preset-tonal px-2.5 py-1 text-xs"
-              aria-label={`Restore preference "${itemLabel}"`}
-              onclick={() => updateTraining(`restore_pref_${item.id}`, item.id)}
-              disabled={pending}
-            >
-              Restore
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </section>
-{/if}

@@ -1,15 +1,11 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
-import {
-  RECOVERY_REASON_FILTERS,
-  type RecoveryReasonFilter,
-} from '#lib/server/article-state.ts';
 import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
   HIDDEN_FEED_CONTENT_LIMIT,
 } from '#lib/server/feed/articles.ts';
-import { buildArticleHideReasonSql } from '#lib/server/interaction-helpers.ts';
 import {
   parseArticleSort,
   rankingOrderExpression,
@@ -44,7 +40,7 @@ function singleFeedNeighbors(
       .prepare(
         `
         SELECT id FROM articles
-        WHERE feed_id = ? AND hidden = 0 AND thumbs_down = 0 AND COALESCE(rejected, 0) = 0
+        WHERE feed_id = ? AND hidden = 0 AND thumbs_down = 0
           AND (COALESCE(published_at, fetched_at), id) ${comparison} (?, ?)
         ORDER BY COALESCE(published_at, fetched_at) ${order}, id ${order}
         LIMIT 1
@@ -70,21 +66,17 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
-  const whereParts = [
-    'f.enabled = 1',
-    'a.hidden = 0',
-    'a.thumbs_down = 0',
-    'COALESCE(a.rejected, 0) = 0',
-  ];
+  const whereParts = ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
   const whereParams: Array<string | number> = [];
 
   if (options.unreadOnly) {
     whereParts.push('(a.read = 0 OR a.id = ?)');
     whereParams.push(articleId);
   }
-  if (options.category) {
-    whereParts.push('TRIM(f.category) = ?');
-    whereParams.push(options.category);
+  const normalizedCategory = normalizeCategory(options.category);
+  if (normalizedCategory) {
+    whereParts.push('normalize_category(f.category) = ?');
+    whereParams.push(normalizedCategory);
   }
 
   const whereClause = whereParts.join(' AND ');
@@ -205,12 +197,7 @@ function queryFeedStreamNeighbors(
     };
   }
 
-  const whereParts = [
-    'a.hidden = 0',
-    'COALESCE(a.rejected, 0) = 0',
-    'COALESCE(a.thumbs_down, 0) = 0',
-    'a.feed_id = ?',
-  ];
+  const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
   const whereParams: Array<string | number> = [feedId];
   if (options.unreadOnly) {
     whereParts.push('(a.read = 0 OR a.id = ?)');
@@ -281,35 +268,16 @@ function querySavedNeighbors(
 function queryRecoveryNeighbors(
   db: Database.Database,
   articleId: string,
-  options: { kind: string; reason?: string | null; feedId?: string | null },
+  options: { kind: string; feedId?: string | null },
 ): ArticleNeighbors {
-  const normalizedReason = options.reason?.trim().toLowerCase() || '';
-  const hasValidReason = RECOVERY_REASON_FILTERS.includes(
-    normalizedReason as RecoveryReasonFilter,
-  );
-  const whereParts = ['a.cleared_at IS NULL'];
+  const kindClause =
+    options.kind === 'hidden'
+      ? 'a.hidden = 1'
+      : options.kind === 'rejected'
+        ? '(a.rejected = 1 OR a.thumbs_down = 1)'
+        : '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
+  const whereParts = ['a.cleared_at IS NULL', kindClause];
   const whereParams: Array<string | number> = [];
-
-  if (hasValidReason) {
-    whereParts.push('(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)');
-    const hideReasonExpr = buildArticleHideReasonSql('a', {
-      fallbackForUnmatched: true,
-    });
-    if (normalizedReason === 'actionable') {
-      whereParts.push(`(${hideReasonExpr}) != 'hide_on_open'`);
-    } else if (normalizedReason !== 'all') {
-      whereParts.push(`(${hideReasonExpr}) = ?`);
-      whereParams.push(normalizedReason);
-    }
-  } else {
-    const kindClause =
-      options.kind === 'hidden'
-        ? 'a.hidden = 1'
-        : options.kind === 'rejected'
-          ? '(a.rejected = 1 OR a.thumbs_down = 1)'
-          : '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
-    whereParts.push(kindClause);
-  }
   if (options.feedId) {
     whereParts.push('a.feed_id = ?');
     whereParams.push(options.feedId);
@@ -411,7 +379,6 @@ export function resolveStreamNeighbors(
       returnPath: validFrom,
       neighbors: queryRecoveryNeighbors(db, article.id, {
         kind: rawKind,
-        reason: fromUrl.searchParams.get('reason'),
         feedId: fromUrl.searchParams.get('feedId'),
       }),
     };

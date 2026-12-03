@@ -5,18 +5,18 @@ import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionMetadataField =
   | 'operation_id'
+  | 'idempotency_key'
   | 'undone_at'
   | 'undo_operation_id'
   | 'auto'
   | 'reason'
   | 'queued_at'
-  | 'training_reset_at'
   | 'preference_deltas';
 
 export type HideDecisionAction =
   'hide' | 'unhide' | 'restore' | 'unreject' | 'boost';
 
-export const HIDE_DECISION_ACTIONS: readonly HideDecisionAction[] = [
+export const RECOVERY_HIDE_DECISION_ACTIONS: readonly HideDecisionAction[] = [
   'hide',
   'unhide',
   'restore',
@@ -24,8 +24,12 @@ export const HIDE_DECISION_ACTIONS: readonly HideDecisionAction[] = [
   'boost',
 ];
 
-export type ArticleHideReason =
-  'rejected' | 'manual_hide' | 'preference_model' | 'hide_on_open';
+export const EXPLICIT_HIDE_DECISION_ACTIONS: readonly HideDecisionAction[] = [
+  'hide',
+  'unhide',
+  'restore',
+  'boost',
+];
 
 export type HideInteractionManualFilter = 'non_auto' | 'auto_is_null' | 'any';
 
@@ -82,41 +86,6 @@ export function interactionActiveSql(
   return mode === 'is_null'
     ? `${undoneAtExpr} IS NULL`
     : `COALESCE(${undoneAtExpr}, 0) = 0`;
-}
-
-export function interactionNotTrainingResetSql(column = 'metadata'): string {
-  return `${interactionMetadataFieldSql('training_reset_at', column)} IS NULL`;
-}
-
-export function buildArticleHideReasonSql(
-  articleAlias: string,
-  options?: { fallbackForUnmatched?: boolean },
-): string {
-  const prefix = articleAlias ? `${articleAlias}.` : '';
-  const articleIdExpr = `${prefix}id`;
-  const latestExplicitHideSubquery = buildLatestHideInteractionSubquery({
-    articleIdExpr,
-    actions: HIDE_DECISION_ACTIONS,
-    manualHideFilter: 'non_auto',
-  });
-  const latestClassifiedHideSubquery = buildLatestHideInteractionSubquery({
-    articleIdExpr,
-    actions: HIDE_DECISION_ACTIONS,
-    manualHideFilter: 'any',
-    selectExpr: `CASE
-      WHEN ui.interaction_type != 'hide' OR COALESCE(${interactionMetadataFieldSql('auto', 'ui.metadata')}, 0) = 0 THEN 'manual_hide'
-      WHEN ${interactionMetadataFieldSql('reason', 'ui.metadata')} = 'preference_model' THEN 'preference_model'
-      ELSE 'hide_on_open'
-    END`,
-  });
-  const notHiddenBranch = options?.fallbackForUnmatched
-    ? ''
-    : `\n    WHEN COALESCE(${prefix}hidden, 0) = 0 THEN NULL`;
-  return `CASE
-    WHEN COALESCE(${prefix}rejected, 0) = 1 OR COALESCE(${prefix}thumbs_down, 0) = 1 THEN 'rejected'${notHiddenBranch}
-    WHEN COALESCE((${latestExplicitHideSubquery}), '') = 'hide' THEN 'manual_hide'
-    ELSE COALESCE((${latestClassifiedHideSubquery}), 'manual_hide')
-  END`;
 }
 
 export function interactionSetMetadataSql(
@@ -177,10 +146,10 @@ export function buildActiveNonModelHidePredicateSql(tableAlias = 'ui'): string {
 export function forEachChunk<T>(
   items: readonly T[],
   chunkSize: number,
-  fn: (chunk: T[]) => void,
+  fn: (chunk: T[], offset: number) => void,
 ): void {
   for (let offset = 0; offset < items.length; offset += chunkSize) {
-    fn(items.slice(offset, offset + chunkSize));
+    fn(items.slice(offset, offset + chunkSize), offset);
   }
 }
 
@@ -265,8 +234,11 @@ export function articleWebhookEventForAction(
   }
 }
 
-function hasEnabledWebhookForEvent(eventType: string): boolean {
-  const rows = getDb()
+function hasEnabledWebhookForEvent(
+  eventType: string,
+  db: Database.Database,
+): boolean {
+  const rows = db
     .prepare('SELECT events FROM webhooks WHERE enabled = 1')
     .all() as Array<{ events: string }>;
   return rows.some((row) => {
@@ -291,13 +263,17 @@ export function dispatchArticleWebhooks(
   articleIds: readonly string[],
   type: ArticleInteractionWebhookType | null,
   timestamp: number,
+  db: Database.Database = getDb(),
 ): void {
-  if (!type || !articleIds.length || !hasEnabledWebhookForEvent(type)) return;
+  if (!type || !articleIds.length || !hasEnabledWebhookForEvent(type, db)) {
+    return;
+  }
   const rows = selectByIdsInChunks<Record<string, unknown>>(
     articleIds,
     (placeholders) => `SELECT * FROM articles WHERE id IN (${placeholders})`,
     [],
     SELECT_IN_CHUNK_SIZE,
+    db,
   );
   const articlesById = new Map<string, Record<string, unknown>>();
   for (const row of rows) {
