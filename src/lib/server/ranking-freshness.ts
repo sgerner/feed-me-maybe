@@ -217,10 +217,16 @@ function getFeedbackTargets(
                )
            )
            AND (
-             NOT EXISTS (
-               SELECT 1 FROM jobs ai_wave
-               WHERE ai_wave.type = 'ai_process'
-                 AND ai_wave.status IN ('queued', 'processing')
+             (
+               NOT EXISTS (
+                 SELECT 1 FROM jobs ai_wave
+                 WHERE ai_wave.type = 'ai_process'
+                   AND ai_wave.status IN ('queued', 'processing')
+               )
+               AND CAST(COALESCE((
+                 SELECT value FROM app_settings
+                 WHERE key = 'provider_cooldown_ai_process'
+               ), '0') AS INTEGER) <= ?
              )
              OR NOT (
                (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
@@ -256,7 +262,12 @@ function getFeedbackTargets(
        ORDER BY a.fetched_at DESC, a.id DESC
        LIMIT ?`,
     )
-    .all(recentCutoff, aiConfigured ? 1 : 0, RECENT_UNSCORED_LIMIT) as Array<{
+    .all(
+      recentCutoff,
+      aiConfigured ? 1 : 0,
+      now,
+      RECENT_UNSCORED_LIMIT,
+    ) as Array<{
     id: string;
   }>;
 
@@ -749,7 +760,14 @@ export async function flushRankingRefreshQueue(
              )
            )
            AND (
-             f.enabled = 0
+             ? = 0
+             OR f.enabled = 0
+             OR a.cleared_at IS NOT NULL
+             OR COALESCE(a.hidden, 0) != 0
+             OR COALESCE(a.rejected, 0) != 0
+             OR COALESCE(a.thumbs_down, 0) != 0
+             OR q.heuristic_revision IS NULL
+             OR q.heuristic_revision != q.requested_revision
              OR (
                NOT EXISTS (
                  SELECT 1 FROM jobs crawl
@@ -758,35 +776,32 @@ export async function flushRankingRefreshQueue(
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
                )
-               AND (
-                 ? = 0
-                 OR NOT (
-                   COALESCE(f.fetch_full_text, 0) = 1
-                   AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
-                   AND (
-                     length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
-                     OR (
-                       length(strip_html(COALESCE(a.summary, ''))) = 0
-                       AND length(strip_html(COALESCE(a.content, ''))) < 400
-                     )
+               AND NOT (
+                 COALESCE(f.fetch_full_text, 0) = 1
+                 AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
+                 AND (
+                   length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                   OR (
+                     length(strip_html(COALESCE(a.summary, ''))) = 0
+                     AND length(strip_html(COALESCE(a.content, ''))) < 400
                    )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM jobs crawl_done
-                     WHERE crawl_done.type = 'article_crawl'
-                       AND CASE WHEN json_valid(crawl_done.payload) = 1
-                                THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
-                       AND (
-                         crawl_done.status = 'failed'
-                         OR (
-                           crawl_done.status = 'completed'
-                           AND COALESCE(
-                             CASE WHEN json_valid(crawl_done.result) = 1
-                                  THEN json_extract(crawl_done.result, '$.status') END,
-                             ''
-                           ) != 'skipped'
-                         )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM jobs crawl_done
+                   WHERE crawl_done.type = 'article_crawl'
+                     AND CASE WHEN json_valid(crawl_done.payload) = 1
+                              THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
+                     AND (
+                       crawl_done.status = 'failed'
+                       OR (
+                         crawl_done.status = 'completed'
+                         AND COALESCE(
+                           CASE WHEN json_valid(crawl_done.result) = 1
+                                THEN json_extract(crawl_done.result, '$.status') END,
+                           ''
+                         ) != 'skipped'
                        )
-                   )
+                     )
                  )
                )
                AND (? = 0 OR (
@@ -797,50 +812,33 @@ export async function flushRankingRefreshQueue(
                      AND CASE WHEN json_valid(ai.payload) = 1
                               THEN json_extract(ai.payload, '$.articleId') END = +q.article_id
                  )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM article_ai_metadata am_pending
-                   WHERE am_pending.article_id = a.id
-                     AND am_pending.analysis_status = 'pending'
-                     AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                     AND (
-                       length(strip_html(COALESCE(a.summary, ''))) > 0
-                       OR length(strip_html(COALESCE(a.content, ''))) > 0
-                     )
-                 )
-                 AND (
-                   NOT EXISTS (
-                     SELECT 1 FROM jobs ai_wave
-                     WHERE ai_wave.type = 'ai_process'
-                       AND ai_wave.status IN ('queued', 'processing')
+                 AND NOT (
+                   (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                   AND (
+                     length(strip_html(COALESCE(a.summary, ''))) > 0
+                     OR length(strip_html(COALESCE(a.content, ''))) > 0
                    )
-                   OR NOT (
-                     (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                     AND (
-                       length(strip_html(COALESCE(a.summary, ''))) > 0
-                       OR length(strip_html(COALESCE(a.content, ''))) > 0
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM article_ai_metadata am_done
-                       WHERE am_done.article_id = a.id
-                         AND am_done.analysis_status IN ('ready', 'failed', 'skipped')
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM jobs ai_done
-                       WHERE ai_done.type = 'ai_process'
-                         AND CASE WHEN json_valid(ai_done.payload) = 1
-                                  THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
-                         AND (
-                           ai_done.status = 'failed'
-                           OR (
-                             ai_done.status = 'completed'
-                             AND COALESCE(
-                               CASE WHEN json_valid(ai_done.result) = 1
-                                    THEN json_extract(ai_done.result, '$.skipped') END,
-                               0
-                             ) != 1
-                           )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM article_ai_metadata am_done
+                     WHERE am_done.article_id = a.id
+                       AND am_done.analysis_status IN ('ready', 'failed', 'skipped')
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM jobs ai_done
+                     WHERE ai_done.type = 'ai_process'
+                       AND CASE WHEN json_valid(ai_done.payload) = 1
+                                THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                       AND (
+                         ai_done.status = 'failed'
+                         OR (
+                           ai_done.status = 'completed'
+                           AND COALESCE(
+                             CASE WHEN json_valid(ai_done.result) = 1
+                                  THEN json_extract(ai_done.result, '$.skipped') END,
+                             0
+                           ) != 1
                          )
-                     )
+                       )
                    )
                  )
                ))

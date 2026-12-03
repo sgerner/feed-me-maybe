@@ -921,5 +921,386 @@ describe(
       ).count;
       expect(scoredCount).toBe(7);
     });
+
+    it('preserves preference/ranking readiness guard across bounded waves, saved-item exemptions, and AI cooldowns after a resume', async () => {
+      const archiveMod = await import('#lib/server/archive.ts');
+      const fetcherMod = await import('./fetcher');
+      const { PATCH: patchFeed } =
+        await import('../../../routes/api/feeds/[id]/+server');
+      const { recordInteraction } = await import('#lib/server/interactions.ts');
+      const {
+        flushRankingRefreshQueue,
+        getRankingFeedbackRevision,
+        markArticleForRankingRefresh,
+      } = await import('#lib/server/ranking-freshness.ts');
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const {
+        AI_PROCESS_JOB_TYPE,
+        getNextQueuedJobAt,
+        runDueJobs,
+        setProviderCooldown,
+      } = await import('./job-queue');
+      const db = getDb();
+      const now = Date.now();
+      const t0 = now - 120_000;
+
+      await postAiConfig({
+        providerId: 'test-openai',
+        modelId: 'model-v1',
+        config: { OPENAI_API_KEY: 'sk-resume-wave-guard' },
+      });
+
+      vi.spyOn(fetcherMod, 'fetchFeed').mockResolvedValue({
+        success: true,
+        title: 'Resume Wave Guard Feed',
+        items: [],
+      });
+
+      let maxObservedActiveAi = 0;
+      vi.spyOn(archiveMod, 'fetchPublisherArticle').mockImplementation(
+        async (url) => {
+          const activeAi = (
+            db
+              .prepare(
+                "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+              )
+              .get() as { count: number }
+          ).count;
+          maxObservedActiveAi = Math.max(maxObservedActiveAi, activeAi);
+          return {
+            title: 'Extracted Full Text',
+            content: `<p>EXTRACTED_FULL_BODY from ${url} with comprehensive systems benchmarks and implementation details exceeding 500 characters easily so full-text readiness settles cleanly across waves.</p>`,
+            imageUrl: undefined,
+          };
+        },
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES
+           ('pref-train-guard', 'https://train-guard.example/rss', 'Train Guard', 1, 0, ?, ?),
+           ('feed-resume-guard', 'https://resume-guard.example/rss', 'Resume Wave Guard Feed', 0, 1, ?, ?)`,
+      ).run(t0, t0, t0, t0);
+
+      // Train strong negative preference on cryptocurrency/nft hype and positive preference on databases
+      for (let i = 0; i < 4; i += 1) {
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+           VALUES (?, 'pref-train-guard', ?, ?, 'Speculative token launch coverage', '["cryptocurrency","nft"]', ?, ?, ?)`,
+        ).run(
+          `neg-seed-${i}`,
+          `https://train-guard.example/neg-${i}`,
+          `Crypto NFT Token Mania Part ${i}`,
+          now - 10 - i,
+          now,
+          now,
+        );
+        recordInteraction(`neg-seed-${i}`, 'thumbs_down');
+      }
+      const seedScoredAt = Date.now() + 10;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+         VALUES ('pos-seed-db', 'pref-train-guard', 'https://train-guard.example/pos', 'DB Engine', 'Database storage', '["databases"]', 1, 0.9, ?, ?, ?, ?, ?)`,
+      ).run(seedScoredAt, seedScoredAt, now - 5, now, now);
+      recordInteraction('pos-seed-db', 'boost');
+      db.prepare('UPDATE articles SET jev_score = 0.9, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?').run(
+        Date.now() + 10,
+        Date.now() + 10,
+        'pos-seed-db',
+      );
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare('DELETE FROM jobs').run();
+      systemOneCalls.length = 0;
+
+      const insArticle = db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, guid, url, title, summary, content, categories,
+           read, saved, jev_score, jev_processed_at, ranking_refreshed_at,
+           heuristic_score, fetched_at, created_at, updated_at
+         ) VALUES (?, 'feed-resume-guard', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?)`,
+      );
+      const fullArchiveContent = `<p>${'Archived read story with full inline body text that does not require publisher crawling. '.repeat(8)}</p>`;
+
+      db.transaction(() => {
+        // 1 disliked unread item -> must auto-hide synchronously on resume
+        insArticle.run(
+          'guard-disliked-unread',
+          'g-disliked',
+          'https://resume-guard.example/disliked',
+          'Crypto NFT Token Mania Returns',
+          'Another speculative token launch teaser.',
+          '<p>Another speculative token launch teaser.</p>',
+          '["cryptocurrency","nft"]',
+          0,
+          0,
+          null,
+          null,
+          null,
+          now - 500,
+          t0,
+          t0,
+        );
+
+        // 30 unread stories (ranks 1..30 among visible) needing crawl + AI across >1 bounded 25-item wave
+        for (let i = 1; i <= 30; i += 1) {
+          const id = `guard-unread-${String(i).padStart(3, '0')}`;
+          insArticle.run(
+            id,
+            `g-unread-${i}`,
+            `https://resume-guard.example/unread-${i}`,
+            `Guard Unread Story ${i}`,
+            `Short teaser for unread story ${i}.`,
+            `<p>Short teaser for unread story ${i}.</p>`,
+            '["databases"]',
+            0,
+            0,
+            null,
+            null,
+            null,
+            now - i * 1_000,
+            t0,
+            t0,
+          );
+        }
+
+        // 1 stale-scored read unsaved story (rank 31) -> refreshes SystemOne WITHOUT AI
+        insArticle.run(
+          'guard-stale-read',
+          'g-stale-read',
+          'https://resume-guard.example/stale-read',
+          'Guard Stale Read Archive',
+          'Summary of stale read archive story.',
+          fullArchiveContent,
+          '["databases"]',
+          1,
+          0,
+          0.65,
+          t0,
+          t0,
+          now - 31_000,
+          t0,
+          t0,
+        );
+
+        // 70 read unsaved archive stories (ranks 32..101) with current scores and full inline text -> skipped for crawl, AI, and refresh
+        const archiveBaseAt = now - 35 * 24 * 60 * 60 * 1000;
+        const currentScoreAt = Date.now() + 10;
+        for (let i = 32; i <= 101; i += 1) {
+          insArticle.run(
+            `guard-archive-${i}`,
+            `g-archive-${i}`,
+            `https://resume-guard.example/archive-${i}`,
+            `Guard Read Archive ${i}`,
+            'Archived summary.',
+            fullArchiveContent,
+            '["databases"]',
+            1,
+            0,
+            0.7,
+            currentScoreAt,
+            currentScoreAt,
+            archiveBaseAt - i * 1_000,
+            t0,
+            t0,
+          );
+        }
+
+        // 2 older saved bookmarks past the 100-item window (ranks 102 & 103):
+        // - guard-saved-read: read=1, saved=1 (exempt from read=1 archive skip!)
+        // - guard-saved-disliked-cat: read=1, saved=1 + disliked category (exempt from auto-hide AND read=1 skip!)
+        insArticle.run(
+          'guard-saved-read',
+          'g-saved-102',
+          'https://resume-guard.example/saved-102',
+          'Guard Saved Read Bookmark 102',
+          'Short teaser for saved read bookmark 102.',
+          '<p>Short teaser for saved read bookmark 102.</p>',
+          '["databases"]',
+          1,
+          1,
+          null,
+          null,
+          null,
+          archiveBaseAt - 102_000,
+          t0,
+          t0,
+        );
+        insArticle.run(
+          'guard-saved-disliked-cat',
+          'g-saved-103',
+          'https://resume-guard.example/saved-103',
+          'Crypto NFT Token Mania Saved Bookmark 103',
+          'Another speculative token launch teaser for saved bookmark 103.',
+          '<p>Another speculative token launch teaser for saved bookmark 103.</p>',
+          '["cryptocurrency","nft"]',
+          1,
+          1,
+          0.81,
+          t0,
+          t0,
+          archiveBaseAt - 103_000,
+          t0,
+          t0,
+        );
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, completed_at, created_at)
+           VALUES ('crawl-done-stale-read', 'article_crawl', 'completed', '{"articleId":"guard-stale-read","feedId":"feed-resume-guard"}', '{"status":"updated"}', 1, 2, ?, ?, ?, ?)`,
+        ).run(t0, t0, t0, t0);
+      })();
+
+      // Resume feed via PATCH /api/feeds/[id]
+      const resumeRes = await patchFeed({
+        params: { id: 'feed-resume-guard' },
+        request: new Request('http://localhost/api/feeds/feed-resume-guard', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      expect(resumeRes.status).toBe(200);
+
+      // Disliked unread story is hidden synchronously; saved bookmark with disliked topic stays visible
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('guard-disliked-unread'),
+      ).toEqual({ hidden: 1 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('guard-saved-disliked-cat'),
+      ).toEqual({ hidden: 0 });
+
+      // Immediate AI wave on resume is bounded to 25
+      const initialQueuedAi = (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .get() as { count: number }
+      ).count;
+      expect(initialQueuedAi).toBe(25);
+
+      // Verify preference/ranking readiness guard: pending local heuristic revision updates immediately
+      // while SystemOne jev_process stays gated behind crawl + AI readiness
+      db.prepare('UPDATE articles SET heuristic_score = 10 WHERE id = ?').run(
+        'guard-saved-read',
+      );
+      const bumpedRev = getRankingFeedbackRevision(db) + 1;
+      markArticleForRankingRefresh('guard-saved-read', bumpedRev, now + 100);
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(1); // Only guard-stale-read is ready right now!
+      const savedAfterFlush = db
+        .prepare(
+          `SELECT a.heuristic_score, q.heuristic_revision
+           FROM articles a
+           JOIN ranking_refresh_queue q ON q.article_id = a.id
+           WHERE a.id = ?`,
+        )
+        .get('guard-saved-read') as {
+        heuristic_score: number;
+        heuristic_revision: number | null;
+      };
+      expect(savedAfterFlush.heuristic_score).toBeGreaterThan(60);
+      expect(savedAfterFlush.heuristic_revision).toBe(bumpedRev);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'guard-saved-read'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+
+      // Drain Wave 1, then inject an AI provider cooldown when 0 ai_process jobs are queued between waves
+      let cycleNow = now + 25_000;
+      for (let i = 0; i < 6; i += 1) {
+        const activeAi = (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+            )
+            .get() as { count: number }
+        ).count;
+        expect(activeAi).toBeLessThanOrEqual(25);
+        await runDueJobs({ now: cycleNow, maxJobs: 14 });
+        cycleNow += 1_000;
+        const remainingWave1 = (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+            )
+            .get() as { count: number }
+        ).count;
+        if (remainingWave1 === 0) break;
+      }
+
+      // Simulate an AI 429 cooldown with an empty ai_process queue while Wave 2 + saved bookmarks remain unenriched
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      ).run();
+      const cooldownUntil = cycleNow + 120_000;
+      setProviderCooldown(AI_PROCESS_JOB_TYPE, cooldownUntil, cycleNow);
+      await runDueJobs({ now: cycleNow + 500, maxJobs: 16 });
+
+      // Zero unenriched unread or saved articles leaked to SystemOne during the AI cooldown!
+      for (const call of systemOneCalls) {
+        if (call.title === 'Guard Stale Read Archive') continue;
+        expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
+        expect(call.summary).toContain('[from-full-text]');
+        expect(call.topics).toContain('distributed_systems');
+      }
+
+      // Advance past AI cooldown and drain all remaining bounded waves to convergence
+      cycleNow = cooldownUntil + 1_000;
+      for (let cycle = 0; cycle < 20; cycle += 1) {
+        const activeAi = (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+            )
+            .get() as { count: number }
+        ).count;
+        expect(activeAi).toBeLessThanOrEqual(25);
+        const res = await runDueJobs({ now: cycleNow, maxJobs: 16 });
+        cycleNow += 1_000;
+        if (
+          res.processed === 0 &&
+          (getNextQueuedJobAt(cycleNow) ?? Infinity) > cycleNow
+        ) {
+          break;
+        }
+      }
+      expect(maxObservedActiveAi).toBeLessThanOrEqual(25);
+
+      // Read-unsaved archive items never triggered LLM enrichment
+      for (const title of llmCallsByTitle.keys()) {
+        expect(title).not.toContain('Archive');
+        expect(title).not.toBe('Crypto NFT Token Mania Returns');
+      }
+      expect(llmCallsByTitle.size).toBe(32); // 30 unread + 2 read+saved bookmarks past rank 100
+
+      // SystemOne scored exactly 33 items once each: 30 unread + 2 saved bookmarks (all full-text + AI enriched) + 1 stale read archive
+      expect(systemOneCalls).toHaveLength(33);
+      const callCountsByTitle = new Map<string, number>();
+      for (const call of systemOneCalls) {
+        callCountsByTitle.set(
+          call.title,
+          (callCountsByTitle.get(call.title) ?? 0) + 1,
+        );
+        if (call.title === 'Guard Stale Read Archive') {
+          expect(call.topics).toEqual([]);
+        } else {
+          expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
+          expect(call.summary).toContain('[from-full-text]');
+          expect(call.topics).toContain('distributed_systems');
+        }
+      }
+      expect(Math.max(...callCountsByTitle.values())).toBe(1);
+      expect(callCountsByTitle.get('Guard Saved Read Bookmark 102')).toBe(1);
+      expect(
+        callCountsByTitle.get('Crypto NFT Token Mania Saved Bookmark 103'),
+      ).toBe(1);
+      expect(callCountsByTitle.get('Guard Stale Read Archive')).toBe(1);
+    });
   },
 );

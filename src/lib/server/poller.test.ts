@@ -857,6 +857,7 @@ describe('poller scheduling and startup reclaim', () => {
         updated: 0,
         unchanged: 0,
         errors: [],
+        updatedFeeds: [],
       });
       expect(wakeSpy).toHaveBeenCalledTimes(1);
       await vi.waitFor(() =>

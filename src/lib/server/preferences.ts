@@ -1502,7 +1502,12 @@ export function reconcileFeedArticlesPreferences(
 }
 
 export function reconcileAutoHiddenArticles(
-  options: { feedIds?: string[]; now?: number; db?: Database.Database } = {},
+  options: {
+    feedIds?: string[];
+    now?: number;
+    db?: Database.Database;
+    skipScoreUpdate?: boolean;
+  } = {},
 ): number {
   const db = options.db ?? getDb();
   const scopedFeedIds = options.feedIds
@@ -1510,6 +1515,29 @@ export function reconcileAutoHiddenArticles(
     : null;
   if (scopedFeedIds && scopedFeedIds.length === 0) return 0;
 
+  const candidateColumns = `
+    a.id,
+    COALESCE(a.read, 0) AS read,
+    COALESCE(a.saved, 0) AS saved,
+    0 AS hidden,
+    COALESCE(a.rejected, 0) AS rejected,
+    COALESCE(a.thumbs_up, 0) AS thumbs_up,
+    COALESCE(a.thumbs_down, 0) AS thumbs_down,
+    a.jev_score,
+    a.title,
+    a.summary,
+    substr(a.content, 1, 8000) AS content,
+    substr(a.author, 1, 512) AS author,
+    a.categories,
+    CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
+    COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score,
+    COALESCE(am.quality_score, 0) AS quality_score,
+    COALESCE(am.novelty_score, 0) AS novelty_score,
+    COALESCE(am.topics, '[]') AS ai_topics,
+    COALESCE(am.entities, '[]') AS ai_entities,
+    COALESCE(am.content_type, '') AS ai_content_type,
+    COALESCE(am.signals, '[]') AS ai_signals
+  `;
   const autoHideExistsClause = `
         AND EXISTS (
           SELECT 1 FROM user_interactions ui
@@ -1541,9 +1569,10 @@ export function reconcileAutoHiddenArticles(
       ? db
           .prepare(
             `
-            SELECT a.id
+            SELECT ${candidateColumns}
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
+            LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
             WHERE a.feed_id IN (SELECT value FROM json_each(?))
               AND f.enabled = 1
               AND a.cleared_at IS NULL
@@ -1557,8 +1586,9 @@ export function reconcileAutoHiddenArticles(
       : db
           .prepare(
             `
-            SELECT a.id
+            SELECT ${candidateColumns}
             FROM articles a
+            LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
             WHERE a.cleared_at IS NULL
               AND a.hidden = 1
               AND COALESCE(a.rejected, 0) = 0
@@ -1567,33 +1597,77 @@ export function reconcileAutoHiddenArticles(
           `,
           )
           .all()
-  ) as Array<{ id: string }>;
+  ) as BatchScoringRow[];
 
   if (!candidates.length) return 0;
 
   const now = options.now ?? Date.now();
-  const candidateIds = candidates.map((row) => row.id);
-  const explicitlyHidden = getExplicitlyHiddenArticleIds(candidateIds, db);
-  const nonExplicitIds = candidateIds.filter((id) => !explicitlyHidden.has(id));
-  if (!nonExplicitIds.length) return 0;
-
-  const contextsById = getArticleContexts(nonExplicitIds, db);
-  const preferenceStates = computePreferenceStatesBatch(
-    [...contextsById.values()],
+  const explicitlyHidden = getExplicitlyHiddenArticleIds(
+    candidates.map((row) => row.id),
     db,
-    now,
   );
+  const eligibleRows = candidates.filter(
+    (row) => !explicitlyHidden.has(row.id),
+  );
+  if (!eligibleRows.length) return 0;
 
-  const unhiddenIds: string[] = [];
-  for (const id of nonExplicitIds) {
-    const prefState = preferenceStates.get(id) ?? {
-      adjustment: 0,
-      totalNegativeEvidence: 0,
-    };
-    if (shouldAutoHideFromPreferenceState(prefState)) continue;
-    unhiddenIds.push(id);
+  const preferenceStates = computePreferenceStatesBatch(eligibleRows, db, now);
+
+  const unhiddenRows: BatchScoringRow[] = [];
+  for (const row of eligibleRows) {
+    const prefState = preferenceStates.get(row.id);
+    if (prefState && shouldAutoHideFromPreferenceState(prefState)) continue;
+    unhiddenRows.push(row);
   }
-  if (!unhiddenIds.length) return 0;
+  if (!unhiddenRows.length) return 0;
+
+  const unhiddenIds = unhiddenRows.map((row) => row.id);
+
+  if (options.skipScoreUpdate) {
+    for (
+      let offset = 0;
+      offset < unhiddenIds.length;
+      offset += SQLITE_IN_CHUNK_SIZE
+    ) {
+      const chunk = unhiddenIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE articles
+         SET hidden = 0,
+             hidden_at = NULL,
+             state_version = state_version + 1,
+             updated_at = ?
+         WHERE id IN (${placeholders})`,
+      ).run(now, ...chunk);
+    }
+  } else {
+    for (let offset = 0; offset < unhiddenRows.length; offset += 200) {
+      const chunk = unhiddenRows.slice(offset, offset + 200);
+      const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
+      const params = chunk.flatMap((row) => {
+        const { heuristicScore, combinedScore } = computeBatchArticleScore(
+          row,
+          preferenceStates.get(row.id),
+          false,
+        );
+        return [row.id, heuristicScore, combinedScore];
+      });
+      db.prepare(
+        `WITH recovered(id, heuristic_score, combined_score) AS (
+           VALUES ${valuesSql}
+         )
+         UPDATE articles
+         SET hidden = 0,
+             hidden_at = NULL,
+             heuristic_score = recovered.heuristic_score,
+             combined_score = recovered.combined_score,
+             state_version = state_version + 1,
+             updated_at = ?
+         FROM recovered
+         WHERE articles.id = recovered.id`,
+      ).run(...params, now);
+    }
+  }
 
   for (
     let offset = 0;
@@ -1602,14 +1676,6 @@ export function reconcileAutoHiddenArticles(
   ) {
     const chunk = unhiddenIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
-    db.prepare(
-      `UPDATE articles
-       SET hidden = 0,
-           hidden_at = NULL,
-           state_version = state_version + 1,
-           updated_at = ?
-       WHERE id IN (${placeholders})`,
-    ).run(now, ...chunk);
     db.prepare(
       `UPDATE user_interactions
        SET metadata = json_set(
@@ -1640,8 +1706,7 @@ export function reconcileAutoHiddenArticles(
     ).run(now, ...chunk);
   }
 
-  updateHeuristicScores(unhiddenIds, { now, db });
-  return unhiddenIds.length;
+  return unhiddenRows.length;
 }
 
 export function getExplicitlyHiddenArticleIds(
@@ -1836,6 +1901,41 @@ function computePreferenceStatesBatch(
   return preferenceStates;
 }
 
+function computeBatchArticleScore(
+  row: BatchScoringRow,
+  preferenceState: PreferenceState | undefined,
+  isExplicitlyHidden: boolean,
+): { heuristicScore: number; combinedScore: number | null } {
+  const adjustment = preferenceState?.adjustment ?? 0;
+  const heuristicScore = Math.max(
+    0,
+    Math.min(
+      100,
+      50 +
+        (row.read ? 2 : 0) +
+        (row.saved ? 10 : 0) +
+        (row.thumbs_up ? 25 : 0) -
+        (row.thumbs_down ? 20 : 0) -
+        (isExplicitlyHidden ? 10 : 0) +
+        adjustment,
+    ),
+  );
+  const aiComposite =
+    Number(row.ai_relevance_score || 0) * 0.7 +
+    Number(row.quality_score || 0) * 0.2 +
+    Number(row.novelty_score || 0) * 0.1;
+  const combinedScore = calculateCombinedScore({
+    heuristic: heuristicScore,
+    aiComposite,
+    jevScore:
+      row.jev_score == null || !Number.isFinite(Number(row.jev_score))
+        ? null
+        : Number(row.jev_score),
+    hasAiAnalysis: row.has_ai_analysis === 1,
+  });
+  return { heuristicScore, combinedScore };
+}
+
 function scoreLoadedArticlesBatch(
   rows: BatchScoringRow[],
   db: Database.Database,
@@ -1855,36 +1955,11 @@ function scoreLoadedArticlesBatch(
     combinedScore: number | null;
   }> = [];
   for (const row of rows) {
-    const preferenceState = preferenceStates.get(row.id) ?? {
-      adjustment: 0,
-      totalNegativeEvidence: 0,
-    };
-    const heuristicScore = Math.max(
-      0,
-      Math.min(
-        100,
-        50 +
-          (row.read ? 2 : 0) +
-          (row.saved ? 10 : 0) +
-          (row.thumbs_up ? 25 : 0) -
-          (row.thumbs_down ? 20 : 0) -
-          (explicitlyHidden.has(row.id) ? 10 : 0) +
-          preferenceState.adjustment,
-      ),
+    const { heuristicScore, combinedScore } = computeBatchArticleScore(
+      row,
+      preferenceStates.get(row.id),
+      explicitlyHidden.has(row.id),
     );
-    const aiComposite =
-      Number(row.ai_relevance_score || 0) * 0.7 +
-      Number(row.quality_score || 0) * 0.2 +
-      Number(row.novelty_score || 0) * 0.1;
-    const combinedScore = calculateCombinedScore({
-      heuristic: heuristicScore,
-      aiComposite,
-      jevScore:
-        row.jev_score == null || !Number.isFinite(Number(row.jev_score))
-          ? null
-          : Number(row.jev_score),
-      hasAiAnalysis: row.has_ai_analysis === 1,
-    });
     updates.push({ id: row.id, heuristicScore, combinedScore });
   }
 
