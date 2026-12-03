@@ -10,6 +10,8 @@
   type Article = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     feed_open_mode?: string | null;
   };

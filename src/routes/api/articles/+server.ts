@@ -88,7 +88,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       const articles = db
         .prepare(
           `
-          SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+          SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
                  a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
                  a.thumbs_up, a.thumbs_down,
                  f.title as feed_title, f.open_mode as feed_open_mode
@@ -115,7 +115,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const articles = db
       .prepare(
         `
-        SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+        SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
                a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
                a.thumbs_up, a.thumbs_down,
                f.title as feed_title, f.open_mode as feed_open_mode

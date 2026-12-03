@@ -20,7 +20,9 @@
 
   function setSort(nextSort: ArticleSort) {
     const baseHref =
-      urlSource === 'window' ? window.location.href : pageStore.url.href;
+      urlSource === 'window' && window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
     const next = new URL(baseHref);
     if (nextSort === 'ranked') {
       next.searchParams.delete('sort');
