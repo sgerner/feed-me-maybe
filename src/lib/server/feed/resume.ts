@@ -228,7 +228,14 @@ export function reconcileResumedFeeds(
   );
 
   // Restore decayed preference_model auto-hides before selection and scoring.
-  reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
+  // Skip immediate score writes here because reconcileFeedArticlesPreferences
+  // scores all visible items (including newly unhidden rows) in one pass below.
+  reconcileAutoHiddenArticles({
+    feedIds: uniqueFeedIds,
+    now,
+    db,
+    skipScoreUpdate: true,
+  });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
   const failedJevCooldownCutoff = now - MAX_RETRY_DELAY_MS;
@@ -433,18 +440,20 @@ export function reconcileResumedFeeds(
         });
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-        const shouldCrawl = !shouldCrawlArticleBody(origin, row.css_selector)
-          ? false
-          : !olderThanJobRetention
-            ? true
-            : (() => {
-                const contentLen = stripHtml(row.content || '').length;
-                const summaryLen = stripHtml(row.summary || '').length;
-                return (
-                  contentLen <= summaryLen ||
-                  contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-                );
-              })();
+        const shouldCrawl =
+          (olderThanJobRetention && row.read === 1 && row.saved === 0) ||
+          !shouldCrawlArticleBody(origin, row.css_selector)
+            ? false
+            : !olderThanJobRetention
+              ? true
+              : (() => {
+                  const contentLen = stripHtml(row.content || '').length;
+                  const summaryLen = stripHtml(row.summary || '').length;
+                  return (
+                    contentLen <= summaryLen ||
+                    contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
+                  );
+                })();
         if (shouldCrawl) {
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
@@ -642,7 +651,14 @@ export function reconcileResumedFeeds(
       db.prepare(
         `
           UPDATE jobs
-          SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+          SET scheduled_at = MAX(
+                MIN(COALESCE(scheduled_at, ?), ?),
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ),
               error_message = '',
               payload = json_set(payload, '$.force', json('true'))
           WHERE id IN (${chunk.map(() => '?').join(', ')})

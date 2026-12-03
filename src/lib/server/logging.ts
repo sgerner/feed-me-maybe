@@ -98,11 +98,82 @@ export function pruneOperationalHistory(now: number): void {
          )`,
     ).run(cutoff);
     db.prepare(
+      `UPDATE articles
+       SET body_origin = CASE
+         WHEN body_origin = 'extracted' THEN 'crawled'
+         WHEN EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'article_crawl'
+             AND j.status = 'completed'
+             AND CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.articleId') END = articles.id
+             AND CASE WHEN json_valid(j.result) = 1
+                      THEN COALESCE(json_extract(j.result, '$.upgraded'), 0)
+                      ELSE 0 END = 1
+         ) THEN 'crawled'
+         WHEN length(trim(strip_html(COALESCE(content, '')))) = 0
+              AND length(trim(strip_html(COALESCE(summary, '')))) = 0
+              AND length(trim(COALESCE(content, ''))) = 0
+              AND length(trim(COALESCE(summary, ''))) = 0
+           THEN 'empty'
+         WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+         WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+         WHEN length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
+              OR (
+                length(strip_html(COALESCE(content, ''))) = 0
+                AND length(strip_html(COALESCE(summary, ''))) = 0
+                AND length(trim(COALESCE(content, ''))) > 0
+              )
+           THEN 'full'
+         ELSE 'summary'
+       END
+       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
+    ).run();
+    db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'article_crawl', 'ai_process')
+           type IN ('feed_fetch', 'ai_process')
+           OR (
+             type = 'article_crawl'
+             AND (
+               status != 'completed'
+               OR id != COALESCE((
+                 SELECT keep.id
+                 FROM jobs keep
+                 JOIN articles a
+                   ON a.id = CASE
+                     WHEN json_valid(keep.payload) = 1
+                     THEN json_extract(keep.payload, '$.articleId')
+                   END
+                 WHERE keep.type = 'article_crawl'
+                   AND keep.status = 'completed'
+                   AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                   AND a.cleared_at IS NULL
+                   AND (
+                     a.body_origin IN ('empty', 'summary')
+                     OR (
+                       a.body_origin = 'full'
+                       AND EXISTS (
+                         SELECT 1 FROM feeds f
+                         WHERE f.id = a.feed_id
+                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+                       )
+                     )
+                   )
+                   AND CASE
+                     WHEN json_valid(keep.payload) = 1
+                     THEN json_extract(keep.payload, '$.articleId')
+                   END = CASE
+                     WHEN json_valid(jobs.payload) = 1
+                     THEN json_extract(jobs.payload, '$.articleId')
+                   END
+                 ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
+                 LIMIT 1
+               ), '')
+             )
+           )
            OR (
              type = 'jev_process'
              AND NOT (

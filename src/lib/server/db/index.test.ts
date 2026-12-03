@@ -316,7 +316,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
+      expect(versions).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -325,7 +325,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -340,6 +356,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -1020,7 +1065,9 @@ describe('Database initialization', () => {
         [13, 'feed_full_text_crawl_and_css_rules'],
         [14, 'article_job_lookup_index'],
         [15, 'articles_comments_url'],
-        [16, 'reconcile_fts_map_body_origin_and_escaped_html'],
+        [16, 'recovery_visibility_and_uncleared_indexes'],
+        [17, 'article_body_origin_provenance'],
+        [18, 'decouple_fts_keys_and_triggers'],
       ]);
 
       // Migration 14 index exists
@@ -1264,5 +1311,204 @@ describe('Database initialization', () => {
       removeDbFiles(v13DbPath);
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('sequences provenance before job-evidence pruning in v17 and pruneOperationalHistory while reserving the single FTS rebuild for v18', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = getDb();
+    initializeDatabase();
+
+    const now = 1_800_000_000_000;
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'prune-seq-feed',
+      'https://prune-seq.example/rss.xml',
+      'Prune Sequence Feed',
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    // 1. Verify v17 alone backfills provenance before pruning tombstones and performs ZERO FTS rebuilds.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?, ?)`,
+    ).run(
+      'v17-only-crawled',
+      'prune-seq-feed',
+      'g-v17-crawled',
+      'https://prune-seq.example/v17-crawled',
+      'v17 Provenance Only',
+      'Short teaser.',
+      '<p>Upgraded full article prose for v17singleftsrebuildcheck.</p>',
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+       VALUES ('v17-job-upgraded', 'article_crawl', 'completed', '{"articleId":"v17-only-crawled"}', '{"upgraded":true,"status":"upgraded"}', ?, ?),
+              ('v17-job-unchanged', 'article_crawl', 'completed', '{"articleId":"v17-only-crawled"}', '{"upgraded":false,"status":"unchanged"}', ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    // Seed a sentinel FTS row without v18 triggers; v17 must NOT rebuild or wipe article_search, whereas v18 must.
+    db.exec(`
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
+    `);
+    db.prepare(
+      `INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+       VALUES (999999, 'sentinel-pre-v18', 'Sentinel Title', '', '', 'v17sentineluntouched', '', '')`,
+    ).run();
+    db.prepare(
+      "UPDATE articles SET body_origin = '' WHERE id = 'v17-only-crawled'",
+    ).run();
+
+    // Mark v18 as already applied temporarily so initializeDatabase() runs ONLY v17
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare('SELECT body_origin FROM articles WHERE id = ?')
+        .pluck()
+        .get('v17-only-crawled'),
+    ).toBe('crawled');
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE id LIKE 'v17-job-%' ORDER BY id")
+        .pluck()
+        .all(),
+    ).toEqual(['v17-job-upgraded']);
+    // Sentinel in article_search survived v17 because v17 performs zero FTS rebuilds
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM article_search WHERE article_search MATCH ?',
+        )
+        .pluck()
+        .get('"v17sentineluntouched"'),
+    ).toBe(1);
+
+    // Now run v18: single final FTS rebuild replaces stale FTS state cleanly
+    db.prepare('DELETE FROM schema_migrations WHERE version = 18').run();
+    initializeDatabase();
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM article_search WHERE article_search MATCH ?',
+        )
+        .pluck()
+        .get('"v17sentineluntouched"'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM article_search WHERE article_search MATCH ?',
+        )
+        .pluck()
+        .all('"v17singleftsrebuildcheck"'),
+    ).toEqual(['v17-only-crawled']);
+
+    // 2. Verify pruneOperationalHistory backfills body_origin BEFORE deleting >30-day jobs
+    //    and retains only the newest completed crawl marker per unread non-cleared stub.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, 1, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, '', 1, 0, ?, ?, ?)`,
+    ).run(
+      'prune-legacy-upgraded',
+      'prune-seq-feed',
+      'g-prune-up',
+      'https://prune-seq.example/upgraded',
+      'Legacy Upgraded Article',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      'prune-unread-stub',
+      'prune-seq-feed',
+      'g-prune-stub',
+      'https://prune-seq.example/stub',
+      'Unread Unupgradeable Stub',
+      'Stub teaser only.',
+      '<p>Stub teaser only.</p>',
+      now - 5 * 24 * 60 * 60 * 1000,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      'prune-read-stub',
+      'prune-seq-feed',
+      'g-prune-read',
+      'https://prune-seq.example/read-stub',
+      'Read Stub',
+      'Read stub teaser.',
+      '<p>Read stub teaser.</p>',
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    // Simulate legacy blank body_origin before 30-day operational prune
+    db.prepare(
+      "UPDATE articles SET body_origin = '' WHERE id IN ('prune-legacy-upgraded', 'prune-unread-stub', 'prune-read-stub')",
+    ).run();
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+       VALUES ('prune-job-upgraded', 'article_crawl', 'completed', '{"articleId":"prune-legacy-upgraded"}', '{"upgraded":true,"status":"upgraded"}', ?, ?),
+              ('prune-job-stub-older', 'article_crawl', 'completed', '{"articleId":"prune-unread-stub"}', '{"upgraded":false,"status":"unchanged"}', ?, ?),
+              ('prune-job-stub-newest', 'article_crawl', 'completed', '{"articleId":"prune-unread-stub"}', '{"upgraded":false,"status":"unchanged"}', ?, ?),
+              ('prune-job-stub-failed', 'article_crawl', 'failed', '{"articleId":"prune-unread-stub"}', '{"upgraded":false,"status":"failed"}', ?, ?),
+              ('prune-job-read-stub', 'article_crawl', 'completed', '{"articleId":"prune-read-stub"}', '{"upgraded":false,"status":"unchanged"}', ?, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo - 1_000,
+      fortyDaysAgo - 1_000,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    pruneOperationalHistory(now);
+
+    expect(
+      db
+        .prepare(
+          'SELECT id, body_origin FROM articles WHERE id IN (?, ?, ?) ORDER BY id',
+        )
+        .all('prune-legacy-upgraded', 'prune-unread-stub', 'prune-read-stub'),
+    ).toEqual([
+      { id: 'prune-legacy-upgraded', body_origin: 'crawled' },
+      { id: 'prune-read-stub', body_origin: 'summary' },
+      { id: 'prune-unread-stub', body_origin: 'summary' },
+    ]);
+
+    // Upgraded >30d job pruned AFTER recording body_origin='crawled'; read & failed jobs pruned; single newest unread stub marker retained
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE id LIKE 'prune-job-%' ORDER BY id")
+        .pluck()
+        .all(),
+    ).toEqual(['prune-job-stub-newest']);
+
+    // Resuming the feed does NOT re-crawl either the >30d upgraded article (body_origin='crawled') or the unread stub (retained marker)
+    const resumeOutcome = reconcileResumedFeeds(['prune-seq-feed'], {
+      now,
+      enqueueFetch: false,
+    });
+    expect(resumeOutcome.crawlJobsQueued).toBe(0);
   });
 });

@@ -1,4 +1,5 @@
 import { getDb, registerDbFunctions } from './index';
+import { inferBodyOriginFromText } from '#lib/server/feed/body-origin.ts';
 import {
   coerceText,
   decodeHtmlEntities,
@@ -818,7 +819,99 @@ const migrations: Migration[] = [
   },
   {
     version: 16,
-    name: 'reconcile_fts_map_body_origin_and_escaped_html',
+    name: 'recovery_visibility_and_uncleared_indexes',
+    apply: (db) => {
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND (
+              interaction_type != 'hide'
+              OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+            )
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
+          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+      `);
+    },
+  },
+  {
+    version: 17,
+    name: 'article_body_origin_provenance',
+    apply: (db) => {
+      // 1. Ensure articles.body_origin exists and backfill provenance ahead of any job-evidence pruning.
+      //    No FTS rebuild runs here; FTS is rebuilt once in v18 after HTML normalization and row keys settle.
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+      db.prepare(
+        `
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN body_origin = 'extracted' THEN 'crawled'
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND CASE WHEN json_valid(j.payload) = 1
+                         THEN json_extract(j.payload, '$.articleId') END = articles.id
+                AND CASE WHEN json_valid(j.result) = 1
+                         THEN COALESCE(json_extract(j.result, '$.upgraded'), 0)
+                         ELSE 0 END = 1
+            ) THEN 'crawled'
+            WHEN length(trim(strip_html(COALESCE(content, '')))) = 0
+                 AND length(trim(strip_html(COALESCE(summary, '')))) = 0
+                 AND length(trim(COALESCE(content, ''))) = 0
+                 AND length(trim(COALESCE(summary, ''))) = 0
+              THEN 'empty'
+            WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+            WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+            WHEN length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
+                 OR (
+                   length(strip_html(COALESCE(content, ''))) = 0
+                   AND length(strip_html(COALESCE(summary, ''))) = 0
+                   AND length(trim(COALESCE(content, ''))) > 0
+                 )
+              THEN 'full'
+            ELSE 'summary'
+          END
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+        `,
+      ).run();
+
+      // 2. Prune legacy skipped or non-upgraded article_crawl tombstones only after provenance is persisted.
+      db.prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = 'article_crawl'
+            AND (
+              status = 'skipped'
+              OR (
+                status = 'completed'
+                AND (
+                  CASE WHEN json_valid(result) = 1
+                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                       ELSE 0 END = 0
+                  OR CASE WHEN json_valid(result) = 1
+                          THEN json_extract(result, '$.status') END IN ('skipped', 'unchanged')
+                )
+              )
+            )
+        `,
+      ).run();
+    },
+  },
+  {
+    version: 18,
+    name: 'decouple_fts_keys_and_triggers',
     apply: (db) => {
       const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
       const now = Date.now();
@@ -833,7 +926,7 @@ const migrations: Migration[] = [
           ? parsedRevision
           : 0;
 
-      // 1. Drop legacy rowid-coupled FTS5 triggers before touching articles or rebuilding FTS.
+      // 1. Drop legacy rowid-coupled FTS5 triggers before normalizing articles or rebuilding FTS.
       db.exec(`
         DROP TRIGGER IF EXISTS articles_search_after_insert;
         DROP TRIGGER IF EXISTS articles_search_after_update;
@@ -841,7 +934,7 @@ const migrations: Migration[] = [
         DROP TRIGGER IF EXISTS feeds_search_after_update;
       `);
 
-      // 2. Identify escaped-angle rows and repair legacy entity-wrapped HTML bodies/summaries.
+      // 2. Unwrap legacy entity-wrapped HTML bodies/summaries and refresh non-crawled body_origin before FTS rebuild.
       const candidateRows = db
         .prepare(
           `
@@ -849,6 +942,7 @@ const migrations: Migration[] = [
                    a.url,
                    a.summary,
                    a.content,
+                   a.body_origin,
                    a.cleared_at,
                    a.hidden,
                    a.rejected,
@@ -865,6 +959,7 @@ const migrations: Migration[] = [
         url: string | null;
         summary: string | null;
         content: string | null;
+        body_origin: string | null;
         cleared_at: number | null;
         hidden: number | null;
         rejected: number | null;
@@ -873,7 +968,7 @@ const migrations: Migration[] = [
       }>;
 
       const updateLegacyHtml = db.prepare(
-        'UPDATE articles SET summary = ?, content = ? WHERE id = ?',
+        'UPDATE articles SET summary = ?, content = ?, body_origin = ? WHERE id = ?',
       );
       const affectedRows: typeof candidateRows = [];
 
@@ -894,71 +989,23 @@ const migrations: Migration[] = [
           false,
         );
         if (unwrappedSummary !== null || unwrappedContent !== null) {
+          const nextSummary = unwrappedSummary ?? (row.summary || '');
+          const nextContent = unwrappedContent ?? (row.content || '');
+          const nextBodyOrigin =
+            row.body_origin === 'crawled'
+              ? 'crawled'
+              : inferBodyOriginFromText(nextSummary, nextContent);
           updateLegacyHtml.run(
-            unwrappedSummary ?? (row.summary || ''),
-            unwrappedContent ?? (row.content || ''),
+            nextSummary,
+            nextContent,
+            nextBodyOrigin,
             row.id,
           );
         }
         affectedRows.push(row);
       }
 
-      // 3. Ensure articles.body_origin exists and backfill provenance ahead of any job history pruning.
-      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
-      db.prepare(
-        `
-          UPDATE articles
-          SET body_origin = CASE
-            WHEN length(trim(strip_html(COALESCE(content, '')))) = 0
-                 AND length(trim(strip_html(COALESCE(summary, '')))) = 0
-                 AND length(trim(COALESCE(content, ''))) = 0
-                 AND length(trim(COALESCE(summary, ''))) = 0
-              THEN 'empty'
-            WHEN EXISTS (
-              SELECT 1 FROM jobs j
-              WHERE j.type = 'article_crawl'
-                AND j.status = 'completed'
-                AND CASE WHEN json_valid(j.payload) = 1
-                         THEN json_extract(j.payload, '$.articleId') END = articles.id
-                AND CASE WHEN json_valid(j.result) = 1
-                         THEN COALESCE(json_extract(j.result, '$.upgraded'), 0)
-                         ELSE 0 END = 1
-            ) THEN 'crawled'
-            WHEN length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
-                 OR (
-                   length(strip_html(COALESCE(content, ''))) = 0
-                   AND length(strip_html(COALESCE(summary, ''))) = 0
-                   AND length(trim(COALESCE(content, ''))) > 0
-                 )
-              THEN 'full'
-            ELSE 'summary'
-          END
-          WHERE COALESCE(body_origin, '') = ''
-        `,
-      ).run();
-
-      // 4. Prune skipped or non-upgraded article_crawl tombstones after provenance backfill.
-      db.prepare(
-        `
-          DELETE FROM jobs
-          WHERE type = 'article_crawl'
-            AND (
-              status = 'skipped'
-              OR (
-                status = 'completed'
-                AND (
-                  CASE WHEN json_valid(result) = 1
-                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
-                       ELSE 0 END = 0
-                  OR CASE WHEN json_valid(result) = 1
-                          THEN json_extract(result, '$.status') END IN ('skipped', 'unchanged')
-                )
-              )
-            )
-        `,
-      ).run();
-
-      // 5. Queue AI metadata & ranking refresh on escaped-angle / unwrapped legacy HTML rows.
+      // 3. Queue AI metadata & ranking refresh on escaped-angle / unwrapped legacy HTML rows.
       const queueRankingRefresh = db.prepare(
         `
           INSERT INTO ranking_refresh_queue
@@ -994,7 +1041,7 @@ const migrations: Migration[] = [
         }
       }
 
-      // 6. Settle the stable article_search_map row-key contract and triggers, then perform one final FTS rebuild.
+      // 4. Establish article_search_map row keys and triggers, then run the single final FTS5 rebuild.
       db.exec(`
         CREATE TABLE IF NOT EXISTS article_search_map (
           fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1285,6 +1332,30 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_user_interactions_type_article ON user_interactions(interaction_type, article_id)',
+  ).run();
+  const safeInteractionMeta =
+    "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeInteractionMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',

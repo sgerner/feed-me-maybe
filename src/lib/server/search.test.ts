@@ -676,7 +676,7 @@ describe('personal search engine', () => {
     });
   });
 
-  it('reconciles article_search_map, body_origin, legacy HTML, and escaped angle-bracket FTS5 rows idempotently in Migration 16', async () => {
+  it('reconciles body_origin in Migration 17 and article_search_map, legacy HTML, and escaped angle-bracket FTS5 rows idempotently in Migration 18', async () => {
     const { searchArticles } = await import('./search');
     const { listRecoveryArticles } =
       await import('#lib/server/article-state.ts');
@@ -847,8 +847,8 @@ describe('personal search engine', () => {
               ('crawl-queued', 'article_crawl', 'queued', '{"articleId":"art-unaffected"}', '{}', ?, NULL)`,
     ).run(now, now, now, now, now, now, now);
 
-    // Re-run Migration 16 via initializeDatabase() and verify idempotency on second startup call
-    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
+    // Re-run Migrations 17 & 18 via initializeDatabase() and verify idempotency on second startup call
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (17, 18)').run();
     initializeDatabase();
     initializeDatabase();
 
