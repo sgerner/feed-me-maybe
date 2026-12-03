@@ -1310,14 +1310,20 @@ async function buildWeeklyDigestRaw(
             ? error
             : new DOMException('Aborted', 'AbortError');
       }
+      const providerError =
+        error instanceof ProviderHttpError
+          ? error
+          : error instanceof Error && error.cause instanceof ProviderHttpError
+            ? error.cause
+            : null;
       if (
-        error instanceof ProviderHttpError &&
-        [400, 401, 402, 403, 404, 429].includes(error.status)
+        providerError &&
+        [400, 401, 402, 403, 404, 429].includes(providerError.status)
       ) {
         setProviderCooldown(
           AI_PROCESS_JOB_TYPE,
-          Math.max(Date.now() + 60_000, error.retryAt ?? 0),
-          Date.now(),
+          Math.max(now + 60_000, providerError.retryAt ?? 0),
+          now,
         );
       }
       console.warn(

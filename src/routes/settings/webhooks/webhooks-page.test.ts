@@ -17,7 +17,9 @@ interface WebhookFixture {
   id: string;
   name: string;
   url: string;
-  has_secret: boolean;
+  has_secret: boolean | number;
+  secret_unreadable?: boolean;
+  last_error_at?: number | null;
   events: string[];
   enabled: boolean;
   last_error: string | null;
@@ -42,6 +44,7 @@ let domDocument: Document;
 let domWindow: Window & typeof globalThis;
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
+let compiledCss = '';
 let svelteClient: SvelteClientApi;
 let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
@@ -241,6 +244,7 @@ beforeAll(async () => {
     css: 'external',
   });
   compiledWarnings = compiled.warnings;
+  compiledCss = compiled.css?.code ?? '';
 
   const fnMatch = compiled.js.code.match(
     /export default function\s+([A-Za-z0-9_$]+)/,
@@ -350,6 +354,9 @@ function getEditFormInputs(form: HTMLElement) {
 describe('settings webhooks page disclosure and focus management', () => {
   it('compiles cleanly and wires aria-expanded, aria-controls, form region label, and name input id', async () => {
     expect(compiledWarnings).toEqual([]);
+    expect(compiledCss).not.toContain('.glass-input');
+    expect(compiledCss).not.toContain('rgba(var(--color-primary-500)');
+    expect(compiledCss).toMatch(/code[^{]*\{[^}]*font-family:\s*ui-monospace/s);
     renderPage();
 
     const trigger1 = domDocument.getElementById(
@@ -689,5 +696,73 @@ describe('settings webhooks page disclosure and focus management', () => {
       domDocument.getElementById('webhook-edit-form-hook-1')!,
     );
     expect(freshInputs.nameInput.value).toBe('Fresh Server Name');
+  });
+
+  it('renders Secret unreadable badge, persists clearSecret in edit drafts, and submits secret: null', async () => {
+    const { target } = renderPage([
+      {
+        id: 'hook-unreadable',
+        name: 'Restored Hook',
+        url: 'https://example.com/restored',
+        has_secret: 0,
+        secret_unreadable: true,
+        events: ['article.saved'],
+        enabled: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+        last_error_at: null,
+      },
+    ]);
+
+    expect(target.textContent).toContain('Secret unreadable');
+    expect(target.textContent).not.toContain('Delivery failed');
+
+    const trigger = domDocument.getElementById(
+      'webhook-edit-trigger-hook-unreadable',
+    ) as HTMLButtonElement;
+    clickElement(trigger);
+    await flushUi();
+
+    const form = domDocument.getElementById(
+      'webhook-edit-form-hook-unreadable',
+    ) as HTMLFormElement;
+    const { secretInput, checkboxes } = getEditFormInputs(form);
+    const clearSecretCheckbox = checkboxes[0]!;
+
+    // Checking clear-secret clears any typed secret and persists across collapse/reopen
+    setInputValue(secretInput, 'temp-secret');
+    expect(clearSecretCheckbox.checked).toBe(false);
+    toggleCheckbox(clearSecretCheckbox, true);
+    expect(secretInput.value).toBe('');
+
+    clickElement(trigger);
+    await flushUi();
+    clickElement(trigger);
+    await flushUi();
+
+    const reopenedForm = domDocument.getElementById(
+      'webhook-edit-form-hook-unreadable',
+    ) as HTMLFormElement;
+    const reopenedInputs = getEditFormInputs(reopenedForm);
+    expect(reopenedInputs.checkboxes[0]!.checked).toBe(true);
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ ok: true }));
+    reopenedForm.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith(
+      '/api/webhooks/hook-unreadable',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: 'Restored Hook',
+          url: 'https://example.com/restored',
+          events: ['article.saved'],
+          secret: null,
+        }),
+      }),
+    );
   });
 });
