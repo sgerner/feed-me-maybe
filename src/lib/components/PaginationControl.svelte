@@ -1,4 +1,9 @@
 <script lang="ts">
+  import {
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
+
   let {
     label = 'Load more',
     busyLabel = 'Loading…',
@@ -6,6 +11,7 @@
     busy = false,
     disabled = false,
     error = '',
+    summary = '',
     buttonEl = $bindable<HTMLButtonElement | null>(null),
     onActivate,
   }: {
@@ -15,6 +21,7 @@
     busy?: boolean;
     disabled?: boolean;
     error?: string;
+    summary?: string;
     buttonEl?: HTMLButtonElement | null;
     onActivate: (button: HTMLButtonElement) => void | Promise<void>;
   } = $props();
@@ -24,19 +31,25 @@
   function handleClick(
     event: MouseEvent & { currentTarget: HTMLButtonElement },
   ) {
-    if (
-      isInactive ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
+    if (guardAriaDisabledClick(event, isInactive)) {
       return;
     }
     void onActivate(event.currentTarget);
   }
+
+  function handleKeydown(
+    event: KeyboardEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    guardAriaDisabledKeydown(event, isInactive);
+  }
 </script>
 
 <div class="flex flex-col items-center gap-3 py-8">
+  {#if summary}
+    <p class="text-center text-xs text-surface-300">
+      {summary}
+    </p>
+  {/if}
   {#if error}
     <p class="text-center text-sm text-error-300" role="alert">
       {error}
@@ -49,6 +62,7 @@
     aria-disabled={isInactive}
     aria-busy={busy}
     onclick={handleClick}
+    onkeydown={handleKeydown}
   >
     <span class={isInactive ? 'opacity-65' : undefined}>
       {busy ? busyLabel : label}
