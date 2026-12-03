@@ -3583,10 +3583,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // The lookup index and Reddit comments migrations coexist.
+    // The lookup index, Reddit comments, and recovery visibility index migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(15);
+    ).toBe(16);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
