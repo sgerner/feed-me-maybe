@@ -67,6 +67,7 @@
   let syncNeedsSignIn = $state(false);
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   const toasts = getToasts();
@@ -135,6 +136,7 @@
 
   afterNavigate(() => {
     shortcutDispatcher.reset();
+    addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
@@ -217,6 +219,7 @@
         ? mobileMoreButtonEl
         : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    addFeedBusy = false;
     showAddFeedModal = true;
   }
 
@@ -381,10 +384,20 @@
   });
 
   async function handleFeedSubscribed(
-    _feed: Record<string, unknown>,
+    createdFeed: Record<string, unknown>,
     meta?: FeedSubscriptionSuccessMeta,
   ) {
-    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    addFeedBusy = false;
+    const validFeeds = Array.isArray(meta?.feeds)
+      ? meta.feeds.filter(
+          (entry) => Boolean(entry) && Object.keys(entry).length > 0,
+        )
+      : createdFeed && Object.keys(createdFeed).length > 0
+        ? [createdFeed]
+        : [];
+    if (validFeeds.length === 0) return;
+
+    const addedCount = validFeeds.length;
     if (!meta?.addAnother) {
       showAddFeedModal = false;
     }
@@ -499,16 +512,33 @@
 
     const opener = addFeedPreviouslyFocused;
     addFeedPreviouslyFocused = null;
-    return attachFocusTrap({
+    const rafId = requestAnimationFrame(() => {
+      if (!showAddFeedModal) return;
+      const urlInput =
+        addFeedDialogEl?.querySelector<HTMLInputElement>('#modal-feed-url') ??
+        (document.getElementById('modal-feed-url') as HTMLInputElement | null);
+      if (urlInput && !urlInput.disabled) {
+        urlInput.focus();
+      } else {
+        addFeedDialogEl?.focus();
+      }
+    });
+    const detachTrap = attachFocusTrap({
       container: () => addFeedDialogEl,
-      initialFocus: 'container',
-      initialFocusTiming: 'raf',
+      initialFocus: false,
       previouslyFocused: opener,
       fallbackFocus: () => mainContentEl,
       onEscape: () => {
-        showAddFeedModal = false;
+        if (!addFeedBusy) {
+          showAddFeedModal = false;
+        }
       },
     });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      detachTrap();
+    };
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -1827,7 +1857,9 @@
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget) showAddFeedModal = false;
+          if (event.target === event.currentTarget && !addFeedBusy) {
+            showAddFeedModal = false;
+          }
         }}
         role="presentation"
       >
@@ -1838,12 +1870,16 @@
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-feed-title"
+          aria-busy={addFeedBusy}
           tabindex="-1"
         >
           <ModalHeader
             id="add-feed-title"
             title="Add New Feed"
-            onClose={() => (showAddFeedModal = false)}
+            closeDisabled={addFeedBusy}
+            onClose={() => {
+              if (!addFeedBusy) showAddFeedModal = false;
+            }}
           />
 
           <FeedSubscriptionForm
@@ -1852,7 +1888,12 @@
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
-            onCancel={() => (showAddFeedModal = false)}
+            onBusyChange={(busy) => {
+              addFeedBusy = busy;
+            }}
+            onCancel={() => {
+              if (!addFeedBusy) showAddFeedModal = false;
+            }}
             onSuccess={handleFeedSubscribed}
           />
         </div>
