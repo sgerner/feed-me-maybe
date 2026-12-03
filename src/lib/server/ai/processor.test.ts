@@ -604,6 +604,56 @@ describe('article enrichment', () => {
     ).toBe(0);
   });
 
+  it('redacts Bearer tokens, API keys, and query secrets before persisting analysis_error', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { ProviderHttpError } = await import('./provider-error');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-err',
+      url: 'https://example.com/err',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'err-art',
+      feedId: 'feed-err',
+      url: 'https://example.com/err-art',
+      title: 'Error Article',
+      content: 'Readable body text for enrichment',
+      now,
+    });
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticleWithMeta: async () => {
+        throw new ProviderHttpError(
+          'Upstream failed with Bearer secret_tok_999 and sk-or-v1-1234567890 and https://api.example/v1?api_key=leak123',
+          401,
+        );
+      },
+    } as never);
+
+    const thrown = await processArticle('err-art').catch((e) => e);
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown.cause).toBeInstanceOf(ProviderHttpError);
+    expect(thrown.message).not.toContain('secret_tok_999');
+    expect(thrown.message).not.toContain('sk-or-v1-1234567890');
+    expect(thrown.message).not.toContain('leak123');
+
+    const persistedError = db
+      .prepare(
+        "SELECT analysis_error FROM article_ai_metadata WHERE article_id = 'err-art'",
+      )
+      .pluck()
+      .get() as string;
+    expect(persistedError).toContain('[REDACTED]');
+    expect(persistedError).not.toContain('secret_tok_999');
+    expect(persistedError).not.toContain('sk-or-v1-1234567890');
+    expect(persistedError).not.toContain('leak123');
+  });
+
   it('normalizes plain text for analysis equivalence with HTML stripping, summary deduplication, and prompt limits', async () => {
     const { normalizeArticleAnalysisText } = await import('./prompts');
 
