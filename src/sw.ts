@@ -8,6 +8,7 @@ import { CacheableResponsePlugin } from '@vite-pwa/workbox-swkit/cacheable-respo
 import { ExpirationPlugin } from '@vite-pwa/workbox-swkit/expiration';
 import {
   cleanupOutdatedCaches,
+  getCacheKeyForURL,
   matchPrecache,
   precacheAndRoute,
 } from '@vite-pwa/workbox-swkit/precaching';
@@ -193,6 +194,27 @@ registerRoute(
   'GET',
 );
 
+// Cache visited lazy-loaded client chunks outside the core offline precache
+// shell so previously opened routes continue resolving inside the live shell.
+registerRoute(
+  ({ url }) =>
+    url.origin === self.location.origin &&
+    url.pathname.startsWith('/_app/immutable/') &&
+    !getCacheKeyForURL(url.href),
+  new CacheFirst({
+    cacheName: 'feed-me-maybe-immutable-chunks-v1',
+    plugins: [
+      new CacheableResponsePlugin({ statuses: [200] }),
+      new ExpirationPlugin({
+        maxEntries: 64,
+        maxAgeSeconds: 30 * 24 * 60 * 60,
+        purgeOnQuotaError: true,
+      }),
+    ],
+  }),
+  'GET',
+);
+
 // Keep the existing bounded external-image cache. Article JSON/content is
 // stored in the authenticated client's IndexedDB library instead of a Cache
 // Storage response, so SSR/auth responses never become shared cache entries.
@@ -240,6 +262,9 @@ async function clearPrivateCaches(): Promise<void> {
 }
 
 async function replayForClients(scope?: string): Promise<void> {
+  if (self.navigator.onLine === false) {
+    return;
+  }
   const resolvedScope = scope ?? (await getMetaValue('active-scope'));
   if (typeof resolvedScope !== 'string' || !resolvedScope) {
     await notifyClients({ type: 'FEED_ME_MAYBE_REPLAY_OUTBOX' });

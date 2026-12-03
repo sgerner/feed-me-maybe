@@ -33,13 +33,24 @@ vi.mock('./db', async (importOriginal) => {
         if (dbMemory.outbox.has(item.id)) dbMemory.outbox.set(item.id, item);
       }
     },
+    async replaceRecords(
+      name: string,
+      records: OfflineMutation[],
+      removedIds: string[],
+    ) {
+      if (name !== 'outbox') return;
+      for (const id of removedIds) dbMemory.outbox.delete(id);
+      for (const item of records) dbMemory.outbox.set(item.id, item);
+    },
   };
 });
 
 import {
   buildInteractionRequest,
   calculateRetryDelay,
+  clearSupersededOfflineMutations,
   coalesceMutations,
+  isOfflineQueueDrained,
   replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
@@ -335,5 +346,54 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('coalesces conflicting cross-group reactions and clears superseded queued mutations', async () => {
+    const coalesced = coalesceMutations([
+      mutation(1, 'article-1', 'thumbs_up'),
+      mutation(2, 'article-1', 'thumbs_down'),
+      mutation(3, 'article-2', 'hide'),
+      mutation(4, 'article-2', 'boost'),
+    ]);
+    expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'article-1:thumbs_down',
+      'article-2:boost',
+    ]);
+
+    const staleSave = mutation(1, 'article-3', 'save');
+    const unrelatedRead = mutation(2, 'article-3', 'read');
+    dbMemory.outbox.set(staleSave.id, staleSave);
+    dbMemory.outbox.set(unrelatedRead.id, unrelatedRead);
+
+    await clearSupersededOfflineMutations('test-user', 'article-3', 'unsave');
+    expect([...dbMemory.outbox.values()].map((m) => m.type)).toEqual(['read']);
+  });
+
+  it('halts strict FIFO replay when head item is backing off and reports retrying until queue drains', async () => {
+    const sent: string[] = [];
+    const batchResult = await replayMutationBatch(
+      [
+        mutation(1, 'first-backoff', 'save', { nextAttemptAt: 5_000 }),
+        mutation(2, 'second-ready', 'read', { nextAttemptAt: 0 }),
+      ],
+      async (item) => {
+        sent.push(item.articleId);
+        return { ok: true, status: 200 };
+      },
+      { now: 1_000 },
+    );
+    expect(sent).toEqual([]);
+    expect(batchResult.stopped).toBe(true);
+
+    const backingOff = mutation(1, 'article-backoff', 'save', {
+      nextAttemptAt: 5_000,
+    });
+    dbMemory.outbox.set(backingOff.id, backingOff);
+    const replayResult = await replayOfflineMutations('test-user', {
+      fetchImpl: vi.fn<typeof fetch>(),
+      now: 1_000,
+    });
+    expect(replayResult.state).toBe('retrying');
+    expect(isOfflineQueueDrained(replayResult)).toBe(false);
   });
 });

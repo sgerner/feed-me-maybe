@@ -52,12 +52,14 @@ import {
   cacheArticles,
   cacheDigest,
   cacheLayoutFeedSummary,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   getCachedLayoutFeedSummary,
   getCachedSavedArticles,
+  getProtectedSavedState,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
@@ -809,5 +811,199 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('ignores synthetic fallback snapshots and preserves saved bookmarks on partial or paginated refreshes', async () => {
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_000_000,
+      articles: [
+        {
+          id: 'inbox-1',
+          url: 'https://example.com/inbox-1',
+          title: 'Inbox 1',
+          read: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'saved-page-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved Page 1',
+          saved: true,
+        },
+        {
+          id: 'saved-page-2',
+          url: 'https://example.com/saved-2',
+          title: 'Saved Page 2',
+          saved: true,
+        },
+      ],
+    });
+
+    // Synthetic fallback snapshots must never overwrite IndexedDB shelves
+    await cacheOfflineSnapshot('reader', {
+      offlineFallback: true,
+      snapshotAt: 0,
+      articles: [],
+      savedArticles: [],
+    });
+    await cacheOfflineSnapshot('reader', {
+      sessionId: 'offline',
+      articles: [],
+      savedArticles: [],
+    });
+    await expect(
+      refreshOfflineArticleBodies('reader', async () =>
+        Response.json({
+          offlineFallback: true,
+          snapshotAt: 0,
+          articles: [],
+          savedArticles: [],
+        }),
+      ),
+    ).resolves.toBe(false);
+
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+
+    // Partial snapshot omitting savedArticles preserves existing saved bookmarks
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_010_000,
+      articles: [
+        {
+          id: 'inbox-2',
+          url: 'https://example.com/inbox-2',
+          title: 'Inbox 2',
+          read: false,
+        },
+      ],
+    });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+
+    // Paginated /saved page 1 slice (hasMore: true / totalPages: 2) keeps bookmarks from page 2
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'saved-page-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved Page 1',
+          saved: true,
+        },
+      ],
+      {
+        snapshotAt: 1_700_000_020_000,
+        page: 1,
+        totalPages: 2,
+        hasMore: true,
+      },
+    );
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+  });
+
+  it('preserves pending-save and local_only bookmarks across snapshot replacements and caps without spilling evicted saves into recent', async () => {
+    const localBookmark: CachedArticle = {
+      ...cachedArticle('local-only-save', 100),
+      published_at: 2_000,
+      local_only: true,
+    };
+    const pendingBookmark: CachedArticle = {
+      ...cachedArticle('queued-save', 90),
+      published_at: 1_000,
+    };
+    memory.stores.get('articles')!.set(localBookmark.key, localBookmark);
+    memory.stores.get('articles')!.set(pendingBookmark.key, pendingBookmark);
+
+    const saveMutation: OfflineMutation = {
+      id: 'mut-save',
+      idempotencyKey: 'idem-save',
+      scope: 'reader',
+      articleId: 'queued-save',
+      type: 'save',
+      dedupeKey: 'queued-save:save',
+      sequence: 1,
+      queuedAt: 90,
+      attempts: 0,
+      nextAttemptAt: 90,
+      state: 'pending',
+    };
+    const unsaveMutation: OfflineMutation = {
+      id: 'mut-unsave',
+      idempotencyKey: 'idem-unsave',
+      scope: 'reader',
+      articleId: 'server-unsaved-offline',
+      type: 'unsave',
+      dedupeKey: 'server-unsaved-offline:save',
+      sequence: 2,
+      queuedAt: 95,
+      attempts: 0,
+      nextAttemptAt: 95,
+      state: 'pending',
+    };
+    memory.stores.get('outbox')!.set(saveMutation.id, saveMutation);
+    memory.stores.get('outbox')!.set(unsaveMutation.id, unsaveMutation);
+
+    // Full snapshot omits both protected saves and still lists server-unsaved-offline
+    await cacheOfflineSnapshot(
+      'reader',
+      {
+        snapshotAt: 1_700_000_050_000,
+        articles: [],
+        savedArticles: [
+          {
+            id: 'server-save-1',
+            url: 'https://example.com/s1',
+            title: 'Server Save 1',
+            saved: true,
+            published_at: 500,
+          },
+          {
+            id: 'server-save-2',
+            url: 'https://example.com/s2',
+            title: 'Server Save 2',
+            saved: true,
+            published_at: 400,
+          },
+          {
+            id: 'server-unsaved-offline',
+            url: 'https://example.com/s3',
+            title: 'Server Unsaved Offline',
+            saved: true,
+            published_at: 300,
+          },
+        ],
+      },
+      { savedArticles: 2, articles: 5 },
+    );
+
+    // Protected saves win the 2-slot saved cap; evicted server-save-1/2 and unsaved server-unsaved-offline do NOT leak into recent articles
+    const allCached = await getCachedArticles('reader');
+    expect(allCached.map((a) => a.id)).toEqual([
+      'local-only-save',
+      'queued-save',
+    ]);
+
+    const protectedState = await getProtectedSavedState('reader');
+    expect(protectedState.protectedSavedArticles.map((a) => a.id)).toEqual([
+      'local-only-save',
+      'queued-save',
+    ]);
+    expect(protectedState.pendingUnsaveIds).toEqual(['server-unsaved-offline']);
+
+    // Feed clear/delete also preserves protected saved bookmarks
+    localBookmark.feed_id = 'feed-del';
+    memory.stores.get('articles')!.set(localBookmark.key, localBookmark);
+    await reconcileCachedFeed('reader', 'feed-del', { type: 'delete' });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toContain(
+      'local-only-save',
+    );
   });
 });

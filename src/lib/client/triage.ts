@@ -8,6 +8,7 @@ import { addToast } from '#lib/stores/toast.svelte.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
@@ -87,6 +88,12 @@ export async function executeArticleTriage(options: {
     (action === 'thumbs_down' || action === 'thumbs_up' || action === 'boost');
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (
+      cacheSnapshot &&
+      (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    ) {
+      await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    }
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
@@ -124,13 +131,16 @@ export async function executeArticleTriage(options: {
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
 
+  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
+    () => undefined,
+  );
   if (
     cacheSnapshot &&
     (action === 'save' || action === 'thumbs_up' || action === 'boost')
   ) {
-    void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
   } else {
-    void applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
       () => undefined,
     );
   }

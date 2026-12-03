@@ -4,12 +4,22 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const workerMocks = vi.hoisted(() => {
   type RouteEntry = {
     match: (ctx: { request: Request; url: URL }) => boolean;
-    handler: (ctx: { request: Request; url: URL }) => Promise<Response>;
+    handler: unknown;
     method?: string;
   };
 
   const routes: RouteEntry[] = [];
   const meta = new Map<string, string | number>();
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  const cacheFirstConfigs: Array<Record<string, unknown>> = [];
+  const getCacheKeyForURL = vi.fn<(url: string) => string | null>(() => null);
+  const navigatorState = { onLine: true };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    value: navigatorState,
+    configurable: true,
+    writable: true,
+  });
 
   const selfGlobal = Object.assign(globalThis, {
     __WB_MANIFEST: [],
@@ -17,7 +27,13 @@ const workerMocks = vi.hoisted(() => {
     clients: {
       matchAll: vi.fn(async () => []),
     },
-    addEventListener: vi.fn(),
+    addEventListener: vi.fn(
+      (type: string, listener: (event: unknown) => void) => {
+        const group = listeners.get(type) ?? [];
+        group.push(listener);
+        listeners.set(type, group);
+      },
+    ),
   });
   Object.defineProperty(globalThis, 'self', {
     value: selfGlobal,
@@ -28,8 +44,15 @@ const workerMocks = vi.hoisted(() => {
   return {
     routes,
     meta,
+    listeners,
+    cacheFirstConfigs,
+    getCacheKeyForURL,
+    navigatorState,
     reset() {
       meta.clear();
+      getCacheKeyForURL.mockReset();
+      getCacheKeyForURL.mockReturnValue(null);
+      navigatorState.onLine = true;
     },
   };
 });
@@ -39,24 +62,41 @@ vi.mock('@vite-pwa/workbox-swkit/core', () => ({
   setCacheNameDetails: vi.fn(),
 }));
 vi.mock('@vite-pwa/workbox-swkit/cacheable-response', () => ({
-  CacheableResponsePlugin: class {},
+  CacheableResponsePlugin: class {
+    options: unknown;
+    constructor(options: unknown) {
+      this.options = options;
+    }
+  },
 }));
 vi.mock('@vite-pwa/workbox-swkit/expiration', () => ({
-  ExpirationPlugin: class {},
+  ExpirationPlugin: class {
+    options: unknown;
+    constructor(options: unknown) {
+      this.options = options;
+    }
+  },
 }));
 vi.mock('@vite-pwa/workbox-swkit/precaching', () => ({
   cleanupOutdatedCaches: vi.fn(),
+  getCacheKeyForURL: workerMocks.getCacheKeyForURL,
   matchPrecache: vi.fn(async () => new Response('offline shell')),
   precacheAndRoute: vi.fn(),
 }));
 vi.mock('@vite-pwa/workbox-swkit/strategies', () => ({
-  CacheFirst: class {},
+  CacheFirst: class {
+    options: Record<string, unknown>;
+    constructor(options: Record<string, unknown>) {
+      this.options = options;
+      workerMocks.cacheFirstConfigs.push(options);
+    }
+  },
 }));
 vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
   registerRoute: vi.fn(
     (
       match: (ctx: { request: Request; url: URL }) => boolean,
-      handler: (ctx: { request: Request; url: URL }) => Promise<Response>,
+      handler: unknown,
       method?: string,
     ) => {
       workerMocks.routes.push({ match, handler, method });
@@ -164,12 +204,16 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       }),
     );
     expect(dataRoute).toBeDefined();
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
 
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('Unauthorized', { status: 401 })),
     );
-    const unauthorized = await dataRoute!.handler({
+    const unauthorized = await runDataHandler({
       request: new Request('https://reader.example.com/saved/__data.json'),
       url: new URL('https://reader.example.com/saved/__data.json'),
     });
@@ -190,7 +234,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
         throw new TypeError('Failed to fetch');
       }),
     );
-    const fallback = await dataRoute!.handler({
+    const fallback = await runDataHandler({
       request: new Request(
         'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
       ),
@@ -212,5 +256,98 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       snapshotAt: 0,
       offlineFallback: true,
     });
+  });
+
+  it('registers bounded CacheFirst runtime caching for non-precached immutable chunks and excludes private routes', () => {
+    const chunkRoute = workerMocks.routes.find((entry) => {
+      const handler = entry.handler as { options?: { cacheName?: string } };
+      return (
+        handler?.options?.cacheName === 'feed-me-maybe-immutable-chunks-v1'
+      );
+    });
+    expect(chunkRoute).toBeDefined();
+    expect(chunkRoute?.method).toBe('GET');
+
+    const chunkUrl = new URL(
+      'https://reader.example.com/_app/immutable/chunks/lazy-view.abc123.js',
+    );
+    workerMocks.getCacheKeyForURL.mockReturnValueOnce(null);
+    expect(
+      chunkRoute!.match({
+        request: new Request(chunkUrl),
+        url: chunkUrl,
+      }),
+    ).toBe(true);
+
+    // Already-precached immutable asset must be left to precacheAndRoute
+    workerMocks.getCacheKeyForURL.mockReturnValueOnce(
+      'https://reader.example.com/_app/immutable/chunks/lazy-view.abc123.js?__WB_REVISION__=1',
+    );
+    expect(
+      chunkRoute!.match({
+        request: new Request(chunkUrl),
+        url: chunkUrl,
+      }),
+    ).toBe(false);
+
+    // Never match __data.json, API routes, or cross-origin assets
+    for (const excluded of [
+      'https://reader.example.com/saved/__data.json',
+      'https://reader.example.com/api/offline/articles',
+      'https://cdn.example.net/_app/immutable/chunks/external.js',
+    ]) {
+      expect(
+        chunkRoute!.match({
+          request: new Request(excluded),
+          url: new URL(excluded),
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it('clears private image caches on sign-out without deleting public immutable chunks and skips SW replay while offline', async () => {
+    const deletedCaches: string[] = [];
+    vi.stubGlobal('caches', {
+      keys: vi.fn(async () => [
+        'feed-me-maybe-article-images-v1',
+        'feed-me-maybe-immutable-chunks-v1',
+      ]),
+      delete: vi.fn(async (name: string) => {
+        deletedCaches.push(name);
+        return true;
+      }),
+    });
+
+    const messageListeners = workerMocks.listeners.get('message') ?? [];
+    expect(messageListeners.length).toBeGreaterThan(0);
+
+    let clearPromise: Promise<unknown> | undefined;
+    for (const listener of messageListeners) {
+      listener({
+        data: { type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA' },
+        waitUntil: (promise: Promise<unknown>) => {
+          clearPromise = promise;
+        },
+      });
+    }
+    await clearPromise;
+    expect(deletedCaches).toEqual(['feed-me-maybe-article-images-v1']);
+    expect(deletedCaches).not.toContain('feed-me-maybe-immutable-chunks-v1');
+
+    // Offline guard in replayForClients
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    workerMocks.navigatorState.onLine = false;
+    let replayPromise: Promise<unknown> | undefined;
+    for (const listener of messageListeners) {
+      listener({
+        data: { type: 'FEED_ME_MAYBE_REPLAY_OUTBOX', scope: 'admin' },
+        waitUntil: (promise: Promise<unknown>) => {
+          replayPromise = promise;
+        },
+      });
+    }
+    await replayPromise;
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

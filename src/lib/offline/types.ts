@@ -62,6 +62,7 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  local_only?: boolean;
 }
 
 export interface CachedArticle extends OfflineArticle {
@@ -115,6 +116,11 @@ export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
 export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
   snapshotAt?: number | null;
   offlineFallback?: boolean;
+  partial?: boolean;
+  hasMore?: boolean;
+  page?: number;
+  totalPages?: number;
+  totalArticles?: number;
 }
 
 export interface GetCachedArticlesOptions {
@@ -151,6 +157,14 @@ export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
+  snapshotAt?: number | null;
+  offlineFallback?: boolean;
+  sessionId?: string | null;
+}
+
+export interface ProtectedSavedState {
+  protectedSavedArticles: CachedArticle[];
+  pendingUnsaveIds: string[];
 }
 
 export interface OfflineSyncStatus {

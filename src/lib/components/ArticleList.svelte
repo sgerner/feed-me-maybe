@@ -126,7 +126,9 @@
     id: string;
     url: string;
     title: string;
+    author?: string | null;
     summary?: string | null;
+    content?: string | null;
     title_highlight?: string | null;
     summary_highlight?: string | null;
     content_highlight?: string | null;
@@ -148,6 +150,7 @@
     heuristic_score?: number | null;
     combined_score?: number | null;
     offline_rank_score?: number | null;
+    local_only?: boolean;
   };
 
   let {
@@ -763,12 +766,71 @@
     }
   });
 
-  $effect(() => {
-    if (articleIds.length === 0) {
-      focusedIndex = -1;
-    } else if (focusedIndex >= articleIds.length) {
-      focusedIndex = articleIds.length - 1;
+  let previousArticleIds: string[] = [];
+  let pendingFocusRestoreIndex: number | null = null;
+
+  $effect.pre(() => {
+    const nextIds = articleIds;
+    if (typeof document !== 'undefined' && previousArticleIds.length > 0) {
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const activeId =
+        active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
+      if (activeId && !nextIds.includes(activeId)) {
+        const prevIdx = previousArticleIds.indexOf(activeId);
+        pendingFocusRestoreIndex =
+          prevIdx >= 0
+            ? prevIdx
+            : Math.max(
+                0,
+                untrack(() => focusedIndex),
+              );
+      }
     }
+    previousArticleIds = nextIds;
+  });
+
+  $effect(() => {
+    const ids = articleIds;
+    if (ids.length === 0) {
+      focusedIndex = -1;
+    } else if (focusedIndex >= ids.length) {
+      focusedIndex = ids.length - 1;
+    }
+    if (pendingFocusRestoreIndex === null || typeof document === 'undefined') {
+      return;
+    }
+    const targetIndex = pendingFocusRestoreIndex;
+    pendingFocusRestoreIndex = null;
+    void tick().then(() => {
+      if (
+        typeof document === 'undefined' ||
+        (document.activeElement &&
+          document.activeElement !== document.body &&
+          document.activeElement !== document.documentElement &&
+          document.activeElement.isConnected)
+      ) {
+        return;
+      }
+      if (articles.length === 0) {
+        emptyState?.focus({ preventScroll: true });
+        return;
+      }
+      const clampedIndex = Math.max(
+        0,
+        Math.min(targetIndex, articles.length - 1),
+      );
+      focusedIndex = clampedIndex;
+      const nextArticle = articles[clampedIndex];
+      const nextLink = nextArticle
+        ? document
+            .getElementById(`article-${nextArticle.id}`)
+            ?.querySelector<HTMLElement>('a.article-card-link')
+        : null;
+      nextLink?.focus({ preventScroll: true });
+    });
   });
 
   // Keep the most recently rendered library available for a fast, private
@@ -782,11 +844,13 @@
       articles.length === 0
     )
       return;
-    void cacheArticles(offlineScope(), articles.slice(0, 150)).catch(
-      (error) => {
-        console.debug('Offline article cache unavailable', error);
-      },
-    );
+    const batch = articles
+      .filter((article: Article) => !article.local_only)
+      .slice(0, 150);
+    if (batch.length === 0) return;
+    void cacheArticles(offlineScope(), batch).catch((error) => {
+      console.debug('Offline article cache unavailable', error);
+    });
   });
 
   $effect(() => {
@@ -927,7 +991,7 @@
               if (shouldRemove) {
                 if (liveOnlyArticleIds.has(articleId)) {
                   onLiveArticleVisibilityChanged?.(articleId, true);
-                } else {
+                } else if (!previousArticle.local_only) {
                   removedFromPage = Math.max(0, removedFromPage - 1);
                   onSnapshotCountDelta?.(1);
                 }
@@ -939,7 +1003,7 @@
       if (shouldRemove) {
         if (liveOnlyArticleIds.has(articleId)) {
           onLiveArticleVisibilityChanged?.(articleId, false);
-        } else {
+        } else if (!previousArticle?.local_only) {
           if (result.mode === 'online') {
             removedFromPage++;
           }
@@ -1785,14 +1849,14 @@
           savedOnly,
         })
       ) {
-        const wasPresent = articles.some(
+        const removedItem = articles.find(
           (item: Article) => item.id === updated.id,
         );
         articles = articles.filter((item: Article) => item.id !== updated.id);
-        if (wasPresent) {
+        if (removedItem) {
           if (liveOnlyArticleIds.has(updated.id)) {
             onLiveArticleVisibilityChanged?.(updated.id, false);
-          } else {
+          } else if (!removedItem.local_only) {
             onSnapshotCountDelta?.(-1);
           }
         }

@@ -45,6 +45,7 @@
     getCachedArticles,
     getCachedLayoutFeedSummary,
     hasSyntheticOfflineFallback,
+    isOfflineQueueDrained,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineMutationType,
@@ -353,12 +354,20 @@
     offlineState = 'syncing';
     try {
       const result = await retryBlockedOfflineMutations(scope);
+      const queueDrained = isOfflineQueueDrained(result);
       applyOfflineStatus(
         result.remaining,
         result.blocked > 0 || result.conflicts > 0,
       );
-      if (result.synced > 0) {
+      const shouldRefreshFallback =
+        queueDrained &&
+        result.blocked === 0 &&
+        result.conflicts === 0 &&
+        hasSyntheticOfflineFallback(page.data, data);
+      if ((result.synced > 0 && queueDrained) || shouldRefreshFallback) {
         void refreshAll();
+      }
+      if (result.synced > 0 && queueDrained) {
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
           'success',
@@ -439,30 +448,37 @@
 
     const scope = userId;
     let disposed = false;
+    let pendingSyncedCount = 0;
     void activateOfflineUser(scope)
       .then(() => {
         if (disposed) return;
         stopOfflineSync = installOfflineSync(scope, {
           onReplay: (result) => {
+            pendingSyncedCount += result.synced;
+            const queueDrained = isOfflineQueueDrained(result);
             applyOfflineStatus(
               result.remaining,
               result.blocked > 0 || result.conflicts > 0,
             );
-            const shouldRefreshFallback =
-              navigator.onLine !== false &&
-              result.retried === 0 &&
-              hasSyntheticOfflineFallback(page.data, data);
             if (result.synced > 0) {
               void refreshOfflineStatus(scope);
             }
-            if (result.synced > 0 || shouldRefreshFallback) {
-              void refreshAll();
-            }
-            if (result.synced > 0) {
-              addToast(
-                `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
-                'success',
-              );
+            if (queueDrained) {
+              const syncedCount = pendingSyncedCount;
+              pendingSyncedCount = 0;
+              const shouldRefreshFallback =
+                navigator.onLine !== false &&
+                result.blocked === 0 &&
+                hasSyntheticOfflineFallback(page.data, data);
+              if (syncedCount > 0 || shouldRefreshFallback) {
+                void refreshAll();
+              }
+              if (syncedCount > 0) {
+                addToast(
+                  `${syncedCount} offline action${syncedCount === 1 ? '' : 's'} synced`,
+                  'success',
+                );
+              }
             }
             if (result.blocked > 0 || result.conflicts > 0) {
               void refreshOfflineStatus(scope);

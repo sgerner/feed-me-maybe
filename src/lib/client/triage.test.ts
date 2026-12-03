@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   enqueueOfflineMutation: vi.fn(),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -20,6 +21,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
 }));
 
 import {
@@ -73,6 +75,31 @@ describe('shared client triage helper', () => {
     );
   });
 
+  it('persists cacheSnapshot to IndexedDB when saving an article offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    const snapshot = {
+      id: 'a-save',
+      url: 'https://example.com/a-save',
+      title: 'Saved Offline',
+      saved: true,
+    };
+
+    const result = await executeArticleTriage({
+      articleId: 'a-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
+
+    expect(result).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-save',
+      type: 'save',
+    });
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+  });
+
   it('executes online state mutation, updates cache, invalidates counts, and supports undo', async () => {
     const onUndo = vi.fn();
     mocks.fetchWithCsrf
@@ -95,6 +122,11 @@ describe('shared client triage helper', () => {
 
     expect(result.mode).toBe('online');
     expect(result.operationId).toBe('op-1');
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'unread',
+    );
     expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
       'user-1',
       'a-1',

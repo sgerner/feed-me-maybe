@@ -4,9 +4,20 @@ import {
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
+  it('supersedes conflicting cross-group reaction and visibility mutations', () => {
+    expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('boost', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'restore')).toBe(true);
+    expect(supersedesMutationType('save', 'hide')).toBe(false);
+    expect(supersedesMutationType('read', 'thumbs_up')).toBe(false);
+  });
   it('distinguishes synthetic fallback payloads from real server responses', () => {
     expect(hasSyntheticOfflineFallback({ offlineFallback: true })).toBe(true);
     expect(hasSyntheticOfflineFallback({ sessionId: 'offline' })).toBe(true);
