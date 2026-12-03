@@ -1319,6 +1319,7 @@ export async function applyMutationToCachedArticle(
     );
     if (updated === article) return;
     await putRecords('articles', [updated]);
+    dispatchBrowserEvent('feed-me-maybe:offline-articles-changed');
   });
 }
 

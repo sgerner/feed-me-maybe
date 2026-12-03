@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createFocusGuard,
+  escapeDismiss,
   findArticleCardAnchor,
   findElementById,
   focusFirstAvailable,
+  guardAriaDisabledClick,
+  handleEscapeKeydown,
+  isAriaDisabled,
   isBodyOrMissingFocus,
   isFocusWithin,
   restorePaginationFocus,
@@ -14,6 +18,7 @@ import {
 type MockElement = FocusableElement & {
   id?: string;
   children?: MockElement[];
+  attributes?: Record<string, string>;
   querySelector?: (selector: string) => unknown;
 };
 
@@ -39,21 +44,37 @@ function createMockDom() {
     options: {
       id?: string;
       isConnected?: boolean;
+      disabled?: boolean;
+      hidden?: boolean;
+      attributes?: Record<string, string>;
+      closestMap?: Record<string, MockElement | null>;
       children?: MockElement[];
       queryMap?: Record<string, MockElement | null>;
     } = {},
   ): MockElement {
     const children = options.children ?? [];
+    const attributes = { ...(options.attributes ?? {}) };
     const el: MockElement = {
       id: options.id,
       tagName,
       isConnected: options.isConnected ?? true,
+      disabled: options.disabled,
+      hidden: options.hidden,
+      attributes,
       children,
       focus: vi.fn(() => {
-        if (el.isConnected !== false) {
+        if (
+          el.isConnected !== false &&
+          el.disabled !== true &&
+          el.hidden !== true &&
+          attributes.disabled === undefined &&
+          attributes.hidden === undefined
+        ) {
           doc.activeElement = el;
         }
       }),
+      getAttribute: (name: string) => attributes[name] ?? null,
+      closest: (selector: string) => options.closestMap?.[selector] ?? null,
       contains: (other: unknown) => {
         if (!other || typeof other !== 'object') return false;
         if (other === el) return true;
@@ -75,19 +96,31 @@ function createMockDom() {
 
 describe('focus utilities', () => {
   describe('isBodyOrMissingFocus and isFocusWithin', () => {
-    it('identifies null, BODY, HTML, and disconnected elements as missing focus', () => {
+    it('identifies null, BODY, HTML, disconnected, hidden, and disabled elements as missing focus', () => {
       const { doc, body, makeElement } = createMockDom();
       const disconnected = makeElement('BUTTON', { isConnected: false });
+      const hiddenEl = makeElement('INPUT', { hidden: true });
+      const insideHidden = makeElement('INPUT', {
+        closestMap: { '[hidden]': hiddenEl },
+      });
+      const disabledBtn = makeElement('BUTTON', { disabled: true });
+      const ariaDisabledBtn = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'true' },
+      });
       const connected = makeElement('BUTTON');
 
       expect(isBodyOrMissingFocus(null, doc)).toBe(true);
       expect(isBodyOrMissingFocus(body, doc)).toBe(true);
       expect(isBodyOrMissingFocus({ tagName: 'HTML' }, doc)).toBe(true);
       expect(isBodyOrMissingFocus(disconnected, doc)).toBe(true);
+      expect(isBodyOrMissingFocus(hiddenEl, doc)).toBe(true);
+      expect(isBodyOrMissingFocus(insideHidden, doc)).toBe(true);
+      expect(isBodyOrMissingFocus(disabledBtn, doc)).toBe(true);
+      expect(isBodyOrMissingFocus(ariaDisabledBtn, doc)).toBe(false);
       expect(isBodyOrMissingFocus(connected, doc)).toBe(false);
     });
 
-    it('detects direct and descendant focus inside a container', () => {
+    it('detects direct, descendant, and multi-origin focus inside disclosure trigger/panel pairs', () => {
       const { doc, makeElement } = createMockDom();
       const input = makeElement('INPUT', { id: 'saved-search-name' });
       const submit = makeElement('BUTTON', { id: 'save-btn' });
@@ -95,12 +128,17 @@ describe('focus utilities', () => {
         id: 'save-search-form',
         children: [input, submit],
       });
+      const toggle = makeElement('BUTTON', { id: 'save-search-toggle' });
       const outside = makeElement('BUTTON', { id: 'outside' });
 
       input.focus();
       expect(isFocusWithin(form, doc)).toBe(true);
+      expect(isFocusWithin([() => form, () => toggle], doc)).toBe(true);
       expect(isFocusWithin(input, doc)).toBe(true);
       expect(isFocusWithin(outside, doc)).toBe(false);
+
+      toggle.focus();
+      expect(isFocusWithin([() => form, () => toggle], doc)).toBe(true);
     });
   });
 
@@ -120,6 +158,72 @@ describe('focus utilities', () => {
       expect(guard.shouldRestore()).toBe(true);
       expect(guard.restore(toggleButton)).toBe(true);
       expect(doc.activeElement).toBe(toggleButton);
+    });
+
+    it('supports multi-origin disclosure dismissal from either the trigger or the form', () => {
+      const { doc, makeElement } = createMockDom();
+      const toggleButton = makeElement('BUTTON', { id: 'save-search-toggle' });
+      const nameInput = makeElement('INPUT', { id: 'saved-search-name' });
+      const form = makeElement('FORM', {
+        id: 'save-search-form',
+        children: [nameInput],
+      });
+      const searchInput = makeElement('INPUT', { id: 'search-query' });
+
+      // Dismissing while #save-search-toggle itself holds focus keeps focus on #save-search-toggle
+      toggleButton.focus();
+      const triggerGuard = createFocusGuard([() => form, () => toggleButton], {
+        doc,
+      });
+      form.hidden = true;
+      expect(triggerGuard.restore([toggleButton, searchInput])).toBe(true);
+      expect(doc.activeElement).toBe(toggleButton);
+
+      // Dismissing while #saved-search-name inside #save-search-form holds focus returns focus to #save-search-toggle
+      form.hidden = false;
+      nameInput.focus();
+      const formGuard = createFocusGuard([() => form, () => toggleButton], {
+        doc,
+      });
+      form.hidden = true;
+      nameInput.closest = (selector: string) =>
+        selector === '[hidden]' ? form : null;
+      expect(formGuard.restore([toggleButton, searchInput])).toBe(true);
+      expect(doc.activeElement).toBe(toggleButton);
+    });
+
+    it('retains focus on busy aria-disabled restore controls after failure unless the user tabbed away', () => {
+      const { doc, makeElement } = createMockDom();
+      const restoreBtn = makeElement('BUTTON', {
+        id: 'restore-a1',
+        attributes: { 'aria-disabled': 'true', 'aria-busy': 'true' },
+      });
+      const selectAll = makeElement('INPUT', { id: 'select-all-recovery' });
+      const searchInput = makeElement('INPUT', { id: 'recovery-search' });
+
+      // User activates #restore-a1 and stays on it when HTTP 500 returns
+      restoreBtn.focus();
+      const stayGuard = createFocusGuard(restoreBtn, { doc });
+      restoreBtn.attributes = {
+        'aria-disabled': 'false',
+        'aria-busy': 'false',
+      };
+      expect(stayGuard.retain([selectAll, searchInput])).toBe(true);
+      expect(doc.activeElement).toBe(restoreBtn);
+
+      // User activates #restore-a1 then tabs to #recovery-search before HTTP 500 returns
+      restoreBtn.focus();
+      const movedGuard = createFocusGuard(restoreBtn, { doc });
+      searchInput.focus();
+      expect(movedGuard.retain([selectAll, searchInput])).toBe(false);
+      expect(doc.activeElement).toBe(searchInput);
+
+      // Originating control unmounted unexpectedly on failure -> falls back to #select-all-recovery
+      restoreBtn.focus();
+      const unmountedGuard = createFocusGuard(restoreBtn, { doc });
+      restoreBtn.isConnected = false;
+      expect(unmountedGuard.retain([selectAll, searchInput])).toBe(true);
+      expect(doc.activeElement).toBe(selectAll);
     });
 
     it('does not steal focus if the user navigated to an unrelated control during an async update', () => {
@@ -267,13 +371,148 @@ describe('focus utilities', () => {
       expect(doc.activeElement).toBe(lastItemLink);
     });
 
-    it('skips disconnected candidates in focusFirstAvailable', () => {
+    it('skips disconnected, hidden, and natively disabled candidates while keeping aria-disabled focusable', () => {
       const { doc, makeElement } = createMockDom();
       const disconnected = makeElement('BUTTON', { isConnected: false });
-      const fallback = makeElement('INPUT', { isConnected: true });
+      const hiddenInput = makeElement('INPUT', { hidden: true });
+      const disabledCheckbox = makeElement('INPUT', { disabled: true });
+      const fallbackSearch = makeElement('INPUT', { id: 'recovery-search' });
 
-      expect(focusFirstAvailable([disconnected, fallback])).toBe(true);
-      expect(doc.activeElement).toBe(fallback);
+      expect(
+        focusFirstAvailable([
+          disconnected,
+          hiddenInput,
+          disabledCheckbox,
+          fallbackSearch,
+        ]),
+      ).toBe(true);
+      expect(doc.activeElement).toBe(fallbackSearch);
+
+      const ariaDisabledRestore = makeElement('BUTTON', {
+        id: 'restore-a1',
+        attributes: { 'aria-disabled': 'true', 'aria-busy': 'true' },
+      });
+      expect(focusFirstAvailable([ariaDisabledRestore, fallbackSearch])).toBe(
+        true,
+      );
+      expect(doc.activeElement).toBe(ariaDisabledRestore);
+    });
+  });
+
+  describe('guardAriaDisabledClick and handleEscapeKeydown', () => {
+    it('blocks duplicate clicks when inactive or aria-disabled="true"', () => {
+      const { makeElement } = createMockDom();
+      const busyButton = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'true' },
+      });
+      const activeButton = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'false' },
+      });
+
+      expect(isAriaDisabled(busyButton)).toBe(true);
+      expect(isAriaDisabled(activeButton)).toBe(false);
+
+      const blockedByAttr = {
+        currentTarget: busyButton,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      expect(guardAriaDisabledClick(blockedByAttr, false)).toBe(true);
+      expect(blockedByAttr.preventDefault).toHaveBeenCalledOnce();
+      expect(blockedByAttr.stopPropagation).toHaveBeenCalledOnce();
+
+      const blockedByState = {
+        currentTarget: activeButton,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      expect(guardAriaDisabledClick(blockedByState, true)).toBe(true);
+      expect(blockedByState.preventDefault).toHaveBeenCalledOnce();
+
+      const allowed = {
+        currentTarget: activeButton,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      expect(guardAriaDisabledClick(allowed, false)).toBe(false);
+      expect(allowed.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it('invokes Escape callback only on unmodified, non-prevented Escape events when enabled', () => {
+      const onEscape = vi.fn();
+      const baseEvent = () => ({
+        key: 'Escape',
+        defaultPrevented: false,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isComposing: false,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+
+      const disabledCall = baseEvent();
+      expect(handleEscapeKeydown(disabledCall, onEscape, false)).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      const modifiedCall = { ...baseEvent(), ctrlKey: true };
+      expect(handleEscapeKeydown(modifiedCall, onEscape, true)).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      const preventedCall = { ...baseEvent(), defaultPrevented: true };
+      expect(handleEscapeKeydown(preventedCall, onEscape, true)).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      const validCall = baseEvent();
+      expect(handleEscapeKeydown(validCall, onEscape, true)).toBe(true);
+      expect(validCall.preventDefault).toHaveBeenCalledOnce();
+      expect(validCall.stopPropagation).toHaveBeenCalledOnce();
+      expect(onEscape).toHaveBeenCalledOnce();
+    });
+
+    it('manages keydown listeners across escapeDismiss update and destroy', () => {
+      const listeners = new Set<(event: KeyboardEvent) => void>();
+      const target = {
+        addEventListener: vi.fn(
+          (_type: 'keydown', fn: (event: KeyboardEvent) => void) => {
+            listeners.add(fn);
+          },
+        ),
+        removeEventListener: vi.fn(
+          (_type: 'keydown', fn: (event: KeyboardEvent) => void) => {
+            listeners.delete(fn);
+          },
+        ),
+      };
+      const onEscape = vi.fn();
+      const action = escapeDismiss(target, { enabled: false, onEscape });
+
+      const dispatchEscape = () => {
+        const event = {
+          key: 'Escape',
+          defaultPrevented: false,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          isComposing: false,
+          preventDefault: vi.fn(),
+          stopPropagation: vi.fn(),
+        } as unknown as KeyboardEvent;
+        for (const fn of listeners) fn(event);
+        return event;
+      };
+
+      dispatchEscape();
+      expect(onEscape).not.toHaveBeenCalled();
+
+      action.update({ enabled: true, onEscape });
+      dispatchEscape();
+      expect(onEscape).toHaveBeenCalledWith(target);
+
+      action.destroy();
+      expect(listeners.size).toBe(0);
     });
   });
 });

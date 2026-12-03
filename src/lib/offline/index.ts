@@ -1,3 +1,4 @@
+export { getServerStateWatermark } from './db';
 export {
   activateOfflineUser,
   applyMutationToCachedArticle,
