@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
@@ -7,6 +8,7 @@ import {
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/server/search.ts';
 
 type BatchAction =
   | 'enable'
@@ -88,17 +90,82 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       }
     }
 
-    const updated = db
-      .transaction(
-        () =>
-          db
-            .prepare(
-              `UPDATE feeds
+    const { updated, feedIds, updatedSavedSearches } = db
+      .transaction(() => {
+        const matchedRows = db
+          .prepare(
+            `SELECT id FROM feeds
+             WHERE category IS NOT NULL AND TRIM(category) = ?
+             ORDER BY id ASC`,
+          )
+          .all(sourceCategory) as Array<{ id: string }>;
+        const matchedFeedIds = matchedRows.map((row) => row.id);
+
+        const feedChanges = db
+          .prepare(
+            `UPDATE feeds
              SET category = ?, updated_at = ?
              WHERE category IS NOT NULL AND TRIM(category) = ?`,
-            )
-            .run(targetCategory, now, sourceCategory).changes,
-      )
+          )
+          .run(targetCategory, now, sourceCategory).changes;
+
+        let savedSearchChanges = 0;
+        if (
+          action === 'rename_category' &&
+          feedChanges > 0 &&
+          sourceCategory !== targetCategory
+        ) {
+          const hasAlternateCaseCategory = Boolean(
+            db
+              .prepare(
+                `SELECT 1 FROM feeds
+                 WHERE category IS NOT NULL
+                   AND TRIM(category) != ''
+                   AND LOWER(TRIM(category)) = LOWER(?)
+                   AND TRIM(category) != ?
+                 LIMIT 1`,
+              )
+              .get(sourceCategory, targetCategory),
+          );
+          const savedSearchRows = db
+            .prepare('SELECT id, query FROM saved_searches')
+            .all() as Array<{ id: string; query: string }>;
+          const updateSavedSearchStmt = db.prepare(
+            'UPDATE saved_searches SET query = ?, updated_at = ? WHERE id = ?',
+          );
+
+          for (const row of savedSearchRows) {
+            const nextQuery = renameCategoryInSearchQuery(
+              row.query,
+              sourceCategory,
+              targetCategory,
+              { caseInsensitive: !hasAlternateCaseCategory },
+            );
+            if (
+              nextQuery === row.query ||
+              nextQuery.length > MAX_SEARCH_LENGTH
+            ) {
+              continue;
+            }
+            try {
+              parseSearchQuery(nextQuery);
+            } catch {
+              continue;
+            }
+            savedSearchChanges += updateSavedSearchStmt.run(
+              nextQuery,
+              now,
+              row.id,
+            ).changes;
+          }
+        }
+
+        return {
+          updated: feedChanges,
+          feedIds: matchedFeedIds,
+          updatedSavedSearches: savedSearchChanges,
+        };
+      })
       .immediate();
 
     return Response.json({
@@ -106,6 +173,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       action,
       updated,
       category: targetCategory,
+      feedIds,
+      ...(action === 'rename_category' ? { updatedSavedSearches } : {}),
     });
   }
 

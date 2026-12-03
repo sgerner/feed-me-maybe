@@ -390,8 +390,10 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
-  it('atomically renames and ungroups categories across active and paused feeds with zero stranded categories', async () => {
+  it('atomically renames and ungroups categories across active and paused feeds and preserves saved-search category references', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { createSavedSearch, listSavedSearches } =
+      await import('#lib/server/saved-searches.ts');
     const { POST } = await import('./batch/+server');
     const { load: layoutLoad } = await import('../../+layout.server');
     const db = getDb();
@@ -404,9 +406,32 @@ describe('feed settings, refresh, and batch APIs', () => {
               ('ai-active', 'https://ai.example/rss', 'AI Weekly', 1, 'AI', ?, ?)`,
     ).run(now, now, now, now, now, now);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
-       VALUES ('art-tech-paused', 'tech-paused', 'https://paused.example/1', 'Paused Story', ?, ?, ?)`,
-    ).run(now, now, now);
+      `INSERT INTO articles (id, feed_id, url, title, read, hidden, rejected, fetched_at, created_at, updated_at)
+       VALUES ('art-tech-active', 'tech-active', 'https://active.example/1', 'Rust Kernel Update', 0, 0, 0, ?, ?, ?),
+              ('art-tech-paused', 'tech-paused', 'https://paused.example/1', 'Paused Story', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const pinnedCategorySearch = createSavedSearch({
+      name: 'Tech Queue',
+      query: 'category:Tech is:unread',
+      pinned: true,
+    });
+    const topicCategorySearch = createSavedSearch({
+      name: 'Rust in Tech',
+      query: 'rust category:tech -hype',
+      sort: 'relevance',
+      pinned: false,
+    });
+    const unrelatedSearch = createSavedSearch({
+      name: 'AI Queue',
+      query: 'category:AI is:unread',
+      pinned: true,
+    });
+    const quotedPhraseSearch = createSavedSearch({
+      name: 'Literal Phrase',
+      query: '"category:Tech"',
+      pinned: false,
+    });
 
     // Rejects missing/blank source or target category names
     expect(
@@ -442,12 +467,12 @@ describe('feed settings, refresh, and batch APIs', () => {
       ).status,
     ).toBe(400);
 
-    // Rename Tech -> Engineering updates both active and paused feeds atomically
+    // Rename Tech -> Engineering & Infra updates active/paused feeds AND saved_searches category tokens atomically
     const renameRes = await POST(
       requestEvent('POST', {
         action: 'rename_category',
         category: 'Tech',
-        nextCategory: 'Engineering',
+        nextCategory: 'Engineering & Infra',
       }),
     );
     expect(renameRes.status).toBe(200);
@@ -455,7 +480,9 @@ describe('feed settings, refresh, and batch APIs', () => {
       success: true,
       action: 'rename_category',
       updated: 2,
-      category: 'Engineering',
+      category: 'Engineering & Infra',
+      feedIds: ['tech-active', 'tech-paused'],
+      updatedSavedSearches: 2,
     });
 
     const renamedRows = db
@@ -463,28 +490,66 @@ describe('feed settings, refresh, and batch APIs', () => {
       .all();
     expect(renamedRows).toEqual([
       { id: 'ai-active', category: 'AI' },
-      { id: 'tech-active', category: 'Engineering' },
-      { id: 'tech-paused', category: 'Engineering' },
+      { id: 'tech-active', category: 'Engineering & Infra' },
+      { id: 'tech-paused', category: 'Engineering & Infra' },
     ]);
 
     // Verify FTS5 article_search trigger updated category for paused feed's article
     const ftsRow = db
       .prepare('SELECT category FROM article_search WHERE article_id = ?')
       .get('art-tech-paused') as { category: string };
-    expect(ftsRow.category).toBe('Engineering');
+    expect(ftsRow.category).toBe('Engineering & Infra');
 
-    // Verify +layout.server.ts feedCategories has cleared Tech completely
+    // Verify saved searches referencing category:Tech / category:tech now reference category:"Engineering & Infra"
+    // with accurate unread counts, while unrelated and literal-phrase saved searches stay untouched.
+    const searchesById = new Map(
+      listSavedSearches().map((entry) => [entry.id, entry]),
+    );
+    expect(searchesById.get(pinnedCategorySearch.id)).toMatchObject({
+      query: 'category:"Engineering & Infra" is:unread',
+      sort: 'recent',
+      pinned: true,
+      unreadCount: 1,
+    });
+    expect(searchesById.get(topicCategorySearch.id)).toMatchObject({
+      query: 'rust category:"Engineering & Infra" -hype',
+      sort: 'relevance',
+      pinned: false,
+      unreadCount: 1,
+    });
+    expect(searchesById.get(unrelatedSearch.id)?.query).toBe(
+      'category:AI is:unread',
+    );
+    expect(searchesById.get(quotedPhraseSearch.id)?.query).toBe(
+      '"category:Tech"',
+    );
+
+    // Verify +layout.server.ts feedCategories and pinnedSearches reflect the renamed category
     const layoutAfterRename = (await layoutLoad({
       locals: { sessionId: 'session-1' },
       depends: () => undefined,
-    } as never)) as { feedCategories: string[] };
-    expect(layoutAfterRename.feedCategories).toEqual(['AI', 'Engineering']);
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; query: string; unreadCount: number }>;
+    };
+    expect(layoutAfterRename.feedCategories).toEqual([
+      'AI',
+      'Engineering & Infra',
+    ]);
+    expect(
+      layoutAfterRename.pinnedSearches.find(
+        (item) => item.id === pinnedCategorySearch.id,
+      ),
+    ).toMatchObject({
+      query: 'category:"Engineering & Infra" is:unread',
+      unreadCount: 1,
+    });
 
-    // Clear Engineering category -> moves both active and paused feeds to Unsorted ('')
+    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while keeping saved_searches valid
     const clearRes = await POST(
       requestEvent('POST', {
         action: 'clear_category',
-        category: 'Engineering',
+        category: 'Engineering & Infra',
       }),
     );
     expect(clearRes.status).toBe(200);
@@ -493,6 +558,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       action: 'clear_category',
       updated: 2,
       category: '',
+      feedIds: ['tech-active', 'tech-paused'],
     });
 
     const layoutAfterClear = (await layoutLoad({

@@ -18,9 +18,9 @@ export const GET: RequestHandler = async ({ locals }) => {
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
                    a.hidden, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
-                   f.title AS feed_title, f.url AS feed_url,
-                   f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,
-                   f.enabled AS feed_enabled`;
+                   f.title AS feed_title, f.category AS feed_category,
+                   f.url AS feed_url, f.site_url AS feed_site_url,
+                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(

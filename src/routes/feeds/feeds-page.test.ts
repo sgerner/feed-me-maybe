@@ -18,6 +18,7 @@ import {
 } from 'vitest';
 import {
   hasShortcutModifiers,
+  isEditableTarget,
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
@@ -50,9 +51,12 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  refreshOfflineArticleBodies: ReturnType<typeof vi.fn>;
+  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
+  isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
   removeSidebarCategory: typeof removeSidebarCategory;
   renameSidebarCategory: typeof renameSidebarCategory;
@@ -312,6 +316,36 @@ function createDomEnvironment() {
     }
   };
 
+  dom.HTMLElement.prototype.click = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+
+    const clickEvent = new dom.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    }) as MouseEvent;
+    Object.assign(clickEvent, { button: 0 });
+    this.dispatchEvent(clickEvent);
+
+    if (
+      !clickEvent.defaultPrevented &&
+      this.tagName.toUpperCase() === 'BUTTON' &&
+      (this.getAttribute('type') ?? 'submit').toLowerCase() === 'submit'
+    ) {
+      const form = this.closest('form');
+      if (form) {
+        const submitEvent = new dom.Event('submit', {
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.assign(submitEvent, { submitter: this });
+        form.dispatchEvent(submitEvent);
+      }
+    }
+  };
+
   // linkedom invokes bubbling listeners with `this` set to event.target rather
   // than the registered EventTarget, whereas Svelte 5's delegated listener
   // reads `this` as the delegation root.
@@ -485,6 +519,42 @@ function toggleCheckbox(input: HTMLInputElement, checked: boolean) {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function dispatchEnterSubmit(input: HTMLElement) {
+  const keydownEvent = new Event('keydown', {
+    bubbles: true,
+    cancelable: true,
+  }) as KeyboardEvent;
+  Object.assign(keydownEvent, {
+    key: 'Enter',
+    shiftKey: false,
+    ctrlKey: false,
+    altKey: false,
+    metaKey: false,
+    isComposing: false,
+    repeat: false,
+  });
+  input.dispatchEvent(keydownEvent);
+  if (!keydownEvent.defaultPrevented) {
+    const form = input.closest('form');
+    if (form) {
+      const submitEvent = new Event('submit', {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.assign(submitEvent, {
+        submitter: form.querySelector('button[type="submit"]'),
+      });
+      form.dispatchEvent(submitEvent);
+    }
+  }
+  return keydownEvent;
+}
+
 function dispatchEscape(
   target: EventTarget = document.activeElement ?? document.body,
   extra: Partial<{
@@ -541,6 +611,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const focusModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
 
@@ -554,8 +627,11 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
+        'export const refreshOfflineArticleBodies = (...args) => globalThis.__feedsPageTestMocks.refreshOfflineArticleBodies(...args);',
+        'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
+        'export const isEditableTarget = (...args) => globalThis.__feedsPageTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
         'export const removeSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.removeSidebarCategory(...args);',
         'export const renameSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.renameSidebarCategory(...args);',
@@ -616,8 +692,16 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
+        /from\s+['"]#lib\/offline\/index\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
         /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+        `from ${JSON.stringify(focusModuleUrl)}`,
       )
       .replace(
         /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
@@ -656,9 +740,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
+      refreshOfflineArticleBodies: vi.fn().mockResolvedValue(true),
+      syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
       hasShortcutModifiers,
+      isEditableTarget,
       isModalTargetOrOpen,
       removeSidebarCategory,
       renameSidebarCategory,
@@ -930,5 +1017,603 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     expect(deleteButton.disabled).toBe(false);
     expect(document.activeElement).toBe(deleteButton);
+  });
+
+  it('manages focus across inline category Edit, Cancel, Escape, Save, Enter, and filter-hidden fallbacks', async () => {
+    const target = mountFeedsPage();
+
+    const editButton = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(editButton).not.toBeNull();
+    editButton.focus();
+    editButton.click();
+    await flushUi();
+
+    // Opening category edit focuses #feed-category-input-feed-1
+    let categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(categoryInput).not.toBeNull();
+    expect(document.activeElement).toBe(categoryInput);
+
+    // Dismissing via Cancel restores focus to #feed-edit-category-feed-1
+    const cancelBtn = findButtonByText(target, 'Cancel');
+    cancelBtn.focus();
+    cancelBtn.click();
+    await flushUi();
+
+    expect(document.getElementById('feed-category-input-feed-1')).toBeNull();
+    const restoredAfterCancel = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterCancel);
+
+    // Reopen and dismiss via Escape from inside the category input
+    restoredAfterCancel.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(categoryInput);
+
+    const escapeFromInput = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(escapeFromInput.defaultPrevented).toBe(true);
+    expect(document.getElementById('feed-category-input-feed-1')).toBeNull();
+    const restoredAfterEscape = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterEscape);
+
+    // Save button submits PATCH and restores focus to Edit category (even if refreshAll rejects)
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+    restoredAfterEscape.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    setInputValue(categoryInput, 'Security');
+    await flushUi();
+
+    const saveBtn = findButtonByText(target, 'Save');
+    saveBtn.focus();
+    saveBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ category: 'Security' }),
+      }),
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith('Category updated', 'success');
+    const restoredAfterSave = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterSave);
+
+    // Enter key submits PATCH and restores focus to Edit category
+    restoredAfterSave.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    setInputValue(categoryInput, 'Systems');
+    await flushUi();
+
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ category: 'Systems' }),
+      }),
+    );
+    const restoredAfterEnter = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterEnter);
+
+    // Falls back to Search feeds when an active query hides the card before save completes
+    restoredAfterEnter.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+
+    let resolveFilteredSave!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFilteredSave = resolve;
+        }),
+    );
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+    setInputValue(searchInput, 'Beta Dispatch');
+    await flushUi();
+
+    resolveFilteredSave({ ok: true, json: async () => ({ ok: true }) });
+    await flushUi();
+    expect(document.getElementById('feed-edit-category-feed-1')).toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+  });
+
+  it('restores the active control on 400 category errors, respects user focus navigation, and guards Escape against modals and Search feeds', async () => {
+    const target = mountFeedsPage();
+
+    const editButton = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    editButton.focus();
+    editButton.click();
+    await flushUi();
+
+    const categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(categoryInput);
+
+    // 1. Escape guards: modal overlays, Search feeds input, and savingCategory=true
+    const modalOverlay = document.createElement('div');
+    modalOverlay.setAttribute('role', 'dialog');
+    modalOverlay.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modalOverlay);
+    const modalEscape = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(modalEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    modalOverlay.remove();
+
+    const nativeDialog = document.createElement('dialog');
+    nativeDialog.setAttribute('open', '');
+    document.body.appendChild(nativeDialog);
+    const dialogEscape = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(dialogEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    nativeDialog.remove();
+
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+    searchInput.focus();
+    const searchEscape = dispatchEscape(searchInput);
+    await flushUi();
+    expect(searchEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+
+    // 2. 400 error via Enter restores focus to categoryInput (even after browser disabled blur)
+    categoryInput.focus();
+    let resolveEnter400!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEnter400 = resolve;
+        }),
+    );
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    // While savingCategory is true, Escape does not cancel the edit
+    expect(categoryInput.disabled).toBe(true);
+    const savingEscape = dispatchEscape(categoryInput);
+    expect(savingEscape.defaultPrevented).toBe(false);
+    // Simulate browser dropping focus to BODY when focused input becomes disabled
+    categoryInput.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    resolveEnter400({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'Category too long' }),
+    });
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenCalledWith('Category too long', 'error');
+    expect(categoryInput.disabled).toBe(false);
+    expect(document.activeElement).toBe(categoryInput);
+
+    // 3. 400 error via Save button restores focus to Save button
+    const saveButton = findButtonByText(target, 'Save');
+    saveButton.focus();
+    let resolveSave400!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave400 = resolve;
+        }),
+    );
+    saveButton.click();
+    await flushUi();
+    saveButton.blur();
+
+    resolveSave400({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'Invalid category name' }),
+    });
+    await flushUi();
+
+    expect(saveButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(saveButton);
+
+    // 4. User tabbing to Add feed during in-flight save keeps focus on Add feed
+    const addFeedButton = findButtonByText(target, 'Add feed');
+    let resolveNavigatedSave!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNavigatedSave = resolve;
+        }),
+    );
+    saveButton.click();
+    await flushUi();
+    addFeedButton.focus();
+
+    resolveNavigatedSave({ ok: true, json: async () => ({ ok: true }) });
+    await flushUi();
+    expect(document.activeElement).toBe(addFeedButton);
+  });
+
+  it('restores focus across Clear, Enable, Pause, Set category, 500 batch errors, Clear filters, and aria-disabled Import OPML', async () => {
+    const target = mountFeedsPage();
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    const feedsHeading = document.getElementById(
+      'feeds-heading',
+    ) as HTMLElement;
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+
+    // 1. Clear restores Select shown
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const clearButton = findButtonByText(target, 'Clear');
+    clearButton.focus();
+    clearButton.click();
+    await flushUi();
+
+    const selectShownButton = findButtonByText(target, 'Select shown');
+    expect(document.activeElement).toBe(selectShownButton);
+
+    // 2. Enable 500 error restores Enable; Enable success focuses Feeds heading
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const enableButton = findButtonByText(target, 'Enable');
+    enableButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Enable failed' }),
+    });
+    enableButton.click();
+    enableButton.blur();
+    await flushUi();
+    expect(enableButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(enableButton);
+
+    enableButton.click();
+    await flushUi();
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 3. Pause 500 error restores Pause; Pause success focuses Feeds heading (even if refreshAll rejects)
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const pauseButton = findButtonByText(target, 'Pause');
+    pauseButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Pause failed' }),
+    });
+    pauseButton.click();
+    pauseButton.blur();
+    await flushUi();
+    expect(pauseButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(pauseButton);
+
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh error'));
+    pauseButton.click();
+    await flushUi();
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 4. Set category 500 error restores Set category; Set category success focuses Feeds heading
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const batchCategoryInput = target.querySelector(
+      'input[aria-label="Category for selected feeds"]',
+    ) as HTMLInputElement;
+    setInputValue(batchCategoryInput, 'Infra');
+    await flushUi();
+
+    const setCategoryButton = findButtonByText(target, 'Set category');
+    setCategoryButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Category batch failed' }),
+    });
+    setCategoryButton.click();
+    setCategoryButton.blur();
+    await flushUi();
+    expect(setCategoryButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(setCategoryButton);
+
+    setCategoryButton.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          feedIds: ['feed-1'],
+          action: 'set_category',
+          category: 'Infra',
+        }),
+      }),
+    );
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 5. Clear filters restores Search feeds
+    setInputValue(searchInput, 'no-matching-feed-anywhere');
+    await flushUi();
+    const clearFiltersButton = findButtonByText(target, 'Clear filters');
+    clearFiltersButton.focus();
+    clearFiltersButton.click();
+    await flushUi();
+    expect(searchInput.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+
+    // 6. Import OPML uses aria-disabled instead of disabled, keeps focus, and blocks duplicate clicks while busy
+    let capturedSetBusy: ((busy: boolean) => void) | undefined;
+    mocks.importOpmlWithToasts.mockImplementationOnce(
+      (opts: {
+        setBusy?: (busy: boolean) => void;
+        trigger?: () => unknown;
+        fallbackFocus?: Array<() => unknown>;
+      }) => {
+        capturedSetBusy = opts.setBusy;
+        expect(opts.trigger?.()).toBe(importOpmlButton);
+        expect(opts.fallbackFocus?.map((fn) => fn())).toEqual([
+          searchInput,
+          feedsHeading,
+        ]);
+        opts.setBusy?.(true);
+      },
+    );
+
+    const importOpmlButton = findButtonByText(target, 'Import OPML');
+    expect(importOpmlButton.hasAttribute('disabled')).toBe(false);
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('false');
+    importOpmlButton.focus();
+    importOpmlButton.click();
+    await flushUi();
+
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+    expect(importOpmlButton.hasAttribute('disabled')).toBe(false);
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('true');
+    expect(importOpmlButton.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(importOpmlButton);
+
+    // Duplicate click while aria-disabled="true" is ignored
+    importOpmlButton.click();
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+
+    capturedSetBusy?.(false);
+    await flushUi();
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('false');
+    expect(importOpmlButton.getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('synchronizes offline feed state and sidebar folders on category rename and ungroup and survives mid-edit or failing feed-state refreshes', async () => {
+    const renameSpy = vi.fn();
+    const removeSpy = vi.fn();
+    mocks.renameSidebarCategory = renameSpy;
+    mocks.removeSidebarCategory = removeSpy;
+
+    const reactiveProps = svelteClient
+      ? (() => {
+          const target = document.getElementById('app') as HTMLElement;
+          let currentFeeds = sampleFeeds();
+          const stateWrapper = {
+            get feeds() {
+              return currentFeeds;
+            },
+            set feeds(next: TestFeed[]) {
+              currentFeeds = next;
+            },
+            userId: 'reader-scope',
+          };
+          mountedInstance = svelteClient.mount(FeedsPageComponent, {
+            target,
+            props: { data: stateWrapper },
+            context: new Map([['openAddFeed', mocks.openAddFeed]]),
+          });
+          svelteClient.flushSync();
+          return { target };
+        })()
+      : { target: mountFeedsPage() };
+    const { target } = reactiveProps;
+
+    const renameBtn = document.getElementById(
+      'feed-group-rename-btn-Tech',
+    ) as HTMLButtonElement;
+    expect(renameBtn).not.toBeNull();
+    renameBtn.focus();
+    renameBtn.click();
+    await flushUi();
+
+    let renameInput = document.getElementById(
+      'feed-group-rename-input-Tech',
+    ) as HTMLInputElement;
+    expect(renameInput).not.toBeNull();
+    expect(document.activeElement).toBe(renameInput);
+
+    // Escape cancels group rename and restores focus to Rename button
+    const escCancel = dispatchEscape(renameInput);
+    await flushUi();
+    expect(escCancel.defaultPrevented).toBe(true);
+    expect(document.getElementById('feed-group-rename-input-Tech')).toBeNull();
+    expect(document.getElementById('feed-group-rename-btn-Tech')).toBe(
+      document.activeElement,
+    );
+
+    // Reopen, type new name, and submit while refreshAll rejects (simulating concurrent/failing feed-state refresh)
+    const reopenedRenameBtn = document.getElementById(
+      'feed-group-rename-btn-Tech',
+    ) as HTMLButtonElement;
+    reopenedRenameBtn.click();
+    await flushUi();
+    renameInput = document.getElementById(
+      'feed-group-rename-input-Tech',
+    ) as HTMLInputElement;
+    setInputValue(renameInput, 'Engineering');
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 2,
+        category: 'Engineering',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh interrupted'));
+
+    dispatchEnterSubmit(renameInput);
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'rename_category',
+          category: 'Tech',
+          nextCategory: 'Engineering',
+        }),
+      }),
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader-scope',
+      ['feed-1', 'feed-2'],
+      { type: 'update', category: 'Engineering' },
+    );
+    expect(renameSpy).toHaveBeenCalledWith('Tech', 'Engineering');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Renamed Tech to Engineering (2 feeds)',
+      'success',
+    );
+    expect(mocks.addToast).not.toHaveBeenCalledWith(
+      expect.any(String),
+      'error',
+    );
+    expect(document.getElementById('feed-group-rename-input-Tech')).toBeNull();
+
+    // Ungroup syncs empty category to offline cache, clears sidebar folder, and focuses #feeds-heading
+    const ungroupBtn = document.getElementById(
+      'feed-group-ungroup-btn-Tech',
+    ) as HTMLButtonElement;
+    ungroupBtn.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'clear_category',
+        updated: 2,
+        category: '',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+    ungroupBtn.click();
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader-scope',
+      ['feed-1', 'feed-2'],
+      { type: 'update', category: '' },
+    );
+    expect(removeSpy).toHaveBeenCalledWith('Tech');
+    expect(document.activeElement).toBe(target.querySelector('#feeds-heading'));
+  });
+
+  it('blocks category rename and ungroup while offline without corrupting input, sidebar state, or offline cache', async () => {
+    const renameSpy = vi.fn();
+    const removeSpy = vi.fn();
+    mocks.renameSidebarCategory = renameSpy;
+    mocks.removeSidebarCategory = removeSpy;
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+
+    mountFeedsPage();
+
+    const renameBtn = document.getElementById(
+      'feed-group-rename-btn-Tech',
+    ) as HTMLButtonElement;
+    renameBtn.focus();
+    renameBtn.click();
+    await flushUi();
+
+    const renameInput = document.getElementById(
+      'feed-group-rename-input-Tech',
+    ) as HTMLInputElement;
+    setInputValue(renameInput, 'Offline Attempt');
+    await flushUi();
+
+    dispatchEnterSubmit(renameInput);
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.syncOfflineFeedAction).not.toHaveBeenCalled();
+    expect(renameSpy).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Cannot rename category while offline. Reconnect and try again.',
+      'error',
+    );
+    // Input stays mounted with the user's draft value
+    const keptInput = document.getElementById(
+      'feed-group-rename-input-Tech',
+    ) as HTMLInputElement;
+    expect(keptInput).not.toBeNull();
+    expect(keptInput.value).toBe('Offline Attempt');
+
+    // Cancel rename and verify Ungroup is also safely blocked while offline
+    dispatchEscape(keptInput);
+    await flushUi();
+
+    const ungroupBtn = document.getElementById(
+      'feed-group-ungroup-btn-Tech',
+    ) as HTMLButtonElement;
+    ungroupBtn.focus();
+    ungroupBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(removeSpy).not.toHaveBeenCalled();
+    expect(mocks.syncOfflineFeedAction).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Cannot ungroup category while offline. Reconnect and try again.',
+      'error',
+    );
+    expect(document.activeElement).toBe(ungroupBtn);
   });
 });

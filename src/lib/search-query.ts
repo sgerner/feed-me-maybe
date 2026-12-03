@@ -225,6 +225,41 @@ export function formatCategorySearchToken(
   return `category:${trimmed}`;
 }
 
+export function renameCategoryInSearchQuery(
+  rawQuery: string,
+  sourceCategory: string,
+  targetCategory: string,
+  options: { caseInsensitive?: boolean } = {},
+): string {
+  const fromTrimmed = sourceCategory.trim();
+  const toToken = formatCategorySearchToken(targetCategory);
+  if (!fromTrimmed || !toToken || !rawQuery.trim()) {
+    return rawQuery;
+  }
+  const caseInsensitive = options.caseInsensitive !== false;
+  const fromNormalized = caseInsensitive
+    ? fromTrimmed.toLowerCase()
+    : fromTrimmed;
+
+  const tokens = tokenizeSearchInput(rawQuery);
+  let changed = false;
+  const rewritten = tokens.map((token) => {
+    if (isQuotedToken(token)) return token;
+    const match = token.match(/^category\s*:(.*)$/i);
+    if (!match) return token;
+    const value = unquoteSearchValue(match[1]).trim();
+    if (!value) return token;
+    const matches = caseInsensitive
+      ? value.toLowerCase() === fromNormalized
+      : value === fromTrimmed;
+    if (!matches) return token;
+    changed = true;
+    return toToken;
+  });
+
+  return changed ? rewritten.join(' ').trim() : rawQuery;
+}
+
 export function buildUnreadSearchQuery(category?: string | null): string {
   const categoryToken = formatCategorySearchToken(category);
   return buildSearchQuery(categoryToken, 'unread');

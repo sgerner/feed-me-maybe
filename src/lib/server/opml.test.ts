@@ -736,4 +736,75 @@ describe('parseOpml', () => {
       },
     ]);
   });
+
+  it('preserves renamed categories on flat external OPML re-imports while honoring explicit category="" and full FMM ungrouped backups', () => {
+    const db = getDb();
+    const now = Date.now();
+    const feedUrl = 'https://curated-folder.example/rss.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+       VALUES ('curated-folder-feed', ?, 'Curated Feed', '  Engineering  ', 1, ?, ?)`,
+    ).run(feedUrl, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('curated-folder-art', 'curated-folder-feed', 'https://curated-folder.example/1', 'Folder Post', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Export trims whitespace around folder names so sidebar folders and OPML match
+    const exported = exportOpml();
+    expect(exported).toContain('<outline text="Engineering">');
+    expect(exported).not.toContain('<outline text="  Engineering  ">');
+
+    // Normalize stored category as atomic rename would
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      'Engineering',
+      'curated-folder-feed',
+    );
+
+    // 1. Flat third-party OPML without folder wrapper or category attribute preserves 'Engineering'
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Curated Feed" xmlUrl="${feedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({ imported: 0, errors: [] });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: 'Engineering' });
+    expect(
+      db
+        .prepare('SELECT category FROM article_search WHERE article_id = ?')
+        .get('curated-folder-art'),
+    ).toEqual({ category: 'Engineering' });
+
+    // 2. Explicit empty category="" attribute clears category to Unsorted
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Curated Feed" xmlUrl="${feedUrl}" category=""/></body></opml>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: '' });
+
+    // 3. Full FMM backup outline at top-level resets category to Unsorted
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      'Engineering',
+      'curated-folder-feed',
+    );
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Curated Feed" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></body></opml>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: '' });
+  });
 });

@@ -57,7 +57,9 @@ import {
   getCachedDigests,
   getCachedSavedArticles,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
   refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
 } from './store';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
@@ -310,6 +312,74 @@ describe('offline article cache', () => {
 
     await reconcileCachedFeed('reader', 'feed-1', { type: 'delete' });
     expect(await getCachedArticles('reader')).toEqual([]);
+  });
+
+  it('reconciles feed_category across multiple feeds via syncOfflineFeedAction and reconcileCachedFeeds', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'tech-unread',
+        feed_id: 'feed-tech-1',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-1',
+        title: 'Tech 1',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'tech-saved',
+        feed_id: 'feed-tech-2',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-2',
+        title: 'Tech 2',
+        read: true,
+        saved: true,
+      },
+      {
+        id: 'ai-unread',
+        feed_id: 'feed-ai',
+        feed_category: 'AI',
+        feed_enabled: true,
+        url: 'https://example.com/ai-1',
+        title: 'AI 1',
+        read: false,
+        saved: false,
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-tech-1', 'feed-tech-2'], {
+      type: 'update',
+      category: 'Engineering',
+    });
+
+    const afterRename = await getCachedArticles('reader');
+    expect(
+      afterRename.map((article) => ({
+        id: article.id,
+        category: article.feed_category,
+        enabled: article.feed_enabled,
+      })),
+    ).toEqual(
+      expect.arrayContaining([
+        { id: 'tech-unread', category: 'Engineering', enabled: true },
+        { id: 'tech-saved', category: 'Engineering', enabled: true },
+        { id: 'ai-unread', category: 'AI', enabled: true },
+      ]),
+    );
+
+    await reconcileCachedFeeds('reader', ['feed-tech-1', 'feed-tech-2'], {
+      type: 'update',
+      enabled: false,
+    });
+    const afterPause = await getCachedArticles('reader');
+    expect(afterPause.map((article) => article.id).sort()).toEqual([
+      'ai-unread',
+      'tech-saved',
+    ]);
+    expect(
+      afterPause.find((article) => article.id === 'tech-saved')?.feed_category,
+    ).toBe('Engineering');
   });
 
   it('skips rewriting unchanged cached articles on repeat snapshot sync', async () => {

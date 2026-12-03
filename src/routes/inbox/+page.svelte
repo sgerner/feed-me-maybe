@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext } from 'svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
@@ -169,22 +169,45 @@
     }
   }
 
-  onMount(() => {
-    if (navigator.onLine !== false || articles.length > 0) return;
+  $effect(() => {
+    const activeCategory = data.category?.trim() || '';
+    if (
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      loadedArticles.length > 0
+    ) {
+      return;
+    }
+    const feedCategoryById: Record<string, string> = Object.create(null);
+    if (Array.isArray(pageStore.data.feeds)) {
+      for (const feed of pageStore.data.feeds) {
+        if (feed?.id && typeof feed.category === 'string') {
+          feedCategoryById[feed.id] = feed.category.trim();
+        }
+      }
+    }
     void getCachedArticles(String(pageStore.data.userId || 'admin'), {
       limit: 150,
     })
       .then((cached) => {
-        if (articles.length === 0) {
-          const unread = cached.filter(
-            (article) =>
-              article.read !== true &&
-              article.hidden !== true &&
-              article.thumbs_down !== true,
-          );
-          articles = unread;
-          baseUnreadCount = unread.length;
-        }
+        if (loadedArticles.length > 0) return;
+        const normalizedTarget = activeCategory.toLowerCase();
+        const unread = cached.filter((article) => {
+          if (
+            article.read === true ||
+            article.hidden === true ||
+            article.thumbs_down === true
+          ) {
+            return false;
+          }
+          if (!normalizedTarget) return true;
+          const resolvedCategory =
+            article.feed_category?.trim() ||
+            (article.feed_id ? feedCategoryById[article.feed_id] || '' : '');
+          return resolvedCategory.toLowerCase() === normalizedTarget;
+        });
+        articles = unread;
+        baseUnreadCount = unread.length;
       })
       .catch(() => undefined);
   });

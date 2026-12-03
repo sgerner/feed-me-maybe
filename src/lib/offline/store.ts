@@ -135,6 +135,7 @@ function hasCachedArticleChanged(
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
     (previous.feed_id ?? null) !== (next.feed_id ?? null) ||
     (previous.feed_title ?? null) !== (next.feed_title ?? null) ||
+    (previous.feed_category ?? null) !== (next.feed_category ?? null) ||
     (previous.feed_url ?? null) !== (next.feed_url ?? null) ||
     (previous.feed_site_url ?? null) !== (next.feed_site_url ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
@@ -944,26 +945,37 @@ export async function cacheOfflineSnapshot(
   }
 }
 
-export async function reconcileCachedFeed(
+export type ReconcileCachedFeedAction =
+  | { type: 'delete' }
+  | { type: 'clear' }
+  | {
+      type: 'update';
+      enabled?: boolean;
+      title?: string | null;
+      category?: string | null;
+      openMode?: string | null;
+    };
+
+export async function reconcileCachedFeeds(
   userScope: string,
-  feedId: string,
-  action:
-    | { type: 'delete' }
-    | { type: 'clear' }
-    | {
-        type: 'update';
-        enabled: boolean;
-        title?: string | null;
-        openMode?: string | null;
-      },
+  feedIds: readonly string[],
+  action: ReconcileCachedFeedAction,
 ): Promise<void> {
+  const targetIds = new Set(
+    feedIds
+      .filter((id): id is string => typeof id === 'string')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0),
+  );
+  if (targetIds.size === 0) return;
+
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
 
     for (const article of existing) {
-      if (article.feed_id !== feedId) {
+      if (!article.feed_id || !targetIds.has(article.feed_id)) {
         updated.push(article);
         continue;
       }
@@ -977,7 +989,11 @@ export async function reconcileCachedFeed(
         continue;
       }
       if (action.type !== 'update') continue;
-      if (!action.enabled && article.saved !== true) {
+      const nextEnabled =
+        action.enabled !== undefined
+          ? action.enabled
+          : article.feed_enabled !== false;
+      if (!nextEnabled && article.saved !== true) {
         continue;
       }
       updated.push(
@@ -985,8 +1001,14 @@ export async function reconcileCachedFeed(
           scope,
           {
             ...article,
-            feed_enabled: action.enabled,
+            ...(action.enabled !== undefined ||
+            article.feed_enabled !== undefined
+              ? { feed_enabled: nextEnabled }
+              : {}),
             ...(action.title !== undefined ? { feed_title: action.title } : {}),
+            ...(action.category !== undefined
+              ? { feed_category: action.category }
+              : {}),
             ...(action.openMode !== undefined
               ? { feed_open_mode: action.openMode }
               : {}),
@@ -998,6 +1020,25 @@ export async function reconcileCachedFeed(
 
     await commitArticleChanges(existing, updated);
   });
+}
+
+export async function reconcileCachedFeed(
+  userScope: string,
+  feedId: string,
+  action: ReconcileCachedFeedAction,
+): Promise<void> {
+  return reconcileCachedFeeds(userScope, [feedId], action);
+}
+
+export async function syncOfflineFeedAction(
+  userScope: string | null | undefined,
+  feedIds: string | readonly string[],
+  action: ReconcileCachedFeedAction,
+): Promise<void> {
+  const resolvedScope =
+    typeof userScope === 'string' && userScope.trim() ? userScope : 'admin';
+  const ids = typeof feedIds === 'string' ? [feedIds] : feedIds;
+  await reconcileCachedFeeds(resolvedScope, ids, action).catch(() => undefined);
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {

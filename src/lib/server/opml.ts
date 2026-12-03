@@ -123,11 +123,12 @@ export function exportOpml(): string {
   const uncategorized: OpmlExportFeedRow[] = [];
 
   for (const feed of feeds) {
-    if (feed.category) {
-      let catFeeds = categorized.get(feed.category);
+    const category = feed.category?.trim() || '';
+    if (category) {
+      let catFeeds = categorized.get(category);
       if (!catFeeds) {
         catFeeds = [];
-        categorized.set(feed.category, catFeeds);
+        categorized.set(category, catFeeds);
       }
       catFeeds.push(feed);
     } else {
@@ -185,7 +186,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
     return undefined;
   }
 
-  function visit(element: Element, inheritedCategory = ''): void {
+  function visit(element: Element, inheritedCategory?: string): void {
     for (const child of Array.from(element.children)) {
       if (child.localName.toLowerCase() !== 'outline') {
         visit(child, inheritedCategory);
@@ -194,7 +195,9 @@ export function parseOpml(xml: string): OpmlOutline[] {
 
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
-      const category = getAttr(child, 'category') || inheritedCategory;
+      const rawCategory = getAttr(child, 'category');
+      const category =
+        rawCategory !== undefined ? rawCategory.trim() : inheritedCategory;
       if (xmlUrl) {
         const description = getAttr(child, 'description');
         const fmmIconUrl = getAttr(child, 'fmmIconUrl');
@@ -213,7 +216,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
           xmlUrl,
           htmlUrl: getAttr(child, 'htmlUrl'),
           type: getAttr(child, 'type'),
-          category,
+          ...(category !== undefined ? { category } : {}),
           ...(description !== undefined ? { description } : {}),
           ...(fmmIconUrl !== undefined ? { fmmIconUrl } : {}),
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
@@ -228,7 +231,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
         });
       }
 
-      visit(child, text || inheritedCategory);
+      const nextInherited = text?.trim() ? text.trim() : inheritedCategory;
+      visit(child, nextInherited);
     }
   }
 
@@ -368,7 +372,12 @@ export function importOpml(xml: string): {
             );
 
             const existingCategory = existing.category ?? '';
-            const nextCategory = outline.category || '';
+            const nextCategory =
+              outline.category !== undefined
+                ? outline.category.trim()
+                : isFullFmmOutline
+                  ? ''
+                  : existingCategory;
 
             const existingEnabled = existing.enabled ? 1 : 0;
             const nextEnabled =
@@ -585,7 +594,7 @@ export function importOpml(xml: string): {
             outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
             safeHttpUrl(outline.fmmIconUrl) || '',
-            outline.category || '',
+            outline.category?.trim() || '',
             redditSource ? 'reddit' : 'rss',
             redditSource
               ? serializeRedditSourceMetadata(redditSource, feedUrl)

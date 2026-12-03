@@ -16,7 +16,9 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
@@ -90,8 +92,41 @@
   let stopOfflineSync: (() => void) | null = null;
   let { children, data } = $props();
   const toasts = getToasts();
+  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
+  let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
+    [],
+  );
+  let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
+    [],
+  );
+
+  $effect(() => {
+    if (!data.sessionId) {
+      lastLiveFeeds = [];
+      lastLiveFeedCategories = undefined;
+      lastLivePinnedSearches = [];
+      lastLiveSavedSearches = [];
+      return;
+    }
+    if (data.sessionId !== 'offline') {
+      lastLiveFeeds = data.feeds || [];
+      lastLiveFeedCategories = Array.isArray(data.feedCategories)
+        ? data.feedCategories
+        : undefined;
+      lastLivePinnedSearches = data.pinnedSearches || [];
+      lastLiveSavedSearches = data.savedSearches || data.pinnedSearches || [];
+    }
+  });
+
+  const shellFeeds = $derived(
+    data.sessionId === 'offline' ? lastLiveFeeds : data.feeds || [],
+  );
+  const shellFeedCategories = $derived(
+    data.sessionId === 'offline' ? lastLiveFeedCategories : data.feedCategories,
+  );
   const sidebarFilteredSources = $derived(
-    filterSidebarFeedGroups(data.feeds || [], sidebarUnreadOnly),
+    filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
   );
   const openCategorySet = $derived(new Set(openCategories));
   const activeArticleSort = $derived(getActiveArticleSort(page.url));
@@ -99,12 +134,12 @@
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      data.feeds || [],
+      shellFeeds,
     ),
   );
   const modalCategories = $derived.by(() => {
-    if (Array.isArray(data.feedCategories)) return data.feedCategories;
-    const allGroups = filterSidebarFeedGroups(data.feeds || [], false).groups;
+    if (Array.isArray(shellFeedCategories)) return shellFeedCategories;
+    const allGroups = filterSidebarFeedGroups(shellFeeds, false).groups;
     return allGroups
       .map((group) => group.category)
       .filter((category) => category.length > 0);
@@ -149,7 +184,7 @@
     const targets = resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      data.feeds || [],
+      shellFeeds,
     );
     const routeKey = `${page.url.pathname}?category=${page.url.searchParams.get('category')?.trim() || ''}:${targets.expandCategory || ''}`;
     if (routeKey === lastAutoExpandedRouteKey) return;
@@ -396,10 +431,21 @@
     };
   });
 
-  async function handleFeedSubscribed() {
-    showAddFeedModal = false;
-    addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
+  async function handleFeedSubscribed(
+    _feed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
+    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    if (!meta?.addAnother) {
+      showAddFeedModal = false;
+    }
+    addToast(
+      addedCount > 1
+        ? `${addedCount} feeds added successfully`
+        : 'Feed added successfully',
+      'success',
+    );
+    // Refresh the page to show the new feed(s) in the sidebar
     await refreshAll();
   }
 
@@ -620,7 +666,16 @@
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
 
-  const pinnedSearches = $derived(data.pinnedSearches || []);
+  const pinnedSearches = $derived(
+    data.sessionId === 'offline'
+      ? lastLivePinnedSearches
+      : data.pinnedSearches || [],
+  );
+  const shellSavedSearches = $derived(
+    data.sessionId === 'offline'
+      ? lastLiveSavedSearches
+      : data.savedSearches || pinnedSearches,
+  );
 
   function savedSearchHref(search: {
     query: string;
@@ -1145,7 +1200,7 @@
                 Sources
               </div>
               <div class="flex items-center gap-1.5">
-                {#if data.feeds && data.feeds.length > 0}
+                {#if shellFeeds.length > 0}
                   <button
                     type="button"
                     data-sidebar-unread-toggle
@@ -1186,7 +1241,7 @@
                 </button>
               </div>
             </div>
-            {#if data.feeds && data.feeds.length > 0}
+            {#if shellFeeds.length > 0}
               <details
                 class="nav-feed-group"
                 data-sidebar-browse-sources
@@ -1931,6 +1986,7 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
+            allowAddAnother={true}
             onCancel={() => (showAddFeedModal = false)}
             onSuccess={handleFeedSubscribed}
           />
@@ -1943,9 +1999,9 @@
     {/if}
     <QuickJumpModal
       bind:open={showQuickJump}
-      feeds={data.feeds || []}
+      feeds={shellFeeds}
       feedCategories={modalCategories}
-      savedSearches={data.savedSearches || pinnedSearches}
+      savedSearches={shellSavedSearches}
       currentUrl={page.url}
     />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />

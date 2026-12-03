@@ -6,6 +6,10 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
+  import {
+    getCachedArticles,
+    matchesOfflineVisibility,
+  } from '#lib/offline/index.ts';
   import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
@@ -54,6 +58,41 @@
       lastLoadedArticles = loadedArticles;
       articles = loadedArticles;
     }
+  });
+
+  $effect(() => {
+    const activeCategory = pageData.category?.trim() || '';
+    if (
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      loadedArticles.length > 0
+    ) {
+      return;
+    }
+    const feedCategoryById: Record<string, string> = Object.create(null);
+    if (Array.isArray(pageStore.data.feeds)) {
+      for (const feed of pageStore.data.feeds) {
+        if (feed?.id && typeof feed.category === 'string') {
+          feedCategoryById[feed.id] = feed.category.trim();
+        }
+      }
+    }
+    void getCachedArticles(String(pageStore.data.userId || 'admin'), {
+      limit: 150,
+    })
+      .then((cached) => {
+        if (loadedArticles.length > 0) return;
+        const normalizedTarget = activeCategory.toLowerCase();
+        articles = cached.filter((article) => {
+          if (!matchesOfflineVisibility(article)) return false;
+          if (!normalizedTarget) return true;
+          const resolvedCategory =
+            article.feed_category?.trim() ||
+            (article.feed_id ? feedCategoryById[article.feed_id] || '' : '');
+          return resolvedCategory.toLowerCase() === normalizedTarget;
+        });
+      })
+      .catch(() => undefined);
   });
 
   function setSort(nextSort: ArticleSort) {
