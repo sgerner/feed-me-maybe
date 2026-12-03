@@ -11,6 +11,7 @@
   import {
     findReaderFragmentTarget,
     openClosedDetailsAncestors,
+    scrollElementIntoContainer,
   } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
@@ -260,19 +261,12 @@
       openClosedDetailsAncestors(focusEl, cachedReader);
     }
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
-    const dialogRect = cachedReader.getBoundingClientRect();
-    const focusRect = focusEl.getBoundingClientRect();
-    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
-    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
-    const nextTop = Math.max(
-      0,
-      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
-    );
-    cachedReader.scrollTo({ top: nextTop, behavior });
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
     focusEl.focus({ preventScroll: true });
   }
 

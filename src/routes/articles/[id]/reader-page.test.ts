@@ -1984,9 +1984,38 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       behavior: 'smooth',
     });
 
-    // Natural utterance completion at mid-scroll followed by immediate replay also restarts from block 0
-    nextBtn.click(); // advance to bottomP (last block, index 2)
+    // Verify a visible .mobile-status-strip stacked above .reader-action-bar shrinks comfortBottom further:
+    // Place bottomP at top=580..625 (inside actionBar's 644 limit, so hidden strip height=0 skips scroll,
+    // while visible 28px strip at top=628..656 lowers comfortBottom to 612 and scrolls).
+    const statusStrip = target.ownerDocument.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    target.appendChild(statusStrip);
+    attachRect(statusStrip, { top: 0, bottom: 0, height: 0 });
+    attachRect(bottomP, { top: 580, bottom: 625 });
+    mainEl!.scrollTo.mockClear();
+
+    nextBtn.click(); // advance to bottomP (index 2): hidden strip -> stays inside 644 comfort band
     await flushUi();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    const prevBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Previous spoken block"]',
+    ) as HTMLButtonElement;
+    attachRect(topP, { top: 200, bottom: 250 });
+    prevBtn.click(); // step back to topP (comfortably inside band)
+    await flushUi();
+
+    attachRect(statusStrip, { top: 628, bottom: 656, height: 28 });
+    mainEl!.scrollTo.mockClear();
+    nextBtn.click(); // advance to bottomP again with visible status strip -> 625 > 612 triggers scroll!
+    await flushUi();
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 1080, // 660 + (580 - 0) - 160 = 1080
+      behavior: 'smooth',
+    });
+    statusStrip.remove();
+
+    // Natural utterance completion at mid-scroll followed by immediate replay also restarts from block 0
     mainEl!.scrollTop = 900;
     attachRect(titleEl, { top: -780, bottom: -730 });
     const lastUtterance =

@@ -78,14 +78,19 @@
     computeActiveHeadingId,
     computeCollapsedOutlineScrollTop,
     computeReturnTargetScrollTop,
+    computeSpeechComfortBottomLimit,
     createReadingProgressCache,
     createScrollFrameCoalescer,
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
+    getReaderScrollBehavior,
     openClosedDetailsAncestors,
     resolveHeadingElements,
+    scrollElementIntoContainer,
+    scrollElementTo,
     type CachedHeadingEntry,
     type ReaderReturnSpot,
+    type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
@@ -1072,14 +1077,8 @@
         ? undefined
         : {
             topOffset: 72,
-            getBottomLimit: (mainRect) => {
-              const barTop = document
-                .querySelector<HTMLElement>('.reader-action-bar')
-                ?.getBoundingClientRect().top;
-              return typeof barTop === 'number' && barTop > mainRect.top
-                ? Math.min(mainRect.bottom - 116, barTop - 16)
-                : mainRect.bottom - 116;
-            },
+            getBottomLimit: (mainRect) =>
+              computeSpeechComfortBottomLimit(mainRect),
           },
       getTopOffset: (mainRect) =>
         Math.max(72, Math.min(160, Math.round(mainRect.height * 0.28))),
@@ -1333,7 +1332,7 @@
       readingProgress,
     });
     if (restartingFromCompletion && !blocks[initialIndex]?.element && main) {
-      scrollMainElementTo(main, 0, getReaderScrollBehavior());
+      scrollElementTo(main, 0, getReaderScrollBehavior());
     }
     speakBlockAt(initialIndex, { forceScroll: restartingFromCompletion });
 
@@ -1744,13 +1743,6 @@
     }, 1200);
   }
 
-  function getReaderScrollBehavior(): ScrollBehavior {
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    return prefersReducedMotion ? 'auto' : 'smooth';
-  }
-
   function getMainScrollContainer(): HTMLElement | null {
     if (mainScrollEl && mainScrollEl.isConnected !== false) {
       return mainScrollEl;
@@ -1761,83 +1753,15 @@
     return found;
   }
 
-  function scrollMainElementTo(
-    main: HTMLElement,
-    top: number,
-    behavior: ScrollBehavior,
-  ): void {
-    if (typeof main.scrollTo === 'function') {
-      main.scrollTo({ top, behavior });
-    }
-    if (
-      (behavior === 'auto' && main.scrollTop !== top) ||
-      typeof main.scrollTo !== 'function'
-    ) {
-      main.scrollTop = top;
-    }
-  }
-
   function scrollReaderElementIntoMain(
     targetEl: HTMLElement,
-    options: {
-      behavior?: ScrollBehavior;
-      fallbackBlock?: ScrollLogicalPosition;
-      fallbackTarget?: HTMLElement;
-      clampToMax?: 'always' | 'when-positive' | 'never';
-      getTopOffset?: (mainRect: DOMRect) => number;
-      comfortBand?: {
-        topOffset: number;
-        getBottomLimit: (mainRect: DOMRect) => number;
-      };
-      beforeMainScroll?: (
-        main: HTMLElement,
-        nextTop: number,
-        maxScroll: number,
-        behavior: ScrollBehavior,
-      ) => void;
-      beforeFallbackScroll?: (behavior: ScrollBehavior) => void;
-    } = {},
+    options: ScrollIntoContainerOptions = {},
   ): boolean {
-    const main = getMainScrollContainer();
-    const behavior = options.behavior ?? getReaderScrollBehavior();
-    if (main) {
-      const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
-      if (options.comfortBand) {
-        const topComfort = mainRect.top + options.comfortBand.topOffset;
-        const bottomComfort = options.comfortBand.getBottomLimit(mainRect);
-        if (
-          targetRect.top >= topComfort &&
-          targetRect.bottom <= bottomComfort
-        ) {
-          return false;
-        }
-      }
-      const topOffset = options.getTopOffset
-        ? options.getTopOffset(mainRect)
-        : 0;
-      const rawTop = Math.max(
-        0,
-        main.scrollTop + (targetRect.top - mainRect.top) - topOffset,
-      );
-      const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
-      const clampMode = options.clampToMax ?? 'never';
-      const nextTop =
-        clampMode === 'always'
-          ? Math.min(maxScroll, rawTop)
-          : clampMode === 'when-positive' && maxScroll > 0
-            ? Math.min(maxScroll, rawTop)
-            : rawTop;
-      options.beforeMainScroll?.(main, nextTop, maxScroll, behavior);
-      scrollMainElementTo(main, nextTop, behavior);
-      return true;
-    }
-    options.beforeFallbackScroll?.(behavior);
-    (options.fallbackTarget ?? targetEl).scrollIntoView({
-      behavior,
-      block: options.fallbackBlock ?? 'start',
-    });
-    return true;
+    return scrollElementIntoContainer(
+      getMainScrollContainer(),
+      targetEl,
+      options,
+    );
   }
 
   function getElementMeasuredHeight(el: HTMLElement | null): number {
@@ -1892,7 +1816,7 @@
         if (outlineNavEl) {
           scrollReaderElementIntoMain(outlineNavEl, {
             getTopOffset: () => 24,
-            beforeMainScroll: (scrollMain, nextTop, _max, behavior) => {
+            beforeContainerScroll: (scrollMain, nextTop, _max, behavior) => {
               beginProgrammaticScroll(behavior, nextTop, scrollMain);
             },
           });
@@ -2024,7 +1948,7 @@
         Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
         Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
         40,
-      beforeMainScroll: (scrollMain, nextTop, max, resolvedBehavior) => {
+      beforeContainerScroll: (scrollMain, nextTop, max, resolvedBehavior) => {
         const originScrollTop = scrollMain.scrollTop;
         const proseOffset = getProseOffsetInMain(scrollMain);
         const wasInProse =
@@ -2162,7 +2086,7 @@
       fallbackBlock: 'start',
       fallbackTarget: outlineListEl,
       getTopOffset: () => 16,
-      beforeMainScroll: (scrollMain, nextTop, _max, behavior) => {
+      beforeContainerScroll: (scrollMain, nextTop, _max, behavior) => {
         beginProgrammaticScroll(behavior, nextTop, scrollMain);
       },
       beforeFallbackScroll: (behavior) => {
