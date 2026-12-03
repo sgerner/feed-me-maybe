@@ -42,6 +42,7 @@ let domDocument: Document;
 let domWindow: Window & typeof globalThis;
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
+let compiledCss = '';
 let svelteClient: SvelteClientApi;
 let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
@@ -241,6 +242,7 @@ beforeAll(async () => {
     css: 'external',
   });
   compiledWarnings = compiled.warnings;
+  compiledCss = compiled.css?.code ?? '';
 
   const fnMatch = compiled.js.code.match(
     /export default function\s+([A-Za-z0-9_$]+)/,
@@ -349,6 +351,9 @@ function getEditFormInputs(form: HTMLElement) {
 describe('settings webhooks page disclosure and focus management', () => {
   it('compiles cleanly and wires aria-expanded, aria-controls, form region label, and name input id', async () => {
     expect(compiledWarnings).toEqual([]);
+    expect(compiledCss).not.toContain('.glass-input');
+    expect(compiledCss).not.toContain('rgba(var(--color-primary-500)');
+    expect(compiledCss).toMatch(/code[^{]*\{[^}]*font-family:\s*ui-monospace/s);
     renderPage();
 
     const trigger1 = domDocument.getElementById(

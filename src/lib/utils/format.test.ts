@@ -434,6 +434,30 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).toMatch(/\.prose-glass \[id\]\s*\{[^}]*scroll-margin-top:/s);
   });
 
+  it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).not.toContain('.glass-header');
+    expect(css).not.toContain('.hero-image');
+    expect(css).not.toContain('.step-dot');
+    expect(css).not.toContain('background-image: none');
+
+    expect(css).toMatch(/^\.glass-card\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.glass-sidebar\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.stat-card\s*\{\s*background-color:/m);
+
+    expect(css).toMatch(
+      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background:\s*color-mix\(in oklch, var\(--color-surface-950\) 94%, transparent\);\s*border-color:\s*color-mix\(\s*in oklch,\s*var\(--color-primary-500\) 16%,\s*var\(--color-surface-100\) 6%\s*\);\s*\}/,
+    );
+
+    const aiSettingsSource = readFileSync(
+      resolve(process.cwd(), 'src/routes/settings/ai/+page.svelte'),
+      'utf8',
+    );
+    expect(aiSettingsSource).not.toContain('<style>');
+    expect(aiSettingsSource).not.toContain('rgba(var(--color-primary-500)');
+  });
+
   it('extracts h1-h4 headings, assigns missing user-content- IDs, and deduplicates repeated slugs', () => {
     const { document } = parseHTML(
       '<div id="article"><h2>Overview</h2><h3>   </h3><h3 id="user-content-architecture">Architecture</h3><h2>Overview</h2><h4>Deep Dive!</h4><h5>Ignored h5</h5><p id="user-content-deep-dive-2">Existing anchor</p><h4>Deep Dive!</h4></div>',
