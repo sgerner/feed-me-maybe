@@ -731,6 +731,12 @@ function isDoctypeBoundary(ch: string | undefined): boolean {
   );
 }
 
+export function isDoctypeDeclarationAt(html: string, index: number): boolean {
+  if (!matchesAsciiDoctypePrefix(html, index)) return false;
+  const boundary = html[index + 9];
+  return boundary === undefined || isDoctypeBoundary(boundary);
+}
+
 export function skipHtmlProlog(html: string): number {
   let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
 
@@ -815,11 +821,7 @@ export function stripDoctypeDeclarations(html: string): string {
       continue;
     }
 
-    const boundary = html[bangIndex + 9];
-    const isDoctype =
-      matchesAsciiDoctypePrefix(html, bangIndex) &&
-      (boundary === undefined || isDoctypeBoundary(boundary));
-    if (!isDoctype) {
+    if (!isDoctypeDeclarationAt(html, bangIndex)) {
       searchFrom = bangIndex + 2;
       continue;
     }
@@ -863,7 +865,7 @@ export function parseOpeningTagAttributes(
   }
 
   const acceptValue = options?.acceptValue;
-  const attrs: Record<string, string> = {};
+  const attrs: Record<string, string> = Object.create(null);
   let i = 0;
 
   while (i < end) {
@@ -882,12 +884,16 @@ export function parseOpeningTagAttributes(
       i = closeQuote + 1;
       continue;
     }
-    if (firstChar === '=' || firstChar === '>') {
+    if (firstChar === '>') {
       i++;
       continue;
     }
 
     const nameStart = i;
+    if (firstChar === '=') {
+      // HTML5: leading '=' starts the attribute name (e.g. `=src="bad"`).
+      i++;
+    }
     while (
       i < end &&
       !isHtmlWhitespace(attrSource[i]) &&
@@ -948,6 +954,7 @@ export function parseOpeningTagAttributes(
 }
 
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
+  if (!/<a\b/i.test(sanitizedHtml)) return sanitizedHtml;
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
     (fullMatch, rawAttrs: string, innerHtml: string) => {
@@ -968,6 +975,11 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
 
       const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
+      if (!hrefText) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
       const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
         innerHtml,
       );
@@ -1581,7 +1593,7 @@ export function resolveReaderAnchorFocusTarget(
   }
 
   if (
-    focusEl.tabIndex < 0 &&
+    (focusEl.tabIndex < 0 || focusEl.tagName.toLowerCase() === 'a') &&
     !focusEl.hasAttribute('tabindex') &&
     !hasNativeFocus(focusEl)
   ) {

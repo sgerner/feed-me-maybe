@@ -14,6 +14,7 @@ import {
   findDoctypeEnd,
   findTagEnd,
   formatContent,
+  isDoctypeDeclarationAt,
   isHtmlOpenTagDelimiter,
   isHtmlWhitespace,
   isUsableImageSrc,
@@ -120,6 +121,14 @@ describe('formatContent', () => {
     expect(html).toBe(
       '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">example</a></p>',
     );
+    expect(decodeHtmlEntities('Plain ASCII without ampersands')).toBe(
+      'Plain ASCII without ampersands',
+    );
+    expect(
+      decodeHtmlEntities(
+        '&ldquo;Smart&rdquo; &lsquo;quotes&rsquo; &ndash; &mdash; &hellip;',
+      ),
+    ).toBe('“Smart” ‘quotes’ – — …');
   });
 
   it('preserves table structure, prefixed header IDs, fragment links, details/summary, focusable pre, and image link aria-labels', () => {
@@ -180,12 +189,19 @@ describe('formatContent', () => {
       },
     ]);
 
+    expect(
+      serializeSrcsetCandidates(
+        'javascript:alert(1) 1x, https://example.com/a.webp 400w, https://example.com/b.webp 2x',
+      ),
+    ).toBe('https://example.com/a.webp 400w, https://example.com/b.webp 2x');
+
     const mixedHtml = [
       '<a href="https://example.com/full.jpg" aria-label="Author label"><picture><source srcset="/img/pic.webp 800w" type="image/webp"><img src="/img/pic.jpg" alt="Pic"></picture></a>',
       '<a href="https://example.com/article" data-image-link="true"><img src="/img/icon.png" alt=""> Read article</a>',
       '<a href="#section-1"><img src="/img/jump.png" alt="Jump"></a>',
       '<a href="mailto:test@example.com"><img src="/img/mail.png" alt="Email"></a>',
       '<a href="https://example.com/broken"><img src="javascript:alert(1)" alt="Broken"></a>',
+      '<a name="fig-1" data-image-link="true"><img src="/img/fig-1.png" alt="Figure 1"></a>',
       '<a href="https://example.com/text" data-image-link="true">Plain link</a>',
     ].join('');
 
@@ -207,6 +223,9 @@ describe('formatContent', () => {
     );
     expect(once).not.toContain(
       'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" aria-label="Broken" data-image-link',
+    );
+    expect(once).toContain(
+      '<a id="user-content-fig-1"><img src="https://example.com/img/fig-1.png" alt="Figure 1" /></a>',
     );
     expect(once).toContain(
       '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer">Plain link</a>',
@@ -1031,6 +1050,23 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     );
     expect(parentBlockResolved?.tagName).toBe('P');
     expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const { document: imageAnchorDoc } = parseHTML(
+      '<div id="reader"><figure><a id="user-content-fig-1"><img src="https://cdn.example/fig.png" alt="Figure 1"></a></figure></div>',
+    );
+    const imageAnchor = imageAnchorDoc.getElementById('user-content-fig-1')!;
+    // Chromium reports HTMLAnchorElement.tabIndex === 0 even without href,
+    // while still refusing focus() unless tabindex="-1" is explicitly set.
+    Object.defineProperty(imageAnchor, 'tabIndex', {
+      configurable: true,
+      get: () => 0,
+    });
+    const imageAnchorResolved = resolveReaderAnchorFocusTarget(
+      imageAnchor,
+      imageAnchorDoc.getElementById('reader'),
+    );
+    expect(imageAnchorResolved).toBe(imageAnchor);
+    expect(imageAnchorResolved?.getAttribute('tabindex')).toBe('-1');
   });
 });
 
@@ -1093,9 +1129,21 @@ describe('shared HTML scanner and entity helpers', () => {
       stripDoctypeDeclarations('<!-- <!DOCTYPE html [ --><p>preserved</p>'),
     ).toBe('<!-- <!DOCTYPE html [ --><p>preserved</p>');
     expect(findDoctypeEnd('<!DOCTYPE html [ <!ENTITY x "a > b"> ', 0)).toBe(-1);
+    expect(isDoctypeDeclarationAt('<!doctype html>', 0)).toBe(true);
+    expect(isDoctypeDeclarationAt('<!bogus>', 0)).toBe(false);
     expect(
       skipHtmlProlog('<!-- comment --><!DOCTYPE html [ <!ENTITY x "a > b"> '),
     ).toBe(-1);
+    expect(
+      parseOpeningTagAttributes(
+        ' =src="https://bad.example/eq.jpg" "stray" = constructor="safe" src="https://good.example/ok.jpg" ',
+      ),
+    ).toEqual({
+      '=src': 'https://bad.example/eq.jpg',
+      '=': '',
+      constructor: 'safe',
+      src: 'https://good.example/ok.jpg',
+    });
   });
 
   it('scans opening tags with quoted >, malformed < recovery, unclosed quotes, and acceptValue filtering', () => {

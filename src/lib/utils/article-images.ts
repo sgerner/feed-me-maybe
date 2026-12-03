@@ -1,7 +1,8 @@
 import {
   decodeHtmlEntities,
+  findDoctypeEnd,
+  isDoctypeDeclarationAt,
   isHtmlOpenTagDelimiter,
-  isHtmlWhitespace,
   isUsableImageSrc,
   parseOpeningTagAttributes,
   parseSrcsetCandidates,
@@ -50,6 +51,40 @@ const ESCAPED_SCANNER_TAGS = new Set([
   'a',
   'br',
 ]);
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+  'article',
+  'aside',
+  'blockquote',
+  'details',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'ul',
+]);
+
+const IMAGE_SRC_ATTRS = new Set([
+  'src',
+  'data-src',
+  'data-lazy-src',
+  'data-original',
+]);
+
+const SRCSET_ATTRS = new Set(['srcset', 'data-srcset']);
 
 const MAX_FIGURE_STACK_DEPTH = 64;
 
@@ -138,11 +173,11 @@ const WIDTH_HINT_QUERY_PARAMS = [
   'resize',
 ];
 
-export function normalizeArticleImageUrl(
-  candidate: string,
+function normalizeDecodedImageUrl(
+  decodedCandidate: string,
   baseUrl: string,
 ): string | null {
-  const trimmed = decodeHtmlEntities(candidate).trim();
+  const trimmed = decodedCandidate.trim();
   if (!isUsableImageSrc(trimmed)) {
     return null;
   }
@@ -156,8 +191,23 @@ export function normalizeArticleImageUrl(
       ? parsed.href
       : null;
   } catch {
-    return /^[a-z][a-z0-9+.-]*:/i.test(resolved) ? null : resolved;
+    return /^[a-z\s][a-z0-9+.\s-]*:/i.test(resolved) ? null : resolved;
   }
+}
+
+export function normalizeArticleImageUrl(
+  candidate: string,
+  baseUrl: string,
+): string | null {
+  return normalizeDecodedImageUrl(decodeHtmlEntities(candidate), baseUrl);
+}
+
+function normalizeDecodedLinkUrl(
+  decodedCandidate: string | undefined,
+  baseUrl: string,
+): string | undefined {
+  if (!decodedCandidate) return undefined;
+  return normalizeDecodedImageUrl(decodedCandidate, baseUrl) ?? undefined;
 }
 
 function normalizeLinkUrl(
@@ -165,21 +215,12 @@ function normalizeLinkUrl(
   baseUrl: string,
 ): string | undefined {
   if (!candidate) return undefined;
-  const trimmed = decodeHtmlEntities(candidate).trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith('#') ||
-    /^(?:javascript:|data:|blob:|about:|mailto:|tel:)/i.test(trimmed)
-  ) {
-    return undefined;
-  }
-  const normalized = normalizeArticleImageUrl(trimmed, baseUrl);
-  return normalized ?? undefined;
+  return normalizeDecodedLinkUrl(decodeHtmlEntities(candidate), baseUrl);
 }
 
 function isImageTargetUrl(url: string): boolean {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url, 'https://example.invalid');
     let pathname = parsed.pathname;
     try {
       pathname = decodeURIComponent(pathname);
@@ -301,7 +342,7 @@ function uniqueUrls(urls: readonly string[]): string[] {
   return out;
 }
 
-function isUnicodeWhitespaceCode(code: number): boolean {
+function isWhitespaceCode(code: number): boolean {
   if (code === 32 || (code >= 9 && code <= 13)) return true;
   if (code < 128) return false;
   return /\s/.test(String.fromCharCode(code));
@@ -324,34 +365,108 @@ function isTagNameCharCode(code: number): boolean {
   );
 }
 
-function findLineEnd(text: string, fromIndex: number): number {
-  for (let i = fromIndex; i < text.length; i++) {
-    if (isLineTerminatorCode(text.charCodeAt(i))) {
-      return i;
-    }
-  }
-  return text.length;
+function isEscapedGtAt(text: string, index: number): boolean {
+  return (
+    index + 3 < text.length &&
+    text.charCodeAt(index) === 38 &&
+    (text.charCodeAt(index + 1) | 32) === 103 &&
+    (text.charCodeAt(index + 2) | 32) === 116 &&
+    text.charCodeAt(index + 3) === 59
+  );
 }
 
-function matchesAsciiEntityAt(
+type EscapedEntityToken = {
+  kind: 'lt' | 'gt' | 'dq' | 'sq';
+  length: number;
+};
+
+function matchEscapedEntityTokenAt(
   text: string,
   index: number,
-  endIndex: number,
-  entity: string,
-): boolean {
-  if (index + entity.length > endIndex) return false;
-  for (let offset = 0; offset < entity.length; offset++) {
-    if ((text.charCodeAt(index + offset) | 32) !== entity.charCodeAt(offset)) {
-      return false;
+  end: number,
+): EscapedEntityToken | null {
+  if (index + 3 >= end || text.charCodeAt(index) !== 38) return null;
+
+  const c1 = text.charCodeAt(index + 1);
+  if (c1 === 35) {
+    // Numeric entity: &#34; / &#39; / &#x22; / &#x27;
+    if (index + 4 >= end) return null;
+    const c2 = text.charCodeAt(index + 2);
+    const isHex = (c2 | 32) === 120;
+    const digitStart = isHex ? index + 3 : index + 2;
+    const maxPos = Math.min(end, index + 16);
+    let pos = digitStart;
+    let codePoint = 0;
+    while (pos < maxPos) {
+      const code = text.charCodeAt(pos);
+      if (code === 59) {
+        if (pos === digitStart) return null;
+        if (codePoint === 34) return { kind: 'dq', length: pos - index + 1 };
+        if (codePoint === 39) return { kind: 'sq', length: pos - index + 1 };
+        return null;
+      }
+      let digit = -1;
+      if (code >= 48 && code <= 57) {
+        digit = code - 48;
+      } else if (isHex) {
+        const lower = code | 32;
+        if (lower >= 97 && lower <= 102) {
+          digit = lower - 87;
+        }
+      }
+      if (digit === -1) return null;
+      if (codePoint <= 0x10ffff) {
+        codePoint = codePoint * (isHex ? 16 : 10) + digit;
+      }
+      pos++;
+    }
+    return null;
+  }
+
+  const lower1 = c1 | 32;
+  if (lower1 === 108 || lower1 === 103) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 116 &&
+      text.charCodeAt(index + 3) === 59
+    ) {
+      return { kind: lower1 === 108 ? 'lt' : 'gt', length: 4 };
+    }
+    return null;
+  }
+
+  if (lower1 === 113 && index + 5 < end) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 117 &&
+      (text.charCodeAt(index + 3) | 32) === 111 &&
+      (text.charCodeAt(index + 4) | 32) === 116 &&
+      text.charCodeAt(index + 5) === 59
+    ) {
+      return { kind: 'dq', length: 6 };
+    }
+    return null;
+  }
+
+  if (lower1 === 97 && index + 5 < end) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 112 &&
+      (text.charCodeAt(index + 3) | 32) === 111 &&
+      (text.charCodeAt(index + 4) | 32) === 115 &&
+      text.charCodeAt(index + 5) === 59
+    ) {
+      return { kind: 'sq', length: 6 };
     }
   }
-  return true;
+
+  return null;
 }
 
 function matchEscapedScannerTagPrefix(text: string, index: number): number {
+  if (index + 5 >= text.length) return -1;
   if (
-    index + 5 >= text.length ||
-    !matchesAsciiEntityAt(text, index, text.length, '&lt;')
+    text.charCodeAt(index) !== 38 ||
+    (text.charCodeAt(index + 1) | 32) !== 108 ||
+    (text.charCodeAt(index + 2) | 32) !== 116 ||
+    text.charCodeAt(index + 3) !== 59
   ) {
     return -1;
   }
@@ -372,11 +487,9 @@ function matchEscapedScannerTagPrefix(text: string, index: number): number {
     return -1;
   }
 
-  const delimChar = text[pos];
+  const delim = text.charCodeAt(pos);
   const validDelim =
-    delimChar === '/' ||
-    isHtmlWhitespace(delimChar) ||
-    matchesAsciiEntityAt(text, pos, text.length, '&gt;');
+    delim === 47 || isWhitespaceCode(delim) || isEscapedGtAt(text, pos);
   if (!validDelim) {
     return -1;
   }
@@ -389,104 +502,115 @@ function matchEscapedScannerTagPrefix(text: string, index: number): number {
   return pos;
 }
 
-function matchEscapedQuoteEntityAt(
-  text: string,
-  index: number,
-  endIndex: number,
-): { quoteKind: '&quot;' | '&apos;'; length: number } | null {
-  if (matchesAsciiEntityAt(text, index, endIndex, '&quot;')) {
-    return { quoteKind: '&quot;', length: 6 };
-  }
-  if (matchesAsciiEntityAt(text, index, endIndex, '&apos;')) {
-    return { quoteKind: '&apos;', length: 6 };
-  }
-  if (index + 3 >= endIndex || text.charCodeAt(index + 1) !== 35) {
-    return null;
-  }
-
-  let cursor = index + 2;
-  let radix = 10;
-  if (cursor < endIndex && (text.charCodeAt(cursor) | 32) === 120) {
-    radix = 16;
-    cursor++;
-  }
-  const digitStart = cursor;
-  let value = 0;
-  while (cursor < endIndex && cursor - digitStart < 8) {
-    const code = text.charCodeAt(cursor);
-    let digit = -1;
-    if (code >= 48 && code <= 57) {
-      digit = code - 48;
-    } else if (radix === 16) {
-      const lower = code | 32;
-      if (lower >= 97 && lower <= 102) {
-        digit = lower - 87;
-      }
+function findLineEnd(text: string, fromIndex: number): number {
+  for (let i = fromIndex; i < text.length; i++) {
+    if (isLineTerminatorCode(text.charCodeAt(i))) {
+      return i;
     }
-    if (digit === -1) break;
-    value = value * radix + digit;
-    cursor++;
   }
-
-  if (
-    cursor === digitStart ||
-    cursor >= endIndex ||
-    text.charCodeAt(cursor) !== 59
-  ) {
-    return null;
-  }
-  if (value === 34) {
-    return { quoteKind: '&quot;', length: cursor - index + 1 };
-  }
-  if (value === 39) {
-    return { quoteKind: '&apos;', length: cursor - index + 1 };
-  }
-  return null;
+  return text.length;
 }
 
-function scanEscapedScannerTagEnd(
-  text: string,
-  startIndex: number,
-  lineEnd: number,
-): { tagEnd: number; nextIndex: number } {
-  let quote: '' | '"' | "'" | '&quot;' | '&apos;' = '';
-  for (let i = startIndex; i < lineEnd; i++) {
-    const ch = text[i];
-    if (quote !== '') {
-      if (quote.length === 1) {
-        if (ch === quote) quote = '';
-      } else if (ch === '&') {
-        const entityQuote = matchEscapedQuoteEntityAt(text, i, lineEnd);
-        if (entityQuote?.quoteKind === quote) {
-          quote = '';
-          i += entityQuote.length - 1;
-        }
+function findNextEscapedGt(text: string, fromIndex: number): number {
+  let pos = fromIndex;
+  const limit = text.length - 4;
+  while (pos <= limit) {
+    const amp = text.indexOf('&', pos);
+    if (amp === -1 || amp > limit) return -1;
+    if (isEscapedGtAt(text, amp)) {
+      return amp;
+    }
+    pos = amp + 1;
+  }
+  return -1;
+}
+
+function decodeEscapedTagSlice(rawSlice: string): string {
+  const len = rawSlice.length;
+  const parts: string[] = [];
+  let plainStart = 0;
+  let pos = 0;
+
+  while (pos < len) {
+    const ch = rawSlice[pos];
+    if (ch === '"' || ch === "'") {
+      if (pos > plainStart) {
+        parts.push(decodeHtmlEntities(rawSlice.slice(plainStart, pos)));
+      }
+      let closePos = rawSlice.indexOf(ch, pos + 1);
+      if (closePos === -1) closePos = len;
+      const decodedInner = decodeHtmlEntities(
+        rawSlice.slice(pos + 1, closePos),
+      );
+      const escapedInner =
+        ch === '"'
+          ? decodedInner.replace(/"/g, '&quot;')
+          : decodedInner.replace(/'/g, '&#39;');
+      parts.push(ch, escapedInner);
+      if (closePos < len) {
+        parts.push(ch);
+        pos = closePos + 1;
+        plainStart = pos;
+      } else {
+        plainStart = len;
+        break;
       }
       continue;
     }
 
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '&') {
-      const entityQuote = matchEscapedQuoteEntityAt(text, i, lineEnd);
-      if (entityQuote) {
-        quote = entityQuote.quoteKind;
-        i += entityQuote.length - 1;
-      } else if (matchesAsciiEntityAt(text, i, lineEnd, '&gt;')) {
-        return { tagEnd: i + 4, nextIndex: i + 4 };
-      } else if (matchesAsciiEntityAt(text, i, lineEnd, '&lt;')) {
-        return { tagEnd: -1, nextIndex: i };
+    if (ch === '&') {
+      const tok = matchEscapedEntityTokenAt(rawSlice, pos, len);
+      if (tok && (tok.kind === 'dq' || tok.kind === 'sq')) {
+        if (pos > plainStart) {
+          parts.push(decodeHtmlEntities(rawSlice.slice(plainStart, pos)));
+        }
+        const quoteChar = tok.kind === 'dq' ? '"' : "'";
+        const innerStart = pos + tok.length;
+        let scan = innerStart;
+        let closeStart = len;
+        let nextAfterClose = len;
+        while (scan < len) {
+          if (rawSlice.charCodeAt(scan) === 38) {
+            const innerTok = matchEscapedEntityTokenAt(rawSlice, scan, len);
+            if (innerTok && innerTok.kind === tok.kind) {
+              closeStart = scan;
+              nextAfterClose = scan + innerTok.length;
+              break;
+            }
+          }
+          scan++;
+        }
+        const decodedInner = decodeHtmlEntities(
+          rawSlice.slice(innerStart, closeStart),
+        );
+        const escapedInner =
+          quoteChar === '"'
+            ? decodedInner.replace(/"/g, '&quot;')
+            : decodedInner.replace(/'/g, '&#39;');
+        parts.push(quoteChar, escapedInner);
+        if (closeStart < len) {
+          parts.push(quoteChar);
+        }
+        pos = nextAfterClose;
+        plainStart = pos;
+        continue;
       }
     }
+
+    pos++;
   }
 
-  return {
-    tagEnd: -1,
-    nextIndex: lineEnd < text.length ? lineEnd + 1 : text.length,
-  };
+  if (plainStart === 0) {
+    return decodeHtmlEntities(rawSlice);
+  }
+  if (plainStart < len) {
+    parts.push(decodeHtmlEntities(rawSlice.slice(plainStart)));
+  }
+  return parts.join('');
 }
 
 function decodeEscapedScannerTags(text: string): string {
+  if (!/&lt;/i.test(text)) return text;
   let firstAmp = text.indexOf('&');
   if (firstAmp === -1) return text;
 
@@ -494,6 +618,7 @@ function decodeEscapedScannerTags(text: string): string {
   let lastEmit = 0;
   let cursor = firstAmp;
   let lineEnd = -1;
+  let nextGtPos = -1;
 
   while (cursor < text.length) {
     const amp = cursor === firstAmp ? firstAmp : text.indexOf('&', cursor);
@@ -510,21 +635,91 @@ function decodeEscapedScannerTags(text: string): string {
       lineEnd = findLineEnd(text, amp);
     }
 
-    const { tagEnd, nextIndex } = scanEscapedScannerTagEnd(
-      text,
-      afterPrefix,
-      lineEnd,
-    );
-    cursor = nextIndex;
+    if (nextGtPos < afterPrefix) {
+      nextGtPos = findNextEscapedGt(text, Math.max(afterPrefix, nextGtPos + 1));
+      if (nextGtPos === -1) {
+        break;
+      }
+    }
+
+    if (nextGtPos >= lineEnd) {
+      cursor = lineEnd < text.length ? lineEnd + 1 : text.length;
+      continue;
+    }
+
+    let scanPos = afterPrefix;
+    let quote: '"' | "'" | 'dq' | 'sq' | null = null;
+    let quoteOpenPos = -1;
+    let tagEnd = -1;
+    let restartAt = -1;
+
+    while (scanPos < lineEnd) {
+      const ch = text[scanPos];
+      if (quote === '"' || quote === "'") {
+        if (ch === quote) {
+          quote = null;
+          quoteOpenPos = -1;
+        }
+        scanPos++;
+      } else if (quote === 'dq' || quote === 'sq') {
+        if (ch === '&') {
+          const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
+          if (tok && tok.kind === quote) {
+            quote = null;
+            quoteOpenPos = -1;
+            scanPos += tok.length;
+            continue;
+          }
+        }
+        scanPos++;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        quoteOpenPos = scanPos;
+        scanPos++;
+      } else if (ch === '&') {
+        const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
+        if (tok) {
+          if (tok.kind === 'gt') {
+            tagEnd = scanPos + tok.length;
+            break;
+          }
+          if (tok.kind === 'lt') {
+            restartAt = scanPos;
+            break;
+          }
+          quote = tok.kind;
+          quoteOpenPos = scanPos;
+          scanPos += tok.length;
+          continue;
+        }
+        scanPos++;
+      } else if (ch === '<') {
+        restartAt = scanPos + 1;
+        break;
+      } else {
+        scanPos++;
+      }
+    }
+
+    if (restartAt !== -1) {
+      cursor = restartAt;
+      continue;
+    }
     if (tagEnd === -1) {
+      if (quote !== null && quoteOpenPos >= afterPrefix) {
+        cursor = quoteOpenPos + 1;
+      } else {
+        cursor = lineEnd < text.length ? lineEnd + 1 : text.length;
+      }
       continue;
     }
 
     if (amp > lastEmit) {
       chunks.push(text.slice(lastEmit, amp));
     }
-    chunks.push(decodeHtmlEntities(text.slice(amp, tagEnd)));
+    chunks.push(decodeEscapedTagSlice(text.slice(amp, tagEnd)));
     lastEmit = tagEnd;
+    cursor = tagEnd;
   }
 
   if (lastEmit === 0) return text;
@@ -540,17 +735,20 @@ function isSelfClosingTagRange(
   tagEnd: number,
 ): boolean {
   let trimEnd = tagEnd;
-  while (trimEnd > attrStart && isHtmlWhitespace(html[trimEnd - 1])) {
+  while (
+    trimEnd > attrStart &&
+    isWhitespaceCode(html.charCodeAt(trimEnd - 1))
+  ) {
     trimEnd--;
   }
-  if (trimEnd <= attrStart || html[trimEnd - 1] !== '/') {
+  if (trimEnd <= attrStart || html.charCodeAt(trimEnd - 1) !== 47) {
     return false;
   }
   if (trimEnd - 1 === attrStart) {
     return true;
   }
-  const prev = html[trimEnd - 2];
-  return isHtmlWhitespace(prev) || prev === '"' || prev === "'";
+  const prevCode = html.charCodeAt(trimEnd - 2);
+  return isWhitespaceCode(prevCode) || prevCode === 34 || prevCode === 39;
 }
 
 function skipRawTextElement(
@@ -580,6 +778,12 @@ function skipRawTextElement(
     return tagEnd === -1 ? html.length : nextIndex;
   }
   return html.length;
+}
+
+function cleanCommentsAndDoctypes(text: string): string {
+  return text.indexOf('<!') === -1
+    ? text
+    : stripHtmlComments(stripDoctypeDeclarations(text));
 }
 
 type RankedSourceOption = {
@@ -612,7 +816,7 @@ type PictureContext = {
 };
 
 type AnchorContext = {
-  rawHref?: string;
+  decodedHref: string;
   hasText: boolean;
   images: ExtractedCandidate[];
 };
@@ -648,44 +852,38 @@ function pickBestSourceOption(
 }
 
 function scanHtmlCandidates(
-  rawHtml: string,
+  html: string,
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  if (rawHtml.indexOf('<') === -1) {
-    return true;
-  }
-  const html =
-    rawHtml.indexOf('<!') === -1
-      ? rawHtml
-      : stripHtmlComments(stripDoctypeDeclarations(rawHtml));
-  if (html.indexOf('<') === -1) {
-    return true;
-  }
+  const resolveDecodedUrl = (value: string | undefined): string | undefined =>
+    value ? (normalizeDecodedImageUrl(value, baseUrl) ?? undefined) : undefined;
 
-  const resolveUrl = (value: string | undefined): string | undefined =>
-    value ? (normalizeArticleImageUrl(value, baseUrl) ?? undefined) : undefined;
-
-  const acceptImgCandidateAttr = (name: string, value: string): boolean => {
-    if (
-      name === 'src' ||
-      name === 'data-src' ||
-      name === 'data-lazy-src' ||
-      name === 'data-original'
-    ) {
-      return normalizeArticleImageUrl(value, baseUrl) !== null;
+  const acceptMediaAttr = (name: string, decodedValue: string): boolean => {
+    if (IMAGE_SRC_ATTRS.has(name)) {
+      return normalizeDecodedImageUrl(decodedValue, baseUrl) !== null;
     }
-    if (name === 'srcset' || name === 'data-srcset') {
-      return parseSrcsetCandidates(value, resolveUrl).length > 0;
+    if (SRCSET_ATTRS.has(name)) {
+      return parseSrcsetCandidates(decodedValue, resolveDecodedUrl).length > 0;
     }
     return true;
   };
 
-  let lowerHtml: string | undefined;
+  const acceptAnchorAttr = (name: string, decodedValue: string): boolean => {
+    if (name !== 'href') return true;
+    const trimmedHref = decodedValue.trim();
+    return Boolean(
+      trimmedHref &&
+      (trimmedHref.startsWith('#') ||
+        normalizeDecodedLinkUrl(trimmedHref, baseUrl) !== undefined),
+    );
+  };
+
   const figureStack: FigureContext[] = [];
   let excessFigureDepth = 0;
   let pictureContext: PictureContext | null = null;
   let anchorContext: AnchorContext | null = null;
+  let lowerHtml: string | undefined;
   const nonContentStack: string[] = [];
   const nonContentCounts = new Map<string, number>();
 
@@ -703,7 +901,7 @@ function scanHtmlCandidates(
     anchorContext = null;
     if (ctx.hasText || !ctx.images.length) return true;
 
-    const linkUrl = normalizeLinkUrl(ctx.rawHref, baseUrl);
+    const linkUrl = normalizeDecodedLinkUrl(ctx.decodedHref, baseUrl);
     const upgradeToHref = Boolean(
       linkUrl && isImageTargetUrl(linkUrl) && ctx.images.length === 1,
     );
@@ -724,6 +922,7 @@ function scanHtmlCandidates(
   };
 
   const flushFigure = (fig: FigureContext) => {
+    if (!fig.captionParts.length || !fig.candidates.length) return;
     const caption = fig.captionParts.join('').replace(/\s+/g, ' ').trim();
     if (!caption) return;
     for (const candidate of fig.candidates) {
@@ -733,22 +932,32 @@ function scanHtmlCandidates(
     }
   };
 
-  const appendVisibleText = (rawChunk: string) => {
-    if (!rawChunk || nonContentStack.length > 0) return;
-    if (
-      !anchorContext &&
-      (figureStack.length === 0 ||
-        figureStack[figureStack.length - 1].figcaptionDepth === 0)
-    ) {
-      return;
+  const appendVisibleSlice = (start: number, end: number) => {
+    if (end <= start || nonContentStack.length > 0) return;
+    const activeFigure = figureStack[figureStack.length - 1];
+    const inFigcaption = Boolean(
+      activeFigure && activeFigure.figcaptionDepth > 0,
+    );
+    const needAnchorCheck = Boolean(anchorContext && !anchorContext.hasText);
+    if (!inFigcaption && !needAnchorCheck) return;
+
+    const decoded = decodeHtmlEntities(html.slice(start, end));
+    if (anchorContext && !anchorContext.hasText && decoded.trim()) {
+      anchorContext.hasText = true;
     }
-    const decoded = decodeHtmlEntities(rawChunk);
-    if (anchorContext && decoded.trim()) {
+    if (activeFigure && activeFigure.figcaptionDepth > 0) {
+      activeFigure.captionParts.push(decoded);
+    }
+  };
+
+  const appendVisibleLiteral = (literal: string) => {
+    if (!literal || nonContentStack.length > 0) return;
+    if (anchorContext && !anchorContext.hasText && literal.trim()) {
       anchorContext.hasText = true;
     }
     const activeFigure = figureStack[figureStack.length - 1];
     if (activeFigure && activeFigure.figcaptionDepth > 0) {
-      activeFigure.captionParts.push(decoded);
+      activeFigure.captionParts.push(literal);
     }
   };
 
@@ -756,35 +965,57 @@ function scanHtmlCandidates(
   while (i < html.length) {
     const lt = html.indexOf('<', i);
     if (lt === -1) {
-      appendVisibleText(html.slice(i));
+      appendVisibleSlice(i, html.length);
       break;
     }
 
     if (lt > i) {
-      appendVisibleText(html.slice(i, lt));
+      appendVisibleSlice(i, lt);
     }
 
     if (lt + 1 >= html.length) {
-      appendVisibleText('<');
+      appendVisibleLiteral('<');
       break;
     }
 
     const nextCode = html.charCodeAt(lt + 1);
 
+    // Handle comments, CDATA, and <!DOCTYPE ...> declarations linearly without regex passes.
     if (nextCode === 33) {
+      if (
+        lt + 3 < html.length &&
+        html.charCodeAt(lt + 2) === 45 &&
+        html.charCodeAt(lt + 3) === 45
+      ) {
+        const closeComment = html.indexOf('-->', lt + 4);
+        if (closeComment === -1) break;
+        i = closeComment + 3;
+        continue;
+      }
       if (html.startsWith('<![CDATA[', lt)) {
         const closeCdata = html.indexOf(']]>', lt + 9);
         if (closeCdata === -1) {
-          appendVisibleText(html.slice(lt + 9));
+          appendVisibleSlice(lt + 9, html.length);
           break;
         }
-        appendVisibleText(html.slice(lt + 9, closeCdata));
+        appendVisibleSlice(lt + 9, closeCdata);
         i = closeCdata + 3;
         continue;
       }
-      const closeDecl = html.indexOf('>', lt + 2);
-      if (closeDecl === -1) break;
-      i = closeDecl + 1;
+      if (isDoctypeDeclarationAt(html, lt)) {
+        const closeDecl = findDoctypeEnd(html, lt + 9);
+        if (closeDecl === -1) break;
+        i = closeDecl + 1;
+        continue;
+      }
+      if (lt + 2 < html.length && isAsciiAlphaCode(html.charCodeAt(lt + 2))) {
+        const closeBogus = html.indexOf('>', lt + 2);
+        if (closeBogus === -1) break;
+        i = closeBogus + 1;
+        continue;
+      }
+      appendVisibleLiteral('<');
+      i = lt + 1;
       continue;
     }
 
@@ -801,7 +1032,7 @@ function scanHtmlCandidates(
       pos++;
     }
     if (pos >= html.length || !isAsciiAlphaCode(html.charCodeAt(pos))) {
-      appendVisibleText('<');
+      appendVisibleLiteral('<');
       i = lt + 1;
       continue;
     }
@@ -815,8 +1046,9 @@ function scanHtmlCandidates(
       break;
     }
 
-    if (!isHtmlOpenTagDelimiter(html[pos])) {
-      appendVisibleText('<');
+    const delimCode = html.charCodeAt(pos);
+    if (delimCode !== 62 && delimCode !== 47 && !isWhitespaceCode(delimCode)) {
+      appendVisibleLiteral('<');
       i = lt + 1;
       continue;
     }
@@ -865,8 +1097,17 @@ function scanHtmlCandidates(
       continue;
     }
 
+    if (
+      anchorContext &&
+      anchorContext.images.length > 0 &&
+      BLOCK_BOUNDARY_TAGS.has(tagName)
+    ) {
+      if (!flushAnchor()) return false;
+    }
+
     if (tagName === 'figure') {
       if (isClosing) {
+        pictureContext = null;
         if (excessFigureDepth > 0) {
           excessFigureDepth--;
         } else {
@@ -933,21 +1174,15 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'a') {
-      if (isClosing) {
-        if (!flushAnchor()) return false;
-      } else {
-        if (!flushAnchor()) return false;
-        if (!selfClosing) {
-          const attrs = parseOpeningTagAttributes(
-            html.slice(attrStart, tagEnd),
-            {
-              acceptValue: (name, value) =>
-                name !== 'href' ||
-                normalizeLinkUrl(value, baseUrl) !== undefined,
-            },
-          );
+      if (!flushAnchor()) return false;
+      if (!isClosing && !selfClosing) {
+        const attrs = parseOpeningTagAttributes(html.slice(attrStart, tagEnd), {
+          acceptValue: acceptAnchorAttr,
+        });
+        const decodedHref = attrs.href?.trim();
+        if (decodedHref) {
           anchorContext = {
-            rawHref: attrs.href,
+            decodedHref,
             hasText: false,
             images: [],
           };
@@ -961,14 +1196,19 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'source' && pictureContext) {
-      const attrs = parseOpeningTagAttributes(html.slice(attrStart, tagEnd));
+      const attrs = parseOpeningTagAttributes(html.slice(attrStart, tagEnd), {
+        acceptValue: acceptMediaAttr,
+      });
       const mimeType = attrs.type?.trim();
       if (mimeType && !/^image\//i.test(mimeType)) {
         continue;
       }
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       if (!rawSrcset) continue;
-      const parsedCandidates = parseSrcsetCandidates(rawSrcset, resolveUrl);
+      const parsedCandidates = parseSrcsetCandidates(
+        rawSrcset,
+        resolveDecodedUrl,
+      );
       const tier = attrs.media?.trim() ? 3 : 4;
       for (const entry of parsedCandidates) {
         pictureContext.matchUrls.push(entry.url);
@@ -984,27 +1224,30 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'img') {
+      const activePicture = pictureContext;
+      pictureContext = null;
+
       const attrs = parseOpeningTagAttributes(html.slice(attrStart, tagEnd), {
-        acceptValue: acceptImgCandidateAttr,
+        acceptValue: acceptMediaAttr,
       });
-      const chosenRawSrc =
-        attrs.src ||
-        attrs['data-src'] ||
-        attrs['data-lazy-src'] ||
+      const chosenDecodedSrc =
+        attrs.src ??
+        attrs['data-src'] ??
+        attrs['data-lazy-src'] ??
         attrs['data-original'];
-      const normalizedImgSrc = chosenRawSrc
-        ? normalizeArticleImageUrl(chosenRawSrc, baseUrl)
+      const normalizedImgSrc = chosenDecodedSrc
+        ? normalizeDecodedImageUrl(chosenDecodedSrc, baseUrl)
         : null;
 
       const rawImgSrcset = attrs.srcset || attrs['data-srcset'];
       const imgSrcsetEntries = rawImgSrcset
-        ? parseSrcsetCandidates(rawImgSrcset, resolveUrl)
+        ? parseSrcsetCandidates(rawImgSrcset, resolveDecodedUrl)
         : [];
 
       const rankedOptions: RankedSourceOption[] = [
-        ...(pictureContext ? pictureContext.sourceOptions : []),
+        ...(activePicture ? activePicture.sourceOptions : []),
       ];
-      let localOrder = pictureContext ? pictureContext.nextOrder : 0;
+      let localOrder = activePicture ? activePicture.nextOrder : 0;
       for (const entry of imgSrcsetEntries) {
         rankedOptions.push({
           url: entry.url,
@@ -1027,7 +1270,7 @@ function scanHtmlCandidates(
 
       const matchUrls = uniqueUrls([
         bestSrc,
-        ...(pictureContext ? pictureContext.matchUrls : []),
+        ...(activePicture ? activePicture.matchUrls : []),
         ...imgSrcsetEntries.map((entry) => entry.url),
         ...(normalizedImgSrc ? [normalizedImgSrc] : []),
       ]);
@@ -1190,7 +1433,7 @@ function parseMarkdownParenTarget(
 
   while (srcEnd < text.length) {
     const code = text.charCodeAt(srcEnd);
-    if (code === 41 || isUnicodeWhitespaceCode(code)) {
+    if (code === 41 || isWhitespaceCode(code)) {
       break;
     }
     if (code === 93) {
@@ -1206,12 +1449,6 @@ function parseMarkdownParenTarget(
     return { matched: false, nextCursor: text.length };
   }
 
-  const resumeInSrc = findBangBracketInRange(
-    text,
-    lastBracketInSrc !== -1 ? lastBracketInSrc + 1 : srcStart,
-    srcEnd,
-  );
-
   if (text.charCodeAt(srcEnd) === 41) {
     return {
       matched: true,
@@ -1220,11 +1457,14 @@ function parseMarkdownParenTarget(
     };
   }
 
+  const resumeInSrc = findBangBracketInRange(
+    text,
+    lastBracketInSrc !== -1 ? lastBracketInSrc + 1 : srcStart,
+    srcEnd,
+  );
+
   let wsEnd = srcEnd;
-  while (
-    wsEnd < text.length &&
-    isUnicodeWhitespaceCode(text.charCodeAt(wsEnd))
-  ) {
+  while (wsEnd < text.length && isWhitespaceCode(text.charCodeAt(wsEnd))) {
     wsEnd++;
   }
   if (wsEnd >= text.length) {
@@ -1263,17 +1503,14 @@ function parseMarkdownParenTarget(
   };
 }
 
-function scanMarkdownCandidates(
-  rawText: string,
+const RAW_HTML_TAG_OUTSIDE_CODE_RE =
+  /<\/?(?:p|div|span|a|ul|ol|li|blockquote|h[1-6]|img|figure|figcaption|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|details|summary|pre|code|br|hr|picture|source|section|article|header|footer|main|aside)\b/i;
+
+function scanMarkdownCandidatesFromCleanedText(
+  text: string,
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  if (rawText.indexOf('![') === -1) return true;
-  const withoutCode = stripMarkdownCodeLinear(rawText);
-  const text =
-    withoutCode.indexOf('<!') === -1
-      ? withoutCode
-      : stripHtmlComments(stripDoctypeDeclarations(withoutCode));
   if (text.indexOf('![') === -1) return true;
 
   let cursor = 0;
@@ -1306,10 +1543,7 @@ function scanMarkdownCandidates(
     const rawImgSrc = imgTarget.rawUrl;
 
     let back = open - 1;
-    while (
-      back >= lastConsumedEnd &&
-      isUnicodeWhitespaceCode(text.charCodeAt(back))
-    ) {
+    while (back >= lastConsumedEnd && isWhitespaceCode(text.charCodeAt(back))) {
       back--;
     }
     const hasLeadingLinkBracket =
@@ -1319,10 +1553,7 @@ function scanMarkdownCandidates(
 
     if (hasLeadingLinkBracket) {
       let fwd = imgTarget.nextCursor;
-      while (
-        fwd < text.length &&
-        isUnicodeWhitespaceCode(text.charCodeAt(fwd))
-      ) {
+      while (fwd < text.length && isWhitespaceCode(text.charCodeAt(fwd))) {
         fwd++;
       }
       if (
@@ -1403,11 +1634,28 @@ function scanContentImageCandidates(
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  const html = decodeEscapedScannerTags(text);
+  const withoutCode =
+    text.indexOf('`') === -1 ? text : stripMarkdownCodeLinear(text);
+  const cleanedWithoutCode =
+    withoutCode !== text ? cleanCommentsAndDoctypes(withoutCode) : null;
+  const htmlSource =
+    cleanedWithoutCode !== null &&
+    !RAW_HTML_TAG_OUTSIDE_CODE_RE.test(cleanedWithoutCode) &&
+    !/^\s*&lt;[a-zA-Z]/.test(text)
+      ? cleanedWithoutCode
+      : text;
+  const html = decodeEscapedScannerTags(htmlSource);
   if (!scanHtmlCandidates(html, baseUrl, onCandidate)) {
     return false;
   }
-  return scanMarkdownCandidates(text, baseUrl, onCandidate);
+  if (withoutCode.indexOf('![') === -1) {
+    return true;
+  }
+  return scanMarkdownCandidatesFromCleanedText(
+    cleanedWithoutCode ?? cleanCommentsAndDoctypes(withoutCode),
+    baseUrl,
+    onCandidate,
+  );
 }
 
 function extractImageCandidates(
