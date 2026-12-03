@@ -33,7 +33,7 @@ describe('feed job queue', () => {
     testDb.reset();
     const db = testDb.db;
     db.prepare(
-      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%' OR key = 'ai_enabled'",
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%' OR key IN ('ai_enabled', 'ai_config_revision')",
     ).run();
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
     const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
@@ -4209,6 +4209,118 @@ describe('feed job queue', () => {
     } finally {
       ingestSpy.mockRestore();
     }
+  });
+
+  it('resets queued ai_process retry backoffs and clears provider cooldown when advanceAiConfigRevision runs', async () => {
+    const { advanceAiConfigRevision, getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { enqueueAiProcess, getJob, getNextQueuedJobAt } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 500_000;
+
+    const job = enqueueAiProcess('backoff-art', { now })!;
+    db.prepare(
+      'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
+    ).run(now + 120_000, 'Prior provider rate limit', job.id);
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+    ).run(String(now + 120_000), now);
+
+    expect(getNextQueuedJobAt()).toBe(now + 120_000);
+    expect(getAiConfigRevision(db)).toBe(0);
+
+    const nextRev = advanceAiConfigRevision(now + 50, db);
+    expect(nextRev).toBe(1);
+    expect(getAiConfigRevision(db)).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(getJob(job.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 50,
+      errorMessage: '',
+    });
+    expect(getNextQueuedJobAt()).toBe(now + 50);
+  });
+
+  it('ignores stale 401/429 errors and immediately requeues interrupted ai_process jobs when ai_config_revision advances mid-flight', async () => {
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { enqueueAiProcess, getJob, getNextQueuedJobAt, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Stale 401/429 error from older revision neither sets cooldown nor fails job; requeues immediately
+    const errJob = enqueueAiProcess('stale-429-art', { now })!;
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      advanceAiConfigRevision(now + 10, db);
+      throw new Error('Stale provider failure', {
+        cause: new ProviderHttpError(
+          'Rate limited by old provider',
+          429,
+          now + 300_000,
+        ),
+      });
+    });
+
+    const firstBatch = await runDueJobs({ now, maxJobs: 1 });
+    expect(firstBatch).toMatchObject({
+      processed: 1,
+      retried: 1,
+      failed: 0,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(getJob(errJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      errorMessage: '',
+    });
+    expect(getNextQueuedJobAt()).toBeLessThanOrEqual(Date.now() + 1_000);
+
+    // Next tick runs cleanly under the new provider revision and completes
+    aiMocks.processArticle.mockResolvedValueOnce(undefined);
+    const secondBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
+    expect(secondBatch).toMatchObject({ processed: 1, completed: 1 });
+    expect(getJob(errJob.id)?.status).toBe('completed');
+
+    // 2. Stale 200 OK completion from older revision requeues job instead of marking completed
+    const okJob = enqueueAiProcess('stale-200-art', { now: Date.now() })!;
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      advanceAiConfigRevision(Date.now() + 10, db);
+    });
+
+    const thirdBatch = await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    expect(thirdBatch).toMatchObject({
+      processed: 1,
+      completed: 0,
+      retried: 1,
+    });
+    expect(getJob(okJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+
+    aiMocks.processArticle.mockResolvedValueOnce(undefined);
+    const fourthBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
+    expect(fourthBatch).toMatchObject({ processed: 1, completed: 1 });
+    expect(getJob(okJob.id)?.status).toBe('completed');
   });
 
   it('preserves startup attempt refunds and expired-lease backoff schedules across batch article job helpers', async () => {

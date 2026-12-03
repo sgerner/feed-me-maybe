@@ -6,9 +6,19 @@ import {
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
 import {
+  decodeHtmlEntities,
+  findTagEnd,
   formatContent,
+  isHtmlOpenTagDelimiter,
+  isHtmlWhitespace,
+  parseOpeningTagAttributes,
   sanitizeHtml as sanitizeContent,
-} from '../utils/format';
+  scanNamedOpeningTags,
+  skipHtmlProlog,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
+  toAsciiLowerCase,
+} from '#lib/utils/format.ts';
 
 export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
 import * as fetcherModule from './feed/fetcher';
@@ -281,69 +291,6 @@ async function fetchPage(
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
 
-function isHtmlWhitespaceChar(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
-}
-
-function findRootHtmlTagStart(html: string): number {
-  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
-
-  while (i < html.length) {
-    while (i < html.length && isHtmlWhitespaceChar(html[i])) {
-      i++;
-    }
-    if (i >= html.length) {
-      return -1;
-    }
-
-    if (html.startsWith('<!--', i)) {
-      const commentEnd = html.indexOf('-->', i + 4);
-      if (commentEnd === -1) {
-        return -1;
-      }
-      i = commentEnd + 3;
-      continue;
-    }
-
-    if (html.startsWith('<?', i)) {
-      const piEnd = html.indexOf('?>', i + 2);
-      if (piEnd === -1) {
-        return -1;
-      }
-      i = piEnd + 2;
-      continue;
-    }
-
-    if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
-      const next = html[i + 9];
-      if (next === '>' || (next !== undefined && isHtmlWhitespaceChar(next))) {
-        const doctypeEnd = html.indexOf('>', i + 9);
-        if (doctypeEnd === -1) {
-          return -1;
-        }
-        i = doctypeEnd + 1;
-        continue;
-      }
-      return -1;
-    }
-
-    if (html.slice(i, i + 5).toLowerCase() !== '<html') {
-      return -1;
-    }
-    const boundary = html[i + 5];
-    if (
-      boundary === '>' ||
-      boundary === '/' ||
-      (boundary !== undefined && isHtmlWhitespaceChar(boundary))
-    ) {
-      return i;
-    }
-    return -1;
-  }
-
-  return -1;
-}
-
 function matchesBackgroundColorValue(
   rawValue: string,
   normalizedExpected: string,
@@ -424,80 +371,24 @@ export function hasRootHtmlBackgroundColor(
   html: string,
   expectedColor: string,
 ): boolean {
-  const tagStart = findRootHtmlTagStart(html);
-  if (tagStart === -1) {
+  const tagStart = skipHtmlProlog(html);
+  if (
+    tagStart === -1 ||
+    !/^<html(?=[\s/>])/i.test(html.slice(tagStart, tagStart + 6))
+  ) {
     return false;
   }
 
   const tagSlice = html.slice(tagStart, tagStart + MAX_ROOT_HTML_TAG_LENGTH);
-  const tagEnd = tagSlice.indexOf('>');
+  const tagEnd = findTagEnd(tagSlice, 5);
   if (tagEnd === -1 || tagEnd <= 5) {
     return false;
   }
 
-  let pos = 5;
-  while (pos < tagEnd) {
-    while (
-      pos < tagEnd &&
-      (isHtmlWhitespaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
-    ) {
-      pos++;
-    }
-    if (pos >= tagEnd) {
-      break;
-    }
-
-    const nameStart = pos;
-    while (
-      pos < tagEnd &&
-      !isHtmlWhitespaceChar(tagSlice[pos]) &&
-      tagSlice[pos] !== '=' &&
-      tagSlice[pos] !== '/'
-    ) {
-      pos++;
-    }
-    const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
-
-    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
-      pos++;
-    }
-
-    if (pos >= tagEnd || tagSlice[pos] !== '=') {
-      continue;
-    }
-    pos++;
-
-    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
-      pos++;
-    }
-    if (pos >= tagEnd) {
-      return false;
-    }
-
-    let attrValue: string;
-    const quote = tagSlice[pos];
-    if (quote === '"' || quote === "'") {
-      pos++;
-      const closeQuote = tagSlice.indexOf(quote, pos);
-      if (closeQuote === -1 || closeQuote > tagEnd) {
-        return false;
-      }
-      attrValue = tagSlice.slice(pos, closeQuote);
-      pos = closeQuote + 1;
-    } else {
-      const valueStart = pos;
-      while (pos < tagEnd && !isHtmlWhitespaceChar(tagSlice[pos])) {
-        pos++;
-      }
-      attrValue = tagSlice.slice(valueStart, pos);
-    }
-
-    if (attrName === 'style') {
-      return styleHasBackgroundColor(attrValue, expectedColor);
-    }
-  }
-
-  return false;
+  const attrs = parseOpeningTagAttributes(tagSlice.slice(5, tagEnd));
+  return attrs.style !== undefined
+    ? styleHasBackgroundColor(attrs.style, expectedColor)
+    : false;
 }
 
 export function isCloudflareChallenge(html: string): boolean {
@@ -626,131 +517,8 @@ function extractSnapshotIdsFromSearchPage(
   return [...ids];
 }
 
-function toAsciiLowerCase(value: string): string {
-  const lower = value.toLowerCase();
-  if (lower.length === value.length) {
-    return lower;
-  }
-  return value.replace(/[A-Z]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) + 32),
-  );
-}
-
-function isHtmlWhitespaceCode(code: number): boolean {
-  return (
-    code === 0x20 ||
-    code === 0x09 ||
-    code === 0x0a ||
-    code === 0x0c ||
-    code === 0x0d
-  );
-}
-
-function isHtmlTagBoundary(code: number): boolean {
-  return isHtmlWhitespaceCode(code) || code === 0x2f || code === 0x3e;
-}
-
-function parseMetaTagContent(
-  rawTag: string,
-  lowerTag: string,
-  targetProperty: string,
-): string | undefined {
-  const len = rawTag.length;
-  let i = 0;
-  let matchedTarget = false;
-  let contentValue: string | undefined;
-
-  while (i < len) {
-    while (
-      i < len &&
-      (isHtmlWhitespaceCode(lowerTag.charCodeAt(i)) ||
-        lowerTag.charCodeAt(i) === 0x2f)
-    ) {
-      i++;
-    }
-    if (i >= len) break;
-
-    const startCode = lowerTag.charCodeAt(i);
-    if (startCode === 0x3d) {
-      i++;
-      continue;
-    }
-    if (startCode === 0x22 || startCode === 0x27) {
-      const quoteChar = startCode === 0x22 ? '"' : "'";
-      const closeQuote = rawTag.indexOf(quoteChar, i + 1);
-      if (closeQuote === -1) break;
-      i = closeQuote + 1;
-      continue;
-    }
-
-    const nameStart = i;
-    while (i < len) {
-      const code = lowerTag.charCodeAt(i);
-      if (
-        isHtmlWhitespaceCode(code) ||
-        code === 0x2f ||
-        code === 0x3d ||
-        code === 0x22 ||
-        code === 0x27
-      ) {
-        break;
-      }
-      i++;
-    }
-    const attrName = lowerTag.slice(nameStart, i);
-
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-      i++;
-    }
-    if (i >= len || lowerTag.charCodeAt(i) !== 0x3d) {
-      continue;
-    }
-    i++; // consume '='
-
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-      i++;
-    }
-    if (i >= len) break;
-
-    let attrValue: string;
-    const valueStartCode = rawTag.charCodeAt(i);
-    if (valueStartCode === 0x22 || valueStartCode === 0x27) {
-      const quoteChar = valueStartCode === 0x22 ? '"' : "'";
-      const valueStart = i + 1;
-      const closeQuote = rawTag.indexOf(quoteChar, valueStart);
-      if (closeQuote === -1) {
-        break;
-      }
-      attrValue = rawTag.slice(valueStart, closeQuote);
-      i = closeQuote + 1;
-    } else {
-      if (i === len - 1 && rawTag.charCodeAt(i) === 0x2f) {
-        break;
-      }
-      const valueStart = i;
-      while (i < len && !isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-        i++;
-      }
-      attrValue = rawTag.slice(valueStart, i);
-    }
-
-    if (attrName === 'property' || attrName === 'name') {
-      if (toAsciiLowerCase(attrValue.trim()) === targetProperty) {
-        matchedTarget = true;
-      }
-    } else if (attrName === 'content' && contentValue === undefined) {
-      const trimmed = attrValue.trim();
-      if (trimmed) {
-        contentValue = trimmed;
-      }
-    }
-
-    if (matchedTarget && contentValue !== undefined) {
-      return contentValue;
-    }
-  }
-
-  return undefined;
+function cleanArchiveHtml(html: string): string {
+  return stripHtmlComments(stripDoctypeDeclarations(html));
 }
 
 function extractMetaContentFromLower(
@@ -761,38 +529,32 @@ function extractMetaContentFromLower(
   const targetProperty = toAsciiLowerCase(property.trim());
   if (!targetProperty) return undefined;
 
-  let cursor = 0;
-  while (cursor < lowerHtml.length) {
-    const openIndex = lowerHtml.indexOf('<meta', cursor);
-    if (openIndex === -1) break;
-
-    const afterTagName = openIndex + 5;
-    if (afterTagName >= lowerHtml.length) break;
-
-    const boundaryCode = lowerHtml.charCodeAt(afterTagName);
-    if (!isHtmlTagBoundary(boundaryCode)) {
-      cursor = afterTagName;
-      continue;
-    }
-
-    const closeIndex = lowerHtml.indexOf('>', afterTagName);
-    if (closeIndex === -1) break;
-
-    if (closeIndex > afterTagName) {
-      const matched = parseMetaTagContent(
-        html.slice(afterTagName, closeIndex),
-        lowerHtml.slice(afterTagName, closeIndex),
-        targetProperty,
-      );
-      if (matched !== undefined) {
-        return matched;
+  let foundContent: string | undefined;
+  scanNamedOpeningTags(
+    html,
+    'meta',
+    (attrSource) => {
+      if (!attrSource) return;
+      const attrs = parseOpeningTagAttributes(attrSource, {
+        acceptValue: (name, value) =>
+          name !== 'content' || value.trim().length > 0,
+      });
+      const propName = attrs.property
+        ? toAsciiLowerCase(attrs.property.trim())
+        : '';
+      const metaName = attrs.name ? toAsciiLowerCase(attrs.name.trim()) : '';
+      if (propName === targetProperty || metaName === targetProperty) {
+        const content = attrs.content?.trim();
+        if (content) {
+          foundContent = content;
+          return false;
+        }
       }
-    }
+    },
+    { lowerHtml, recoverUnclosedQuotes: true },
+  );
 
-    cursor = closeIndex + 1;
-  }
-
-  return undefined;
+  return foundContent;
 }
 
 function extractImageFromLower(
@@ -816,22 +578,8 @@ function extractImageFromHtml(
   html: string,
   pageUrl: string,
 ): string | undefined {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
-function decodeHtmlEntities(value: string): string {
-  const entities: Record<string, string> = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#39;': "'",
-  };
-  return value.replace(
-    /&(?:amp|lt|gt|quot|#39);/gi,
-    (match) => entities[match.toLowerCase()] ?? match,
-  );
 }
 
 function stripTags(value: string): string {
@@ -843,7 +591,9 @@ function stripTags(value: string): string {
   let cursor = 0;
   const parts: string[] = [];
   while (openIndex !== -1) {
-    const closeIndex = value.indexOf('>', openIndex + 1);
+    const closeIndex = findTagEnd(value, openIndex + 1, {
+      recoverUnclosedQuotes: true,
+    });
     if (closeIndex === -1) {
       break;
     }
@@ -864,37 +614,6 @@ function stripTags(value: string): string {
   return parts.join('');
 }
 
-function stripHtmlComments(html: string): string {
-  let openIndex = html.indexOf('<!--');
-  if (openIndex === -1) {
-    return html;
-  }
-
-  let cursor = 0;
-  const parts: string[] = [];
-  while (openIndex !== -1) {
-    if (openIndex > cursor) {
-      parts.push(html.slice(cursor, openIndex));
-    }
-    const closeIndex = html.indexOf('-->', openIndex + 4);
-    if (closeIndex === -1) {
-      cursor = html.length;
-      break;
-    }
-    cursor = closeIndex + 3;
-    openIndex = html.indexOf('<!--', cursor);
-  }
-
-  if (cursor < html.length) {
-    parts.push(html.slice(cursor));
-  }
-  return parts.join('');
-}
-
-function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
-  return ch === '>' || ch === '/' || isHtmlWhitespaceChar(ch);
-}
-
 function findNextOpenTag(
   lowerHtml: string,
   tagName: string,
@@ -913,7 +632,9 @@ function findNextOpenTag(
       continue;
     }
 
-    const closeAngle = lowerHtml.indexOf('>', afterName);
+    const closeAngle = findTagEnd(lowerHtml, afterName, {
+      recoverUnclosedQuotes: true,
+    });
     if (closeAngle === -1) return null;
 
     return { start, end: closeAngle + 1 };
@@ -935,10 +656,7 @@ function findNextCloseTag(
     if (start === -1) return null;
 
     let cursor = start + prefix.length;
-    while (
-      cursor < lowerHtml.length &&
-      isHtmlWhitespaceChar(lowerHtml[cursor])
-    ) {
+    while (cursor < lowerHtml.length && isHtmlWhitespace(lowerHtml[cursor])) {
       cursor++;
     }
 
@@ -999,7 +717,7 @@ function extractTitleFromLower(
   fallback: string,
 ): string {
   const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
-  if (ogTitle) return decodeHtmlEntities(ogTitle);
+  if (ogTitle) return ogTitle;
 
   const titleRange = findFirstClosedTagInnerRange(lowerHtml, 'title');
   if (titleRange && titleRange.end > titleRange.start) {
@@ -1013,12 +731,12 @@ function extractTitleFromLower(
 }
 
 function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   const lowerCleaned = toAsciiLowerCase(cleaned);
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
@@ -1623,12 +1341,16 @@ export function extractWithCssSelector(
   }
 
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) {
+      return null;
+    }
+    const { document } = parseHTML(domHtml);
     return extractFromDocumentWithCssSelector(
       document,
       pageUrl,
       validation.normalized,
-      () => extractTitleFromHtml(html, ''),
+      () => extractTitleFromHtml(domHtml, ''),
     );
   } catch {
     return null;
@@ -1659,7 +1381,9 @@ function extractWithReadability(
   originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) return null;
+    const { document } = parseHTML(domHtml);
     return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
@@ -1691,9 +1415,12 @@ export async function fetchPublisherArticle(
     return null;
   }
 
+  const domHtml = stripDoctypeDeclarations(page.html);
+  if (!domHtml.trim()) return null;
+
   let document: ParsedDocument;
   try {
-    ({ document } = parseHTML(page.html));
+    ({ document } = parseHTML(domHtml));
   } catch {
     recordPublisherFailure({
       error: 'Failed to extract full text from publisher',
@@ -1703,7 +1430,7 @@ export async function fetchPublisherArticle(
     return null;
   }
 
-  const cleanedHtml = stripHtmlComments(page.html);
+  const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';

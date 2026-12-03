@@ -1,6 +1,11 @@
 import type { RequestHandler } from './$types';
 import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -11,12 +16,13 @@ import {
 } from '#lib/server/feed/article-crawl.ts';
 import {
   enqueueAiProcess,
-  enqueueJevProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
+import { updateHeuristicScore } from '#lib/server/preferences.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
+import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { broadcast } from '#lib/server/realtime.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 async function parseOptionalForceBody(
@@ -132,6 +138,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     );
   }
 
+  const commitNow = Date.now();
   const queueAi = isAiProcessingConfigured();
   const txResult = db
     .transaction(() => {
@@ -151,15 +158,56 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         };
       }
 
+      const isRead = Boolean(fresh.read);
+      const isVisible =
+        Boolean(fresh.feed_enabled) &&
+        fresh.cleared_at == null &&
+        !fresh.hidden &&
+        !fresh.rejected &&
+        !fresh.thumbs_down;
+      const aiEligible = isArticleEligibleForInteractiveAi(params.id, db);
+      const promptChanged = !areArticlePromptInputsEquivalent(
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: fresh.content,
+        },
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: result.content,
+        },
+      );
+      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
+        fresh.content,
+        result.content,
+      );
+      const keepReadyAi =
+        fresh.ai_analysis_status === 'ready' && !promptChanged;
+      const hasAnalysisText = hasArticleAnalysisText(
+        fresh.summary,
+        result.content,
+      );
+      const shouldQueueAi =
+        aiEligible && queueAi && hasAnalysisText && !keepReadyAi;
+      const shouldRefreshRanking =
+        !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
+
       const applied = updateArticleExtractedContent(
         params.id,
         {
           content: result.content,
           imageUrl: result.imageUrl,
-          now,
-          clearJev: true,
-          expectedContent: fresh.content,
-          resetAiMetadata: queueAi,
+          now: commitNow,
+          expectedContent: article.content,
+          clearJev: shouldRefreshRanking,
+          deleteQueuedJevJobs: Boolean(fresh.hidden),
+          markReadyAiStale:
+            promptChanged && (!fresh.hidden || Boolean(fresh.saved)),
         },
         db,
       );
@@ -170,26 +218,37 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 
       settleArticleCrawlJob(params.id, 'completed', {
         feedId: fresh.feed_id,
+        now: commitNow,
         recordIfMissing: true,
-        now,
-        result: { upgraded: true, source: 'manual' },
+        result: { upgraded: true, status: 'upgraded', source: 'manual' },
       });
-      refreshRankingAfterProfileMutation(params.id, { wakePoller: false });
-      if (queueAi && hasArticleAnalysisText(fresh.summary, result.content)) {
-        enqueueAiProcess(params.id, { feedId: fresh.feed_id, now });
-      } else if (
-        fresh.cleared_at == null &&
-        !fresh.hidden &&
-        !fresh.rejected &&
-        !fresh.thumbs_down
-      ) {
-        enqueueJevProcess(params.id, { feedId: fresh.feed_id, now });
+      updateHeuristicScore(params.id);
+      refreshCombinedScore(params.id);
+
+      if (shouldRefreshRanking) {
+        markArticleForRankingRefresh(params.id, undefined, commitNow);
+      }
+      if (shouldQueueAi) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending',
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status IN ('failed', 'skipped')`,
+        ).run(params.id);
+        enqueueAiProcess(params.id, {
+          feedId: fresh.feed_id,
+          now: commitNow,
+          interactive: true,
+        });
       }
       return {
         status: 'updated' as const,
         feedId: fresh.feed_id,
         content: result.content,
         imageUrl: nextImageUrl,
+        shouldWake: shouldRefreshRanking || shouldQueueAi,
       };
     })
     .immediate();
@@ -218,7 +277,9 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     content: txResult.content,
     imageUrl: txResult.imageUrl,
   });
-  wakePoller();
+  if (txResult.shouldWake) {
+    wakePoller();
+  }
   return Response.json({
     content: txResult.content,
     imageUrl: txResult.imageUrl,
