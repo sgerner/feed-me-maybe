@@ -1,6 +1,12 @@
 import type { RequestHandler } from './$types';
 import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   broadcastArticleUpdated,
@@ -14,7 +20,9 @@ import {
   enqueueAiProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
+import { updateHeuristicScore } from '#lib/server/preferences.ts';
+import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
@@ -107,8 +115,11 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
   }
 
   const selectorMatched = Boolean(extracted.selectorMatched);
+  const removedSelectorMatched = Boolean(extracted.removedSelectorMatched);
   const nextPlain = stripHtmlToText(extracted.content);
   const nextLength = nextPlain.length;
+  const now = Date.now();
+  const queueAi = isAiProcessingConfigured();
 
   const outcome = db
     .transaction(() => {
@@ -129,6 +140,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         freshExistingLength,
       );
       const allowShorterRefresh =
+        (removedSelectorMatched && nextPlain !== freshContentPlain) ||
         (selectorMatched && (force || nextPlain !== freshContentPlain)) ||
         (force &&
           nextLength >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH &&
@@ -159,42 +171,113 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         return { kind: 'already_full_text' as const };
       }
 
+      const isRead = Boolean(fresh.read);
+      const isVisible =
+        Boolean(fresh.feed_enabled) &&
+        fresh.cleared_at == null &&
+        !fresh.hidden &&
+        !fresh.rejected &&
+        !fresh.thumbs_down;
+      const aiEligible = isArticleEligibleForInteractiveAi(params.id, db);
+      const promptChanged = !areArticlePromptInputsEquivalent(
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: fresh.content,
+        },
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: extracted.content,
+        },
+      );
+      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
+        fresh.content,
+        extracted.content,
+      );
+      const keepReadyAi =
+        fresh.ai_analysis_status === 'ready' && !promptChanged;
+      const hasAnalysisText = hasArticleAnalysisText(
+        fresh.summary,
+        extracted.content,
+      );
+      const shouldQueueAi =
+        aiEligible && queueAi && hasAnalysisText && !keepReadyAi;
+      const shouldRefreshRanking =
+        !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
+
       const applied = updateArticleExtractedContent(
         params.id,
         {
           content: extracted.content,
           imageUrl: extracted.imageUrl,
-          expectedContent: fresh.content,
-          resetAiMetadata: true,
+          now,
+          expectedContent: article.content,
+          clearJev: shouldRefreshRanking,
+          deleteQueuedJevJobs: Boolean(fresh.hidden),
+          markReadyAiStale:
+            promptChanged && (!fresh.hidden || Boolean(fresh.saved)),
         },
         db,
       );
       if (!applied) {
-        return { kind: 'not_found' as const };
+        return { kind: 'conflict' as const };
       }
+
       settleArticleCrawlJob(params.id, 'completed', {
         feedId: fresh.feed_id,
+        now,
         recordIfMissing: true,
         result: {
           upgraded: true,
+          status: 'upgraded',
           source: 'manual',
           ...(selectorMatched ? { selectorMatched: true } : {}),
         },
       });
-      refreshRankingAfterProfileMutation(params.id);
-      if (isAiProcessingConfigured()) {
-        enqueueAiProcess(params.id);
+      updateHeuristicScore(params.id);
+      refreshCombinedScore(params.id);
+
+      if (shouldRefreshRanking) {
+        markArticleForRankingRefresh(params.id, undefined, now);
       }
+      if (shouldQueueAi) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending',
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status IN ('failed', 'skipped')`,
+        ).run(params.id);
+        enqueueAiProcess(params.id, {
+          feedId: fresh.feed_id,
+          now,
+          interactive: true,
+        });
+      }
+
       return {
         kind: 'upgraded' as const,
         feedId: fresh.feed_id,
         imageUrl: extracted.imageUrl || fresh.image_url || undefined,
+        shouldWake: shouldRefreshRanking || shouldQueueAi,
       };
     })
     .immediate();
 
   if (outcome.kind === 'not_found') {
     return Response.json({ error: 'Article not found' }, { status: 404 });
+  }
+  if (outcome.kind === 'conflict') {
+    return Response.json(
+      { error: 'The article changed while fetching text. Try again.' },
+      { status: 409 },
+    );
   }
   if (outcome.kind === 'concurrent_upgrade') {
     return Response.json({
@@ -234,7 +317,9 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
     bodyOrigin: 'crawled',
   });
-  wakePoller();
+  if (outcome.shouldWake) {
+    wakePoller();
+  }
   return Response.json({
     content: extracted.content,
     ...(extracted.imageUrl ? { imageUrl: extracted.imageUrl } : {}),

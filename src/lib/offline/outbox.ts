@@ -449,8 +449,10 @@ export async function enqueueOfflineMutations(
     });
 
     const existing = await getScopedMutations(scope);
+    const existingById = new Map(existing.map((item) => [item.id, item]));
     let nextSequence = Math.max(
       Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+      0,
       ...existing.map((mutation) => mutation.sequence),
     );
     const built: OfflineMutation[] = [];
@@ -472,8 +474,11 @@ export async function enqueueOfflineMutations(
     const removed = existing
       .filter((item) => !nextKeys.has(item.id))
       .map((item) => item.id);
+    const recordsToWrite = next.filter(
+      (item) => existingById.get(item.id) !== item,
+    );
 
-    await replaceRecords('outbox', next, removed);
+    await replaceRecords('outbox', recordsToWrite, removed);
     await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
     await applyMutationsToCachedArticles(
       scope,
