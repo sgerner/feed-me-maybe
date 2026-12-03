@@ -627,7 +627,14 @@ export function reconcileResumedFeeds(
       db.prepare(
         `
           UPDATE jobs
-          SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+          SET scheduled_at = MAX(
+                MIN(COALESCE(scheduled_at, ?), ?),
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ),
               error_message = '',
               payload = json_set(payload, '$.force', json('true'))
           WHERE id IN (${chunk.map(() => '?').join(', ')})
