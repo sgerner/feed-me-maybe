@@ -46,6 +46,7 @@ vi.mock('#lib/client/csrf.ts', () => ({
 }));
 vi.mock('#lib/feeds.ts', () => ({
   importOpmlWithToasts: vi.fn(),
+  reconcileOpmlOfflineCache: vi.fn(async () => undefined),
   openOpmlImportPicker: vi.fn(),
   syncFeeds: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => 'completed'),
@@ -53,6 +54,8 @@ vi.mock('#lib/feeds.ts', () => ({
 vi.mock('#lib/offline/index.ts', () => ({
   activateOfflineUser: vi.fn(async () => undefined),
   applyMutationToArticle: vi.fn((a) => a),
+  OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
+  dismissBlockedOfflineMutations: vi.fn(async () => undefined),
   clearOfflinePrivateData: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => undefined),
   getOfflineSyncStatus: vi.fn(async () => ({
