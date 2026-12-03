@@ -77,7 +77,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           `
           SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
                  a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-                 a.thumbs_up, a.thumbs_down,
+                 a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
                  f.title as feed_title, f.open_mode as feed_open_mode
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
@@ -105,7 +105,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         `
         SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
                a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-               a.thumbs_up, a.thumbs_down,
+               a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
                f.title as feed_title, f.open_mode as feed_open_mode
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
@@ -138,8 +138,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   }
 
   let whereClause = feedId
-    ? 'a.hidden = 0 AND a.thumbs_down = 0'
-    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
+    ? 'COALESCE(a.hidden, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL'
+    : 'f.enabled = 1 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL';
   const params: unknown[] = [];
 
   const category = url.searchParams.get('category');

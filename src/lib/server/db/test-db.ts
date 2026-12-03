@@ -142,6 +142,7 @@ export type InsertTestArticleOptions = {
   clearedAt?: number | null;
   thumbsUp?: boolean | number;
   thumbsDown?: boolean | number;
+  boosted?: boolean | number;
   rejected?: boolean | number;
   stateVersion?: number;
   heuristicScore?: number | null;
@@ -161,9 +162,9 @@ export function insertTestArticle(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
       external_url, comments_url, categories, published_at, fetched_at, read, saved, hidden,
-      cleared_at, thumbs_up, thumbs_down, rejected, state_version,
+      cleared_at, thumbs_up, thumbs_down, boosted, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -185,6 +186,7 @@ export function insertTestArticle(
     options.clearedAt ?? null,
     options.thumbsUp ? 1 : 0,
     options.thumbsDown ? 1 : 0,
+    options.boosted ? 1 : 0,
     options.rejected ? 1 : 0,
     options.stateVersion ?? 0,
     options.heuristicScore === undefined ? 0 : options.heuristicScore,

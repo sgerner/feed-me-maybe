@@ -31,14 +31,157 @@ export type ArticleStatePayload = {
   saved: boolean;
   hidden: boolean;
   thumbsUp: boolean;
+  boosted?: boolean;
   thumbsDown: boolean;
 };
+
+export type ReaderHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
+export type ReaderReactionState = {
+  liked: boolean;
+  disliked: boolean;
+  saved: boolean;
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  hideReason: ReaderHideReason | null;
+  read: boolean;
+};
+
+export function deriveInitialReaderHideReason(article: {
+  hidden?: boolean | number | null;
+  explicitly_hidden?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hide_reason?: ReaderHideReason | null;
+}): ReaderHideReason | null {
+  if (article.thumbs_down || article.rejected) return 'rejected';
+  if (article.explicitly_hidden) return 'manual_hide';
+  if (!article.hidden) return null;
+  return article.hide_reason ?? 'manual_hide';
+}
+
+export function isOpenHiddenReaderState(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    state.hidden &&
+    !state.explicitlyHidden &&
+    !state.disliked &&
+    state.hideReason === 'hide_on_open'
+  );
+}
+
+export function canRestoreReaderArticle(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    (state.hidden && !isOpenHiddenReaderState(state)) ||
+    state.explicitlyHidden ||
+    state.disliked
+  );
+}
+
+export function resolveReaderInteraction(
+  prev: ReaderReactionState,
+  requested: 'thumbs_up' | 'thumbs_down' | 'save' | 'hide',
+): {
+  action: TriageAction;
+  optimistic: ReaderReactionState;
+  queueDismissal: 'dismiss' | 'restore' | 'unchanged';
+} {
+  const openHidden = isOpenHiddenReaderState(prev);
+  const restoring = requested === 'hide' && canRestoreReaderArticle(prev);
+  const restoringRejection = restoring && prev.disliked;
+  const shouldHide =
+    (!restoring && requested === 'hide') || requested === 'thumbs_down';
+  const shouldBoost =
+    requested === 'thumbs_up' &&
+    !prev.liked &&
+    !openHidden &&
+    (prev.hidden || prev.disliked);
+
+  const next: ReaderReactionState = { ...prev };
+  if (requested === 'thumbs_up') {
+    next.liked = !prev.liked;
+    if (next.liked) {
+      next.disliked = false;
+      if (shouldBoost) {
+        next.hidden = false;
+        next.explicitlyHidden = false;
+        next.hideReason = null;
+      }
+    }
+  } else if (requested === 'thumbs_down') {
+    next.disliked = true;
+    next.liked = false;
+    next.hidden = true;
+    next.hideReason = 'rejected';
+  } else if (requested === 'save') {
+    next.saved = !prev.saved;
+  } else if (restoring) {
+    next.hidden = false;
+    next.explicitlyHidden = false;
+    next.hideReason = null;
+    if (restoringRejection) next.disliked = false;
+  } else if (shouldHide) {
+    next.hidden = true;
+    if (requested === 'hide') {
+      next.explicitlyHidden = true;
+      next.hideReason = 'manual_hide';
+    }
+  }
+
+  const action: TriageAction =
+    requested === 'save' && prev.saved
+      ? 'unsave'
+      : requested === 'thumbs_up' && prev.liked
+        ? 'unthumbs_up'
+        : shouldBoost
+          ? 'boost'
+          : requested === 'hide' && restoring
+            ? restoringRejection
+              ? 'restore'
+              : 'unhide'
+            : requested;
+
+  const queueDismissal: 'dismiss' | 'restore' | 'unchanged' = shouldHide
+    ? 'dismiss'
+    : restoring || shouldBoost
+      ? 'restore'
+      : 'unchanged';
+
+  return { action, optimistic: next, queueDismissal };
+}
+
+export function resolveReaderToggleRead(prev: ReaderReactionState): {
+  action: 'read' | 'unread';
+  optimistic: ReaderReactionState;
+} {
+  const action = prev.read ? 'unread' : 'read';
+  const clearOpenHide = action === 'unread' && isOpenHiddenReaderState(prev);
+  return {
+    action,
+    optimistic: {
+      ...prev,
+      read: !prev.read,
+      ...(clearOpenHide ? { hidden: false, hideReason: null } : {}),
+    },
+  };
+}
 
 export type TriageArticleFlags = {
   read?: boolean | number | null;
   saved?: boolean | number | null;
   hidden?: boolean | number | null;
   thumbs_up?: boolean | number | null;
+  boosted?: boolean | number | null;
   thumbs_down?: boolean | number | null;
   rejected?: boolean | number | null;
 };
@@ -110,6 +253,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
   action: TriageAction,
 ): T {
   const hasRejectedField = 'rejected' in article;
+  const hasBoostedField = 'boosted' in article;
   switch (action) {
     case 'read':
       return { ...article, read: true };
@@ -129,19 +273,28 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         thumbs_down: false,
         ...(hasRejectedField ? { rejected: false } : {}),
       };
-    case 'thumbs_up':
+    case 'thumbs_up': {
+      const wasRejected = Boolean(article.thumbs_down || article.rejected);
       return {
         ...article,
         thumbs_up: true,
+        ...(hasBoostedField && wasRejected ? { boosted: false } : {}),
         thumbs_down: false,
+        hidden: wasRejected ? false : article.hidden,
         ...(hasRejectedField ? { rejected: false } : {}),
       };
+    }
     case 'unthumbs_up':
-      return { ...article, thumbs_up: false };
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
+      };
     case 'thumbs_down':
       return {
         ...article,
         thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
         thumbs_down: true,
         hidden: true,
         ...(hasRejectedField ? { rejected: true } : {}),
@@ -150,6 +303,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
       return {
         ...article,
         thumbs_up: true,
+        ...(hasBoostedField ? { boosted: true } : {}),
         thumbs_down: false,
         hidden: false,
         ...(hasRejectedField ? { rejected: false } : {}),
@@ -256,15 +410,12 @@ export async function executeArticleTriage(options: {
   const { articleId, action, scope, visibleArticleIds, cacheSnapshot, onUndo } =
     options;
   const offlineType = toOfflineMutationType(action);
-  const sendVisibility =
-    visibleArticleIds?.length &&
-    (action === 'thumbs_down' || action === 'thumbs_up' || action === 'boost');
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
-      ...(sendVisibility ? { visibleArticleIds } : {}),
+      ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
     });
     addToast('Action queued — will sync when you’re online', 'info');
     return { mode: 'offline' };
@@ -323,7 +474,10 @@ export async function executeArticleTriage(options: {
           const undoRes = await fetchWithCsrf('/api/article-state/undo', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operationId: result.operationId }),
+            body: JSON.stringify({
+              operationId: result.operationId,
+              ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+            }),
           });
           if (undoRes.status === 401) {
             await redirectToLoginOnUnauthorized();

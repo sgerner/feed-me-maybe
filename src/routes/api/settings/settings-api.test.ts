@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { POST } from './+server';
 
@@ -183,7 +183,16 @@ describe('settings API mutations', () => {
     );
     db.prepare(
       'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-    ).run('i-1', 'article-1', 'hide', now, '{}');
+    ).run(
+      'i-1',
+      'article-1',
+      'hide',
+      now,
+      '{"preference_deltas":[{"id":"pref-2","delta":0.9}]}',
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('i-open', 'article-1', 'open', now + 1, '{}');
     db.prepare(
       'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
@@ -214,9 +223,19 @@ describe('settings API mutations', () => {
     );
 
     const result = applySettingsMutation('reset_training', 'true');
-    const interactions = db
-      .prepare('SELECT COUNT(*) as c FROM user_interactions')
+    const learningInteractions = db
+      .prepare(
+        `SELECT COUNT(*) as c FROM user_interactions
+         WHERE COALESCE(json_extract(metadata, '$.training_reset_at'), 0) = 0`,
+      )
       .get() as { c: number };
+    const preservedMarker = db
+      .prepare('SELECT id, interaction_type, metadata FROM user_interactions')
+      .all() as Array<{
+      id: string;
+      interaction_type: string;
+      metadata: string;
+    }>;
     const prefs = db
       .prepare('SELECT COUNT(*) as c FROM user_preference_memory')
       .get() as { c: number };
@@ -230,7 +249,18 @@ describe('settings API mutations', () => {
       .get('article-1') as Record<string, number>;
 
     expect(result.success).toBe(true);
-    expect(interactions.c).toBe(0);
+    expect(learningInteractions.c).toBe(0);
+    expect(preservedMarker).toHaveLength(1);
+    expect(preservedMarker[0]).toMatchObject({
+      id: 'i-1',
+      interaction_type: 'hide',
+    });
+    const markerMeta = JSON.parse(preservedMarker[0].metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(markerMeta.training_reset_at).toEqual(expect.any(Number));
+    expect(markerMeta.preference_deltas).toBeUndefined();
     expect(prefs.c).toBe(0);
     expect(aiMeta.c).toBe(1);
     expect(article.hidden).toBe(1);
@@ -550,5 +580,250 @@ describe('settings API mutations', () => {
       original_id: 'archive-test-pref',
       archive_reason: 'user_deleted',
     });
+  });
+
+  it('shows at most one net card per feature and archives and deletes both polarities on delete_pref_*', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { load } = await import('../../settings/memory/+page.server');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_preference_memory_archive').run();
+    const now = Date.now();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'net-ai-pos',
+        'topic:ai',
+        'topic',
+        'positive',
+        1.0,
+        5.4,
+        8,
+        now,
+        'Positive AI history',
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'net-ai-neg',
+        'topic:ai',
+        'topic',
+        'negative',
+        1.0,
+        1.35,
+        3,
+        now,
+        'Negative AI history',
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'tie-pos',
+        'topic:crypto',
+        'topic',
+        'positive',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'tie-neg',
+        'topic:crypto',
+        'topic',
+        'negative',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
+
+      const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
+        preferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
+
+      expect(loaded.preferences).toHaveLength(1);
+      expect(loaded.preferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
+        polarity: 'positive',
+        strength: 1,
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+
+      const deleted = applySettingsMutation('delete_pref_net-ai-pos', 'true');
+      expect(deleted.success).toBe(true);
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM user_preference_memory WHERE label = 'topic:ai'",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare(
+            "SELECT original_id, polarity, archive_reason FROM user_preference_memory_archive WHERE label = 'topic:ai' ORDER BY original_id",
+          )
+          .all(),
+      ).toEqual([
+        {
+          original_id: 'net-ai-neg',
+          polarity: 'negative',
+          archive_reason: 'user_deleted',
+        },
+        {
+          original_id: 'net-ai-pos',
+          polarity: 'positive',
+          archive_reason: 'user_deleted',
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('exposes and restores user-archived preferences in /settings/memory while blocking Migration 3 malformed rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { load } = await import('../../settings/memory/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_preference_memory_archive').run();
+    db.prepare('DELETE FROM user_interactions').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('restore-feed', 'https://example.com/r.xml', 'Restore', now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, hidden, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES ('restore-target', 'restore-feed', 'https://example.com/rt', 'Obituary: Notable Pioneer Dies at 92', 'Noisy Writer', 0, 50, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-neg-author',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      1.35,
+      4,
+      now,
+      'Avoided obituary filter',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-pos-topic',
+      'topic:distributed_systems',
+      'topic',
+      'positive',
+      0.75,
+      0.75,
+      3,
+      now,
+      'Saved topic',
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-mig3-phrase',
+      'phrase:bad:legacy',
+      'phrase',
+      'positive',
+      0.8,
+      2,
+      now,
+      '',
+      now,
+      "type = 'phrase' OR label contains a malformed object/string value",
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-malformed-label',
+      'topic:[object Object]',
+      'topic',
+      'positive',
+      0.8,
+      2,
+      now,
+      '',
+      now,
+      'user_deleted',
+      now,
+    );
+
+    applySettingsMutation('delete_pref_pref-neg-author', 'true');
+    applySettingsMutation('reset_training', 'true');
+
+    const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
+      preferences: Array<{ id: string }>;
+      archivedPreferences: Array<{ id: string }>;
+    };
+    expect(loaded.preferences).toHaveLength(0);
+    expect(loaded.archivedPreferences.map((p) => p.id).sort()).toEqual([
+      'pref-neg-author',
+      'pref-pos-topic',
+    ]);
+
+    expect(
+      applySettingsMutation('restore_pref_legacy-mig3-phrase', 'true').success,
+    ).toBe(false);
+    expect(
+      applySettingsMutation('restore_pref_legacy-malformed-label', 'true')
+        .success,
+    ).toBe(false);
+
+    expect(
+      applySettingsMutation('restore_pref_pref-neg-author', 'true').success,
+    ).toBe(true);
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('restore-target'),
+    ).toEqual({ hidden: 1 });
+
+    expect(
+      applySettingsMutation('restore_archived_training', 'true').success,
+    ).toBe(true);
+    expect(
+      (
+        db
+          .prepare('SELECT id FROM user_preference_memory ORDER BY id ASC')
+          .all() as Array<{ id: string }>
+      ).map((r) => r.id),
+    ).toEqual(['pref-neg-author', 'pref-pos-topic']);
   });
 });

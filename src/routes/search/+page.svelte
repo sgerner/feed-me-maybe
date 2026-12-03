@@ -61,6 +61,7 @@
     read?: boolean | null;
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
     rejected?: boolean | null;
   };
@@ -233,6 +234,9 @@
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      ...(article.boosted !== undefined
+        ? { boosted: Boolean(article.boosted) }
+        : {}),
       thumbs_down: Boolean(
         article.thumbsDown ?? article.thumbs_down ?? article.rejected,
       ),
