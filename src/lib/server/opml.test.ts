@@ -400,47 +400,49 @@ describe('parseOpml', () => {
     const now = Date.now();
     const roundTripUrl = 'https://remove-opml.example/feed.xml';
 
-    db.prepare(
-      `INSERT INTO feeds (
-        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
-      ) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)`,
-    ).run(
-      'remove-opml-feed',
-      roundTripUrl,
-      'Remove Selector Feed',
-      'article .story-body',
-      '.ad-slot, [data-widget="newsletter"]',
-      now,
-      now,
-    );
+    try {
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)`,
+      ).run(
+        'remove-opml-feed',
+        roundTripUrl,
+        'Remove Selector Feed',
+        'article .story-body',
+        '.ad-slot, [data-widget="newsletter"]',
+        now,
+        now,
+      );
 
-    const exported = exportOpml();
-    expect(exported).toContain(
-      'fmmRemoveSelector=".ad-slot, [data-widget=&quot;newsletter&quot;]"',
-    );
+      const exported = exportOpml();
+      expect(exported).toContain(
+        'fmmRemoveSelector=".ad-slot, [data-widget=&quot;newsletter&quot;]"',
+      );
 
-    db.prepare('DELETE FROM feeds WHERE id = ?').run('remove-opml-feed');
-    expect(importOpml(exported)).toEqual({
-      imported: 1,
-      added: 1,
-      updated: 0,
-      unchanged: 10,
-      errors: [],
-    });
+      db.prepare('DELETE FROM feeds WHERE id = ?').run('remove-opml-feed');
+      expect(importOpml(exported)).toEqual({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 10,
+        errors: [],
+        updatedFeeds: [],
+      });
 
-    expect(
-      db
-        .prepare(
-          'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
-        )
-        .get(roundTripUrl),
-    ).toEqual({
-      fetch_full_text: 1,
-      css_selector: 'article .story-body',
-      remove_selector: '.ad-slot, [data-widget="newsletter"]',
-    });
+      expect(
+        db
+          .prepare(
+            'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+          )
+          .get(roundTripUrl),
+      ).toEqual({
+        fetch_full_text: 1,
+        css_selector: 'article .story-body',
+        remove_selector: '.ad-slot, [data-widget="newsletter"]',
+      });
 
-    const minifluxRewriteOpml = `<?xml version="1.0" encoding="UTF-8"?>
+      const minifluxRewriteOpml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
     <outline text="Miniflux Remove Single" xmlUrl="https://miniflux-remove-1.example/rss" crawler="true" scraper_rules="article" rewrite_rules='remove(".ads, #sidebar")' />
@@ -448,68 +450,78 @@ describe('parseOpml', () => {
     <outline text="Miniflux Invalid Remove" xmlUrl="https://miniflux-remove-bad.example/rss" rewrite_rules='remove("div[")' />
   </body>
 </opml>`;
-    expect(importOpml(minifluxRewriteOpml)).toEqual({
-      imported: 3,
-      added: 3,
-      updated: 0,
-      unchanged: 0,
-      errors: [],
-    });
+      expect(importOpml(minifluxRewriteOpml)).toEqual({
+        imported: 3,
+        added: 3,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+        updatedFeeds: [],
+      });
 
-    expect(
-      db
-        .prepare(
-          'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
-        )
-        .get('https://miniflux-remove-1.example/rss'),
-    ).toEqual({
-      fetch_full_text: 1,
-      css_selector: 'article',
-      remove_selector: '.ads, #sidebar',
-    });
-    expect(
-      db
-        .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
-        .get('https://miniflux-remove-2.example/rss'),
-    ).toEqual({
-      remove_selector: '.newsletter-box, .share-links',
-    });
-    expect(
-      db
-        .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
-        .get('https://miniflux-remove-bad.example/rss'),
-    ).toEqual({
-      remove_selector: '',
-    });
+      expect(
+        db
+          .prepare(
+            'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+          )
+          .get('https://miniflux-remove-1.example/rss'),
+      ).toEqual({
+        fetch_full_text: 1,
+        css_selector: 'article',
+        remove_selector: '.ads, #sidebar',
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get('https://miniflux-remove-2.example/rss'),
+      ).toEqual({
+        remove_selector: '.newsletter-box, .share-links',
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get('https://miniflux-remove-bad.example/rss'),
+      ).toEqual({
+        remove_selector: '',
+      });
 
-    // Re-importing with updated fmmRemoveSelector merges into existing feed (#263)
-    const mergeRemoveOpml = `<?xml version="1.0" encoding="UTF-8"?>
+      // Re-importing with updated fmmRemoveSelector merges into existing feed (#263)
+      const mergeRemoveOpml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
     <outline text="Remove Selector Feed" xmlUrl="${roundTripUrl}" fmmRemoveSelector=".promo-banner" />
   </body>
 </opml>`;
-    expect(importOpml(mergeRemoveOpml)).toEqual({
-      imported: 1,
-      added: 0,
-      updated: 1,
-      unchanged: 0,
-      errors: [],
-    });
-    expect(
-      db
-        .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
-        .get(roundTripUrl),
-    ).toEqual({
-      remove_selector: '.promo-banner',
-    });
-
-    db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?, ?)').run(
-      roundTripUrl,
-      'https://miniflux-remove-1.example/rss',
-      'https://miniflux-remove-2.example/rss',
-      'https://miniflux-remove-bad.example/rss',
-    );
+      expect(importOpml(mergeRemoveOpml)).toMatchObject({
+        imported: 1,
+        added: 0,
+        updated: 1,
+        unchanged: 0,
+        errors: [],
+        updatedFeeds: [
+          expect.objectContaining({
+            enabled: true,
+            title: 'Remove Selector Feed',
+            category: '',
+            openMode: null,
+          }),
+        ],
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get(roundTripUrl),
+      ).toEqual({
+        remove_selector: '.promo-banner',
+      });
+    } finally {
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?, ?)').run(
+        roundTripUrl,
+        'https://miniflux-remove-1.example/rss',
+        'https://miniflux-remove-2.example/rss',
+        'https://miniflux-remove-bad.example/rss',
+      );
+    }
   });
 
   it('exports and round-trips Object.prototype category names without crashing', async () => {
@@ -1796,9 +1808,7 @@ describe('parseOpml', () => {
         "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
       )
       .all(minifluxFeed.id) as Array<{ payload: string }>;
-    expect(
-      queuedOpmlBackfill.map((r) => JSON.parse(r.payload)),
-    ).toEqual([
+    expect(queuedOpmlBackfill.map((r) => JSON.parse(r.payload))).toEqual([
       {
         articleId: 'miniflux-unread-1',
         feedId: minifluxFeed.id,
