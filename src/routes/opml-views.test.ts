@@ -750,5 +750,43 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(addedSection?.textContent).toContain('News');
     expect(addedSection?.textContent).toContain('Gamma Ops');
     expect(addedSection?.textContent).toContain('Ops');
+
+    // Verify refresh failure resilience: if GET /api/feeds rejects on a subsequent partial OPML import, existing addedFeeds remain intact while summary + error disclosure update
+    fetchMock.mockRejectedValueOnce(new Error('Network offline'));
+    const importBtnAgain = Array.from(
+      dom.target.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    );
+    importBtnAgain!.click();
+    await flushUi(mod);
+
+    const secondPickerOpts = mocks.openOpmlImportPicker.mock.calls[1]?.[0] as {
+      onStart?: () => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    const partialOnOfflineRefresh: OpmlImportResult = {
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 3,
+      errors: [
+        'Error importing https://example.com/private.xml: URLs with embedded credentials are not supported',
+      ],
+    };
+    secondPickerOpts.onStart?.();
+    await secondPickerOpts.onSuccess?.(partialOnOfflineRefresh);
+    await flushUi(mod);
+
+    const step2AfterRefreshError =
+      dom.target.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(step2AfterRefreshError).toContain('Step 2 of 2');
+    expect(step2AfterRefreshError).toContain('3 feeds added so far.');
+    expect(step2AfterRefreshError).toContain('1 added');
+    expect(step2AfterRefreshError).toContain('3 unchanged');
+    expect(step2AfterRefreshError).toContain('1 failed');
+    expect(dom.target.querySelector('details')?.textContent).toContain(
+      'URLs with embedded credentials are not supported',
+    );
   });
 });

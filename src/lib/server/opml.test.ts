@@ -1,7 +1,15 @@
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 vi.mock('./poller', () => ({ wakePoller: vi.fn() }));
 
-import { exportOpml, parseOpml, importOpml, OpmlValidationError } from './opml';
+import {
+  exportOpml,
+  parseOpml,
+  importOpml,
+  importOpmlDetailed,
+  OpmlValidationError,
+  parseMinifluxRemoveSelector,
+  redactUrlCredentials,
+} from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
 
@@ -1102,5 +1110,212 @@ describe('parseOpml', () => {
       .pluck()
       .get();
     expect(fetchJobCount).toBe(1);
+  });
+
+  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', () => {
+    const db = getDb();
+    const now = Date.now();
+    const fallbackFeedUrl = 'https://fallback-title.example/feed.xml';
+
+    // 1. New non-custom-title feed whose outline text is just its URL stores empty title so first fetch populates publisher title
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Tech"><outline text="${fallbackFeedUrl}" xmlUrl="${fallbackFeedUrl}" category="" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></outline></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
+
+    const inserted = db
+      .prepare(
+        'SELECT id, title, custom_title, category FROM feeds WHERE url = ?',
+      )
+      .get(fallbackFeedUrl) as {
+      id: string;
+      title: string;
+      custom_title: number;
+      category: string;
+    };
+    expect(inserted).toEqual({
+      id: expect.any(String),
+      title: '',
+      custom_title: 0,
+      category: 'Tech',
+    });
+
+    // Simulate ingester populating real publisher title and indexing an article
+    db.prepare('UPDATE feeds SET title = ? WHERE id = ?').run(
+      'Fetched Security Journal',
+      inserted.id,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'fallback-title-article',
+      inserted.id,
+      'https://fallback-title.example/post-1',
+      'Kernel Advisory',
+      now,
+      now,
+      now,
+    );
+
+    // 2. Re-importing pre-fetch FMM backup (text === xmlUrl, fmmCustomTitle="false") preserves Fetched Security Journal
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Tech"><outline text="${fallbackFeedUrl}" type="rss" xmlUrl="${fallbackFeedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></outline></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
+
+    // 3. Re-importing flat external OPML with URL fallback text also preserves Fetched Security Journal
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="https://FALLBACK-TITLE.EXAMPLE:443/feed.xml" xmlUrl="${fallbackFeedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
+
+    expect(
+      db
+        .prepare('SELECT title, category FROM feeds WHERE id = ?')
+        .get(inserted.id),
+    ).toEqual({
+      title: 'Fetched Security Journal',
+      category: 'Tech',
+    });
+    expect(
+      db
+        .prepare('SELECT feed_title FROM article_search WHERE article_id = ?')
+        .get('fallback-title-article'),
+    ).toEqual({
+      feed_title: 'Fetched Security Journal',
+    });
+
+    // 4. Duplicate outlines in one OPML that enable then re-disable a paused feed do not leave queued resume work
+    const flipUrl = 'https://flip-resume.example/rss.xml';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, 0, 1, ?, ?)`,
+    ).run('flip-resume-feed', flipUrl, 'Flip Feed', now - 30_000, now - 30_000);
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(
+      'flip-resume-article',
+      'flip-resume-feed',
+      'https://flip-resume.example/p1',
+      'Flip Post',
+      now - 30_000,
+      now - 30_000,
+      now - 30_000,
+    );
+
+    const flipSummary = importOpmlDetailed(
+      `<opml version="1.0"><body>
+        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+      </body></opml>`,
+    );
+    expect(flipSummary.updatedFeeds).toEqual([
+      {
+        id: 'flip-resume-feed',
+        enabled: false,
+        title: 'Flip Feed',
+        openMode: null,
+      },
+    ]);
+    const flipCrawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+      )
+      .pluck()
+      .get();
+    expect(flipCrawlCount).toBe(0);
+  });
+
+  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials and FreshRSS auth attributes (#172)', () => {
+    const opmlWithRulesAndAuth = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="Miniflux Cleaned Feed"
+      xmlUrl="https://miniflux-rules.example/rss"
+      fmmRemoveSelector=".promo-banner"
+      rewrite_rules='add_image_title|remove(".ads, #sidebar")|remove(".newsletter-box")'
+      fmmUserAgent="FeedMeMaybeBot/1.0"
+    />
+    <outline
+      text="FreshRSS Cookie Feed"
+      xmlUrl="https://freshrss-auth.example/feed.xml"
+      frss:CURLOPT_USERAGENT="FreshRSS/1.24"
+      frss:CURLOPT_COOKIE="session=super-secret-cookie; theme=dark"
+    />
+    <outline
+      text="Embedded Credential Public Feed"
+      xmlUrl="https://reader:leak-me-not@example.com/private-rss.xml"
+    />
+    <outline
+      text="Embedded Credential Private Feed"
+      xmlUrl="http://admin:top-secret-pass@127.0.0.1/internal.xml"
+    />
+  </body>
+</opml>`;
+
+    const parsed = parseOpml(opmlWithRulesAndAuth);
+    expect(parsed[0]).toMatchObject({
+      text: 'Miniflux Cleaned Feed',
+      fmmRemoveSelector: '.promo-banner',
+      rewriteRules:
+        'add_image_title|remove(".ads, #sidebar")|remove(".newsletter-box")',
+      fmmUserAgent: 'FeedMeMaybeBot/1.0',
+    });
+    expect(parsed[1]).toMatchObject({
+      text: 'FreshRSS Cookie Feed',
+      frssUserAgent: 'FreshRSS/1.24',
+      frssCookie: 'session=super-secret-cookie; theme=dark',
+    });
+
+    expect(parseMinifluxRemoveSelector(parsed[0].rewriteRules)).toBe(
+      '.ads, #sidebar, .newsletter-box',
+    );
+    expect(
+      parseMinifluxRemoveSelector('replace("remove(\\"not-a-rule\\")"|"safe")'),
+    ).toBe('');
+    expect(parseMinifluxRemoveSelector('remove("div[")')).toBe('');
+
+    expect(
+      redactUrlCredentials('https://reader:leak-me-not@example.com/feed.xml'),
+    ).toBe('https://example.com/feed.xml');
+
+    const detailed = importOpmlDetailed(opmlWithRulesAndAuth);
+    expect(detailed.added).toBe(2);
+    expect(detailed.errors).toEqual([
+      'Error importing https://example.com/private-rss.xml: URLs with embedded credentials are not supported',
+      'Error importing http://127.0.0.1/internal.xml: URLs with embedded credentials are not supported',
+    ]);
+
+    const serializedPayload = JSON.stringify(detailed);
+    expect(serializedPayload).not.toContain('leak-me-not');
+    expect(serializedPayload).not.toContain('top-secret-pass');
+    expect(serializedPayload).not.toContain('super-secret-cookie');
   });
 });

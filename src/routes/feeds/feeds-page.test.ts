@@ -1088,6 +1088,26 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       true,
     );
     expect(document.activeElement).toBe(detailsEl?.querySelector('summary'));
+
+    // Refresh failure during onImported does not throw or wipe structured OPML summary and error disclosure
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+    await expect(callOptions.onImported?.()).resolves.toBeUndefined();
+    await flushUi();
+    expect(target.textContent).toContain('2 added');
+    expect(target.textContent).toContain('3 failed');
+    expect(
+      Array.from(detailsEl!.querySelectorAll('li')).map((li) =>
+        li.textContent?.trim(),
+      ),
+    ).toEqual(allErrors);
+
+    // Dismissing the OPML summary card clears it and restores focus to Import OPML
+    const dismissButton = findButtonByText(target, 'Dismiss');
+    dismissButton.focus();
+    dismissButton.click();
+    await flushUi();
+    expect(target.querySelector('details')).toBeNull();
+    expect(document.activeElement).toBe(importButton);
   });
 
   it('manages focus across inline category Edit, Cancel, Escape, Save, Enter, and filter-hidden fallbacks', async () => {

@@ -172,8 +172,13 @@ export interface OpmlOutline {
   fmmUseProxy?: string;
   fmmFetchFullText?: string;
   fmmCssSelector?: string;
+  fmmRemoveSelector?: string;
+  fmmUserAgent?: string;
+  frssUserAgent?: string;
+  frssCookie?: string;
   crawler?: string;
   scraperRules?: string;
+  rewriteRules?: string;
   fmmOpenMode?: string;
   fmmEnabled?: string;
   fmmPollIntervalMins?: string;
@@ -554,9 +559,13 @@ export function parseOpml(xml: string): OpmlOutline[] {
 
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
-      const rawCategory = getAttr(child, 'category');
+      const explicitCategory = getAttr(child, 'category');
       const category =
-        rawCategory !== undefined ? rawCategory.trim() : inheritedCategory;
+        explicitCategory !== undefined
+          ? explicitCategory.trim() !== ''
+            ? explicitCategory.trim()
+            : (inheritedCategory ?? '')
+          : inheritedCategory;
       const hasOutlineChildren = Array.from(child.children).some(
         (grandChild) => grandChild.localName.toLowerCase() === 'outline',
       );
@@ -569,9 +578,19 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmUseProxy = getAttr(child, 'fmmUseProxy');
         const fmmFetchFullText = getAttr(child, 'fmmFetchFullText');
         const fmmCssSelector = getAttr(child, 'fmmCssSelector');
+        const fmmRemoveSelector = getAttr(child, 'fmmRemoveSelector');
+        const fmmUserAgent = getAttr(child, 'fmmUserAgent');
+        const frssUserAgent =
+          getAttr(child, 'frss:CURLOPT_USERAGENT') ??
+          getAttr(child, 'CURLOPT_USERAGENT');
+        const frssCookie =
+          getAttr(child, 'frss:CURLOPT_COOKIE') ??
+          getAttr(child, 'CURLOPT_COOKIE');
         const crawler = getAttr(child, 'crawler');
         const scraperRules =
           getAttr(child, 'scraper_rules') ?? getAttr(child, 'scraperRules');
+        const rewriteRules =
+          getAttr(child, 'rewrite_rules') ?? getAttr(child, 'rewriteRules');
         const fmmOpenMode = getAttr(child, 'fmmOpenMode');
         const fmmEnabled = getAttr(child, 'fmmEnabled');
         const fmmPollIntervalMins = getAttr(child, 'fmmPollIntervalMins');
@@ -587,8 +606,13 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
           ...(fmmFetchFullText !== undefined ? { fmmFetchFullText } : {}),
           ...(fmmCssSelector !== undefined ? { fmmCssSelector } : {}),
+          ...(fmmRemoveSelector !== undefined ? { fmmRemoveSelector } : {}),
+          ...(fmmUserAgent !== undefined ? { fmmUserAgent } : {}),
+          ...(frssUserAgent !== undefined ? { frssUserAgent } : {}),
+          ...(frssCookie !== undefined ? { frssCookie } : {}),
           ...(crawler !== undefined ? { crawler } : {}),
           ...(scraperRules !== undefined ? { scraperRules } : {}),
+          ...(rewriteRules !== undefined ? { rewriteRules } : {}),
           ...(fmmOpenMode !== undefined ? { fmmOpenMode } : {}),
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
           ...(fmmPollIntervalMins !== undefined ? { fmmPollIntervalMins } : {}),
@@ -629,6 +653,150 @@ function parseOpmlPollInterval(value: string | undefined): number | null {
   return parsed;
 }
 
+export function parseMinifluxRemoveSelector(
+  rewriteRules: string | undefined,
+): string {
+  if (!rewriteRules || !rewriteRules.trim()) return '';
+  const selectors: string[] = [];
+  let i = 0;
+  const n = rewriteRules.length;
+
+  while (i < n) {
+    const ch = rewriteRules[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < n && rewriteRules[i] !== quote) {
+        if (rewriteRules[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    const match = /^remove\s*\(/i.exec(rewriteRules.slice(i));
+    const prevChar = i > 0 ? rewriteRules[i - 1] : '';
+    if (match && !/[A-Za-z0-9_-]/.test(prevChar)) {
+      let j = i + match[0].length;
+      while (j < n && /\s/.test(rewriteRules[j])) j += 1;
+      if (j < n && (rewriteRules[j] === '"' || rewriteRules[j] === "'")) {
+        const quote = rewriteRules[j];
+        j += 1;
+        let arg = '';
+        while (j < n && rewriteRules[j] !== quote) {
+          if (rewriteRules[j] === '\\' && j + 1 < n) {
+            j += 1;
+          }
+          arg += rewriteRules[j];
+          j += 1;
+        }
+        if (j < n && rewriteRules[j] === quote) {
+          j += 1;
+          while (j < n && /\s/.test(rewriteRules[j])) j += 1;
+          if (j < n && rewriteRules[j] === ')') {
+            const validated = validateCssSelector(arg);
+            if (validated.valid && validated.normalized) {
+              selectors.push(validated.normalized);
+            }
+            i = j + 1;
+            continue;
+          }
+        }
+      } else {
+        let depth = 1;
+        let arg = '';
+        while (j < n && depth > 0) {
+          if (rewriteRules[j] === '(') depth += 1;
+          else if (rewriteRules[j] === ')') {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+          arg += rewriteRules[j];
+          j += 1;
+        }
+        if (depth === 0) {
+          const validated = validateCssSelector(arg);
+          if (validated.valid && validated.normalized) {
+            selectors.push(validated.normalized);
+          }
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  if (selectors.length === 0) return '';
+  const combined = validateCssSelector(selectors.join(', '));
+  return combined.valid ? combined.normalized : '';
+}
+
+export function redactUrlCredentials(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!parsed.username && !parsed.password) return rawUrl;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href;
+  } catch {
+    return rawUrl.replace(/\/\/[^/@]+@/g, '//');
+  }
+}
+
+function parseHttpXmlUrl(value: string): URL | null {
+  if (!value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function isFallbackUrlTitle(
+  text: string | undefined,
+  rawXmlUrl: string,
+  normalizedFeedUrl: string,
+  storedUrl: string,
+  existingUrl: string,
+): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed === rawXmlUrl.trim() ||
+    trimmed === normalizedFeedUrl ||
+    trimmed === storedUrl ||
+    trimmed === existingUrl
+  ) {
+    return true;
+  }
+  const safe = safeHttpUrl(trimmed);
+  if (!safe) return false;
+  try {
+    const normalizedTextUrl = normalizeFeedUrl(safe);
+    if (
+      normalizedTextUrl === normalizedFeedUrl ||
+      normalizedTextUrl === storedUrl ||
+      normalizedTextUrl === existingUrl
+    ) {
+      return true;
+    }
+    if (isRedditUrl(normalizedTextUrl)) {
+      const redditNormalized = normalizeRedditUrl(normalizedTextUrl);
+      if (redditNormalized?.normalizedUrl === storedUrl) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 function resolveUpdatedHttpUrl(
   rawValue: string | undefined,
   existingUrl: string,
@@ -647,6 +815,7 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
   const addedFeedIds = new Set<string>();
   const updatedFeedIds = new Set<string>();
   const unchangedFeedIds = new Set<string>();
+  const needsResumeReconcile = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
   const errors: string[] = [];
@@ -658,6 +827,8 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
         status: 'updated';
         feedId: string;
         wakePoller: boolean;
+        reEnabled: boolean;
+        disabledNow: boolean;
         updatedFeed: UpdatedOpmlFeedSummary;
       }
     | { status: 'unchanged'; feedId: string; wakePoller: false };
@@ -665,13 +836,19 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
       if (outline.xmlUrl === undefined) continue;
-      const rawUrlLabel =
-        outline.xmlUrl.trim() || outline.text || '(missing URL)';
+      const rawXmlUrl = outline.xmlUrl;
+      const rawUrlLabel = rawXmlUrl.trim()
+        ? redactUrlCredentials(rawXmlUrl.trim())
+        : outline.text
+          ? redactUrlCredentials(outline.text)
+          : '(missing URL)';
       try {
         const outcome = db.transaction((): OutlineOutcome => {
-          const safeUrl = safeHttpUrl(outline.xmlUrl);
-          if (!safeUrl) throw new Error('Feed URL must use http or https');
-          const feedUrl = normalizeFeedUrl(validatePublicUrl(safeUrl).href);
+          const parsedXmlUrl = parseHttpXmlUrl(rawXmlUrl);
+          if (!parsedXmlUrl) throw new Error('Feed URL must use http or https');
+          const feedUrl = normalizeFeedUrl(
+            validatePublicUrl(parsedXmlUrl).href,
+          );
 
           const redditSource = isRedditUrl(feedUrl)
             ? normalizeRedditUrl(feedUrl)
@@ -720,9 +897,14 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               if (
                 outline.text &&
                 !(
-                  existingTitle === '' &&
-                  outline.text === outline.xmlUrl &&
-                  !nextCustomTitle
+                  !nextCustomTitle &&
+                  isFallbackUrlTitle(
+                    outline.text,
+                    rawXmlUrl,
+                    feedUrl,
+                    storedUrl,
+                    existing.url,
+                  )
                 )
               ) {
                 nextTitle = outline.text;
@@ -731,7 +913,13 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               nextCustomTitle = 0;
               if (
                 outline.text &&
-                !(existingTitle === '' && outline.text === outline.xmlUrl)
+                !isFallbackUrlTitle(
+                  outline.text,
+                  rawXmlUrl,
+                  feedUrl,
+                  storedUrl,
+                  existing.url,
+                )
               ) {
                 nextTitle = outline.text;
               }
@@ -934,19 +1122,18 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }
 
-            let needsPollerWake = false;
-            if (reEnabled && Boolean(nextEnabled)) {
-              reconcileResumedFeeds([existing.id], { now, db });
-              needsPollerWake = true;
-            } else if (useProxyChanged && Boolean(nextEnabled)) {
+            const needsPollerWake =
+              (useProxyChanged || reEnabled) && Boolean(nextEnabled);
+            if (useProxyChanged && !reEnabled && Boolean(nextEnabled)) {
               enqueueFeedFetch(existing.id, { force: true, now });
-              needsPollerWake = true;
             }
 
             return {
               status: 'updated',
               feedId: existing.id,
               wakePoller: needsPollerWake,
+              reEnabled,
+              disabledNow,
               updatedFeed: {
                 id: existing.id,
                 enabled: Boolean(nextEnabled),
@@ -977,6 +1164,17 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             Boolean(outline.text?.trim())
               ? 1
               : 0;
+          const initialTitle =
+            !customTitle &&
+            isFallbackUrlTitle(
+              outline.text,
+              rawXmlUrl,
+              feedUrl,
+              storedUrl,
+              storedUrl,
+            )
+              ? ''
+              : outline.text || '';
           const openMode =
             outline.fmmOpenMode && isArticleOpenMode(outline.fmmOpenMode)
               ? outline.fmmOpenMode
@@ -995,7 +1193,7 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
           ).run(
             id,
             storedUrl,
-            outline.text || '',
+            initialTitle,
             outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
             safeHttpUrl(outline.fmmIconUrl) || '',
@@ -1033,6 +1231,11 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             unchangedFeedIds.delete(outcome.feedId);
             updatedFeedMap.set(outcome.feedId, outcome.updatedFeed);
           }
+          if (outcome.disabledNow) {
+            needsResumeReconcile.delete(outcome.feedId);
+          } else if (outcome.reEnabled) {
+            needsResumeReconcile.add(outcome.feedId);
+          }
           if (outcome.wakePoller) shouldWakePoller = true;
         } else if (outcome.status === 'unchanged') {
           if (
@@ -1046,6 +1249,11 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
         const message = err instanceof Error ? err.message : 'Unknown error';
         errors.push(`Error importing ${rawUrlLabel}: ${message}`);
       }
+    }
+
+    if (needsResumeReconcile.size > 0) {
+      reconcileResumedFeeds([...needsResumeReconcile], { now: Date.now(), db });
+      shouldWakePoller = true;
     }
   });
   importTx();
