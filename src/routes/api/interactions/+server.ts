@@ -98,6 +98,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
   const articleId = rawArticleId.trim();
   const visibleArticleIds = readVisibleArticleIds(body.visibleArticleIds);
+  const hideOnOpen =
+    typeof body.hideOnOpen === 'boolean' ? body.hideOnOpen : undefined;
   const rawQueuedAt =
     typeof body.queuedAt === 'number'
       ? body.queuedAt
@@ -154,6 +156,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ? { idempotencyKey: resolvedIdempotencyKey }
           : {}),
         ...(hasOfflineProtocol && queuedAt !== undefined ? { queuedAt } : {}),
+        ...(action === 'open' && hideOnOpen !== undefined
+          ? { hideOnOpen }
+          : {}),
         ...(type === 'thumbs_down' || type === 'thumbs_up' || type === 'boost'
           ? visibleArticleIds.length
             ? { visibleArticleIds }

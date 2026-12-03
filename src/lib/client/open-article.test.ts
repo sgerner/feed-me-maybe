@@ -220,6 +220,7 @@ describe('submitArticleOpenIntent', () => {
         articleId: 'article-ext-1',
         type: 'open',
         idempotencyKey: 'article-ext-1:fixed-key',
+        hideOnOpen: true,
       }),
       keepalive: true,
     });
@@ -236,7 +237,7 @@ describe('submitArticleOpenIntent', () => {
     expect(onSynced).toHaveBeenCalledOnce();
   });
 
-  it('queues idempotent open (never implicit read) when offline or when online fetch fails', async () => {
+  it('queues idempotent open (never implicit read) with preserved idempotencyKey, queuedAt, and hideOnOpen when offline or when online fetch fails', async () => {
     const enqueueMutation = vi.fn(async () => ({}));
     const applyCachedMutation = vi.fn(async () => undefined);
 
@@ -244,35 +245,63 @@ describe('submitArticleOpenIntent', () => {
       scope: 'user-1',
       article: sampleArticle,
       hideOnOpen: true,
+      idempotencyKey: 'article-ext-1:offline-key',
+      queuedAt: 10_500,
       isOnline: false,
       applyCachedMutation: applyCachedMutation as never,
       enqueueMutation: enqueueMutation as never,
     });
 
-    expect(offlineResult.mode).toBe('queued');
+    expect(offlineResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'article-ext-1:offline-key',
+    });
     expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'article-ext-1',
       type: 'open',
+      idempotencyKey: 'article-ext-1:offline-key',
+      queuedAt: 10_500,
       hideOnOpen: true,
       articleSnapshot: sampleArticle,
     });
 
     enqueueMutation.mockClear();
+    let seenOnlineIdempotencyHeader: string | null = null;
+    let seenOnlineBody: Record<string, unknown> | null = null;
     const failedOnlineResult = await submitArticleOpenIntent({
       scope: 'user-1',
       article: sampleArticle,
       hideOnOpen: false,
+      queuedAt: 20_750,
       isOnline: true,
-      fetchImpl: async () => new Response('Server error', { status: 502 }),
+      fetchImpl: async (_input, init) => {
+        seenOnlineIdempotencyHeader = new Headers(init?.headers).get(
+          'Idempotency-Key',
+        );
+        seenOnlineBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+          string,
+          unknown
+        >;
+        return new Response('Server error', { status: 502 });
+      },
       applyCachedMutation: applyCachedMutation as never,
       enqueueMutation: enqueueMutation as never,
     });
 
     expect(failedOnlineResult.mode).toBe('queued');
     expect(applyCachedMutation).not.toHaveBeenCalled();
+    expect(seenOnlineIdempotencyHeader).toBe(failedOnlineResult.idempotencyKey);
+    expect(seenOnlineBody).toEqual({
+      articleId: 'article-ext-1',
+      type: 'open',
+      idempotencyKey: failedOnlineResult.idempotencyKey,
+      hideOnOpen: false,
+    });
     expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'article-ext-1',
       type: 'open',
+      idempotencyKey: failedOnlineResult.idempotencyKey,
+      queuedAt: 20_750,
       hideOnOpen: false,
       articleSnapshot: sampleArticle,
     });

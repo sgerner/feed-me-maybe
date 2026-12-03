@@ -1,28 +1,34 @@
-import { replayOfflineMutations, requestOfflineBackgroundSync } from './outbox';
-import { refreshOfflineArticleBodies } from './store';
+import { normalizeOfflineScope } from './db';
+import {
+  getOfflineSyncStatus,
+  getSnapshotRefreshInFlight,
+  onOutboxDismissed,
+  refreshCachedSnapshot,
+  replayOfflineMutations,
+  requestOfflineBackgroundSync,
+  resetPendingOfflineMutations,
+} from './outbox';
 import type { OfflineReplayResult } from './types';
 
 export function installOfflineSync(
   userScope: string,
-  options: { onReplay?: (result: OfflineReplayResult) => void } = {},
+  options: {
+    onReplay?: (result: OfflineReplayResult) => void;
+    fetchImpl?: typeof fetch;
+  } = {},
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
 
+  const normalizedScope = normalizeOfflineScope(userScope);
   let replaying = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastSnapshotRefreshAt = 0;
-  let snapshotRefresh: Promise<boolean> | undefined;
   let retryExpiredSession = true;
   let sawBlockedReplay = false;
 
   const refreshSnapshot = (force = false) => {
-    if (navigator.onLine === false || snapshotRefresh) return;
-    const now = Date.now();
-    if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) return;
-    lastSnapshotRefreshAt = now;
-    snapshotRefresh = refreshOfflineArticleBodies(userScope).catch(() => false);
-    void snapshotRefresh.finally(() => {
-      snapshotRefresh = undefined;
+    void refreshCachedSnapshot(normalizedScope, {
+      force,
+      fetchImpl: options.fetchImpl,
     });
   };
 
@@ -46,7 +52,7 @@ export function installOfflineSync(
     );
   };
 
-  const replay = (forceSnapshot = false) => {
+  const replay = (forceSnapshot = false, wakePendingBackoff = false) => {
     if (
       replaying ||
       navigator.onLine === false ||
@@ -58,16 +64,34 @@ export function installOfflineSync(
     clearRetryTimer();
     void (async () => {
       try {
-        await snapshotRefresh;
+        await getSnapshotRefreshInFlight(normalizedScope);
+        if (wakePendingBackoff) {
+          await resetPendingOfflineMutations(normalizedScope);
+        }
         const shouldRetryUnauthorized = retryExpiredSession;
         retryExpiredSession = false;
-        const result = await replayOfflineMutations(userScope, {
+        const result = await replayOfflineMutations(normalizedScope, {
+          fetchImpl: options.fetchImpl,
           retryUnauthorized: shouldRetryUnauthorized,
         });
         sawBlockedReplay = result.blocked > 0;
         options.onReplay?.(result);
         scheduleRetry(result);
-        refreshSnapshot(forceSnapshot || result.synced > 0);
+        const statusAfterReplay =
+          result.blocked > 0
+            ? await getOfflineSyncStatus(normalizedScope)
+            : null;
+        const hasNonAuthBlocked = Boolean(
+          statusAfterReplay &&
+          result.blocked > 0 &&
+          !statusAfterReplay.needsSignIn,
+        );
+        refreshSnapshot(
+          forceSnapshot ||
+            result.synced > 0 ||
+            result.conflicts > 0 ||
+            hasNonAuthBlocked,
+        );
       } finally {
         replaying = false;
       }
@@ -80,7 +104,7 @@ export function installOfflineSync(
     if (sawBlockedReplay) {
       retryExpiredSession = true;
     }
-    replay(true);
+    replay(true, true);
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -92,6 +116,11 @@ export function installOfflineSync(
     }
     replay();
   };
+  const unsubscribeDismissed = onOutboxDismissed((detail) => {
+    if (!detail.refreshed && detail.scope === normalizedScope) {
+      refreshSnapshot(true);
+    }
+  });
   const handleWorkerMessage = (event: MessageEvent<unknown>) => {
     const message = event.data as {
       type?: string;
@@ -100,15 +129,20 @@ export function installOfflineSync(
     } | null;
     if (
       message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      message.scope === userScope &&
+      message.scope === normalizedScope &&
       message.result
     ) {
       options.onReplay?.(message.result);
+      scheduleRetry(message.result);
+      if (message.result.synced > 0 || message.result.conflicts > 0) {
+        refreshSnapshot(true);
+      }
       return;
     }
     if (
       message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
-      (!message.scope || message.scope === userScope)
+      (!message.scope ||
+        normalizeOfflineScope(message.scope) === normalizedScope)
     ) {
       replay();
     }
@@ -118,10 +152,11 @@ export function installOfflineSync(
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
-  void requestOfflineBackgroundSync(userScope);
+  void requestOfflineBackgroundSync(normalizedScope);
 
   return () => {
     window.removeEventListener('online', handleOnline);
+    unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
     navigator.serviceWorker?.removeEventListener(

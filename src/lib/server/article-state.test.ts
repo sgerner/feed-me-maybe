@@ -557,7 +557,7 @@ describe('article state foundation', () => {
       read: true,
     });
 
-    // Newer server mutation blocks older offline replay with 409
+    // Newer server mutation in the same domain blocks older offline replay with 409
     const serverTime = Date.now();
     applyArticleState({
       articleIds: ['state-a'],
@@ -566,12 +566,12 @@ describe('article state foundation', () => {
     expect(() =>
       applyArticleState({
         articleIds: ['state-a'],
-        action: 'hide',
-        idempotencyKey: 'offline:stale-hide',
+        action: 'save',
+        idempotencyKey: 'offline:stale-save',
         queuedAt: serverTime - 5000,
       }),
     ).toThrow(ArticleStateError);
-    expect(getArticleState('state-a')?.hidden).toBe(false);
+    expect(getArticleState('state-a')?.saved).toBe(false);
 
     // Recovery kind=all excludes visible items and honors cursor pagination
     const now = Date.now();
@@ -1650,5 +1650,646 @@ describe('article state foundation', () => {
       type: 'article.read',
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
+  });
+
+  it('replays offline feedback with HTTP 200 after applyPreferenceModelToArticle, open, and orthogonal updates while keeping same-domain HTTP 409 guards and independent undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const {
+      applyPreferenceModelToArticle,
+      hasExplicitHide,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { recordInteraction } = await import('./interactions');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+
+    const db = getDb();
+    const offlineActions = [
+      'save',
+      'thumbs_up',
+      'boost',
+      'thumbs_down',
+      'hide',
+      'restore',
+    ] as const;
+
+    const replayOffline = (
+      articleId: string,
+      type: string,
+      queuedAt: number,
+      keySuffix: string,
+    ) =>
+      postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': `key-${keySuffix}`,
+            'x-offline-queued-at': String(queuedAt),
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({ articleId, type, queuedAt }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    const seedNow = Date.now();
+    const insertTestArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, categories, author, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, 'Obituary remembrance article', '["Obituaries"]', ?, ?, ?, ?)`,
+    );
+
+    // Train preference memory so applyPreferenceModelToArticle auto-hides matching articles
+    insertTestArticle.run(
+      'auto-hide-train',
+      'https://example.com/auto-hide-train',
+      'Obituary: Notable Figure Dies',
+      'Disliked Author',
+      seedNow,
+      seedNow,
+      seedNow,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      updatePreferenceMemoryFromInteraction('auto-hide-train', 'thumbs_down');
+    }
+
+    // 1. Offline replays succeed (HTTP 200) after applyPreferenceModelToArticle auto-hide
+    const autoQueuedAt = Date.now() - 10_000;
+    for (const type of offlineActions) {
+      const id = `auto-hide-${type}`;
+      insertTestArticle.run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: Auto Hide ${type}`,
+        'Disliked Author',
+        seedNow,
+        seedNow,
+        seedNow,
+      );
+      applyPreferenceModelToArticle(id);
+      expect(getArticleState(id)?.hidden).toBe(true);
+      expect(hasExplicitHide(id)).toBe(false);
+    }
+
+    for (const type of offlineActions) {
+      const id = `auto-hide-${type}`;
+      const res = await replayOffline(id, type, autoQueuedAt, `auto-${type}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { operationId: string };
+
+      if (type === 'hide') {
+        expect(hasExplicitHide(id)).toBe(true);
+        const undone = undoArticleState({ operationId: body.operationId });
+        expect(undone.restoredArticleIds).toEqual([id]);
+        expect(getArticleState(id)?.hidden).toBe(true);
+        expect(hasExplicitHide(id)).toBe(false);
+      }
+    }
+    expect(getArticleState('auto-hide-save')?.saved).toBe(true);
+    expect(getArticleState('auto-hide-thumbs_up')?.thumbsUp).toBe(true);
+    expect(getArticleState('auto-hide-boost')).toMatchObject({
+      thumbsUp: true,
+      hidden: false,
+    });
+
+    // 2. Offline replays succeed (HTTP 200) after passive SSR open (with hide_on_open enabled and disabled)
+    for (const hideOnOpen of ['false', 'true'] as const) {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', ?, ?)",
+      ).run(hideOnOpen, Date.now());
+
+      for (const type of [...offlineActions, 'unread', 'read'] as const) {
+        const id = `open-${hideOnOpen}-${type}`;
+        const queuedAt = Date.now() - 10_000;
+        insertTestArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `Open ${hideOnOpen} ${type}`,
+          'Open Author',
+          seedNow,
+          seedNow,
+          seedNow,
+        );
+        recordInteraction(id, 'open');
+        const res = await replayOffline(
+          id,
+          type,
+          queuedAt,
+          `open-${hideOnOpen}-${type}`,
+        );
+        expect(res.status).toBe(200);
+      }
+    }
+
+    // 3. Orthogonal server edits allow offline replay while same-domain edits, undos, and feed clears return 409
+    insertTestArticle.run(
+      'orth-save-hide',
+      'https://example.com/orth-save-hide',
+      'Orthogonal Save Hide',
+      'Author',
+      seedNow,
+      seedNow,
+      seedNow,
+    );
+    applyArticleState({ articleIds: ['orth-save-hide'], action: 'save' });
+    expect(
+      (
+        await replayOffline(
+          'orth-save-hide',
+          'hide',
+          seedNow - 5_000,
+          'orth-hide',
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await replayOffline(
+          'orth-save-hide',
+          'unsave',
+          seedNow - 5_000,
+          'same-domain-unsave',
+        )
+      ).status,
+    ).toBe(409);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-domain',
+      'https://example.com/clear-domain.xml',
+      'Clear Domain',
+      seedNow,
+      seedNow,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'cleared-domain-item',
+      'feed-clear-domain',
+      'https://example.com/cleared-domain-item',
+      'Cleared Domain Item',
+      seedNow - 5_000,
+      seedNow - 5_000,
+      seedNow - 5_000,
+    );
+    clearFeedArticles('feed-clear-domain');
+    expect(
+      (
+        await replayOffline(
+          'cleared-domain-item',
+          'open',
+          seedNow - 5_000,
+          'cleared-open',
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await replayOffline(
+          'cleared-domain-item',
+          'thumbs_up',
+          seedNow - 5_000,
+          'cleared-like',
+        )
+      ).status,
+    ).toBe(200);
+  }, 15_000);
+
+  it('reconciles a reconnect with a conflicting bookmark and changed hide-on-open settings across replay, retry, and discard', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const {
+      buildInteractionRequest,
+      coalesceMutations,
+      requeueBlockedMutations,
+      replayMutationBatch,
+    } = await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    type OfflineMutation = import('#lib/offline/types.ts').OfflineMutation;
+
+    const db = getDb();
+    const baseTime = Date.now();
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, ?, '["systems"]', ?, ?, ?, ?, ?)`,
+    );
+
+    // Seed 3 articles for reconnect scenarios:
+    // 1. bm-server-saved: initially saved while client goes offline with hide_on_open = 'true';
+    //    client queues unsave + open(hideOnOpen: true), then server re-saves more recently and flips hide_on_open = 'false'
+    insertArticle.run(
+      'bm-server-saved',
+      'https://example.com/bm-server-saved',
+      'Conflicting Server Bookmark',
+      'Bookmark Author A',
+      1,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+    // 2. bm-server-unsaved: initially unsaved while client goes offline with hide_on_open = 'false';
+    //    client queues save + open(hideOnOpen: false), then server explicitly unsaves more recently and flips hide_on_open = 'true'
+    insertArticle.run(
+      'bm-server-unsaved',
+      'https://example.com/bm-server-unsaved',
+      'Conflicting Unsaved Bookmark',
+      'Bookmark Author B',
+      1,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+    // 3. open-captured-hide: unsaved article opened offline when hide_on_open = 'true',
+    //    while server marks unread more recently AND flips hide_on_open = 'false'
+    insertArticle.run(
+      'open-captured-hide',
+      'https://example.com/open-captured-hide',
+      'Captured Open Intent',
+      'Bookmark Author C',
+      0,
+      null,
+      baseTime - 20_000,
+      baseTime - 20_000,
+      baseTime - 20_000,
+    );
+
+    const offlineQueuedAt = baseTime - 10_000;
+    let outbox: OfflineMutation[] = coalesceMutations([
+      {
+        id: 'm-1-unsave',
+        idempotencyKey: 'idem-1-unsave',
+        scope: 'reader',
+        articleId: 'bm-server-saved',
+        type: 'unsave',
+        dedupeKey: mutationDedupeKey('bm-server-saved', 'unsave'),
+        sequence: 1,
+        queuedAt: offlineQueuedAt,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt,
+        state: 'pending',
+      },
+      {
+        id: 'm-2-open-a',
+        idempotencyKey: 'idem-2-open-a',
+        scope: 'reader',
+        articleId: 'bm-server-saved',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('bm-server-saved', 'open'),
+        sequence: 2,
+        queuedAt: offlineQueuedAt + 10,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 10,
+        state: 'pending',
+        hideOnOpen: true,
+      },
+      {
+        id: 'm-3-save-b',
+        idempotencyKey: 'idem-3-save-b',
+        scope: 'reader',
+        articleId: 'bm-server-unsaved',
+        type: 'save',
+        dedupeKey: mutationDedupeKey('bm-server-unsaved', 'save'),
+        sequence: 3,
+        queuedAt: offlineQueuedAt + 20,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 20,
+        state: 'pending',
+      },
+      {
+        id: 'm-4-open-b',
+        idempotencyKey: 'idem-4-open-b',
+        scope: 'reader',
+        articleId: 'bm-server-unsaved',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('bm-server-unsaved', 'open'),
+        sequence: 4,
+        queuedAt: offlineQueuedAt + 30,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 30,
+        state: 'pending',
+        hideOnOpen: false,
+      },
+      {
+        id: 'm-5-open-c',
+        idempotencyKey: 'idem-5-open-c',
+        scope: 'reader',
+        articleId: 'open-captured-hide',
+        type: 'open',
+        dedupeKey: mutationDedupeKey('open-captured-hide', 'open'),
+        sequence: 5,
+        queuedAt: offlineQueuedAt + 40,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt + 40,
+        state: 'pending',
+        hideOnOpen: true,
+      },
+    ]);
+
+    // Meanwhile on another device (server mutations at baseTime > offlineQueuedAt):
+    // - bm-server-saved is unsaved and explicitly re-saved on server (latest save-domain mutation > offlineQueuedAt)
+    applyArticleState({ articleIds: ['bm-server-saved'], action: 'unsave' });
+    applyArticleState({ articleIds: ['bm-server-saved'], action: 'save' });
+    // - bm-server-unsaved is explicitly unsaved on server
+    applyArticleState({ articleIds: ['bm-server-unsaved'], action: 'unsave' });
+    // - open-captured-hide has an explicit read+unread on server so read-domain conflicts
+    applyArticleState({ articleIds: ['open-captured-hide'], action: 'read' });
+    applyArticleState({ articleIds: ['open-captured-hide'], action: 'unread' });
+
+    // Server hide_on_open flips to 'true' right before reconnect (contradicting m-4-open-b's captured hideOnOpen: false)
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(Date.now());
+
+    const sendToServer = async (mutation: OfflineMutation) => {
+      const reqInit = buildInteractionRequest(mutation);
+      const res = await postInteractions({
+        request: new Request('http://localhost/api/interactions', reqInit),
+        locals: { sessionId: 'sess' },
+      } as never);
+      return {
+        ok: res.ok,
+        status: res.status,
+        error: res.ok ? undefined : await res.text(),
+      };
+    };
+
+    // Reconnect replay #1:
+    // - m-1-unsave conflicts (409) with newer server save; bm-server-saved stays saved = true
+    // - m-2-open-a succeeds (200) on orthogonal read domain; server saved = true protects bookmark from auto-hiding despite hideOnOpen: true!
+    // - m-3-save-b conflicts (409) with newer server unsave; bm-server-unsaved stays saved = false
+    // - m-4-open-b succeeds (200) on orthogonal read domain; captured hideOnOpen: false keeps bm-server-unsaved visible despite server hide_on_open = 'true'!
+    // - m-5-open-c conflicts (409) with newer server unread
+    const firstBatch = await replayMutationBatch(outbox, sendToServer, {
+      now: Date.now(),
+    });
+    expect(firstBatch).toMatchObject({
+      synced: 2,
+      conflicts: 3,
+      blocked: 0,
+      retried: 0,
+    });
+    outbox = firstBatch.updated;
+
+    expect(getArticleState('bm-server-saved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('bm-server-unsaved')).toMatchObject({
+      saved: false,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('open-captured-hide')).toMatchObject({
+      saved: false,
+      read: false,
+      hidden: false,
+    });
+
+    // Now flip server hide_on_open to 'false' before resolving conflicts:
+    // - Dismiss m-1-unsave (keep server bookmark on bm-server-saved)
+    // - Explicitly Retry m-3-save-b and m-5-open-c: m-5-open-c must STILL auto-hide using its captured hideOnOpen: true!
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(Date.now());
+    outbox = outbox.filter((item) => item.id !== 'm-1-unsave');
+
+    const retryTime = Date.now() + 5_000;
+    const requeued = requeueBlockedMutations(outbox, retryTime);
+    const retryBatch = await replayMutationBatch(requeued, sendToServer, {
+      now: retryTime,
+    });
+    expect(retryBatch).toMatchObject({
+      synced: 2,
+      conflicts: 0,
+      blocked: 0,
+      updated: [],
+    });
+
+    // Verify final authoritative states after conflict resolution
+    expect(getArticleState('bm-server-saved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('bm-server-unsaved')).toMatchObject({
+      saved: true,
+      read: true,
+      hidden: false,
+    });
+    expect(getArticleState('open-captured-hide')).toMatchObject({
+      saved: false,
+      read: true,
+      hidden: true,
+    });
+    expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toMatchObject({
+      actionable: 0,
+      hide_on_open: 1,
+    });
+  });
+
+  it('preserves stable idempotency evidence and webhooks across online-to-outbox fallback, duplicate retries, and missing-item 404 recovery', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState } = await import('./article-state');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { submitArticleOpenIntent } =
+      await import('#lib/client/open-article.ts');
+    const {
+      buildInteractionRequest,
+      requeueBlockedMutations,
+      replayMutationBatch,
+    } = await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    type OfflineMutation = import('#lib/offline/types.ts').OfflineMutation;
+
+    const db = getDb();
+    const now = Date.now();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-all-events',
+      'https://hooks.example.com/all',
+      'All Hook',
+      null,
+      JSON.stringify(['article.read', 'article.saved', 'article.thumbs_up']),
+      now,
+      now,
+    );
+    db.prepare(
+      'UPDATE articles SET author = ?, categories = ? WHERE id = ?',
+    ).run('Idempotent Author', '["distributed"]', 'state-a');
+
+    // 1. Online open commits on server, but network drops before client receives HTTP response;
+    //    client falls back to outbox with the SAME idempotencyKey and later replays via X-Offline-Idempotency-Key.
+    const queuedFallback: OfflineMutation[] = [];
+    const fallbackResult = await submitArticleOpenIntent({
+      scope: 'reader',
+      article: {
+        id: 'state-a',
+        url: 'https://example.com/a',
+        title: 'State A',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      hideOnOpen: true,
+      idempotencyKey: 'state-a:shared-open-uuid',
+      queuedAt: now - 1_000,
+      isOnline: true,
+      fetchImpl: async (_input, init) => {
+        const res = await postInteractions({
+          request: new Request('http://localhost/api/interactions', init),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        throw new TypeError('Network connection lost after server commit');
+      },
+      enqueueMutation: async (_scope, input) => {
+        const record: OfflineMutation = {
+          id: 'mut-fallback-open',
+          idempotencyKey: input.idempotencyKey!,
+          scope: 'reader',
+          articleId: input.articleId,
+          type: input.type,
+          dedupeKey: mutationDedupeKey(input.articleId, input.type),
+          sequence: 1,
+          queuedAt: input.queuedAt ?? now - 1_000,
+          attempts: 0,
+          nextAttemptAt: 0,
+          state: 'pending',
+          hideOnOpen: input.hideOnOpen,
+        };
+        queuedFallback.push(record);
+        return record;
+      },
+    });
+
+    expect(fallbackResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'state-a:shared-open-uuid',
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+    expect(dispatchWebhookEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'article.read' }),
+    );
+
+    // Outbox replay with X-Offline-Idempotency-Key deduplicates against open:state-a:shared-open-uuid
+    const replayReq = buildInteractionRequest(queuedFallback[0]!);
+    const replayRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', replayReq),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toMatchObject({ idempotent: true });
+
+    // Preference evidence and webhooks stay strictly at 1 (no double-counting)
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:idempotent_author'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+
+    // 2. Missing item returns 404 (visibly blocked, zero webhooks/evidence), then succeeds once on explicit Retry when article arrives
+    const missingOpen: OfflineMutation = {
+      id: 'mut-missing-404',
+      idempotencyKey: 'missing-story:idem-404',
+      scope: 'reader',
+      articleId: 'missing-story',
+      type: 'open',
+      dedupeKey: mutationDedupeKey('missing-story', 'open'),
+      sequence: 2,
+      queuedAt: now - 500,
+      attempts: 0,
+      nextAttemptAt: 0,
+      state: 'pending',
+      hideOnOpen: true,
+    };
+
+    const sendOffline = async (mutation: OfflineMutation) => {
+      const req = buildInteractionRequest(mutation);
+      const res = await postInteractions({
+        request: new Request('http://localhost/api/interactions', req),
+        locals: { sessionId: 'sess' },
+      } as never);
+      return {
+        ok: res.ok,
+        status: res.status,
+        error: res.ok ? undefined : await res.text(),
+      };
+    };
+
+    const blocked404 = await replayMutationBatch([missingOpen], sendOffline, {
+      now,
+    });
+    expect(blocked404.blocked).toBe(1);
+    expect(blocked404.updated[0]).toMatchObject({
+      state: 'blocked',
+      blockedStatus: 404,
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+
+    // Insert the missing article on server and flip app_settings.hide_on_open = 'false' before explicit Retry
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(now + 100);
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+       VALUES ('missing-story', 'feed-state', 'https://example.com/missing', 'Arrived Story', 'Idempotent Author', '["distributed"]', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const requeuedMissing = requeueBlockedMutations(
+      blocked404.updated,
+      now + 200,
+    );
+    const retriedMissing = await replayMutationBatch(
+      requeuedMissing,
+      sendOffline,
+      { now: now + 200 },
+    );
+    expect(retriedMissing).toMatchObject({
+      synced: 1,
+      blocked: 0,
+      updated: [],
+    });
+    expect(getArticleState('missing-story')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:idempotent_author'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', evidence_count: 2 }]);
   });
 });

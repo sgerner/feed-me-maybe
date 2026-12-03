@@ -142,6 +142,7 @@ export async function submitArticleOpenIntent(options: {
   article: OfflineArticle;
   hideOnOpen: boolean;
   idempotencyKey?: string;
+  queuedAt?: number;
   isOnline?: boolean;
   fetchImpl?: (
     input: RequestInfo | URL,
@@ -165,6 +166,7 @@ export async function submitArticleOpenIntent(options: {
   } = options;
   const idempotencyKey =
     options.idempotencyKey || createOpenIdempotencyKey(article.id);
+  const capturedAt = options.queuedAt ?? Date.now();
   const online =
     options.isOnline ??
     (typeof navigator === 'undefined' || navigator.onLine !== false);
@@ -173,6 +175,8 @@ export async function submitArticleOpenIntent(options: {
     await enqueueMutation(scope, {
       articleId: article.id,
       type: 'open',
+      idempotencyKey,
+      queuedAt: capturedAt,
       hideOnOpen,
       articleSnapshot: article,
     });
@@ -190,6 +194,7 @@ export async function submitArticleOpenIntent(options: {
         articleId: article.id,
         type: 'open',
         idempotencyKey,
+        hideOnOpen,
       }),
       keepalive: true,
     });
@@ -206,6 +211,8 @@ export async function submitArticleOpenIntent(options: {
     await enqueueMutation(scope, {
       articleId: article.id,
       type: 'open',
+      idempotencyKey,
+      queuedAt: capturedAt,
       hideOnOpen,
       articleSnapshot: article,
     }).catch(() => undefined);

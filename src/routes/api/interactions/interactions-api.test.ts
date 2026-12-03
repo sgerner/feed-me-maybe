@@ -173,4 +173,69 @@ describe('interaction API freshness context', () => {
     });
     expect(recordInteractionMock).not.toHaveBeenCalled();
   });
+
+  it('forwards captured boolean hideOnOpen on online and offline open interactions only', async () => {
+    const onlineResponse = await post(
+      {
+        articleId: 'article-tab-2',
+        type: 'open',
+        idempotencyKey: 'client-open-2',
+        hideOnOpen: false,
+      },
+      'session-1',
+      {
+        'Idempotency-Key': 'client-open-2',
+      },
+    );
+    expect(onlineResponse.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenLastCalledWith({
+      articleIds: ['article-tab-2'],
+      action: 'open',
+      idempotencyKey: 'open:client-open-2',
+      hideOnOpen: false,
+    });
+
+    const offlineResponse = await post(
+      {
+        articleId: 'article-tab-3',
+        type: 'open',
+        queuedAt: 456789,
+        hideOnOpen: true,
+      },
+      'session-1',
+      {
+        'x-offline-idempotency-key': 'offline-open-3',
+        [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      },
+    );
+    expect(offlineResponse.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenLastCalledWith({
+      articleIds: ['article-tab-3'],
+      action: 'open',
+      idempotencyKey: 'offline:offline-open-3',
+      queuedAt: 456789,
+      hideOnOpen: true,
+    });
+
+    const nonOpenResponse = await post(
+      {
+        articleId: 'article-read-only',
+        type: 'read',
+        queuedAt: 456790,
+        hideOnOpen: true,
+      },
+      'session-1',
+      {
+        'x-offline-idempotency-key': 'offline-read-1',
+        [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      },
+    );
+    expect(nonOpenResponse.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenLastCalledWith({
+      articleIds: ['article-read-only'],
+      action: 'read',
+      idempotencyKey: 'offline:offline-read-1',
+      queuedAt: 456790,
+    });
+  });
 });

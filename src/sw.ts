@@ -15,6 +15,7 @@ import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
 import { replayOfflineMutations } from './lib/offline/outbox';
+import { refreshOfflineArticleBodies } from './lib/offline/store';
 import {
   buildOfflineDataEnvelope,
   parseStoredHideOnOpen,
@@ -153,6 +154,9 @@ async function clearPrivateCaches(): Promise<void> {
 }
 
 async function replayForClients(scope?: string): Promise<void> {
+  if (self.navigator.onLine === false) {
+    return;
+  }
   const resolvedScope = scope ?? (await getMetaValue('active-scope'));
   if (typeof resolvedScope !== 'string' || !resolvedScope) {
     await notifyClients({ type: 'FEED_ME_MAYBE_REPLAY_OUTBOX' });
@@ -162,6 +166,11 @@ async function replayForClients(scope?: string): Promise<void> {
   const result = await replayOfflineMutations(resolvedScope, {
     fetchImpl: fetch.bind(self),
   });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshOfflineArticleBodies(resolvedScope, fetch.bind(self)).catch(
+      () => false,
+    );
+  }
   await notifyClients({
     type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
     scope: resolvedScope,
