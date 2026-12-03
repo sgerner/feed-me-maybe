@@ -1,12 +1,9 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { HTMLButtonAttributes } from 'svelte/elements';
-  import { guardAriaDisabled } from '#lib/utils/focus.ts';
 
   type Props = Omit<HTMLButtonAttributes, 'children' | 'class'> & {
     busy?: boolean;
-    ariaDisabled?: boolean;
-    buttonEl?: HTMLButtonElement | null;
     label?: string;
     busyLabel?: string;
     class?: string;
@@ -17,32 +14,21 @@
     type = 'button',
     busy = false,
     disabled = false,
-    ariaDisabled = false,
-    buttonEl = $bindable(null),
     label = '',
     busyLabel,
     class: className = '',
-    onclick,
     children,
     ...restProps
   }: Props = $props();
-
-  const isAriaDisabled = $derived(!disabled && (busy || Boolean(ariaDisabled)));
 </script>
 
 <button
-  bind:this={buttonEl}
   {type}
   class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2{className
     ? ` ${className}`
     : ''}"
-  disabled={Boolean(disabled)}
-  aria-disabled={isAriaDisabled ? 'true' : undefined}
+  disabled={busy || Boolean(disabled)}
   aria-busy={busy ? 'true' : undefined}
-  onclick={(event) => {
-    if (guardAriaDisabled(event, busy)) return;
-    onclick?.(event);
-  }}
   {...restProps}
 >
   {#if busy}

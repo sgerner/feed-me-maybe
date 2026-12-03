@@ -1,18 +1,28 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
-  import { guardAriaDisabled, handoffFocus } from '#lib/utils/focus.ts';
+  import {
+    formatDisplaySiteUrl,
+    formatPreviewPostDate,
+    formatWeeklyPostRate,
+    type FeedPreviewCandidate,
+    type FeedPreviewFormat,
+    type FeedPreviewResponse,
+  } from '#lib/feed-preview.ts';
+  import {
+    createFocusGuard,
+    findElementById,
+    guardAriaDisabledClick,
+    handoffFocus,
+  } from '#lib/utils/focus.ts';
 
-  export type DiscoveredCandidateOption = {
-    url: string;
-    title: string;
-    type: 'rss' | 'atom' | 'json';
-    format?: 'rss' | 'atom' | 'json';
-    mimeType?: string;
-    siteUrl?: string;
-    description?: string;
-    alreadySubscribed?: boolean;
+  export type DiscoveredCandidateOption = FeedPreviewCandidate;
+
+  export type FeedSubscriptionSuccessMeta = {
+    feeds: Array<Record<string, unknown>>;
+    addAnother: boolean;
   };
 
   let {
@@ -20,6 +30,11 @@
     categories = [],
     submitLabel = 'Add feed',
     submittingLabel = 'Adding feed...',
+    previewLabel = 'Preview feed',
+    previewingLabel = 'Checking feed...',
+    allowAddAnother = false,
+    initialPreviewCandidates = [],
+    initialPreviewUrl = '',
     disabled = false,
     onCancel,
     onBusyChange,
@@ -29,46 +44,81 @@
     categories?: string[];
     submitLabel?: string;
     submittingLabel?: string;
+    previewLabel?: string;
+    previewingLabel?: string;
+    allowAddAnother?: boolean;
+    initialPreviewCandidates?: FeedPreviewCandidate[];
+    initialPreviewUrl?: string;
     disabled?: boolean;
     onCancel?: () => void;
     onBusyChange?: (busy: boolean) => void;
-    onSuccess?: (feed: Record<string, unknown>) => void | Promise<void>;
+    onSuccess?: (
+      feed: Record<string, unknown>,
+      meta: FeedSubscriptionSuccessMeta,
+    ) => void | Promise<void>;
   } = $props();
 
-  let feedUrl = $state('');
+  function buildInitialSelectedUrls(
+    previewCandidates: FeedPreviewCandidate[],
+  ): string[] {
+    if (previewCandidates.length === 0) return [];
+    if (previewCandidates.length === 1) {
+      return previewCandidates[0].alreadySubscribed
+        ? []
+        : [previewCandidates[0].url];
+    }
+    const firstUnsubscribed = previewCandidates.find(
+      (candidate) => !candidate.alreadySubscribed,
+    );
+    return firstUnsubscribed ? [firstUnsubscribed.url] : [];
+  }
+
+  const seededUrl = untrack(() => initialPreviewUrl);
+  const seededCandidates = untrack(() => initialPreviewCandidates);
+
+  let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
-  let candidates = $state<DiscoveredCandidateOption[]>([]);
-  let selectedCandidateUrl = $state('');
-  let submittedSiteUrl = $state('');
+  let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
+  let selectedCandidateUrls = $state<string[]>(
+    buildInitialSelectedUrls(seededCandidates),
+  );
+  let submittedSiteUrl = $state(seededUrl);
+  let addAnother = $state(false);
+  let sessionAddedCount = $state(0);
   let formEl = $state<HTMLFormElement | null>(null);
   let urlInputEl = $state<HTMLInputElement | null>(null);
-  let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
+  let previewContainerEl = $state<HTMLElement | null>(null);
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
-  let submitButtonEl = $state<HTMLButtonElement | null>(null);
+  let cancelButtonEl = $state<HTMLButtonElement | null>(null);
 
-  const isSelectingCandidate = $derived(candidates.length > 1);
-  const hasUnsubscribedCandidates = $derived(
-    candidates.some((candidate) => !candidate.alreadySubscribed),
+  const isPreviewing = $derived(candidates.length > 0);
+  const isMultiStream = $derived(candidates.length > 1);
+  const singleCandidate = $derived(
+    candidates.length === 1 ? candidates[0] : null,
   );
-  const allCandidatesSubscribed = $derived(
-    isSelectingCandidate && !hasUnsubscribedCandidates,
+  const selectedSet = $derived(new Set(selectedCandidateUrls));
+  const selectedCount = $derived(
+    isMultiStream
+      ? selectedCandidateUrls.length
+      : singleCandidate && !singleCandidate.alreadySubscribed
+        ? 1
+        : 0,
   );
-  const selectedCandidate = $derived(
-    candidates.find((candidate) => candidate.url === selectedCandidateUrl) ??
-      candidates[0] ??
-      null,
+  const selectedPrimaryCandidate = $derived(
+    isMultiStream
+      ? (candidates.find((candidate) => selectedSet.has(candidate.url)) ??
+          candidates[0] ??
+          null)
+      : singleCandidate,
+  );
+  const customTitleDisabled = $derived(
+    disabled || (isMultiStream && selectedCount > 1),
   );
   const formDisabled = $derived(loading || disabled);
-  const canSubmit = $derived(
-    !formDisabled &&
-      (isSelectingCandidate
-        ? Boolean(selectedCandidateUrl) && !selectedCandidate?.alreadySubscribed
-        : Boolean(feedUrl.trim())),
-  );
   const uniqueCategories = $derived(
     Array.from(
       new Set(
@@ -79,67 +129,219 @@
     ).sort((left, right) => left.localeCompare(right)),
   );
 
+  const confirmButtonLabel = $derived.by(() => {
+    if (!isPreviewing) return previewLabel;
+    if (!isMultiStream && singleCandidate?.alreadySubscribed) {
+      return 'Already subscribed';
+    }
+    if (isMultiStream && selectedCount > 1) {
+      return `Subscribe (${selectedCount})`;
+    }
+    return submitLabel;
+  });
+
+  function resolveSubmitButton() {
+    return findElementById(`${idPrefix}-submit`);
+  }
+
   function setBusy(nextBusy: boolean) {
     loading = nextBusy;
     onBusyChange?.(nextBusy);
   }
 
-  function formatBadgeLabel(format: string | undefined): string {
+  function formatBadgeLabel(format: FeedPreviewFormat | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
+    if (format === 'reddit') return 'Reddit';
     return 'RSS';
   }
 
-  async function resetCandidateSelection() {
+  function formatLatestPostSummary(candidate: FeedPreviewCandidate): string {
+    if (candidate.latestPostAt !== null) {
+      return `Latest: ${formatPreviewPostDate(candidate.latestPostAt)}`;
+    }
+    if (candidate.totalItems === 0) {
+      return 'Latest: No posts';
+    }
+    return 'Latest: No dates';
+  }
+
+  function formatDormantReason(candidate: FeedPreviewCandidate): string {
+    if (candidate.totalItems === 0) {
+      return 'Dormant source — no published posts found in this feed.';
+    }
+    return `Dormant source — 0 posts in the last 30 days (latest ${formatPreviewPostDate(candidate.latestPostAt)}).`;
+  }
+
+  function toggleCandidateSelection(url: string, checked: boolean) {
+    feedError = '';
+    if (checked) {
+      if (!selectedCandidateUrls.includes(url)) {
+        selectedCandidateUrls = [...selectedCandidateUrls, url];
+      }
+    } else {
+      selectedCandidateUrls = selectedCandidateUrls.filter(
+        (entry) => entry !== url,
+      );
+    }
+  }
+
+  async function handleChangeUrl() {
     if (formDisabled) return;
     candidates = [];
-    selectedCandidateUrl = '';
+    selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     feedUrlInvalid = false;
     await handoffFocus([() => urlInputEl]);
   }
 
-  async function handleSubmit(event: Event) {
-    event.preventDefault();
+  async function handleCancelAction() {
     if (formDisabled) return;
-
-    if (isSelectingCandidate) {
-      const targetCandidateUrl = selectedCandidateUrl.trim();
-      if (!targetCandidateUrl || selectedCandidate?.alreadySubscribed) {
-        feedError = allCandidatesSubscribed
-          ? 'You already follow every feed discovered at this URL.'
-          : 'Feed URL already exists';
-        feedUrlInvalid = false;
-        await handoffFocus([() => changeUrlButtonEl, () => submitButtonEl], {
-          preserveWithin: formEl,
-        });
-        return;
-      }
-    } else if (!feedUrl.trim()) {
-      feedError = 'Feed URL is required';
-      feedUrlInvalid = true;
-      await handoffFocus([() => urlInputEl]);
+    if (onCancel) {
+      onCancel();
       return;
     }
+    feedUrl = '';
+    feedTitle = '';
+    candidates = [];
+    selectedCandidateUrls = [];
+    submittedSiteUrl = '';
+    feedError = '';
+    feedUrlInvalid = false;
+    await handoffFocus([() => urlInputEl]);
+  }
 
-    const targetUrl = isSelectingCandidate
-      ? selectedCandidateUrl.trim()
-      : feedUrl.trim();
-    const submittingCandidate = isSelectingCandidate;
+  async function requestFeedPreview(targetUrl: string) {
+    const focusGuard = createFocusGuard(() => formEl);
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
 
     try {
+      const response = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: targetUrl }),
+      });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      const payload = (await response.json().catch(() => null)) as
+        | (Partial<FeedPreviewResponse> & {
+            error?: string;
+            field?: string;
+          })
+        | null;
+
+      if (!response.ok) {
+        feedError = payload?.error || 'Failed to preview feed';
+        feedUrlInvalid =
+          payload?.field === 'url' ||
+          response.status === 400 ||
+          response.status === 409 ||
+          response.status === 422;
+        setBusy(false);
+        if (focusGuard.shouldRestore()) {
+          await handoffFocus([() => urlInputEl, resolveSubmitButton]);
+        }
+        return;
+      }
+
+      const previewCandidates = Array.isArray(payload?.candidates)
+        ? payload.candidates
+        : [];
+      if (previewCandidates.length === 0) {
+        feedError = 'No readable feeds were found at this URL';
+        feedUrlInvalid = true;
+        setBusy(false);
+        if (focusGuard.shouldRestore()) {
+          await handoffFocus([() => urlInputEl, resolveSubmitButton]);
+        }
+        return;
+      }
+
+      const nextSelectedUrls = buildInitialSelectedUrls(previewCandidates);
+      const allSubscribed = previewCandidates.every(
+        (candidate) => candidate.alreadySubscribed,
+      );
+      candidates = previewCandidates;
+      submittedSiteUrl = payload?.requestedUrl || targetUrl;
+      selectedCandidateUrls = nextSelectedUrls;
+      if (allSubscribed) {
+        feedError =
+          previewCandidates.length > 1
+            ? 'You already follow every feed discovered at this URL.'
+            : 'You already follow this feed.';
+      }
+      setBusy(false);
+
+      if (focusGuard.shouldRestore()) {
+        if (previewCandidates.length > 1) {
+          await handoffFocus([
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:checked:not(:disabled)',
+              ),
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:not(:disabled)',
+              ),
+            () => changeUrlButtonEl,
+          ]);
+        } else if (allSubscribed) {
+          await handoffFocus([() => changeUrlButtonEl, () => cancelButtonEl]);
+        } else {
+          await handoffFocus([resolveSubmitButton, () => changeUrlButtonEl]);
+        }
+      }
+    } catch {
+      feedError =
+        'Failed to preview feed. Check your connection and try again.';
+      setBusy(false);
+      if (focusGuard.shouldRestore()) {
+        await handoffFocus([() => urlInputEl, resolveSubmitButton]);
+      }
+    } finally {
+      if (loading) setBusy(false);
+    }
+  }
+
+  async function confirmSubscription() {
+    if (selectedCount === 0 || formDisabled) return;
+
+    const targetUrls = isMultiStream
+      ? selectedCandidateUrls
+      : singleCandidate
+        ? [singleCandidate.url]
+        : [];
+    if (targetUrls.length === 0) return;
+
+    const focusGuard = createFocusGuard(() => formEl);
+    setBusy(true);
+    feedError = '';
+    feedUrlInvalid = false;
+
+    try {
+      const requestBody =
+        targetUrls.length === 1
+          ? {
+              url: targetUrls[0],
+              title: feedTitle.trim(),
+              category: feedCategory.trim(),
+            }
+          : {
+              urls: targetUrls,
+              category: feedCategory.trim(),
+            };
+
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: targetUrl,
-          title: feedTitle.trim(),
-          category: feedCategory.trim(),
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       if (response.status === 401) {
@@ -151,29 +353,25 @@
         error?: string;
         field?: string;
         feed?: Record<string, unknown>;
-        candidates?: DiscoveredCandidateOption[];
+        feeds?: Array<Record<string, unknown>>;
       } | null;
 
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
-        feedUrlInvalid =
-          !submittingCandidate &&
-          (payload?.field === 'url' ||
-            response.status === 400 ||
-            response.status === 409 ||
-            response.status === 422);
         setBusy(false);
-        if (!submittingCandidate) {
-          await handoffFocus([() => urlInputEl, () => submitButtonEl]);
-        } else {
+        if (focusGuard.shouldRestore()) {
           await handoffFocus(
             [
               () =>
-                candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                  'input[type="radio"]:checked',
+                previewContainerEl?.querySelector<HTMLInputElement>(
+                  'input[type="checkbox"]:checked:not(:disabled)',
+                ),
+              () =>
+                previewContainerEl?.querySelector<HTMLInputElement>(
+                  'input[type="checkbox"]:not(:disabled)',
                 ),
               () => changeUrlButtonEl,
-              () => submitButtonEl,
+              resolveSubmitButton,
             ],
             { preserveWithin: formEl },
           );
@@ -181,68 +379,193 @@
         return;
       }
 
-      if (
-        !submittingCandidate &&
-        Array.isArray(payload?.candidates) &&
-        payload.candidates.length > 1
-      ) {
-        const discoveredCandidates = payload.candidates;
-        const firstUnsubscribed = discoveredCandidates.find(
-          (candidate) => !candidate.alreadySubscribed,
-        );
-        candidates = discoveredCandidates;
-        submittedSiteUrl = targetUrl;
-        selectedCandidateUrl = (firstUnsubscribed ?? discoveredCandidates[0])
-          .url;
-        feedError = firstUnsubscribed
-          ? ''
-          : 'You already follow every feed discovered at this URL.';
+      const createdFeeds = Array.isArray(payload?.feeds)
+        ? payload.feeds
+        : payload?.feed
+          ? [payload.feed]
+          : [];
+      const keepOpen = Boolean(allowAddAnother && addAnother);
+
+      if (keepOpen) {
+        feedUrl = '';
+        feedTitle = '';
+        feedCategory = '';
+        candidates = [];
+        selectedCandidateUrls = [];
+        submittedSiteUrl = '';
+        sessionAddedCount += Math.max(1, createdFeeds.length);
         setBusy(false);
-        if (firstUnsubscribed) {
-          await handoffFocus([
-            () =>
-              candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                'input[type="radio"]:checked',
-              ),
-            () =>
-              candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                'input[type="radio"]:not([disabled])',
-              ),
-          ]);
-        } else {
-          await handoffFocus([
-            () => changeUrlButtonEl,
-            () =>
-              candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                'input[type="radio"]',
-              ),
-          ]);
+        await onSuccess?.(createdFeeds[0] ?? {}, {
+          feeds: createdFeeds,
+          addAnother: true,
+        });
+        if (focusGuard.shouldRestore()) {
+          await handoffFocus([() => urlInputEl]);
         }
         return;
       }
 
-      await onSuccess?.(payload?.feed ?? {});
+      await onSuccess?.(createdFeeds[0] ?? {}, {
+        feeds: createdFeeds,
+        addAnother: false,
+      });
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
       candidates = [];
-      selectedCandidateUrl = '';
+      selectedCandidateUrls = [];
       submittedSiteUrl = '';
       setBusy(false);
+      if (formEl?.isConnected && focusGuard.shouldRestore()) {
+        await handoffFocus([() => urlInputEl]);
+      }
     } catch {
       feedError = 'Failed to add feed. Check your connection and try again.';
       setBusy(false);
-      await handoffFocus(
-        !submittingCandidate
-          ? [() => urlInputEl, () => submitButtonEl]
-          : [() => submitButtonEl],
-        { preserveWithin: formEl },
-      );
+      if (focusGuard.shouldRestore()) {
+        await handoffFocus(
+          [
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:checked:not(:disabled)',
+              ),
+            () => changeUrlButtonEl,
+            resolveSubmitButton,
+          ],
+          { preserveWithin: formEl },
+        );
+      }
     } finally {
       if (loading) setBusy(false);
     }
   }
+
+  async function handleSubmit(event: Event) {
+    event.preventDefault();
+    if (formDisabled) return;
+
+    if (!isPreviewing) {
+      const targetUrl = feedUrl.trim();
+      if (!targetUrl) {
+        feedError = 'Feed URL is required';
+        feedUrlInvalid = true;
+        await handoffFocus([() => urlInputEl]);
+        return;
+      }
+      await requestFeedPreview(targetUrl);
+      return;
+    }
+
+    if (selectedCount === 0) {
+      await handoffFocus([() => changeUrlButtonEl, () => cancelButtonEl], {
+        preserveWithin: formEl,
+      });
+      return;
+    }
+
+    await confirmSubscription();
+  }
 </script>
+
+{#snippet candidateDetails(candidate: FeedPreviewCandidate)}
+  <div
+    class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-200"
+  >
+    <span class="font-medium text-primary-300">
+      {formatWeeklyPostRate(candidate)}
+    </span>
+    <span class="text-surface-500" aria-hidden="true">·</span>
+    <span class="text-surface-300">
+      {formatLatestPostSummary(candidate)}
+    </span>
+  </div>
+
+  {#if candidate.isDormant}
+    <div
+      role="status"
+      class="mt-2 flex items-start gap-2 rounded-sm border border-warning-500/35 bg-warning-500/12 px-2.5 py-2 text-xs text-warning-200"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="mt-0.5 shrink-0"
+        aria-hidden="true"
+      >
+        <path
+          d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"
+        />
+        <path d="M12 9v4" />
+        <path d="M12 17h.01" />
+      </svg>
+      <span>{formatDormantReason(candidate)}</span>
+    </div>
+  {/if}
+
+  {#if candidate.description}
+    <p class="mt-2 line-clamp-2 text-xs leading-relaxed text-surface-300">
+      {candidate.description}
+    </p>
+  {/if}
+
+  {#if candidate.siteUrl}
+    <div class="mt-1.5 flex items-center gap-1.5 text-xs">
+      <span class="text-surface-400">Site:</span>
+      <a
+        href={candidate.siteUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="inline-flex min-w-0 items-center gap-1 truncate text-primary-300 underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
+      >
+        <span class="truncate">{formatDisplaySiteUrl(candidate.siteUrl)}</span>
+        <span class="sr-only">(opens in new tab)</span>
+      </a>
+    </div>
+  {/if}
+
+  {#if candidate.sampleItems.length > 0}
+    <div class="mt-2.5 border-t border-white/10 pt-2">
+      <p
+        class="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-surface-400"
+      >
+        Recent headlines ({candidate.sampleItems.length})
+      </p>
+      <ul class="space-y-1">
+        {#each candidate.sampleItems as item, itemIdx (`${candidate.url}-${itemIdx}`)}
+          <li class="flex items-baseline justify-between gap-2 text-xs">
+            {#if item.url}
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="min-w-0 flex-1 truncate text-surface-100 hover:text-primary-300 hover:underline"
+                title={item.title}
+              >
+                {item.title}
+              </a>
+            {:else}
+              <span
+                class="min-w-0 flex-1 truncate text-surface-100"
+                title={item.title}
+              >
+                {item.title}
+              </span>
+            {/if}
+            {#if item.publishedAt !== null}
+              <span class="shrink-0 text-[11px] text-surface-400">
+                {formatPreviewPostDate(item.publishedAt)}
+              </span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+{/snippet}
 
 <form
   bind:this={formEl}
@@ -254,117 +577,179 @@
     : undefined}
   onsubmit={handleSubmit}
 >
-  {#if isSelectingCandidate}
-    <div
-      class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+  {#if allowAddAnother && sessionAddedCount > 0 && !isPreviewing}
+    <p
+      role="status"
+      class="rounded-sm border border-success-500/25 bg-success-500/10 px-3 py-2 text-xs text-success-300"
     >
-      <div class="min-w-0">
-        <p class="font-semibold text-surface-100">
-          Multiple feeds found ({candidates.length})
-        </p>
-        <p class="mt-0.5 truncate text-surface-300" title={submittedSiteUrl}>
-          Choose a stream from {submittedSiteUrl}
-        </p>
-      </div>
-      <button
-        bind:this={changeUrlButtonEl}
-        type="button"
-        class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-        aria-disabled={formDisabled ? 'true' : undefined}
-        onclick={(event) => {
-          if (guardAriaDisabled(event, formDisabled)) return;
-          void resetCandidateSelection();
-        }}
-      >
-        Change URL
-      </button>
-    </div>
+      Added {sessionAddedCount} feed{sessionAddedCount === 1 ? '' : 's'} in this session.
+      Enter another URL below or close when finished.
+    </p>
+  {/if}
 
-    <fieldset
-      bind:this={candidateFieldsetEl}
-      class="space-y-2"
-      aria-busy={loading || undefined}
-      aria-disabled={formDisabled ? 'true' : undefined}
+  {#if isPreviewing}
+    <section
+      bind:this={previewContainerEl}
+      aria-labelledby="{idPrefix}-preview-heading"
+      class="space-y-3"
     >
-      <legend class="mb-1 block text-sm font-medium text-surface-200">
-        Select a feed
-      </legend>
-      {#each candidates as candidate (candidate.url)}
-        {@const isSelected = selectedCandidateUrl === candidate.url}
-        {@const isBlockedSubscribed = Boolean(
-          candidate.alreadySubscribed && hasUnsubscribedCandidates,
-        )}
-        {@const isRadioAriaDisabled =
-          !isBlockedSubscribed &&
-          Boolean(formDisabled || candidate.alreadySubscribed)}
-        <label
-          class="flex items-start gap-3 rounded-sm border p-3 transition {isBlockedSubscribed ||
-          formDisabled
-            ? 'cursor-not-allowed opacity-65'
-            : 'cursor-pointer'} {isSelected && !isBlockedSubscribed
-            ? 'border-primary-400/60 bg-primary-500/12'
-            : isBlockedSubscribed
-              ? 'border-white/10 bg-white/[0.03]'
-              : 'border-white/10 bg-white/5 hover:border-white/25'}"
+      <div
+        class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+      >
+        <div class="min-w-0">
+          <h2
+            id="{idPrefix}-preview-heading"
+            class="text-xs font-semibold text-surface-100"
+          >
+            {#if isMultiStream}
+              Multiple feeds found ({candidates.length})
+            {:else}
+              Feed preview
+            {/if}
+          </h2>
+          <p class="mt-0.5 truncate text-surface-300" title={submittedSiteUrl}>
+            {submittedSiteUrl}
+          </p>
+        </div>
+        <button
+          bind:this={changeUrlButtonEl}
+          id="{idPrefix}-change-url"
+          type="button"
+          class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+          {disabled}
+          aria-disabled={!disabled && loading ? 'true' : undefined}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, formDisabled)) return;
+            void handleChangeUrl();
+          }}
         >
-          <input
-            type="radio"
-            name="{idPrefix}-candidate"
-            value={candidate.url}
-            checked={isSelected}
-            disabled={isBlockedSubscribed}
-            aria-disabled={isRadioAriaDisabled ? 'true' : undefined}
-            onclick={(event) => {
-              guardAriaDisabled(event, formDisabled);
-            }}
-            onkeydown={(event) => {
-              if (
-                formDisabled &&
-                [
-                  'ArrowUp',
-                  'ArrowDown',
-                  'ArrowLeft',
-                  'ArrowRight',
-                  ' ',
-                ].includes(event.key)
-              ) {
-                event.preventDefault();
-              }
-            }}
-            onchange={() => {
-              if (formDisabled || isBlockedSubscribed) return;
-              selectedCandidateUrl = candidate.url;
-              if (!candidate.alreadySubscribed) {
-                feedError = '';
-              }
-            }}
-            class="mt-1 shrink-0 accent-primary-500"
-          />
-          <span class="min-w-0 flex-1">
-            <span class="flex flex-wrap items-center gap-2">
-              <span class="font-medium text-sm text-surface-100">
-                {candidate.title}
-              </span>
-              <span
-                class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+          Change URL
+        </button>
+      </div>
+
+      {#if isMultiStream}
+        <fieldset
+          class="space-y-2"
+          aria-busy={loading || undefined}
+          aria-disabled={formDisabled ? 'true' : undefined}
+        >
+          <legend
+            class="mb-1 flex w-full items-center justify-between text-xs font-medium text-surface-200"
+          >
+            <span>Select streams to follow</span>
+            <span class="text-surface-400">{selectedCount} selected</span>
+          </legend>
+          <div class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+            {#each candidates as candidate, index (candidate.url)}
+              {@const isSelected = selectedSet.has(candidate.url)}
+              {@const checkboxId = `${idPrefix}-candidate-${index}`}
+              {@const isNativelyDisabled =
+                disabled || Boolean(candidate.alreadySubscribed)}
+              <div
+                class="rounded-sm border p-3 transition {candidate.alreadySubscribed
+                  ? 'border-white/10 bg-white/[0.03]'
+                  : isSelected
+                    ? 'border-primary-400/60 bg-primary-500/12'
+                    : 'border-white/10 bg-white/5 hover:border-white/25'}"
               >
-                {formatBadgeLabel(candidate.format ?? candidate.type)}
+                <div class="flex items-start gap-2.5">
+                  <input
+                    id={checkboxId}
+                    type="checkbox"
+                    checked={isSelected && !candidate.alreadySubscribed}
+                    onclick={(event) => {
+                      guardAriaDisabledClick(event, loading);
+                    }}
+                    onchange={(event) => {
+                      if (formDisabled || candidate.alreadySubscribed) return;
+                      toggleCandidateSelection(
+                        candidate.url,
+                        (event.currentTarget as HTMLInputElement).checked,
+                      );
+                    }}
+                    class="mt-0.5 shrink-0 accent-primary-500"
+                    disabled={isNativelyDisabled}
+                    aria-disabled={!isNativelyDisabled && loading
+                      ? 'true'
+                      : undefined}
+                  />
+                  <div class="min-w-0 flex-1">
+                    <label
+                      for={checkboxId}
+                      class="flex flex-wrap items-center gap-1.5 {candidate.alreadySubscribed
+                        ? 'cursor-default'
+                        : 'cursor-pointer'}"
+                    >
+                      <span class="text-sm font-medium text-surface-100">
+                        {candidate.title}
+                      </span>
+                      <span
+                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+                      >
+                        {formatBadgeLabel(candidate.format ?? candidate.type)}
+                      </span>
+                      {#if candidate.alreadySubscribed}
+                        <span
+                          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                        >
+                          Subscribed
+                        </span>
+                      {:else}
+                        <span
+                          class="rounded-sm bg-white/8 px-1.5 py-0.5 text-[10px] font-medium text-surface-300"
+                        >
+                          Not subscribed
+                        </span>
+                      {/if}
+                    </label>
+                    <p
+                      class="mt-0.5 truncate text-[11px] text-surface-400"
+                      title={candidate.url}
+                    >
+                      {candidate.url}
+                    </p>
+                    {@render candidateDetails(candidate)}
+                  </div>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </fieldset>
+      {:else if singleCandidate}
+        <div class="rounded-sm border border-white/12 bg-white/5 p-3.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <h3 class="text-sm font-semibold text-surface-100">
+              {singleCandidate.title}
+            </h3>
+            <span
+              class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+            >
+              {formatBadgeLabel(singleCandidate.format ?? singleCandidate.type)}
+            </span>
+            {#if singleCandidate.alreadySubscribed}
+              <span
+                class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+              >
+                Subscribed
               </span>
-              {#if candidate.alreadySubscribed}
-                <span
-                  class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
-                >
-                  Subscribed
-                </span>
-              {/if}
-            </span>
-            <span class="mt-1 block break-all text-xs text-surface-300">
-              {candidate.url}
-            </span>
-          </span>
-        </label>
-      {/each}
-    </fieldset>
+            {:else}
+              <span
+                class="rounded-sm bg-success-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-success-300"
+              >
+                Not subscribed
+              </span>
+            {/if}
+          </div>
+          <p
+            class="mt-0.5 truncate text-[11px] text-surface-400"
+            title={singleCandidate.url}
+          >
+            {singleCandidate.url}
+          </p>
+          {@render candidateDetails(singleCandidate)}
+        </div>
+      {/if}
+    </section>
   {:else}
     <label class="label block">
       <span class="mb-1 block text-sm font-medium text-surface-200"
@@ -388,8 +773,9 @@
           ? `${idPrefix}-url-help ${idPrefix}-error`
           : `${idPrefix}-url-help`}
         required
-        readonly={formDisabled}
-        aria-disabled={formDisabled ? 'true' : undefined}
+        {disabled}
+        readonly={loading}
+        aria-disabled={!disabled && loading ? 'true' : undefined}
       />
       <span
         id="{idPrefix}-url-help"
@@ -400,48 +786,75 @@
     </label>
   {/if}
 
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      Feed title <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      id="{idPrefix}-title"
-      name="feedTitle"
-      type="text"
-      bind:value={feedTitle}
-      placeholder={isSelectingCandidate && selectedCandidate?.title
-        ? selectedCandidate.title
-        : "Use the feed's title"}
-      autocomplete="off"
-      class="input glass-input w-full"
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-    />
-  </label>
+  <div
+    class={isPreviewing ? 'grid grid-cols-1 gap-3 sm:grid-cols-2' : 'space-y-4'}
+  >
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        Feed title <span class="font-normal text-surface-300">(optional)</span>
+      </span>
+      <input
+        id="{idPrefix}-title"
+        name="feedTitle"
+        type="text"
+        bind:value={feedTitle}
+        placeholder={isMultiStream && selectedCount > 1
+          ? 'Keep each stream title'
+          : isPreviewing && selectedPrimaryCandidate?.title
+            ? selectedPrimaryCandidate.title
+            : "Use the feed's title"}
+        autocomplete="off"
+        class="input glass-input w-full"
+        disabled={customTitleDisabled}
+        readonly={loading}
+        aria-disabled={!customTitleDisabled && loading ? 'true' : undefined}
+      />
+    </label>
 
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      Category <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      id="{idPrefix}-category"
-      name="feedCategory"
-      type="text"
-      bind:value={feedCategory}
-      placeholder="e.g. Tech, News, Releases"
-      list="{idPrefix}-categories"
-      autocomplete="off"
-      class="input glass-input w-full"
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-    />
-  </label>
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        Category <span class="font-normal text-surface-300">(optional)</span>
+      </span>
+      <input
+        id="{idPrefix}-category"
+        name="feedCategory"
+        type="text"
+        bind:value={feedCategory}
+        placeholder="e.g. Tech, News, Releases"
+        list="{idPrefix}-categories"
+        autocomplete="off"
+        class="input glass-input w-full"
+        {disabled}
+        readonly={loading}
+        aria-disabled={!disabled && loading ? 'true' : undefined}
+      />
+    </label>
+  </div>
 
   <datalist id="{idPrefix}-categories">
     {#each uniqueCategories as category (category)}
       <option value={category}></option>
     {/each}
   </datalist>
+
+  {#if allowAddAnother}
+    <label
+      class="flex cursor-pointer items-center gap-2.5 text-xs text-surface-200"
+    >
+      <input
+        id="{idPrefix}-add-another"
+        type="checkbox"
+        bind:checked={addAnother}
+        class="accent-primary-500"
+        {disabled}
+        aria-disabled={!disabled && loading ? 'true' : undefined}
+        onclick={(event) => {
+          guardAriaDisabledClick(event, loading);
+        }}
+      />
+      <span>Add another feed after subscribing</span>
+    </label>
+  {/if}
 
   {#if feedError}
     <div
@@ -471,31 +884,34 @@
     </div>
   {/if}
 
-  <div class={onCancel ? 'flex justify-end gap-3 pt-2' : 'flex'}>
-    {#if onCancel}
+  <div
+    class={onCancel || isPreviewing ? 'flex justify-end gap-3 pt-2' : 'flex'}
+  >
+    {#if onCancel || isPreviewing}
       <button
+        bind:this={cancelButtonEl}
+        id="{idPrefix}-cancel"
         type="button"
-        class="btn preset-tonal"
-        aria-disabled={formDisabled ? 'true' : undefined}
+        class="btn preset-tonal min-h-11"
+        {disabled}
+        aria-disabled={!disabled && loading ? 'true' : undefined}
         onclick={(event) => {
-          if (guardAriaDisabled(event, formDisabled)) return;
-          onCancel();
+          if (guardAriaDisabledClick(event, formDisabled)) return;
+          void handleCancelAction();
         }}
       >
-        Cancel
+        {!isPreviewing && sessionAddedCount > 0 ? 'Done' : 'Cancel'}
       </button>
     {/if}
     <SpinnerButton
-      bind:buttonEl={submitButtonEl}
+      id="{idPrefix}-submit"
       type="submit"
-      class={onCancel ? '' : 'w-full'}
+      class={onCancel || isPreviewing ? '' : 'w-full'}
       busy={loading}
-      ariaDisabled={!canSubmit}
-      label={isSelectingCandidate ? 'Subscribe' : submitLabel}
-      busyLabel={submittingLabel}
-      onclick={(event) => {
-        guardAriaDisabled(event, formDisabled);
-      }}
+      disabled={formDisabled ||
+        (isPreviewing ? selectedCount === 0 : !feedUrl.trim())}
+      label={confirmButtonLabel}
+      busyLabel={isPreviewing ? submittingLabel : previewingLabel}
     />
   </div>
 </form>
