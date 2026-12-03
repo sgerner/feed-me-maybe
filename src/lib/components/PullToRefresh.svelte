@@ -24,8 +24,15 @@
   let syncAnnouncement = $state('');
   let touchStartY = 0;
   let touchStartedAtTop = false;
+  let activeSyncRunId = 0;
 
   const liveAnnouncement = $derived(statusMessage || syncAnnouncement);
+
+  $effect(() => {
+    if (disabled) {
+      activeSyncRunId += 1;
+    }
+  });
 
   function isAtTop() {
     return (document.querySelector('main')?.scrollTop ?? 0) <= 0;
@@ -37,11 +44,14 @@
       return;
     }
     if (syncing) return;
+    const runId = ++activeSyncRunId;
     syncAnnouncement = 'Syncing feeds.';
     try {
       const outcome = await onSync();
+      if (runId !== activeSyncRunId || outcome === 'canceled') return;
       syncAnnouncement = getFeedSyncAnnouncement(outcome);
     } catch {
+      if (runId !== activeSyncRunId) return;
       syncAnnouncement = 'Feed sync failed.';
       addToast('Sync failed', 'error');
     }

@@ -58,8 +58,10 @@ import {
   getCachedSavedArticles,
   reconcileCachedFeed,
   reconcileCachedFeeds,
+  reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
+  syncOfflineFeedUpdates,
 } from './store';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
@@ -802,6 +804,93 @@ describe('offline article cache', () => {
       );
       expect(fetchImpl).not.toHaveBeenCalled();
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reconciles heterogeneous multi-feed updates (e.g. OPML import) in one IndexedDB pass via reconcileCachedFeedUpdates and syncOfflineFeedUpdates', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    try {
+      await cacheArticles('reader', [
+        {
+          id: 'opml-pause-unsaved',
+          feed_id: 'feed-pause',
+          feed_category: 'Old',
+          feed_enabled: true,
+          url: 'https://example.com/pause-1',
+          title: 'Pause Unsaved',
+          read: false,
+          saved: false,
+        },
+        {
+          id: 'opml-pause-saved',
+          feed_id: 'feed-pause',
+          feed_category: 'Old',
+          feed_enabled: true,
+          url: 'https://example.com/pause-2',
+          title: 'Pause Saved',
+          read: false,
+          saved: true,
+        },
+        {
+          id: 'opml-meta-story',
+          feed_id: 'feed-meta',
+          feed_title: 'Old Title',
+          feed_category: 'Old',
+          feed_open_mode: 'app',
+          feed_enabled: true,
+          url: 'https://example.com/meta-1',
+          title: 'Meta Story',
+          read: false,
+          saved: false,
+        },
+      ]);
+
+      replaceSpy.mockClear();
+      await reconcileCachedFeedUpdates('reader', [
+        { id: 'feed-pause', enabled: false, category: 'Archive' },
+        {
+          id: 'feed-meta',
+          enabled: true,
+          title: 'Imported Title',
+          category: 'Security',
+          openMode: 'tab',
+        },
+      ]);
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+
+      const afterUpdates = await getCachedArticles('reader');
+      expect(afterUpdates.map((a) => a.id).sort()).toEqual([
+        'opml-meta-story',
+        'opml-pause-saved',
+      ]);
+      expect(
+        afterUpdates.find((a) => a.id === 'opml-pause-saved'),
+      ).toMatchObject({
+        feed_enabled: false,
+        feed_category: 'Archive',
+      });
+      expect(
+        afterUpdates.find((a) => a.id === 'opml-meta-story'),
+      ).toMatchObject({
+        feed_enabled: true,
+        feed_title: 'Imported Title',
+        feed_category: 'Security',
+        feed_open_mode: 'tab',
+      });
+
+      const fetchImpl = vi.fn(async () =>
+        Response.json({ articles: [], savedArticles: [] }),
+      );
+      await syncOfflineFeedUpdates(
+        'reader',
+        [{ id: 'feed-meta', category: 'Infra' }],
+        { refreshBodies: true, fetchImpl },
+      );
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    } finally {
+      replaceSpy.mockRestore();
       vi.unstubAllGlobals();
     }
   });

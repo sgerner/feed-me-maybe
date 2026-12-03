@@ -7,11 +7,16 @@
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import {
+    cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
     importOpmlWithToasts,
     isErroredFeed,
+    resolveFeedDisplayStatus,
   } from '#lib/feeds.ts';
-  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
+  import {
+    syncOfflineFeedAction,
+    type ReconcileCachedFeedAction,
+  } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     createFocusGuard,
@@ -275,6 +280,24 @@
     }
   }
 
+  function resolveBatchOfflineAction(
+    action: string,
+    category: string,
+  ): ReconcileCachedFeedAction | null {
+    switch (action) {
+      case 'enable':
+        return { type: 'update', enabled: true };
+      case 'disable':
+        return { type: 'update', enabled: false };
+      case 'set_category':
+        return { type: 'update', category };
+      case 'delete':
+        return { type: 'delete' };
+      default:
+        return null;
+    }
+  }
+
   async function runBatchAction(
     action: 'enable' | 'disable' | 'set_category' | 'delete',
     triggerEl?: HTMLElement | null,
@@ -319,17 +342,20 @@
         throw new Error(result?.error || 'Batch update failed');
       }
 
-      const offlineAction =
-        action === 'enable'
-          ? ({ type: 'update', enabled: true } as const)
-          : action === 'disable'
-            ? ({ type: 'update', enabled: false } as const)
-            : action === 'set_category'
-              ? ({ type: 'update', category: targetCategory } as const)
-              : ({ type: 'delete' } as const);
-      await syncOfflineFeedAction(offlineScope, targetFeedIds, offlineAction, {
-        resumed: hadPausedSelection,
-      }).catch(() => undefined);
+      if (action === 'disable' || action === 'delete') {
+        cancelFeedSync(targetFeedIds);
+      }
+      const offlineAction = resolveBatchOfflineAction(action, targetCategory);
+      if (offlineAction) {
+        await syncOfflineFeedAction(
+          offlineScope,
+          targetFeedIds,
+          offlineAction,
+          {
+            resumed: hadPausedSelection,
+          },
+        ).catch(() => undefined);
+      }
 
       const count = Number(result?.updated ?? targetFeedIds.length);
       const label =
@@ -503,9 +529,8 @@
   }
 
   function statusLabel(feed: Feed): string {
-    if (!feed.enabled) return 'Paused';
-    switch (feed.health_status) {
-      case 'disabled':
+    switch (resolveFeedDisplayStatus(feed)) {
+      case 'paused':
         return 'Paused';
       case 'error':
         return 'Needs attention';
@@ -515,24 +540,16 @@
         return 'Syncing';
       case 'stale':
         return 'Stale';
-      case 'never':
-        return 'Waiting for first sync';
       case 'healthy':
         return 'Healthy';
-      default:
-        if (feed.error_count > 0 || feed.last_fetch_status === 'error')
-          return 'Needs attention';
-        if (feed.last_fetch_status === 'fetching') return 'Syncing';
-        if (feed.health_stale) return 'Stale';
-        if (feed.last_fetch_status === 'success') return 'Healthy';
+      case 'never':
         return 'Waiting for first sync';
     }
   }
 
   function statusClass(feed: Feed): string {
-    if (!feed.enabled) return 'text-surface-300 bg-surface-200/10';
-    switch (feed.health_status) {
-      case 'disabled':
+    switch (resolveFeedDisplayStatus(feed)) {
+      case 'paused':
         return 'text-surface-300 bg-surface-200/10';
       case 'error':
         return 'text-error-300 bg-error-500/10';
@@ -544,16 +561,6 @@
       case 'stale':
         return 'text-warning-300 bg-warning-500/10';
       case 'never':
-        return 'text-surface-300 bg-white/10';
-      default:
-        if (feed.error_count > 0 || feed.last_fetch_status === 'error') {
-          return 'text-error-300 bg-error-500/10';
-        }
-        if (feed.last_fetch_status === 'fetching')
-          return 'text-primary-300 bg-primary-500/10';
-        if (feed.health_stale) return 'text-warning-300 bg-warning-500/10';
-        if (feed.last_fetch_status === 'success')
-          return 'text-success-300 bg-success-500/10';
         return 'text-surface-300 bg-white/10';
     }
   }

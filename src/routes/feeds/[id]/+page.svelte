@@ -9,6 +9,7 @@
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     buildFeedFirstPageHref,
+    cancelFeedSync,
     formatClearFeedResultToast,
     formatSavedBookmarkDeleteWarning,
     getFeedSyncAnnouncement,
@@ -112,6 +113,14 @@
 
   let syncing = $state(false);
   let syncStatusAnnouncement = $state('');
+  let activeSyncRunId = 0;
+  let lastSyncedFeedId = '';
+
+  function cancelActiveClientSync(targetFeedId = pageData.feedId) {
+    activeSyncRunId += 1;
+    cancelFeedSync(targetFeedId);
+    syncing = false;
+  }
 
   const savedBookmarkCount = $derived(
     Math.max(0, Math.floor(Number(feed.saved_count || 0))),
@@ -213,6 +222,14 @@
   });
 
   $effect(() => {
+    if (lastSyncedFeedId && lastSyncedFeedId !== pageData.feedId) {
+      cancelActiveClientSync(lastSyncedFeedId);
+      syncStatusAnnouncement = '';
+    }
+    lastSyncedFeedId = pageData.feedId;
+  });
+
+  $effect(() => {
     feed = pageData.feed;
     title = String(pageData.feed.title ?? '');
     feedUrl = pageData.feed.url ?? '';
@@ -235,15 +252,20 @@
       addToast('Feed is paused. Enable it in Settings to refresh.', 'info');
       return 'skipped' as const;
     }
+    const runId = ++activeSyncRunId;
     syncing = true;
     syncStatusAnnouncement = 'Syncing feed.';
     try {
       const result = await syncFeed(pageData.feedId);
+      if (runId !== activeSyncRunId) {
+        return 'canceled' as const;
+      }
       syncStatusAnnouncement = getFeedSyncAnnouncement(result);
       if (
         result === 'completed' ||
         result === 'failed' ||
-        result === 'skipped'
+        result === 'skipped' ||
+        result === 'canceled'
       ) {
         try {
           if (result === 'completed' && pageData.page > 1) {
@@ -265,7 +287,9 @@
       }
       return result;
     } finally {
-      syncing = false;
+      if (runId === activeSyncRunId) {
+        syncing = false;
+      }
     }
   }
 
@@ -275,6 +299,7 @@
     saveSuccess = false;
     saveError = '';
     const wasEnabled = Boolean(feed.enabled);
+    const previousUrl = String(feed.url ?? '');
     let saved = false;
     try {
       const payload: Record<string, unknown> = {
@@ -328,6 +353,15 @@
           useProxy = Boolean(data.feed.use_proxy);
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
+        }
+        const urlChanged = Boolean(feedUrl) && feedUrl !== previousUrl;
+        if ((wasEnabled && !enabled) || urlChanged) {
+          cancelActiveClientSync();
+          if (!enabled) {
+            syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
+          } else {
+            syncStatusAnnouncement = '';
+          }
         }
         await syncOfflineFeedAction(
           offlineScope,
@@ -413,6 +447,7 @@
         method: 'DELETE',
       });
       if (res.ok) {
+        cancelActiveClientSync();
         await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
           type: 'delete',
         }).catch(() => undefined);

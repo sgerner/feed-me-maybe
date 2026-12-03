@@ -12,12 +12,14 @@ vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 
 import {
   buildFeedFirstPageHref,
+  cancelFeedSync,
   formatClearFeedResultToast,
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
   importOpmlWithToasts,
   isErroredFeed,
   openOpmlImportPicker,
+  resolveFeedDisplayStatus,
   syncFeed,
   syncFeeds,
 } from './feeds';
@@ -725,5 +727,97 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
         last_fetch_status: 'error',
       }),
     ).toBe(false);
+
+    expect(getFeedSyncAnnouncement('canceled')).toBe('Feed sync canceled.');
+
+    expect(
+      resolveFeedDisplayStatus({ enabled: 0, health_status: 'error' }),
+    ).toBe('paused');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'fetching' }),
+    ).toBe('fetching');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'queued' }),
+    ).toBe('queued');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'stale' }),
+    ).toBe('stale');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 1,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('error');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('healthy');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'never',
+      }),
+    ).toBe('never');
+  });
+
+  it('aborts syncFeed cleanly without stale toasts when signal aborts and reports fetch_canceled server outcomes', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-abort-1', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+
+    const abortedSync = syncFeed('feed-abort', { signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await expect(abortedSync).resolves.toBe('canceled');
+    expect(mocks.addToast).not.toHaveBeenCalled();
+
+    // Centralized cancelFeedSync aborts any in-flight syncFeed for that feed without needing an external signal
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-cancel-helper', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const canceledViaHelper = syncFeed('feed-cancel-helper');
+    await vi.advanceTimersByTimeAsync(100);
+    cancelFeedSync('feed-cancel-helper');
+    await expect(canceledViaHelper).resolves.toBe('canceled');
+    expect(mocks.addToast).not.toHaveBeenCalled();
+
+    // Server-side fetch_canceled outcome emits info toast and returns 'canceled'
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-server-canceled',
+            status: 'completed',
+            result: { skipped: true, reason: 'fetch_canceled' },
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    await expect(syncFeed('feed-changed')).resolves.toBe('canceled');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync canceled because this feed changed',
+      'info',
+    );
   });
 });

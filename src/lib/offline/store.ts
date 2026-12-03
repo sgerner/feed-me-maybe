@@ -956,17 +956,19 @@ export type ReconcileCachedFeedAction =
       openMode?: string | null;
     };
 
-export async function reconcileCachedFeeds(
+export type ReconcileCachedFeedUpdateEntry = {
+  id: string;
+  enabled?: boolean;
+  title?: string | null;
+  category?: string | null;
+  openMode?: string | null;
+};
+
+async function reconcileCachedFeedMap(
   userScope: string,
-  feedIds: ReadonlyArray<string>,
-  action: ReconcileCachedFeedAction,
+  actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
 ): Promise<void> {
-  const targetFeedIds = new Set(
-    feedIds
-      .map((id) => (typeof id === 'string' ? id.trim() : ''))
-      .filter((id) => id.length > 0),
-  );
-  if (targetFeedIds.size === 0) return;
+  if (actionsByFeedId.size === 0) return;
 
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
@@ -974,7 +976,10 @@ export async function reconcileCachedFeeds(
     const updated: CachedArticle[] = [];
 
     for (const article of existing) {
-      if (!article.feed_id || !targetFeedIds.has(article.feed_id)) {
+      const action = article.feed_id
+        ? actionsByFeedId.get(article.feed_id)
+        : undefined;
+      if (!action) {
         updated.push(article);
         continue;
       }
@@ -1016,12 +1021,55 @@ export async function reconcileCachedFeeds(
   });
 }
 
+export async function reconcileCachedFeeds(
+  userScope: string,
+  feedIds: ReadonlyArray<string>,
+  action: ReconcileCachedFeedAction,
+): Promise<void> {
+  const actionsByFeedId = new Map<string, ReconcileCachedFeedAction>();
+  for (const rawId of feedIds) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (id.length > 0) {
+      actionsByFeedId.set(id, action);
+    }
+  }
+  return reconcileCachedFeedMap(userScope, actionsByFeedId);
+}
+
 export async function reconcileCachedFeed(
   userScope: string,
   feedId: string,
   action: ReconcileCachedFeedAction,
 ): Promise<void> {
   return reconcileCachedFeeds(userScope, [feedId], action);
+}
+
+export async function reconcileCachedFeedUpdates(
+  userScope: string,
+  updates: ReadonlyArray<ReconcileCachedFeedUpdateEntry>,
+): Promise<void> {
+  const actionsByFeedId = new Map<string, ReconcileCachedFeedAction>();
+  for (const entry of updates) {
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id) continue;
+    actionsByFeedId.set(id, {
+      type: 'update',
+      ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+      ...(entry.title !== undefined ? { title: entry.title } : {}),
+      ...(entry.category !== undefined ? { category: entry.category } : {}),
+      ...(entry.openMode !== undefined ? { openMode: entry.openMode } : {}),
+    });
+  }
+  return reconcileCachedFeedMap(userScope, actionsByFeedId);
+}
+
+function triggerOfflineBodyRefreshIfOnline(
+  userScope: string,
+  fetchImpl?: typeof fetch,
+): void {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
+  }
 }
 
 export async function syncOfflineFeedAction(
@@ -1034,15 +1082,35 @@ export async function syncOfflineFeedAction(
   } = {},
 ): Promise<void> {
   await reconcileCachedFeeds(userScope, feedIds, action);
+  if (options.resumed && action.type === 'update' && action.enabled === true) {
+    triggerOfflineBodyRefreshIfOnline(userScope, options.fetchImpl);
+  }
+}
+
+export async function syncOfflineFeedUpdates(
+  userScope: string | undefined,
+  updates: ReadonlyArray<ReconcileCachedFeedUpdateEntry>,
+  options: {
+    refreshBodies?: boolean;
+    awaitBodyRefresh?: boolean;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<void> {
+  const scope = userScope?.trim() || 'admin';
+  await reconcileCachedFeedUpdates(scope, updates);
+  const shouldRefresh =
+    options.refreshBodies ?? updates.some((entry) => entry.enabled === true);
   if (
-    options.resumed &&
-    action.type === 'update' &&
-    action.enabled === true &&
+    shouldRefresh &&
     (typeof navigator === 'undefined' || navigator.onLine !== false)
   ) {
-    void refreshOfflineArticleBodies(userScope, options.fetchImpl).catch(
-      () => false,
-    );
+    const refreshPromise = refreshOfflineArticleBodies(
+      scope,
+      options.fetchImpl,
+    ).catch(() => false);
+    if (options.awaitBodyRefresh !== false) {
+      await refreshPromise;
+    }
   }
 }
 

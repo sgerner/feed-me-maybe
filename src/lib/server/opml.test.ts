@@ -609,7 +609,16 @@ describe('parseOpml', () => {
       .get('reimport-feed-1') as { updated_at: number };
     expect(afterNoop.updated_at).toBe(beforeNoop.updated_at);
 
-    // 3. Disabling via OPML cancels queued article jobs (ai_process + article_crawl).
+    // 3. Disabling via OPML cancels queued article jobs (ai_process + article_crawl) and active fetch logs.
+    db.prepare(
+      "UPDATE feeds SET last_fetch_status = 'fetching', last_fetch_at = ? WHERE id = ?",
+    ).run(fixedPast, 'reimport-feed-1');
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('opml-prior-ok', 'reimport-feed-1', 'success', ?, ?, ?),
+              ('opml-inflight', 'reimport-feed-1', 'fetching', ?, NULL, ?)`,
+    ).run(fixedPast, fixedPast, fixedPast, fixedPast + 10, fixedPast + 10);
+
     expect(
       importOpml(
         `<outline text="NewCat"><outline text="Paused Custom" xmlUrl="${feedUrl}" fmmCustomTitle="true" fmmEnabled="false"/></outline>`,
@@ -623,6 +632,18 @@ describe('parseOpml', () => {
         .pluck()
         .get(),
     ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('opml-inflight'),
+    ).toBe('canceled');
+    expect(
+      db
+        .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+        .pluck()
+        .get('reimport-feed-1'),
+    ).toBe('success');
 
     // 4. Re-enabling and toggling use_proxy resets error fields, queues feed_fetch, and wakes poller.
     db.prepare(

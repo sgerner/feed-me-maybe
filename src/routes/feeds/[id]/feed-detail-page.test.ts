@@ -36,6 +36,7 @@ type FeedDetailMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   syncFeed: ReturnType<typeof vi.fn>;
+  cancelFeedSync: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   pageStore: {
@@ -314,6 +315,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const page = { get url() { return globalThis.__feedDetailTestMocks.pageStore.url; }, get data() { return globalThis.__feedDetailTestMocks.pageStore.data; } };',
         'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
+        'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -507,6 +509,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         json: async () => ({}),
       }),
       syncFeed: vi.fn().mockResolvedValue('completed'),
+      cancelFeedSync: vi.fn(),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {
@@ -851,5 +854,117 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       }),
       { resumed: true },
     );
+  });
+
+  it('prevents a canceled manual sync that settles after a newer sync starts from clearing syncing or overwriting status', async () => {
+    let resolveRun1!: (outcome: string | boolean) => void;
+    let resolveRun2!: (outcome: string | boolean) => void;
+
+    mocks.syncFeed
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun2 = resolve;
+          }),
+      );
+
+    const target = mountFeedDetail({
+      feed: { enabled: 1, category: 'Tech' },
+    });
+
+    const refreshBtn = findButtonByText(target, 'Refresh feed');
+    const statusRegion = target.querySelector('[role="status"]') as HTMLElement;
+
+    // 1. Start manual sync 1
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
+    expect(refreshBtn.disabled).toBe(true);
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+
+    // 2. Open Settings and pause the feed -> cancels feed sync and clears syncing
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const enabledCheckbox = (
+      Array.from(
+        target.querySelectorAll('input[type="checkbox"]'),
+      ) as HTMLInputElement[]
+    )[0];
+    enabledCheckbox.checked = false;
+    enabledCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Alpha Feed',
+          url: 'https://alpha.example.com/rss.xml',
+          category: 'Tech',
+          enabled: 0,
+          error_count: 0,
+        },
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(mocks.cancelFeedSync).toHaveBeenCalledWith('feed-1');
+    expect(statusRegion.textContent?.trim()).toBe(
+      'Feed is paused. Enable it to sync.',
+    );
+
+    // 3. Re-enable the feed and start manual sync 2 BEFORE run 1 settles
+    enabledCheckbox.checked = true;
+    enabledCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Alpha Feed',
+          url: 'https://alpha.example.com/rss.xml',
+          category: 'Tech',
+          enabled: 1,
+          error_count: 0,
+        },
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    mocks.refreshAll.mockClear();
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(2);
+    expect(refreshBtn.disabled).toBe(true);
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+
+    // 4. Settle canceled run 1 (even with 'failed') -> must NOT clear syncing or overwrite run 2's status
+    resolveRun1('failed');
+    await flushUi();
+    expect(refreshBtn.disabled).toBe(true);
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
+
+    // 5. Settle run 2 -> updates status to finished and releases syncing
+    resolveRun2('completed');
+    await flushUi();
+    expect(refreshBtn.disabled).toBe(false);
+    expect(statusRegion.textContent?.trim()).toBe('Feed sync finished.');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });
 });

@@ -9,9 +9,12 @@ export {
   getCachedDigests,
   reconcileCachedFeed,
   reconcileCachedFeeds,
+  reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
+  syncOfflineFeedUpdates,
   type ReconcileCachedFeedAction,
+  type ReconcileCachedFeedUpdateEntry,
 } from './store';
 export {
   enqueueOfflineMutation,

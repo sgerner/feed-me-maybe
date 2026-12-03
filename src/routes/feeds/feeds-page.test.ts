@@ -22,7 +22,11 @@ import {
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
-import { formatSavedBookmarkDeleteWarning, isErroredFeed } from '#lib/feeds.ts';
+import {
+  formatSavedBookmarkDeleteWarning,
+  isErroredFeed,
+  resolveFeedDisplayStatus,
+} from '#lib/feeds.ts';
 import FeedsPage from './+page.svelte';
 
 type TestFeed = {
@@ -49,6 +53,7 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  cancelFeedSync: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -58,6 +63,7 @@ type FeedsPageMocks = {
   isBrokenThumbnailElement: typeof isBrokenThumbnailElement;
   formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
   isErroredFeed: typeof isErroredFeed;
+  resolveFeedDisplayStatus: typeof resolveFeedDisplayStatus;
 };
 
 declare global {
@@ -630,6 +636,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
+        'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -638,6 +645,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const isBrokenThumbnailElement = (...args) => globalThis.__feedsPageTestMocks.isBrokenThumbnailElement(...args);',
         'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedsPageTestMocks.formatSavedBookmarkDeleteWarning(...args);',
         'export const isErroredFeed = (...args) => globalThis.__feedsPageTestMocks.isErroredFeed(...args);',
+        'export const resolveFeedDisplayStatus = (...args) => globalThis.__feedsPageTestMocks.resolveFeedDisplayStatus(...args);',
       ].join('\n'),
       'utf8',
     );
@@ -781,6 +789,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
+      cancelFeedSync: vi.fn(),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -790,6 +799,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       isBrokenThumbnailElement,
       formatSavedBookmarkDeleteWarning,
       isErroredFeed,
+      resolveFeedDisplayStatus,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });

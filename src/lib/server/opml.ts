@@ -8,6 +8,7 @@ import {
   enqueueFeedFetch,
 } from './feed/job-queue';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -529,6 +530,7 @@ export function importOpml(xml: string): {
 
             if (disabledNow) {
               cancelQueuedArticleWorkForFeeds([existing.id], db);
+              cancelActiveFetchLogsForFeeds([existing.id], now, db);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }

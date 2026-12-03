@@ -233,7 +233,7 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
 }
 
 export type FeedSyncOutcome =
-  'completed' | 'skipped' | 'failed' | 'pending' | false;
+  'completed' | 'skipped' | 'canceled' | 'failed' | 'pending' | false;
 
 type FeedRefreshJobResult = {
   skipped?: boolean;
@@ -258,6 +258,9 @@ function formatSkippedFeedSyncMessage(
   ) {
     return 'Feed sync skipped because this feed is paused';
   }
+  if (result?.reason === 'fetch_canceled') {
+    return 'Feed sync canceled because this feed changed';
+  }
   if (typeof result?.error === 'string' && result.error.trim().length > 0) {
     return result.error.trim();
   }
@@ -269,6 +272,9 @@ export function getFeedSyncAnnouncement(
 ): string {
   if (outcome === 'skipped') {
     return 'Feed sync skipped because this feed is paused.';
+  }
+  if (outcome === 'canceled') {
+    return 'Feed sync canceled.';
   }
   if (outcome === 'pending') {
     return 'Feed sync is queued.';
@@ -351,6 +357,46 @@ export function formatClearFeedResultToast(result: {
   };
 }
 
+export type FeedDisplayStatus =
+  'paused' | 'error' | 'queued' | 'fetching' | 'stale' | 'never' | 'healthy';
+
+export function resolveFeedDisplayStatus(feed: {
+  enabled?: boolean | number | null;
+  health_status?: string | null;
+  health_stale?: boolean | null;
+  error_count?: number | null;
+  last_fetch_status?: string | null;
+}): FeedDisplayStatus {
+  if (!feed.enabled) return 'paused';
+  switch (feed.health_status) {
+    case 'disabled':
+      return 'paused';
+    case 'error':
+      return 'error';
+    case 'queued':
+      return 'queued';
+    case 'fetching':
+      return 'fetching';
+    case 'stale':
+      return 'stale';
+    case 'never':
+      return 'never';
+    case 'healthy':
+      return 'healthy';
+    default:
+      if (
+        Number(feed.error_count || 0) > 0 ||
+        feed.last_fetch_status === 'error'
+      ) {
+        return 'error';
+      }
+      if (feed.last_fetch_status === 'fetching') return 'fetching';
+      if (feed.health_stale) return 'stale';
+      if (feed.last_fetch_status === 'success') return 'healthy';
+      return 'never';
+  }
+}
+
 export function isErroredFeed(feed: {
   enabled?: boolean | number | null;
   health_status?: string | null;
@@ -365,18 +411,64 @@ export function isErroredFeed(feed: {
   );
 }
 
+const activeFeedSyncControllers = new Map<string, Set<AbortController>>();
+
+export function cancelFeedSync(feedIds: string | ReadonlyArray<string>): void {
+  const ids = typeof feedIds === 'string' ? [feedIds] : feedIds;
+  for (const rawId of ids) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) continue;
+    const controllers = activeFeedSyncControllers.get(id);
+    if (!controllers) continue;
+    activeFeedSyncControllers.delete(id);
+    for (const controller of controllers) {
+      controller.abort();
+    }
+  }
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(Boolean(signal?.aborted));
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function syncFeed(
   feedId: string,
-  options: { silent?: boolean } = {},
+  options: { silent?: boolean; signal?: AbortSignal } = {},
 ): Promise<FeedSyncOutcome> {
-  const { silent = false } = options;
+  const { silent = false, signal: externalSignal } = options;
+  if (externalSignal?.aborted) return 'canceled';
   if (isOffline()) return false;
+
+  const runController = new AbortController();
+  let registeredSet = activeFeedSyncControllers.get(feedId);
+  if (!registeredSet) {
+    registeredSet = new Set();
+    activeFeedSyncControllers.set(feedId, registeredSet);
+  }
+  registeredSet.add(runController);
+  const signal = externalSignal
+    ? AbortSignal.any([runController.signal, externalSignal])
+    : runController.signal;
+
   try {
     const res = await fetchWithCsrf(`/api/feeds/${feedId}/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
+      ...(externalSignal ? { signal } : {}),
     });
+    if (signal?.aborted) return 'canceled';
     if (res.status === 401) {
       if (!silent) {
         await redirectToLoginOnUnauthorized();
@@ -389,6 +481,7 @@ export async function syncFeed(
       job?: FeedRefreshJobPayload | null;
       fetch?: { errorMessage?: string } | null;
     };
+    if (signal?.aborted) return 'canceled';
     const jobId = queued.job?.id;
     if (!jobId) throw new Error('Feed sync response did not include a job');
 
@@ -422,15 +515,20 @@ export async function syncFeed(
       status !== 'failed' &&
       Date.now() < deadline
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      const aborted = await waitWithSignal(750, signal);
+      if (aborted || signal?.aborted) return 'canceled';
       try {
+        const pollSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+          : AbortSignal.timeout(10_000);
         const poll = await fetch(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal: AbortSignal.timeout(10_000),
+            signal: pollSignal,
           },
         );
+        if (signal?.aborted) return 'canceled';
         if (poll.status === 401) {
           if (!silent) {
             await redirectToLoginOnUnauthorized();
@@ -442,6 +540,7 @@ export async function syncFeed(
           job?: FeedRefreshJobPayload | null;
           fetch?: { errorMessage?: string } | null;
         };
+        if (signal?.aborted) return 'canceled';
         status = detail.job?.status;
         if (detail.job?.result !== undefined) {
           jobResult = detail.job.result;
@@ -466,16 +565,18 @@ export async function syncFeed(
           return 'pending';
         }
       } catch {
+        if (signal?.aborted) return 'canceled';
         // Keep polling after a transient connection failure until the bounded wait ends.
       }
     }
 
+    if (signal?.aborted) return 'canceled';
     if (status === 'completed') {
       if (jobResult?.skipped === true) {
         if (!silent) {
           addToast(formatSkippedFeedSyncMessage(jobResult), 'info');
         }
-        return 'skipped';
+        return jobResult.reason === 'fetch_canceled' ? 'canceled' : 'skipped';
       }
       if (!silent) addToast('Feed sync finished', 'success');
       return 'completed';
@@ -483,9 +584,18 @@ export async function syncFeed(
     if (!silent) addToast('Feed sync is still queued or running', 'info');
     return 'pending';
   } catch {
+    if (signal.aborted) return 'canceled';
     if (!silent) {
       addToast('Sync failed', 'error');
     }
     return false;
+  } finally {
+    const currentSet = activeFeedSyncControllers.get(feedId);
+    if (currentSet) {
+      currentSet.delete(runController);
+      if (currentSet.size === 0) {
+        activeFeedSyncControllers.delete(feedId);
+      }
+    }
   }
 }
