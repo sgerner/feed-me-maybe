@@ -24,6 +24,7 @@
     mimeType?: string;
     siteUrl?: string;
     description?: string;
+    hasStreamTitle?: boolean;
     alreadySubscribed?: boolean;
   };
 
@@ -101,12 +102,12 @@
   let previewContainerEl = $state<HTMLElement | null>(null);
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let unmounted = false;
-  let activeController: AbortController | null = null;
+  let activePreviewController: AbortController | null = null;
 
   onDestroy(() => {
     unmounted = true;
-    activeController?.abort();
-    activeController = null;
+    activePreviewController?.abort();
+    activePreviewController = null;
     if (loading) {
       onBusyChange?.(false);
     }
@@ -217,6 +218,8 @@
   }
 
   async function handleChangeUrl() {
+    activePreviewController?.abort();
+    activePreviewController = null;
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
@@ -228,6 +231,8 @@
   }
 
   async function handleCancelAction() {
+    activePreviewController?.abort();
+    activePreviewController = null;
     if (onCancel) {
       onCancel();
       return;
@@ -244,10 +249,37 @@
     urlInputEl?.focus();
   }
 
+  function normalizeDiscoveredToPreviewCandidate(
+    candidate: DiscoveredCandidateOption & Partial<FeedPreviewCandidate>,
+  ): FeedPreviewCandidate {
+    const format: FeedPreviewFormat =
+      candidate.format ?? candidate.type ?? 'rss';
+    return {
+      url: candidate.url,
+      title: candidate.title || candidate.url,
+      description: candidate.description ?? '',
+      siteUrl: candidate.siteUrl ?? '',
+      format,
+      type: candidate.type ?? format,
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
+      alreadySubscribed: Boolean(candidate.alreadySubscribed),
+      totalItems: candidate.totalItems ?? 0,
+      latestPostAt: candidate.latestPostAt ?? null,
+      recentPostCount30d: candidate.recentPostCount30d ?? 0,
+      postsPerWeek: candidate.postsPerWeek ?? 0,
+      hasPublishDates: candidate.hasPublishDates ?? false,
+      isDormant: candidate.isDormant ?? false,
+      sampleItems: Array.isArray(candidate.sampleItems)
+        ? candidate.sampleItems
+        : [],
+    };
+  }
+
   async function requestFeedPreview(targetUrl: string) {
-    activeController?.abort();
+    activePreviewController?.abort();
     const controller = new AbortController();
-    activeController = controller;
+    activePreviewController = controller;
     let timedOut = false;
     const timeoutId = setTimeout(() => {
       timedOut = true;
@@ -323,8 +355,8 @@
       }
     } finally {
       clearTimeout(timeoutId);
-      if (activeController === controller) {
-        activeController = null;
+      if (activePreviewController === controller) {
+        activePreviewController = null;
       }
       if (!unmounted && loading) setBusy(false);
     }
@@ -346,14 +378,8 @@
         : [];
     if (targetUrls.length === 0) return;
 
-    activeController?.abort();
-    const controller = new AbortController();
-    activeController = controller;
-    let timedOut = false;
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, FEED_DISCOVERY_TIMEOUT_MS);
+    activePreviewController?.abort();
+    activePreviewController = null;
 
     setBusy(true);
     feedError = '';
@@ -364,24 +390,46 @@
     let keepOpen: boolean;
 
     try {
-      const requestBody =
-        targetUrls.length === 1
-          ? {
-              url: targetUrls[0],
-              title: feedTitle.trim(),
-              category: feedCategory.trim(),
-            }
-          : {
-              urls: targetUrls,
-              category: feedCategory.trim(),
-            };
+      const trimmedTitle = feedTitle.trim();
+      let requestBody: Record<string, unknown>;
+      if (targetUrls.length === 1) {
+        const targetUrl = targetUrls[0];
+        const matchedCandidate =
+          candidates.find((candidate) => candidate.url === targetUrl) ?? null;
+        requestBody = {
+          url: targetUrl,
+          title: trimmedTitle,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(!trimmedTitle &&
+          matchedCandidate?.title &&
+          (matchedCandidate.hasStreamTitle || isMultiStream)
+            ? { candidateTitle: matchedCandidate.title }
+            : {}),
+        };
+      } else {
+        const candidateTitles: Record<string, string> = {};
+        for (const url of targetUrls) {
+          const matched = candidates.find((candidate) => candidate.url === url);
+          if (matched?.title && (matched.hasStreamTitle || isMultiStream)) {
+            candidateTitles[url] = matched.title;
+          }
+        }
+        requestBody = {
+          urls: targetUrls,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(Object.keys(candidateTitles).length > 0
+            ? { candidateTitles }
+            : {}),
+        };
+      }
 
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
-        signal: controller.signal,
-        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
+        timeoutMs: null,
       });
 
       if (response.status === 401) {
@@ -394,43 +442,78 @@
         field?: string;
         feed?: Record<string, unknown>;
         feeds?: Array<Record<string, unknown>>;
+        candidates?: Array<
+          DiscoveredCandidateOption & Partial<FeedPreviewCandidate>
+        >;
       } | null;
 
       if (!response.ok) {
-        feedError = payload?.error || 'Failed to add feed';
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+        }
+        return;
+      }
+
+      if (Array.isArray(payload?.candidates) && payload.candidates.length > 0) {
+        if (unmounted) return;
+        const discoveredCandidates = payload.candidates.map(
+          normalizeDiscoveredToPreviewCandidate,
+        );
+        candidates = discoveredCandidates;
+        submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
+        selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
+        setBusy(false);
+        await tick();
+        const focusTarget =
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:checked:not(:disabled)',
+          ) ??
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:not(:disabled)',
+          ) ??
+          changeUrlButtonEl ??
+          previewContainerEl?.querySelector<HTMLButtonElement>(
+            'button:not(:disabled)',
+          );
+        focusTarget?.focus();
         return;
       }
 
       createdFeeds = Array.isArray(payload?.feeds)
-        ? payload.feeds
-        : payload?.feed
+        ? payload.feeds.filter(
+            (entry): entry is Record<string, unknown> =>
+              Boolean(entry) && typeof entry === 'object',
+          )
+        : payload?.feed && typeof payload.feed === 'object'
           ? [payload.feed]
           : [];
+
+      if (response.status !== 201 || createdFeeds.length === 0) {
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+        }
+        return;
+      }
+
       keepOpen = Boolean(allowAddAnother && addAnother);
 
-      feedUrl = '';
-      feedTitle = '';
-      feedCategory = '';
-      candidates = [];
-      selectedCandidateUrls = [];
-      submittedSiteUrl = '';
-      if (keepOpen) {
-        sessionAddedCount += Math.max(1, createdFeeds.length);
+      if (!unmounted) {
+        feedUrl = '';
+        feedTitle = '';
+        feedCategory = '';
+        candidates = [];
+        selectedCandidateUrls = [];
+        submittedSiteUrl = '';
+        if (keepOpen) {
+          sessionAddedCount += Math.max(1, createdFeeds.length);
+        }
+        setBusy(false);
       }
-      setBusy(false);
     } catch {
       if (unmounted) return;
-      if (timedOut) {
-        feedError = 'Feed discovery timed out. Check the URL and try again.';
-      } else if (!controller.signal.aborted) {
-        feedError = 'Failed to add feed. Check your connection and try again.';
-      }
+      feedError = 'Failed to add feed. Check your connection and try again.';
       return;
     } finally {
-      clearTimeout(timeoutId);
-      if (activeController === controller) {
-        activeController = null;
-      }
       if (!unmounted && loading) setBusy(false);
     }
 

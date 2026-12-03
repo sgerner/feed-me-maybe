@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -12,10 +12,7 @@
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
-  import {
-    FEED_DISCOVERY_TIMEOUT_MS,
-    fetchWithCsrf,
-  } from '#lib/client/csrf.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { reconcileCachedFeed } from '#lib/offline/index.ts';
 
   type FeedArticle = {
@@ -42,6 +39,7 @@
     url?: string;
     id?: string;
     title?: string | null;
+    custom_title?: boolean | number | null;
     category?: string | null;
     enabled?: boolean;
     error_count: number;
@@ -103,13 +101,11 @@
   let feedUrlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
   let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
-  let activeSaveController: AbortController | null = null;
+  let lastSyncedFeedId = '';
   let unmounted = false;
 
   onDestroy(() => {
     unmounted = true;
-    activeSaveController?.abort();
-    activeSaveController = null;
   });
 
   const isSelectingCandidate = $derived(urlCandidates.length > 1);
@@ -220,22 +216,31 @@
   });
 
   $effect(() => {
-    feed = pageData.feed;
-    title = String(pageData.feed.title ?? '');
-    feedUrl = pageData.feed.url ?? '';
-    category = String(pageData.feed.category ?? '');
-    enabled = !!pageData.feed.enabled;
-    openMode = pageData.feed.open_mode ?? '';
-    pollInterval =
-      pageData.feed.poll_interval_mins == null
-        ? ''
-        : String(pageData.feed.poll_interval_mins);
-    useProxy = Boolean(pageData.feed.use_proxy);
-    fetchFullText = Boolean(pageData.feed.fetch_full_text);
-    cssSelector = String(pageData.feed.css_selector ?? '');
-    urlCandidates = [];
-    selectedCandidateUrl = '';
-    submittedDiscoveryUrl = '';
+    const incomingFeed = pageData.feed;
+    const incomingFeedId = pageData.feedId;
+    const feedSwitched = incomingFeedId !== lastSyncedFeedId;
+    lastSyncedFeedId = incomingFeedId;
+    if (feedSwitched) {
+      urlCandidates = [];
+      selectedCandidateUrl = '';
+      submittedDiscoveryUrl = '';
+    }
+    feed = incomingFeed;
+    const selectingNow = untrack(() => urlCandidates.length > 1);
+    if (!selectingNow || feedSwitched) {
+      title = String(incomingFeed.title ?? '');
+      feedUrl = incomingFeed.url ?? '';
+      category = String(incomingFeed.category ?? '');
+      enabled = !!incomingFeed.enabled;
+      openMode = incomingFeed.open_mode ?? '';
+      pollInterval =
+        incomingFeed.poll_interval_mins == null
+          ? ''
+          : String(incomingFeed.poll_interval_mins);
+      useProxy = Boolean(incomingFeed.use_proxy);
+      fetchFullText = Boolean(incomingFeed.fetch_full_text);
+      cssSelector = String(incomingFeed.css_selector ?? '');
+    }
   });
 
   async function handleSync() {
@@ -271,19 +276,11 @@
       return;
     }
 
-    activeSaveController?.abort();
-    const controller = new AbortController();
-    activeSaveController = controller;
-    let timedOut = false;
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, FEED_DISCOVERY_TIMEOUT_MS);
-
     saving = true;
     saveSuccess = false;
     saveError = '';
     try {
+      const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
         url: targetUrl,
         category,
@@ -293,8 +290,18 @@
         fetch_full_text: fetchFullText,
         css_selector: cssSelector.trim(),
       };
-      if (title.trim() !== String(feed.title ?? '').trim()) {
+      if (title.trim() !== existingTitle) {
         payload.title = title;
+      }
+      if (submittingCandidate) {
+        payload.discover = false;
+        if (
+          title.trim() === existingTitle &&
+          !feed.custom_title &&
+          selectedCandidate?.title
+        ) {
+          payload.candidateTitle = selectedCandidate.title;
+        }
       }
       const trimmedInterval = pollInterval.trim();
       if (trimmedInterval === '') {
@@ -317,16 +324,12 @@
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: controller.signal,
-        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
+        timeoutMs: null,
       });
       if (res.ok) {
         const data = await res.json();
-        if (
-          !submittingCandidate &&
-          Array.isArray(data?.candidates) &&
-          data.candidates.length > 1
-        ) {
+        if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
+          if (unmounted) return;
           const discoveredCandidates =
             data.candidates as DiscoveredCandidateOption[];
           const firstUnsubscribed = discoveredCandidates.find(
@@ -352,11 +355,15 @@
           return;
         }
 
-        urlCandidates = [];
-        selectedCandidateUrl = '';
-        submittedDiscoveryUrl = '';
-        saveSuccess = true;
-        if (data.feed) {
+        if (!data?.feed || typeof data.feed !== 'object') {
+          throw new Error('Failed to save settings');
+        }
+
+        if (!unmounted) {
+          urlCandidates = [];
+          selectedCandidateUrl = '';
+          submittedDiscoveryUrl = '';
+          saveSuccess = true;
           feed = data.feed;
           title = data.feed.title || '';
           feedUrl = data.feed.url || '';
@@ -377,18 +384,10 @@
       }
     } catch (error) {
       if (unmounted) return;
-      if (timedOut) {
-        saveError = 'Feed discovery timed out. Check the URL and try again.';
-      } else if (!controller.signal.aborted) {
-        saveError =
-          error instanceof Error ? error.message : 'Failed to save settings';
-      }
+      saveError =
+        error instanceof Error ? error.message : 'Failed to save settings';
       return;
     } finally {
-      clearTimeout(timeoutId);
-      if (activeSaveController === controller) {
-        activeSaveController = null;
-      }
       if (!unmounted) {
         saving = false;
       }

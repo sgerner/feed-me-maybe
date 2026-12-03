@@ -255,14 +255,101 @@ describe('feed management', () => {
           title: 'Example Site',
           format: 'rss',
           type: 'rss',
+          hasStreamTitle: false,
         });
         expect(discovered.candidates[1]).toMatchObject({
           url: 'https://example.com/comments.atom',
           title: 'Comments Feed',
           format: 'atom',
           type: 'atom',
+          hasStreamTitle: true,
         });
       }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fetches directly without HTML autodiscovery when discover is false and retries via proxy with a fresh attempt deadline', async () => {
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const { vi } = await import('vitest');
+    const calls: Array<{
+      url: string;
+      discover?: boolean;
+      proxyBaseUrl?: string;
+      fallbackProxyBaseUrl?: string;
+      abortedAtStart: boolean;
+    }> = [];
+
+    const spy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementationOnce(async (url, opts) => {
+        calls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+          fallbackProxyBaseUrl: opts?.fallbackProxyBaseUrl,
+          abortedAtStart: Boolean(opts?.deadline?.aborted),
+        });
+        return {
+          success: false,
+          items: [],
+          httpStatus: 403,
+          error: 'Direct fetch blocked',
+        };
+      })
+      .mockImplementationOnce(async (url, opts) => {
+        calls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+          fallbackProxyBaseUrl: opts?.fallbackProxyBaseUrl,
+          abortedAtStart: Boolean(opts?.deadline?.aborted),
+        });
+        return {
+          success: true,
+          subscriptionUrl: 'https://dual.example.com/feed',
+          title: 'Direct JSON Stream',
+          format: 'json',
+          items: [],
+        };
+      });
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+      const discovered = await discoverAndValidateFeedSource({
+        url: 'https://dual.example.com/feed',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        discover: false,
+      });
+
+      expect(discovered.ok).toBe(true);
+      if (discovered.ok) {
+        expect(discovered).toMatchObject({
+          normalizedUrl: 'https://dual.example.com/feed',
+          format: 'json',
+          useProxy: true,
+          autoEnabledProxy: true,
+          defaultTitle: 'Direct JSON Stream',
+        });
+      }
+      expect(calls).toEqual([
+        {
+          url: 'https://dual.example.com/feed',
+          discover: false,
+          proxyBaseUrl: undefined,
+          fallbackProxyBaseUrl: undefined,
+          abortedAtStart: false,
+        },
+        {
+          url: 'https://dual.example.com/feed',
+          discover: false,
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          fallbackProxyBaseUrl: undefined,
+          abortedAtStart: false,
+        },
+      ]);
     } finally {
       spy.mockRestore();
     }

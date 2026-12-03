@@ -947,6 +947,122 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBe(1);
   });
 
+  it('recovers from expired preview cache on PATCH candidate confirmation with direct fetch, proxy fallback, stream title protection, and idempotent same-URL confirm', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, custom_title, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
+    ).run(
+      'feed-stale-patch',
+      'https://stale-patch.example/posts.xml',
+      'Shared Publication',
+      now,
+      now,
+    );
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    // Simulate confirming the already-current stream URL with no other field edits (idempotent 200)
+    const sameUrlConfirm = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://stale-patch.example/posts.xml',
+          discover: false,
+          candidateTitle: 'Main Posts',
+        },
+        { id: 'feed-stale-patch' },
+      ),
+    );
+    expect(sameUrlConfirm.status).toBe(200);
+    expect((await sameUrlConfirm.json()).feed).toMatchObject({
+      id: 'feed-stale-patch',
+      url: 'https://stale-patch.example/posts.xml',
+    });
+
+    // Simulate cache expiry before confirming a different candidate stream that requires proxy fallback
+    clearFeedPreviewCache();
+    const patchFetchCalls: Array<{
+      url: string;
+      discover?: boolean;
+      proxyBaseUrl?: string;
+    }> = [];
+    fetcherMocks.fetchFeed
+      .mockImplementationOnce(async (url, opts) => {
+        patchFetchCalls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+        });
+        return {
+          success: false,
+          items: [],
+          httpStatus: 403,
+          error: 'Blocked directly',
+        };
+      })
+      .mockImplementationOnce(async (url, opts) => {
+        patchFetchCalls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+        });
+        return {
+          success: true,
+          subscriptionUrl: 'https://stale-patch.example/advisories.atom',
+          title: 'Shared Publication',
+          format: 'atom',
+          items: [
+            {
+              guid: 'adv-1',
+              url: 'https://stale-patch.example/advisories/1',
+              title: 'Advisory 1',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+    const stalePatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://stale-patch.example/advisories.atom',
+          discover: false,
+          candidateTitle: 'Security Advisories',
+          use_proxy: false,
+        },
+        { id: 'feed-stale-patch' },
+      ),
+    );
+    expect(stalePatchRes.status).toBe(200);
+    const stalePatchBody = await stalePatchRes.json();
+    expect(stalePatchBody.feed).toMatchObject({
+      id: 'feed-stale-patch',
+      url: 'https://stale-patch.example/advisories.atom',
+      title: 'Security Advisories',
+      custom_title: 1,
+      use_proxy: 1,
+    });
+    expect(patchFetchCalls).toEqual([
+      {
+        url: 'https://stale-patch.example/advisories.atom',
+        discover: false,
+        proxyBaseUrl: undefined,
+      },
+      {
+        url: 'https://stale-patch.example/advisories.atom',
+        discover: false,
+        proxyBaseUrl: 'https://proxy.test',
+      },
+    ]);
+  });
+
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { POST: refreshOne, GET: getRefreshStatus } =

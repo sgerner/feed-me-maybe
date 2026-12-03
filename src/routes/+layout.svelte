@@ -333,11 +333,20 @@
   });
 
   async function handleFeedSubscribed(
-    _feed: Record<string, unknown>,
+    createdFeed: Record<string, unknown>,
     meta?: FeedSubscriptionSuccessMeta,
   ) {
     addFeedBusy = false;
-    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    const validFeeds = Array.isArray(meta?.feeds)
+      ? meta.feeds.filter(
+          (entry) => Boolean(entry) && Object.keys(entry).length > 0,
+        )
+      : createdFeed && Object.keys(createdFeed).length > 0
+        ? [createdFeed]
+        : [];
+    if (validFeeds.length === 0) return;
+
+    const addedCount = validFeeds.length;
     if (!meta?.addAnother) {
       showAddFeedModal = false;
     }

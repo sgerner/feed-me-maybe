@@ -554,13 +554,131 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
     });
 
+    const [, firstInit] = csrfMocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit & { timeoutMs?: number | null },
+    ];
+    expect(firstInit.timeoutMs).toBeNull();
+    expect(firstInit.signal).toBeUndefined();
+
     const [, secondInit] = csrfMocks.fetchWithCsrf.mock.calls[1] as [
       string,
-      RequestInit,
+      RequestInit & { timeoutMs?: number | null },
     ];
+    expect(secondInit.timeoutMs).toBeNull();
+    expect(secondInit.signal).toBeUndefined();
     expect(JSON.parse(String(secondInit.body))).toMatchObject({
       url: 'https://site.example.com/engineering.atom',
+      discover: false,
+      candidateTitle: 'Engineering Stream',
     });
+  });
+
+  it('lets PATCH /api/feeds/[id] settle past 30s without client abort, false timeout error, or duplicate retry state', async () => {
+    vi.useFakeTimers();
+    try {
+      pageState.page.url = new URL('http://localhost/feeds/feed-1');
+      let resolvePatch!: (res: Response) => void;
+      let capturedInit:
+        | { signal?: AbortSignal; timeoutMs?: number | null; body?: string }
+        | undefined;
+
+      csrfMocks.fetchWithCsrf.mockImplementationOnce(
+        (
+          _url: string,
+          init?: {
+            signal?: AbortSignal;
+            timeoutMs?: number | null;
+            body?: string;
+          },
+        ) => {
+          capturedInit = init;
+          return new Promise<Response>((resolve) => {
+            resolvePatch = resolve;
+          });
+        },
+      );
+
+      mounted = mount(FeedDetailPage, {
+        target: env.container,
+        props: {
+          data: {
+            articles: [],
+            feed: {
+              id: 'feed-1',
+              url: 'https://old.example.com/rss.xml',
+              title: 'Old Stream',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              use_proxy: 0,
+              fetch_full_text: 0,
+              css_selector: '',
+            },
+            feedId: 'feed-1',
+            page: 1,
+            totalPages: 1,
+            proxyAvailable: true,
+          },
+        },
+      });
+      flushSync();
+
+      const settingsBtn = env.container.querySelector(
+        'button[aria-label="Settings"]',
+      ) as HTMLButtonElement;
+      settingsBtn.click();
+      flushSync();
+
+      const feedUrlInput = Array.from(
+        env.container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((el) => el.getAttribute('inputmode') === 'url')!;
+      setInputValue(feedUrlInput, 'slow-commit.example.com/feed.xml');
+      flushSync();
+
+      const saveBtn = Array.from(
+        env.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((btn) => btn.textContent?.includes('Save Changes'))!;
+      saveBtn.click();
+      flushSync();
+
+      expect(capturedInit?.timeoutMs).toBeNull();
+      expect(capturedInit?.signal).toBeUndefined();
+
+      // Advance past 35s (> 30s lookup timeout): PATCH must remain in flight with zero false timeout error
+      await vi.advanceTimersByTimeAsync(35_000);
+      flushSync();
+      expect(env.container.textContent).not.toContain('timed out');
+      expect(env.container.textContent).not.toContain('Failed to save');
+
+      // Server commits and responds 200
+      resolvePatch(
+        Response.json({
+          feed: {
+            id: 'feed-1',
+            url: 'https://slow-commit.example.com/feed.xml',
+            title: 'Committed Stream',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+        }),
+      );
+
+      await vi.waitFor(() => {
+        flushSync();
+        expect(env.container.textContent).toContain('Settings saved');
+      });
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+      expect(feedUrlInput.value).toBe(
+        'https://slow-commit.example.com/feed.xml',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the saved feed as a success and reports refresh failure independently when refreshAll rejects in Add Feed modal', async () => {

@@ -551,23 +551,46 @@ export type DiscoveredFeedCandidate = {
   description?: string;
   useProxy: boolean;
   autoEnabledProxy: boolean;
+  hasStreamTitle: boolean;
   fetchResult: FetchResult;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
   /^(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json(?:\s*feed)?|xml|feed)$/i;
 
+export function isGenericFeedFormatLabel(value: string): boolean {
+  return GENERIC_FEED_FORMAT_LABEL.test(value.trim());
+}
+
 function resolveDiscoveredCandidateTitle(
   linkTitle: unknown,
   feedTitle: unknown,
   fallbackUrl: string,
-): string {
+): { title: string; hasStreamTitle: boolean } {
   const trimmedLinkTitle = coerceText(linkTitle);
   const trimmedFeedTitle = coerceText(feedTitle);
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
-    return trimmedLinkTitle;
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: trimmedLinkTitle !== trimmedFeedTitle,
+    };
   }
-  return trimmedFeedTitle || trimmedLinkTitle || fallbackUrl;
+  if (trimmedFeedTitle) {
+    return {
+      title: trimmedFeedTitle,
+      hasStreamTitle: false,
+    };
+  }
+  if (trimmedLinkTitle) {
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: false,
+    };
+  }
+  return {
+    title: fallbackUrl,
+    hasStreamTitle: false,
+  };
 }
 
 export type DiscoveredFeedSource =
@@ -596,12 +619,14 @@ export async function discoverAndValidateFeedSource(input: {
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
+  discover?: boolean;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
+    discover = true,
   } = input;
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
@@ -670,14 +695,16 @@ export async function discoverAndValidateFeedSource(input: {
     !useProxy && allowProxyFallback && proxyBaseUrl,
   );
   let result = await fetchFeed(url, {
-    discover: true,
+    discover,
     proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
-    fallbackProxyBaseUrl: canFallbackToProxy ? proxyBaseUrl : undefined,
-    deadline: overallDeadline,
+    fallbackProxyBaseUrl:
+      discover && canFallbackToProxy ? proxyBaseUrl : undefined,
+    deadline:
+      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
-      discover: true,
+      discover,
       proxyBaseUrl,
       deadline: nextAttemptDeadline(),
     });
@@ -705,13 +732,14 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const resolvedTitle = resolveDiscoveredCandidateTitle(
+        entry.linkTitle,
+        entry.fetchResult.title,
+        candidateUrl,
+      );
       candidates.push({
         url: candidateUrl,
-        title: resolveDiscoveredCandidateTitle(
-          entry.linkTitle,
-          entry.fetchResult.title,
-          candidateUrl,
-        ),
+        title: resolvedTitle.title,
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
@@ -719,6 +747,7 @@ export async function discoverAndValidateFeedSource(input: {
         description: coerceText(entry.fetchResult.description) || undefined,
         useProxy: Boolean(useProxy || entry.useProxy),
         autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
+        hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
       });
     }
@@ -736,6 +765,7 @@ export async function discoverAndValidateFeedSource(input: {
         description: coerceText(result.description) || undefined,
         useProxy,
         autoEnabledProxy,
+        hasStreamTitle: false,
         fetchResult: result,
       },
     ];
@@ -751,8 +781,10 @@ export async function discoverAndValidateFeedSource(input: {
     useProxy: primary.useProxy,
     autoEnabledProxy: primary.autoEnabledProxy,
     fetchResult: primary.fetchResult,
-    defaultTitle:
-      primaryFeedTitle || (primary.title !== primary.url ? primary.title : ''),
+    defaultTitle: primary.hasStreamTitle
+      ? primary.title
+      : primaryFeedTitle ||
+        (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
   };

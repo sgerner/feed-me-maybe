@@ -91,4 +91,27 @@ describe('fetchWithCsrf', () => {
     await expect(pending).rejects.toThrow();
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it('omits AbortSignal.timeout when timeoutMs is null so mutating POST/PATCH requests settle without client-side abort', async () => {
+    vi.stubGlobal('document', {
+      cookie: 'feed-me-maybe-csrf=mutation-token',
+    });
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+    await fetchWithCsrf('/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/rss.xml' }),
+      timeoutMs: null,
+    });
+
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [input, init] = fetchMock.mock.calls[0]!;
+    expect(input).toBe('/api/feeds');
+    expect(init?.signal).toBeUndefined();
+    expect(new Headers(init?.headers).get('x-csrf-token')).toBe(
+      'mutation-token',
+    );
+  });
 });

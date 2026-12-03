@@ -4,6 +4,7 @@ import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
   discoverAndValidateFeedSource,
   getFeedHealth,
+  isGenericFeedFormatLabel,
   normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
@@ -90,11 +91,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const updates: string[] = [];
   const values: (string | number | boolean | null)[] = [];
   let nextCustomTitle = Boolean(existing.custom_title);
+  let customTitleUpdateIndex = -1;
+  let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
   let fullTextDisabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
+  const discover = body.discover !== false;
+  const candidateTitle =
+    typeof body.candidateTitle === 'string' ? body.candidateTitle.trim() : '';
 
   if (body.title !== undefined) {
     if (typeof body.title !== 'string') {
@@ -106,12 +112,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       // Clearing the title releases custom_title without blanking feeds.title
       // or wiping article_search.feed_title.
       nextCustomTitle = false;
+      explicitTitleCleared = true;
+      customTitleUpdateIndex = updates.length;
       updates.push('custom_title = 0');
     } else if (trimmedTitle !== existingTitle) {
       nextCustomTitle = true;
-      updates.push('title = ?', 'custom_title = 1');
+      updates.push('title = ?');
+      customTitleUpdateIndex = updates.length;
+      updates.push('custom_title = 1');
       values.push(trimmedTitle);
     } else {
+      customTitleUpdateIndex = updates.length;
       updates.push(
         existing.custom_title ? 'custom_title = 1' : 'custom_title = 0',
       );
@@ -255,12 +266,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         cached !== null &&
         (requestedUseProxy
           ? cached.useProxy
-          : !cached.useProxy || allowProxyFallback);
+          : !cached.useProxy ||
+            (allowProxyFallback && cached.autoEnabledProxy));
 
       let resolvedSourceType: 'reddit' | 'rss';
       let resolvedSourceMetadata: string;
       let resolvedAutoEnabledProxy: boolean;
-      let resolvedDefaultTitle: string;
+      let resolvedTitle: string;
+      let protectStreamTitle: boolean;
 
       if (canReuseCachedPreview && cached) {
         consumedPreviewUrls = [url, cached.normalizedUrl];
@@ -271,19 +284,26 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedAutoEnabledProxy =
           cached.autoEnabledProxy ||
           (!requestedUseProxy && cached.useProxy && allowProxyFallback);
-        resolvedDefaultTitle = cached.defaultTitle;
+        resolvedTitle = cached.hasStreamTitle
+          ? coerceText(cached.defaultTitle) ||
+            coerceText(cached.fetchResult.title)
+          : coerceText(cached.fetchResult.title) ||
+            coerceText(cached.defaultTitle);
+        protectStreamTitle = Boolean(cached.hasStreamTitle);
       } else {
         const discovered = await discoverAndValidateFeedSource({
           url,
           proxyBaseUrl,
           requestedUseProxy,
           allowProxyFallback,
+          discover,
         });
         if (!discovered.ok) {
           return Response.json({ error: discovered.error }, { status: 422 });
         }
 
         if (
+          discover &&
           discovered.sourceType === 'rss' &&
           discovered.candidates.length > 1
         ) {
@@ -328,7 +348,25 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
-        resolvedDefaultTitle = discovered.defaultTitle;
+        const discoveredFeedTitle = coerceText(discovered.fetchResult.title);
+        if (
+          !discover &&
+          candidateTitle &&
+          !isGenericFeedFormatLabel(candidateTitle) &&
+          candidateTitle !== url
+        ) {
+          resolvedTitle = candidateTitle;
+          protectStreamTitle =
+            candidateTitle !== discoveredFeedTitle ||
+            Boolean(discovered.candidates[0]?.hasStreamTitle);
+        } else if (discovered.candidates[0]?.hasStreamTitle) {
+          resolvedTitle = coerceText(discovered.candidates[0].title);
+          protectStreamTitle = true;
+        } else {
+          resolvedTitle =
+            discoveredFeedTitle || coerceText(discovered.defaultTitle);
+          protectStreamTitle = false;
+        }
       }
 
       if (resolvedSourceType === 'reddit') {
@@ -348,12 +386,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             validatedUrlResult.imageUrl ?? '',
           );
         }
-        const discoveredTitle =
-          coerceText(validatedUrlResult.title) ||
-          coerceText(resolvedDefaultTitle);
-        if (!nextCustomTitle && discoveredTitle) {
+        const coercedResolvedTitle = coerceText(resolvedTitle);
+        if (!nextCustomTitle && coercedResolvedTitle) {
           updates.push('title = ?');
-          values.push(discoveredTitle);
+          values.push(coercedResolvedTitle);
+          if (protectStreamTitle && !explicitTitleCleared) {
+            nextCustomTitle = true;
+            if (customTitleUpdateIndex >= 0) {
+              updates[customTitleUpdateIndex] = 'custom_title = 1';
+            } else {
+              updates.push('custom_title = 1');
+            }
+          }
         }
       }
       if (urlChanged) {
@@ -391,6 +435,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (updates.length === 0) {
+    if (!discover && body.url !== undefined) {
+      for (const previewUrl of consumedPreviewUrls) {
+        deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
+      }
+      const feed = readFeedWithCounts(params.id);
+      return Response.json({ feed, health: getFeedHealth(params.id) });
+    }
     return Response.json(
       { error: 'No valid fields to update' },
       { status: 400 },

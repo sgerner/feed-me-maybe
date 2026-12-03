@@ -495,4 +495,229 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
   });
+
+  it('times out read-only preview lookups at 30s, but lets POST /api/feeds settlement complete past 30s without client abort, false failure, or retry state', async () => {
+    vi.useFakeTimers();
+    try {
+      const onSuccess = vi.fn();
+
+      // 1. Read-only lookup (/api/feeds/preview) uses 30s timeout and surfaces lookup timeout error
+      csrfMocks.fetchWithCsrf.mockImplementationOnce(
+        (_url: string, init?: { signal?: AbortSignal; timeoutMs?: number }) => {
+          expect(init?.timeoutMs).toBe(30_000);
+          expect(init?.signal).toBeInstanceOf(AbortSignal);
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        },
+      );
+
+      mounted = mount(FeedSubscriptionForm, {
+        target: env.container,
+        props: {
+          idPrefix: 'modal-feed',
+          onSuccess,
+        },
+      });
+      flushSync();
+
+      const input = env.document.getElementById(
+        'modal-feed-url',
+      ) as HTMLInputElement;
+      setInputValue(input, 'slow-site.example.com');
+      flushSync();
+
+      const form = env.container.querySelector('form') as HTMLFormElement;
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      flushSync();
+      await tick();
+
+      expect(
+        env.document.getElementById('modal-feed-error')?.textContent,
+      ).toContain('Feed discovery timed out. Check the URL and try again.');
+
+      // 2. Preview succeeds; confirming POST /api/feeds uses timeoutMs: null with no AbortSignal
+      // and settles cleanly even if server commit/ingestion takes > 30s
+      let resolveMutation!: (res: Response) => void;
+      let mutationInit:
+        | { body?: string; signal?: AbortSignal; timeoutMs?: number | null }
+        | undefined;
+      csrfMocks.fetchWithCsrf
+        .mockResolvedValueOnce(
+          Response.json({
+            requestedUrl: 'https://slow-site.example.com',
+            sourceType: 'rss',
+            candidates: [
+              makePreviewCandidate({
+                url: 'https://slow-site.example.com/feed',
+                title: 'JSON Dispatch',
+                format: 'json',
+                type: 'json',
+                hasStreamTitle: true,
+              }),
+            ],
+          }),
+        )
+        .mockImplementationOnce(
+          (
+            _url: string,
+            init?: {
+              body?: string;
+              signal?: AbortSignal;
+              timeoutMs?: number | null;
+            },
+          ) => {
+            mutationInit = init;
+            return new Promise<Response>((resolve) => {
+              resolveMutation = resolve;
+            });
+          },
+        );
+
+      // Submit again to get preview
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      await vi.waitFor(() => {
+        flushSync();
+        expect(env.container.textContent).toContain('Feed preview');
+      });
+      await tick();
+      flushSync();
+
+      // Confirm subscription -> triggers POST /api/feeds
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+      expect(mutationInit?.timeoutMs).toBeNull();
+      expect(mutationInit?.signal).toBeUndefined();
+      expect(JSON.parse(String(mutationInit?.body))).toEqual({
+        url: 'https://slow-site.example.com/feed',
+        title: '',
+        category: '',
+        discover: false,
+        candidateTitle: 'JSON Dispatch',
+      });
+
+      // Advance past 35s (> 30s lookup timeout): mutation must NOT abort or show a false timeout/failure!
+      await vi.advanceTimersByTimeAsync(35_000);
+      flushSync();
+      expect(env.document.getElementById('modal-feed-error')).toBeNull();
+      expect(onSuccess).not.toHaveBeenCalled();
+
+      // Server commits and responds 201 after 35s
+      resolveMutation(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-committed-late',
+              url: 'https://slow-site.example.com/feed',
+              title: 'JSON Dispatch',
+              category: '',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+
+      await vi.waitFor(() => {
+        flushSync();
+        expect(onSuccess).toHaveBeenCalledTimes(1);
+      });
+      await tick();
+      flushSync();
+
+      // Form is reset, no false failure banner, submit disabled so user is not encouraged to retry
+      expect(env.document.getElementById('modal-feed-error')).toBeNull();
+      const resetInput = env.document.getElementById(
+        'modal-feed-url',
+      ) as HTMLInputElement;
+      expect(resetInput.value).toBe('');
+      const submitBtn = env.container.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      expect(submitBtn.disabled).toBe(true);
+
+      // 3. Unmounting while POST /api/feeds is settling does not abort the mutation
+      // and late 201 resolution still delivers onSuccess cleanly without DOM errors
+      let resolveUnmountedMutation!: (res: Response) => void;
+      let unmountedMutationInit:
+        { signal?: AbortSignal; timeoutMs?: number | null } | undefined;
+      csrfMocks.fetchWithCsrf
+        .mockResolvedValueOnce(
+          Response.json({
+            requestedUrl: 'https://second.example.com/rss.xml',
+            sourceType: 'rss',
+            candidates: [
+              makePreviewCandidate({
+                url: 'https://second.example.com/rss.xml',
+                title: 'Second Stream',
+              }),
+            ],
+          }),
+        )
+        .mockImplementationOnce(
+          (
+            _url: string,
+            init?: { signal?: AbortSignal; timeoutMs?: number | null },
+          ) => {
+            unmountedMutationInit = init;
+            return new Promise<Response>((resolve) => {
+              resolveUnmountedMutation = resolve;
+            });
+          },
+        );
+
+      setInputValue(resetInput, 'second.example.com/rss.xml');
+      flushSync();
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      await vi.waitFor(() => {
+        flushSync();
+        expect(env.container.textContent).toContain('Feed preview');
+      });
+      await tick();
+      flushSync();
+
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+      expect(unmountedMutationInit?.timeoutMs).toBeNull();
+      expect(unmountedMutationInit?.signal).toBeUndefined();
+
+      await unmount(mounted);
+      mounted = null;
+
+      resolveUnmountedMutation(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-after-unmount',
+              url: 'https://second.example.com/rss.xml',
+              title: 'Second Stream',
+              category: '',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+      await vi.waitFor(() => {
+        expect(onSuccess).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

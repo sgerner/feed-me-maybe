@@ -30,6 +30,7 @@ export type CachedPreviewStream = {
   sourceMetadata: string;
   useProxy: boolean;
   autoEnabledProxy: boolean;
+  hasStreamTitle?: boolean;
   fetchResult: FetchResult;
   defaultTitle: string;
   format: FeedFormat | 'reddit';
@@ -149,9 +150,10 @@ export function cacheDiscoveredFeedPreview(input: {
   const singleStream = discovered.candidates.length === 1;
   for (const candidate of discovered.candidates) {
     const candidateFeedTitle = coerceText(candidate.fetchResult.title);
-    const defaultTitle =
-      candidateFeedTitle ||
-      (candidate.title !== candidate.url ? candidate.title : '');
+    const defaultTitle = candidate.hasStreamTitle
+      ? candidate.title
+      : candidateFeedTitle ||
+        (candidate.title !== candidate.url ? candidate.title : '');
     upsertCachedStream(
       {
         sourceType: 'rss',
@@ -159,6 +161,7 @@ export function cacheDiscoveredFeedPreview(input: {
         sourceMetadata: '{}',
         useProxy: candidate.useProxy,
         autoEnabledProxy: candidate.autoEnabledProxy,
+        hasStreamTitle: candidate.hasStreamTitle,
         fetchResult: stripDiscoveredFeeds(candidate.fetchResult),
         defaultTitle,
         format: candidate.format,
@@ -459,6 +462,7 @@ export function buildFeedPreviewCandidates(
       format,
       type: format,
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
       alreadySubscribed,
       ...activity,
     };
