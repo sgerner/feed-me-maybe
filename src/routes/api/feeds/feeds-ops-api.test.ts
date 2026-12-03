@@ -390,6 +390,112 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
+  it('supports batch retry and refresh for active feeds while honoring Retry-After and counting only paused feeds on enable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getJob } = await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const retryAfterDeadline = now + 180_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_error, last_fetch_status, created_at, updated_at)
+       VALUES ('active-backoff', 'https://backoff.example/rss', 1, 3, 'HTTP 503', 'error', ?, ?),
+              ('active-ratelimit', 'https://ratelimit.example/rss', 1, 2, 'HTTP 429', 'error', ?, ?),
+              ('paused-err', 'https://paused-err.example/rss', 0, 4, 'Paused timeout', 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('job-backoff', 'feed_fetch', 'queued', ?, '{}', 'HTTP 503', 2, 4, ?, ?),
+              ('job-ratelimit', 'feed_fetch', 'queued', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'active-backoff' }),
+      now + 120_000,
+      now,
+      JSON.stringify({ feedId: 'active-ratelimit' }),
+      JSON.stringify({ retryAt: retryAfterDeadline }),
+      retryAfterDeadline,
+      now,
+    );
+
+    const noopEnable = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'active-ratelimit'],
+        action: 'enable',
+      }),
+    );
+    expect(noopEnable.status).toBe(200);
+    expect(await noopEnable.json()).toEqual({
+      success: true,
+      action: 'enable',
+      updated: 0,
+    });
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .get('active-backoff'),
+    ).toEqual({ error_count: 3 });
+
+    const retryRes = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'active-ratelimit', 'paused-err'],
+        action: 'retry',
+      }),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({
+      success: true,
+      action: 'retry',
+      updated: 2,
+      queued: 2,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('active-backoff'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 0,
+      last_error: null,
+      last_fetch_status: 'never',
+    });
+    expect(
+      db
+        .prepare('SELECT enabled, error_count FROM feeds WHERE id = ?')
+        .get('paused-err'),
+    ).toEqual({ enabled: 0, error_count: 4 });
+
+    const backoffJob = getJob('job-backoff')!;
+    expect(backoffJob.status).toBe('queued');
+    expect(backoffJob.attempts).toBe(0);
+    expect(backoffJob.scheduledAt).toBeLessThanOrEqual(Date.now());
+
+    const rateLimitJob = getJob('job-ratelimit')!;
+    expect(rateLimitJob.status).toBe('queued');
+    expect(rateLimitJob.attempts).toBe(0);
+    expect(rateLimitJob.scheduledAt).toBe(retryAfterDeadline);
+
+    const refreshRes = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'paused-err'],
+        action: 'refresh',
+      }),
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(await refreshRes.json()).toMatchObject({
+      success: true,
+      action: 'refresh',
+      updated: 1,
+      queued: 1,
+    });
+  });
+
   it('queues a refresh successor on POST /api/feeds/[id]/refresh and wakes poller on force=false', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { POST: refreshOne } = await import('./[id]/refresh/+server');

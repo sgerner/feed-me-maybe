@@ -51,8 +51,10 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
 }
 
 /** Recompute the active ranking score after either model or user-state data changes. */
-export function refreshCombinedScore(articleId: string): number | null {
-  const db = getDb();
+export function refreshCombinedScore(
+  articleId: string,
+  db = getDb(),
+): number | null {
   const row = db
     .prepare(
       `

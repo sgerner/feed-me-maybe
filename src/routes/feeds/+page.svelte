@@ -29,6 +29,7 @@
     error_count: number;
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
+    last_success_at?: number | null;
     last_error?: string | null;
     health_status?: string;
     health_stale?: boolean;
@@ -202,12 +203,17 @@
   );
 
   const selectedSet = $derived(new Set(selectedIds));
+  const selectedFeeds = $derived(
+    data.feeds.filter((feed) => selectedSet.has(feed.id)),
+  );
+  const selectedActiveCount = $derived(
+    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
+  );
+  const selectedPausedCount = $derived(
+    selectedFeeds.filter((feed) => !feed.enabled).length,
+  );
   const selectedSavedCount = $derived(
-    data.feeds.reduce(
-      (sum, feed) =>
-        selectedSet.has(feed.id) ? sum + Number(feed.saved_count || 0) : sum,
-      0,
-    ),
+    selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
   );
   const allFilteredSelected = $derived(
     filteredFeeds.length > 0 &&
@@ -275,7 +281,8 @@
   }
 
   async function runBatchAction(
-    action: 'enable' | 'disable' | 'set_category' | 'delete',
+    action:
+      'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete',
     triggerEl?: HTMLElement | null,
   ) {
     if (selectedIds.length === 0 || batchPending) return;
@@ -308,15 +315,23 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
-      const count = Number(result?.updated ?? selectedIds.length);
+      const count = Number(
+        (action === 'retry' || action === 'refresh'
+          ? result?.queued
+          : undefined) ??
+          result?.updated ??
+          selectedIds.length,
+      );
       const label =
-        action === 'enable'
-          ? `Enabled ${count} ${count === 1 ? 'feed' : 'feeds'}`
-          : action === 'disable'
-            ? `Paused ${count} ${count === 1 ? 'feed' : 'feeds'}`
-            : action === 'set_category'
-              ? `Updated category for ${count} ${count === 1 ? 'feed' : 'feeds'}`
-              : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
+        action === 'retry' || action === 'refresh'
+          ? `Queued retry for ${count} ${count === 1 ? 'feed' : 'feeds'}`
+          : action === 'enable'
+            ? `Enabled ${count} ${count === 1 ? 'feed' : 'feeds'}`
+            : action === 'disable'
+              ? `Paused ${count} ${count === 1 ? 'feed' : 'feeds'}`
+              : action === 'set_category'
+                ? `Updated category for ${count} ${count === 1 ? 'feed' : 'feeds'}`
+                : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
       addToast(label, 'success');
       resetSelectionState();
       succeeded = true;
@@ -524,6 +539,11 @@
     }
   }
 
+  function lastSuccessTime(feed: Feed): number | null | undefined {
+    if (feed.last_success_at !== undefined) return feed.last_success_at;
+    return feed.last_fetch_status === 'success' ? feed.last_fetch_at : null;
+  }
+
   function relativeTime(value?: number | null): string {
     if (!value) return 'Never synced';
     const minutes = Math.max(0, Math.floor((Date.now() - value) / 60000));
@@ -680,10 +700,18 @@
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
+          class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+          onclick={(event) => void runBatchAction('retry', event.currentTarget)}
+          disabled={batchPending || selectedActiveCount === 0}
+        >
+          Retry
+        </button>
+        <button
+          type="button"
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('enable', event.currentTarget)}
-          disabled={batchPending}
+          disabled={batchPending || selectedPausedCount === 0}
         >
           Enable
         </button>
@@ -692,7 +720,7 @@
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending}
+          disabled={batchPending || selectedActiveCount === 0}
         >
           Pause
         </button>
@@ -978,7 +1006,7 @@
                   </div>
                   <div>
                     <p class="text-sm font-semibold text-surface-300">
-                      {relativeTime(feed.last_fetch_at)}
+                      {relativeTime(lastSuccessTime(feed))}
                     </p>
                     <p
                       class="text-[10px] uppercase tracking-wider text-surface-500"

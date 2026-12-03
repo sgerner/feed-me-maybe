@@ -736,4 +736,249 @@ describe('parseOpml', () => {
       },
     ]);
   });
+
+  it('runs full resume reconciliation when OPML re-enables a paused subscription', async () => {
+    const { recordInteraction } = await import('./interactions');
+    const { encrypt } = await import('./ai/crypto');
+    const { JEV_PROCESS_JOB_TYPE } = await import('./feed/job-queue');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 60_000;
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-test-opml-resume' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+        (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('cfg-opml-resume', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+    ).run(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('opml-pref-train', 'https://opml-train.example/rss', 'Train Feed', 1, 0, ?, ?),
+              ('opml-paused-reconcile', 'https://opml-paused.example/rss', 'Paused Reconcile Feed', 0, 1, ?, ?)`,
+    ).run(t0, t0, t0, t0);
+
+    const longProse =
+      'Comprehensive systems engineering article summary with plenty of prose for AI enrichment.';
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, read, saved, hidden, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('opml-paused-disliked', 'opml-paused-reconcile', 'https://opml-paused.example/1', 'Crypto Token Hype Launch', ?, ?, '["crypto_hype"]', 0, 0, 0, NULL, NULL, NULL, 50, NULL, ?, ?, ?),
+        ('opml-paused-visible', 'opml-paused-reconcile', 'https://opml-paused.example/2', 'Distributed Consensus Design', ?, ?, '["distributed_systems"]', 0, 0, 0, 0.88, ?, ?, 50, 77, ?, ?, ?)`,
+    ).run(
+      longProse,
+      `<p>${longProse}</p>`,
+      now - 1_000,
+      t0,
+      t0,
+      longProse,
+      `<p>${longProse}</p>`,
+      t0,
+      t0,
+      now - 2_000,
+      t0,
+      t0,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('opml-done-jev', ?, 'completed', ?, '{"processed":true}', 1, 4, ?, ?)`,
+    ).run(
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'opml-paused-visible',
+        feedId: 'opml-paused-reconcile',
+        backfill: true,
+      }),
+      t0,
+      t0,
+    );
+
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'opml-pref-train', ?, ?, 'Token launch spam', '["crypto_hype"]', ?, ?, ?)`,
+      ).run(
+        `opml-train-neg-${i}`,
+        `https://opml-train.example/${i}`,
+        `Crypto Token Hype ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`opml-train-neg-${i}`, 'thumbs_down');
+    }
+
+    const result = importOpml(
+      `<outline text="Paused Reconcile Feed" type="rss" xmlUrl="https://opml-paused.example/rss" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>`,
+    );
+    expect(result).toEqual({ imported: 1, errors: [] });
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('opml-paused-disliked'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('opml-paused-visible'),
+    ).toEqual({ jev_score: null, combined_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('opml-paused-visible'),
+    ).toEqual({ article_id: 'opml-paused-visible' });
+
+    const queuedTypes = (
+      db
+        .prepare(
+          `SELECT type FROM jobs
+           WHERE status = 'queued'
+             AND (
+               json_extract(payload, '$.feedId') = 'opml-paused-reconcile'
+               OR json_extract(payload, '$.articleId') = 'opml-paused-visible'
+             )
+           ORDER BY type`,
+        )
+        .all() as Array<{ type: string }>
+    ).map((r) => r.type);
+    // Queue article_crawl, ai_process (held behind crawl settlement at claim time), and feed_fetch
+    expect(queuedTypes).toEqual(['ai_process', 'article_crawl', 'feed_fetch']);
+
+    db.prepare(
+      "UPDATE app_settings SET value = 'false' WHERE key = 'ai_enabled'",
+    ).run();
+  });
+
+  it('preserves fetched publisher titles on pre-fetch OPML backup re-imports and keeps categories on flat external OPML imports', async () => {
+    const { commitFetchedFeedResult } = await import('./feed/ingester');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+    const now = Date.now();
+    const feedUrl = 'https://prefetch-backup.example/feed.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, custom_title, category, enabled, created_at, updated_at)
+       VALUES ('prefetch-feed', ?, '', 0, 'Security', 1, ?, ?)`,
+    ).run(feedUrl, now, now);
+
+    const preFetchBackup = exportOpml();
+    expect(preFetchBackup).toContain(`text="${feedUrl}"`);
+    expect(preFetchBackup).toContain('fmmCustomTitle="false"');
+
+    commitFetchedFeedResult({
+      feedId: 'prefetch-feed',
+      customTitle: false,
+      startedAt: now + 1_000,
+      fetchResult: {
+        success: true,
+        title: 'Fetched Security Journal',
+        description: 'Deep security research',
+        link: 'https://prefetch-backup.example/',
+        items: [
+          {
+            guid: 'sec-1',
+            url: 'https://prefetch-backup.example/advisory-1',
+            title: 'Kernel Sandbox Hardening',
+            summary: 'Isolation primitives overview',
+            content: '<p>Isolation primitives overview</p>',
+            categories: ['kernel'],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare('SELECT title, category FROM feeds WHERE id = ?')
+        .get('prefetch-feed'),
+    ).toEqual({
+      title: 'Fetched Security Journal',
+      category: 'Security',
+    });
+
+    expect(importOpml(preFetchBackup)).toEqual({ imported: 0, errors: [] });
+    const toggledPreFetchBackup = preFetchBackup.replace(
+      'fmmUseProxy="false"',
+      'fmmUseProxy="true"',
+    );
+    expect(importOpml(toggledPreFetchBackup)).toEqual({
+      imported: 1,
+      errors: [],
+    });
+    expect(
+      db
+        .prepare('SELECT title, custom_title, category FROM feeds WHERE id = ?')
+        .get('prefetch-feed'),
+    ).toEqual({
+      title: 'Fetched Security Journal',
+      custom_title: 0,
+      category: 'Security',
+    });
+    expect(
+      db
+        .prepare(
+          `SELECT feed_title, category FROM article_search
+           WHERE article_id = (SELECT id FROM articles WHERE feed_id = 'prefetch-feed')`,
+        )
+        .get(),
+    ).toEqual({
+      feed_title: 'Fetched Security Journal',
+      category: 'Security ["kernel"]',
+    });
+
+    const flatExternalOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="${feedUrl}" type="rss" xmlUrl="${feedUrl}" htmlUrl="https://prefetch-backup.example/news" />
+  </body>
+</opml>`;
+    expect(importOpml(flatExternalOpml)).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare('SELECT title, category, site_url FROM feeds WHERE id = ?')
+        .get('prefetch-feed'),
+    ).toEqual({
+      title: 'Fetched Security Journal',
+      category: 'Security',
+      site_url: 'https://prefetch-backup.example/news',
+    });
+    const categoryHits = searchArticles({ query: 'category:Security Kernel' });
+    expect(
+      categoryHits.articles.some((r) => r.title === 'Kernel Sandbox Hardening'),
+    ).toBe(true);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'category:Security'",
+        )
+        .pluck()
+        .get(),
+    ).toBeGreaterThanOrEqual(1);
+
+    const uncategorizedFmmBackup = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0">
+  <body>
+    <outline text="Fetched Security Journal" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="true" fmmFetchFullText="false" fmmCustomTitle="false"/>
+  </body>
+</opml>`;
+    expect(importOpml(uncategorizedFmmBackup)).toEqual({
+      imported: 1,
+      errors: [],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('prefetch-feed'),
+    ).toEqual({ category: '' });
+  });
 });

@@ -921,8 +921,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         }),
     );
 
-    const enableButton = findButtonByText(target, 'Enable');
-    enableButton.click();
+    const pauseButton = findButtonByText(target, 'Pause');
+    pauseButton.click();
     await flushUi();
 
     // Even if Escape is pressed while batchPending is true, nothing throws or steals focus
@@ -1247,10 +1247,29 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(document.activeElement).toBe(addFeedButton);
   });
 
-  it('restores focus across Clear, Enable, Pause, Set category, 500 batch errors, Clear filters, and aria-disabled Import OPML', async () => {
-    const target = mountFeedsPage();
+  it('restores focus across Clear, Retry, Enable, Pause, Set category, 500 batch errors, Clear filters, and aria-disabled Import OPML', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha News',
+          enabled: 1,
+        },
+        {
+          id: 'feed-2',
+          url: 'https://beta.example.com/feed.xml',
+          title: 'Beta Dispatch',
+          enabled: 0,
+          health_status: 'disabled',
+        },
+      ]),
+    );
     const alphaCheckbox = target.querySelector(
       'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    const betaCheckbox = target.querySelector(
+      'input[aria-label="Select Beta Dispatch"]',
     ) as HTMLInputElement;
     const feedsHeading = document.getElementById(
       'feeds-heading',
@@ -1270,9 +1289,41 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const selectShownButton = findButtonByText(target, 'Select shown');
     expect(document.activeElement).toBe(selectShownButton);
 
-    // 2. Enable 500 error restores Enable; Enable success focuses Feeds heading
+    // 2a. Retry 500 error restores Retry (while Enable is disabled for active-only selection); Retry success focuses Feeds heading
     toggleCheckbox(alphaCheckbox, true);
     await flushUi();
+    expect(findButtonByText(target, 'Enable').disabled).toBe(true);
+    const retryButton = findButtonByText(target, 'Retry');
+    expect(retryButton.disabled).toBe(false);
+    retryButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Retry failed' }),
+    });
+    retryButton.click();
+    retryButton.blur();
+    await flushUi();
+    expect(retryButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(retryButton);
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ updated: 1, queued: 1 }),
+    });
+    retryButton.click();
+    await flushUi();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Queued retry for 1 feed',
+      'success',
+    );
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 2b. Enable 500 error restores Enable on paused selection (while Retry/Pause are disabled); Enable success focuses Feeds heading
+    toggleCheckbox(betaCheckbox, true);
+    await flushUi();
+    expect(findButtonByText(target, 'Retry').disabled).toBe(true);
+    expect(findButtonByText(target, 'Pause').disabled).toBe(true);
     const enableButton = findButtonByText(target, 'Enable');
     enableButton.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({

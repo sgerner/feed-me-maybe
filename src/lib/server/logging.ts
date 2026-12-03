@@ -87,12 +87,12 @@ export function pruneOperationalHistory(now: number): void {
        WHERE status NOT IN ('pending', 'fetching') AND created_at < ?
          AND id NOT IN (
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs
            ) WHERE newest = 1
            UNION
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs WHERE status = 'success'
            ) WHERE newest = 1
          )`,
@@ -112,7 +112,7 @@ export function pruneOperationalHistory(now: number): void {
                )
                AND EXISTS (
                  SELECT 1 FROM articles a
-                 WHERE a.id = CASE
+                 WHERE +a.id = CASE
                    WHEN json_valid(jobs.payload) = 1
                    THEN json_extract(jobs.payload, '$.articleId')
                  END
