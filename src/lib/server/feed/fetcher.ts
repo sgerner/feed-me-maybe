@@ -13,8 +13,15 @@ import {
   decodeHtmlEntities,
   normalizeTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  inferBodyOriginFromText,
+  type ArticleBodyOrigin,
+} from './body-origin.ts';
+
+export type { ArticleBodyOrigin } from './body-origin.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
 
@@ -55,6 +62,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
+  bodyOrigin?: ArticleBodyOrigin;
   imageUrl?: string;
   externalUrl?: string;
   categories: string[];
@@ -88,7 +96,12 @@ export function attachLazySanitizedBodies(
   let sanitizedContent: string | undefined;
   let contentComputed = false;
 
-  const target = { ...item } as FetchedItem & {
+  const target = {
+    ...item,
+    bodyOrigin:
+      item.bodyOrigin ??
+      inferBodyOriginFromText(bodies.rawSummary, bodies.rawContent),
+  } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
   Object.defineProperty(target, RAW_FETCHED_BODIES, {
@@ -105,14 +118,7 @@ export function attachLazySanitizedBodies(
           summaryComputed = true;
           if (bodies.rawSummary) {
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
-            const bounded =
-              clean.length > 500
-                ? stripHtml(clean)
-                    .slice(0, 500)
-                    .trim()
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                : clean;
+            const bounded = clean.length > 500 ? truncateSummary(clean) : clean;
             sanitizedSummary = bounded || undefined;
           }
         }
@@ -1057,6 +1063,14 @@ function parseAtom(
     }
     return content;
   };
+  const entityOnlySafeContainerRe =
+    /<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|article|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|figure|h[1-6]|i|ins|kbd|li|mark|ol|p|pre|q|s|samp|section|small|span|strong|sub|sup|table|time|u|ul|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlySafeHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlySafeContainerRe.test(decoded);
+  };
   const atomText = (
     index: ElementIndex,
     name: string,
@@ -1077,7 +1091,9 @@ function parseAtom(
     return {
       value:
         type === 'html' || type === 'text/html'
-          ? content
+          ? isEntityOnlySafeHtml(content)
+            ? decodeHtmlEntities(content)
+            : content
           : escapeTextForHtml(content),
       base: declaredBase,
     };
@@ -1526,14 +1542,32 @@ export async function fetchFeed(
         );
         let imageUrl = pickedMedia.url;
 
+        const explicitFullBody =
+          format === 'rss'
+            ? coerceText(item['content:encoded']).trim()
+            : (
+                coerceText(item['content:encoded']) || coerceText(item.content)
+              ).trim();
         const summary =
           coerceText(item.summary) ||
           coerceText(item.content) ||
           coerceText(item.contentSnippet);
-        const content =
-          coerceText(item['content:encoded']) ||
-          coerceText(item.content) ||
-          summary;
+        const content = explicitFullBody || coerceText(item.content) || summary;
+        const hasExplicitFullBody =
+          explicitFullBody.length > 0 &&
+          (stripHtml(explicitFullBody).length > 0 ||
+            /<(?:img|video|audio|iframe|figure|svg)\b/i.test(explicitFullBody));
+        const hasAnyBody =
+          hasExplicitFullBody ||
+          stripHtml(content).length > 0 ||
+          stripHtml(summary).length > 0 ||
+          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(content) ||
+          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(summary);
+        const bodyOrigin: ArticleBodyOrigin = hasExplicitFullBody
+          ? 'full'
+          : hasAnyBody
+            ? 'summary'
+            : 'empty';
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
@@ -1575,6 +1609,7 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
+            bodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,

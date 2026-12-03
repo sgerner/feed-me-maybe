@@ -166,11 +166,17 @@ function makeFtsQuery(terms: string[]): string {
 }
 
 function extractStandaloneNegation(ftsText: string): string | null {
-  if (!ftsText.startsWith('NOT ')) return null;
-  const phrases = ftsText
-    .split(/\bNOT\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const tokens = ftsText.trim().match(/"(?:""|[^"])*"|\S+/g);
+  if (!tokens || tokens.length === 0 || tokens.length % 2 !== 0) {
+    return null;
+  }
+  const phrases: string[] = [];
+  for (let i = 0; i < tokens.length; i += 2) {
+    if (tokens[i] !== 'NOT') return null;
+    const operand = tokens[i + 1]?.trim();
+    if (!operand || operand === 'NOT' || operand === 'OR') return null;
+    phrases.push(operand);
+  }
   return phrases.length ? phrases.join(' OR ') : null;
 }
 
@@ -326,7 +332,7 @@ function buildQueryParts(
     : null;
   const hasPositiveFts = Boolean(parsed.text && !standaloneNegation);
   const from = hasPositiveFts
-    ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid'
+    ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id'
     : 'FROM articles a JOIN feeds f ON f.id = a.feed_id';
 
   if (hasPositiveFts) {
@@ -334,7 +340,7 @@ function buildQueryParts(
     params.push(parsed.text);
   } else if (standaloneNegation) {
     where.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.article_id = a.id AND article_search MATCH ?)',
     );
     params.push(standaloneNegation);
   }
@@ -595,7 +601,7 @@ export function searchArticles(
     ? (db
         .prepare(
           `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
+             SELECT article_search.rowid AS search_rowid,
                     a.id,
                     bm25(article_search) AS relevance,
                     ${expression} AS effective_date
@@ -613,9 +619,9 @@ export function searchArticles(
                   highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
                   m.relevance AS relevance
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
-           JOIN article_search ON article_search.rowid = m.article_rowid
+           JOIN article_search ON article_search.rowid = m.search_rowid
            WHERE article_search MATCH ?
            ORDER BY ${sort === 'relevance' ? 'm.relevance ASC, ' : ''}m.effective_date DESC, a.id DESC`,
         )
@@ -628,8 +634,7 @@ export function searchArticles(
     : (db
         .prepare(
           `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
-                    a.id,
+             SELECT a.id,
                     ${expression} AS effective_date
              ${parts.from}
              WHERE ${parts.where}${cursorWhere}
@@ -645,7 +650,7 @@ export function searchArticles(
                   NULL AS category_highlight,
                   ${sort === 'relevance' ? '0.0' : 'NULL'} AS relevance
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
            ORDER BY m.effective_date DESC, a.id DESC`,
         )

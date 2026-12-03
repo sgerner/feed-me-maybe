@@ -1,14 +1,17 @@
 import { getDb, registerDbFunctions } from './index';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   parseJsonTextArray,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import {
   parseSearchQuery,
   resolveSearchSort,
   type SearchSort,
 } from '#lib/server/search.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
 
 type Database = ReturnType<typeof getDb>;
 
@@ -34,6 +37,39 @@ function ensureColumn(
   if (!hasColumn(db, table, column)) {
     db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
   }
+}
+
+function unwrapLegacyEscapedHtml(
+  value: string | null | undefined,
+  articleUrl: string | null | undefined,
+  isSummary: boolean,
+): string | null {
+  if (!value) return null;
+  if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return null;
+
+  const leadingBlockRe =
+    /^\s*(?:&lt;!--[\s\S]*?--&gt;\s*)*&lt;(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])(?:\s(?:[^&]|&(?!gt;))*?)?&gt;/i;
+  if (!leadingBlockRe.test(value)) return null;
+
+  const trailingBlockRe =
+    /&lt;\/(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])\s*&gt;(?:\s*&lt;!--[\s\S]*?--&gt;)*\s*$/i;
+  const hasClosingBlock = trailingBlockRe.test(value);
+  const isTruncatedSummary =
+    isSummary &&
+    !hasClosingBlock &&
+    (value.endsWith('...') || value.endsWith('…'));
+  if (!hasClosingBlock && !isTruncatedSummary) return null;
+
+  const decoded = decodeHtmlEntities(value).trim();
+  if (!decoded) return null;
+
+  if (isSummary && (decoded.length > 500 || isTruncatedSummary)) {
+    const truncated = truncateSummary(decoded);
+    return truncated && truncated !== value ? truncated : null;
+  }
+
+  const sanitized = sanitizeHtml(decoded, articleUrl || undefined).trim();
+  return sanitized && sanitized !== value ? sanitized : null;
 }
 
 const migrations: Migration[] = [
@@ -754,7 +790,7 @@ const migrations: Migration[] = [
   },
   {
     version: 14,
-    name: 'repair_escaped_angle_fts_and_crawl_rows',
+    name: 'reconcile_fts_map_body_origin_and_escaped_html',
     apply: (db) => {
       const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
       const now = Date.now();
@@ -769,11 +805,20 @@ const migrations: Migration[] = [
           ? parsedRevision
           : 0;
 
+      // 1. Drop legacy rowid-coupled FTS5 triggers before touching articles or rebuilding FTS.
+      db.exec(`
+        DROP TRIGGER IF EXISTS articles_search_after_insert;
+        DROP TRIGGER IF EXISTS articles_search_after_update;
+        DROP TRIGGER IF EXISTS articles_search_after_delete;
+        DROP TRIGGER IF EXISTS feeds_search_after_update;
+      `);
+
+      // 2. Identify escaped-angle rows and repair legacy entity-wrapped HTML bodies/summaries.
       const candidateRows = db
         .prepare(
           `
-            SELECT a.rowid AS row_id,
-                   a.id,
+            SELECT a.id,
+                   a.url,
                    a.summary,
                    a.content,
                    a.cleared_at,
@@ -788,8 +833,8 @@ const migrations: Migration[] = [
           `,
         )
         .all() as Array<{
-        row_id: number;
         id: string;
+        url: string | null;
         summary: string | null;
         content: string | null;
         cleared_at: number | null;
@@ -799,21 +844,171 @@ const migrations: Migration[] = [
         feed_enabled: number | null;
       }>;
 
-      const deleteSearchRow = db.prepare(
-        'DELETE FROM article_search WHERE rowid = ?',
+      const updateLegacyHtml = db.prepare(
+        'UPDATE articles SET summary = ?, content = ? WHERE id = ?',
       );
-      const insertSearchRow = db.prepare(
+      const affectedRows: typeof candidateRows = [];
+
+      for (const row of candidateRows) {
+        const hadEscapedAngle =
+          escapedAngleEntityRe.test(row.summary || '') ||
+          escapedAngleEntityRe.test(row.content || '');
+        if (!hadEscapedAngle) continue;
+
+        const unwrappedSummary = unwrapLegacyEscapedHtml(
+          row.summary,
+          row.url,
+          true,
+        );
+        const unwrappedContent = unwrapLegacyEscapedHtml(
+          row.content,
+          row.url,
+          false,
+        );
+        if (unwrappedSummary !== null || unwrappedContent !== null) {
+          updateLegacyHtml.run(
+            unwrappedSummary ?? (row.summary || ''),
+            unwrappedContent ?? (row.content || ''),
+            row.id,
+          );
+        }
+        affectedRows.push(row);
+      }
+
+      // 3. Ensure articles.body_origin exists and backfill provenance on existing rows.
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+      db.prepare(
         `
-          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-                 COALESCE(f.title, ''),
-                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-          FROM articles a
-          JOIN feeds f ON f.id = a.feed_id
-          WHERE a.rowid = ?
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN length(trim(strip_html(COALESCE(content, '')))) = 0
+                 AND length(trim(strip_html(COALESCE(summary, '')))) = 0
+                 AND length(trim(COALESCE(content, ''))) = 0
+                 AND length(trim(COALESCE(summary, ''))) = 0
+              THEN 'empty'
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND CASE WHEN json_valid(j.payload) = 1
+                         THEN json_extract(j.payload, '$.articleId') END = articles.id
+                AND CASE WHEN json_valid(j.result) = 1
+                         THEN COALESCE(json_extract(j.result, '$.upgraded'), 0)
+                         ELSE 0 END = 1
+            ) THEN 'crawled'
+            WHEN length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
+              THEN 'full'
+            ELSE 'summary'
+          END
+          WHERE COALESCE(body_origin, '') = ''
         `,
-      );
+      ).run();
+
+      // 4. Create article_search_map, rebuild article_search with strip_html, and install decoupled triggers.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_search_map (
+          fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL UNIQUE
+        );
+
+        DELETE FROM article_search;
+        DELETE FROM article_search_map;
+
+        INSERT INTO article_search_map(article_id)
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        ORDER BY a.rowid;
+
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        JOIN article_search_map m ON m.article_id = a.id;
+
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
+          DELETE FROM article_search_map WHERE article_id = NEW.id;
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.feed_id IS NOT NEW.feed_id
+          OR OLD.title IS NOT NEW.title
+          OR OLD.author IS NOT NEW.author
+          OR OLD.summary IS NOT NEW.summary
+          OR OLD.content IS NOT NEW.content
+          OR OLD.categories IS NOT NEW.categories
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (
+            SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id)
+          );
+          DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+          DELETE FROM article_search_map WHERE article_id = OLD.id;
+        END;
+
+        CREATE TRIGGER feeds_search_after_update
+        AFTER UPDATE OF title, category ON feeds
+        WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (
+            SELECT m.fts_rowid
+            FROM article_search_map m
+            JOIN articles a ON a.id = m.article_id
+            WHERE a.feed_id = OLD.id
+          );
+          DELETE FROM article_search_map
+          WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(NEW.title, ''),
+                 TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN article_search_map m ON m.article_id = a.id
+          WHERE a.feed_id = NEW.id;
+        END;
+      `);
+
+      // 5. Queue AI metadata & ranking refresh on escaped-angle / unwrapped legacy HTML rows.
       const queueRankingRefresh = db.prepare(
         `
           INSERT INTO ranking_refresh_queue
@@ -835,16 +1030,7 @@ const migrations: Migration[] = [
         `,
       );
 
-      for (const row of candidateRows) {
-        if (
-          !escapedAngleEntityRe.test(row.summary || '') &&
-          !escapedAngleEntityRe.test(row.content || '')
-        ) {
-          continue;
-        }
-
-        deleteSearchRow.run(row.row_id);
-        insertSearchRow.run(row.row_id);
+      for (const row of affectedRows) {
         markAiMetadataPending.run(row.id);
 
         if (
@@ -858,6 +1044,7 @@ const migrations: Migration[] = [
         }
       }
 
+      // 6. Clear skipped or non-upgraded article_crawl tombstones while preserving upgraded/active crawls.
       db.prepare(
         `
           DELETE FROM jobs
@@ -940,6 +1127,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",

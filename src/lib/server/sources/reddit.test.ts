@@ -287,6 +287,7 @@ describe('parseRedditPost', () => {
     expect(item.author).toBe('u/alice');
     expect(item.content).toBe('This is the body.');
     expect(item.summary).toBe('This is the body.');
+    expect(item.bodyOrigin).toBe('full');
     expect(item.categories).toEqual(['r/test', 'Discussion']);
     expect(item.publishedAt?.toISOString()).toBe(
       new Date(1710000000 * 1000).toISOString(),
@@ -318,6 +319,7 @@ describe('parseRedditPost', () => {
     );
     expect(item.content).toBeUndefined();
     expect(item.summary).toBe('Cool article');
+    expect(item.bodyOrigin).toBe('summary');
   });
 
   it('handles missing author and dates', () => {
@@ -373,7 +375,7 @@ describe('parseRedditPost', () => {
     );
   });
 
-  it('strips escaped script, img, and wrapper markup from selftext_html and body_html while keeping double-escaped generics intact', async () => {
+  it('unwraps one entity layer on selftext_html and body_html into sanitized HTML while stripping scripts and keeping double-escaped generics intact', async () => {
     const { formatContent } = await import('#lib/utils/format.ts');
 
     const selfPost = parseRedditPost({
@@ -383,22 +385,40 @@ describe('parseRedditPost', () => {
       is_self: true,
       selftext: '',
       selftext_html:
-        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src="https://example.com/a.png"&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;fn main() {}&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
     });
-    expect(selfPost.content).toBe('Prefer Vec&lt;String&gt; & check a &lt; b');
+    expect(selfPost.bodyOrigin).toBe('full');
+    expect(selfPost.content).toContain(
+      '<p>Prefer <code>Vec&lt;String&gt;</code> &amp; check <code>a &lt; b</code></p>',
+    );
+    expect(selfPost.content).toContain(
+      '<pre tabindex="0"><code>fn main() {}</code></pre>',
+    );
     expect(selfPost.content).not.toContain('script');
-    expect(selfPost.content).not.toContain('<img');
-    expect(selfPost.summary).toBe('Prefer Vec&lt;String&gt; & check a &lt; b');
+    expect(selfPost.summary).toContain('Vec&lt;String&gt;');
 
-    const imageOnlyPost = parseRedditPost({
+    const scriptOnlyPost = parseRedditPost({
       id: 'html2',
-      title: 'Image Only',
-      permalink: '/r/test/comments/html2/image_only/',
+      title: 'Script Only',
+      permalink: '/r/test/comments/html2/script_only/',
       is_self: true,
       selftext: '',
-      selftext_html: '&lt;img src="https://example.com/a.png"&gt;',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;script&gt;alert(1)&lt;/script&gt;',
     });
-    expect(imageOnlyPost.content).toBeUndefined();
+    expect(scriptOnlyPost.content).toBeUndefined();
+    expect(scriptOnlyPost.bodyOrigin).toBe('summary');
+
+    const unsafeImagePost = parseRedditPost({
+      id: 'html3',
+      title: 'Unsafe Image Attributes',
+      permalink: '/r/test/comments/html3/unsafe_image/',
+      is_self: true,
+      selftext: '',
+      selftext_html: '&lt;img src="javascript:alert(1)" onerror="alert(1)"&gt;',
+    });
+    expect(unsafeImagePost.content).not.toContain('javascript:');
+    expect(unsafeImagePost.content).not.toContain('onerror');
 
     const longComment = parseRedditPost(
       {
@@ -409,16 +429,17 @@ describe('parseRedditPost', () => {
         permalink: '/r/typescript/comments/abc/type_helpers/com_html1/',
         body: '',
         body_html:
-          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;img src=x&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
+          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
           'w'.repeat(560) +
           '&lt;/p&gt;&lt;/div&gt;',
       },
       't1',
     );
-    expect(longComment.content).toContain('Promise&lt;Result&gt;');
+    expect(longComment.bodyOrigin).toBe('full');
+    expect(longComment.content).toContain('<code>Promise&lt;Result&gt;</code>');
     expect(longComment.content).not.toContain('script');
-    expect(longComment.content).not.toContain('<img');
     expect(longComment.summary).toContain('Promise&lt;Result&gt;');
+    expect(longComment.summary).not.toContain('<div');
     expect(formatContent(longComment.summary)).toContain(
       'Promise&lt;Result&gt;',
     );

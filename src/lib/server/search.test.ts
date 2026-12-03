@@ -545,7 +545,8 @@ describe('personal search engine', () => {
 
   it('supports quoted phrases, boolean OR, term exclusions, item categories, and hidden saved bookmarks', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { searchArticles, parseSearchQuery } = await import('./search');
+    const { searchArticles, parseSearchQuery, normalizeFtsSearchQuery } =
+      await import('./search');
     const db = getDb();
 
     // Quoted exact phrase matches adjacent words in order, not reversed order
@@ -594,6 +595,21 @@ describe('personal search engine', () => {
       'article-climate',
     ]);
 
+    // Standalone NOT with quoted phrase containing uppercase NOT inside quotes
+    expect(normalizeFtsSearchQuery('NOT "do NOT merge"')).toEqual({
+      ftsQuery: 'NOT "do NOT merge"',
+      standaloneNegation: '"do NOT merge"',
+      emptyMatch: false,
+    });
+    const quotedNegationResult = searchArticles({
+      query: 'NOT "do NOT merge"',
+      sort: 'recent',
+    });
+    expect(quotedNegationResult.articles.map((a) => a.id)).toEqual([
+      'article-quantum',
+      'article-climate',
+    ]);
+
     // Standalone -term exclusion works without invalid FTS5 syntax
     const standaloneNegative = searchArticles({
       query: '-quantum',
@@ -638,8 +654,10 @@ describe('personal search engine', () => {
     ).toHaveLength(0);
   });
 
-  it('repairs escaped angle-bracket FTS5 rows, queues ranking/AI refreshes, and clears skipped crawls idempotently in Migration 14', async () => {
+  it('reconciles article_search_map, body_origin, legacy HTML, and escaped angle-bracket FTS5 rows idempotently in Migration 14', async () => {
     const { searchArticles } = await import('./search');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
     const db = testDb.db;
     const now = Date.now();
@@ -655,10 +673,11 @@ describe('personal search engine', () => {
       now,
     );
 
-    // Insert affected visible article, affected hidden/saved/read article, and unaffected article
+    // Insert affected visible article, affected hidden/saved article, legacy entity-wrapped Reddit/Atom HTML row, and unaffected raw HTML article
     db.prepare(
       `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
               (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
               (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -685,6 +704,19 @@ describe('personal search engine', () => {
       0,
       1,
       1,
+      now - 5,
+      now - 5,
+      now - 5,
+      'art-legacy-wrapped',
+      'feed-tech',
+      'g-wrapped',
+      'https://example.com/reddit-legacy',
+      'Legacy Entity Wrapped Post',
+      '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;p&gt;Legacy wrapped summary with &lt;code&gt;Option&amp;lt;BoxBuf&amp;gt;&lt;/code&gt;.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+      '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;evil()&lt;/script&gt;&lt;p&gt;Legacy wrapped body with &lt;a href="/docs"&gt;docs&lt;/a&gt;, legacywrappedtoken, and &lt;code&gt;Option&amp;lt;BoxBuf&amp;gt;&lt;/code&gt;.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+      0,
+      0,
+      0,
       now - 10,
       now - 10,
       now - 10,
@@ -694,7 +726,7 @@ describe('personal search engine', () => {
       'https://example.com/plain',
       'Plain AT&T Networking Post',
       'AT&amp;T fiber latency notes.',
-      '<p>AT&amp;T backbone routing analysis.</p>',
+      '<p class="legacy-raw-class">AT&amp;T backbone legacyrawhtmltoken routing analysis.</p>',
       1,
       0,
       0,
@@ -703,21 +735,38 @@ describe('personal search engine', () => {
       now - 20,
     );
 
-    // Simulate stale pre-fix article_search rows where escaped tags wiped generics and middle prose
+    // Simulate pre-Migration-14 state: clear body_origin, drop new triggers, and seed stale rowid-coupled FTS rows
+    db.prepare(
+      "UPDATE articles SET body_origin = '' WHERE feed_id = 'feed-tech'",
+    ).run();
+    db.exec(`
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
+      DROP TABLE IF EXISTS article_search_map;
+    `);
+
     const visRow = db
       .prepare('SELECT rowid FROM articles WHERE id = ?')
       .get('art-escaped-visible') as { rowid: number };
     const hidRow = db
       .prepare('SELECT rowid FROM articles WHERE id = ?')
       .get('art-escaped-hidden') as { rowid: number };
+    const wrappedRow = db
+      .prepare('SELECT rowid FROM articles WHERE id = ?')
+      .get('art-legacy-wrapped') as { rowid: number };
     const plainRow = db
       .prepare('SELECT rowid FROM articles WHERE id = ?')
       .get('art-unaffected') as { rowid: number };
 
-    db.prepare('DELETE FROM article_search WHERE rowid IN (?, ?, ?)').run(
-      visRow.rowid,
-      hidRow.rowid,
-      plainRow.rowid,
+    db.prepare(
+      'DELETE FROM article_search WHERE article_id IN (?, ?, ?, ?)',
+    ).run(
+      'art-escaped-visible',
+      'art-escaped-hidden',
+      'art-legacy-wrapped',
+      'art-unaffected',
     );
     const insertStaleSearch = db.prepare(
       `INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
@@ -738,11 +787,18 @@ describe('personal search engine', () => {
       'Details about internals.',
     );
     insertStaleSearch.run(
+      wrappedRow.rowid,
+      'art-legacy-wrapped',
+      'Legacy Entity Wrapped Post',
+      '<div>',
+      '<div>',
+    );
+    insertStaleSearch.run(
       plainRow.rowid,
       'art-unaffected',
       'Plain AT&T Networking Post',
-      'UNAFFECTED_SENTINEL_SUMMARY',
-      'AT&T backbone routing analysis.',
+      'AT&T fiber latency notes.',
+      'AT&T backbone legacyrawhtmltoken routing analysis.',
     );
 
     expect(
@@ -757,8 +813,9 @@ describe('personal search engine', () => {
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
        VALUES ('ai-vis', 'art-escaped-visible', 'Truncated summary', 'ready', '', ?, ?),
+              ('ai-wrapped', 'art-legacy-wrapped', 'Raw entity summary', 'ready', '', ?, ?),
               ('ai-plain', 'art-unaffected', 'Complete summary', 'ready', '', ?, ?)`,
-    ).run(now, now, now, now);
+    ).run(now, now, now, now, now, now);
 
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
@@ -785,7 +842,13 @@ describe('personal search engine', () => {
         c: number;
       }
     ).c;
+    const mapCount = (
+      db.prepare('SELECT COUNT(*) AS c FROM article_search_map').get() as {
+        c: number;
+      }
+    ).c;
     expect(searchCount).toBe(expectedCount);
+    expect(mapCount).toBe(expectedCount);
 
     // Previously truncated terms now match with safely escaped <mark> snippets
     const proseHit = searchArticles({
@@ -808,6 +871,32 @@ describe('personal search engine', () => {
       'HashMap&lt;ArenaKey, <mark>SliceBuf</mark>&gt;',
     );
 
+    // Legacy entity-wrapped HTML row was unwrapped into sanitized HTML (stripping <script>, resolving href) and indexed cleanly
+    const unwrappedArticle = db
+      .prepare(
+        'SELECT summary, content, body_origin FROM articles WHERE id = ?',
+      )
+      .get('art-legacy-wrapped') as {
+      summary: string;
+      content: string;
+      body_origin: string;
+    };
+    expect(unwrappedArticle.content).not.toContain('script');
+    expect(unwrappedArticle.content).toContain(
+      'href="https://example.com/docs"',
+    );
+    expect(unwrappedArticle.content).toContain(
+      '<code>Option&lt;BoxBuf&gt;</code>',
+    );
+    expect(unwrappedArticle.body_origin).toBe('full');
+    expect(
+      searchArticles({
+        query: 'legacywrappedtoken BoxBuf',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-legacy-wrapped']);
+
+    // Hidden article matches in both search (is:saved) and recovery queue via article_search.article_id
     const numericEntityHit = searchArticles({
       query: 'is:saved template',
       sort: 'relevance',
@@ -815,28 +904,65 @@ describe('personal search engine', () => {
     expect(numericEntityHit.articles.map((a) => a.id)).toEqual([
       'art-escaped-hidden',
     ]);
-
-    // Unaffected article_search row and reader state flags (read, saved, hidden) remain untouched
     expect(
-      db
-        .prepare('SELECT summary FROM article_search WHERE rowid = ?')
-        .pluck()
-        .get(plainRow.rowid),
-    ).toBe('UNAFFECTED_SENTINEL_SUMMARY');
+      listRecoveryArticles({ q: 'custom-element' }).articles.map((a) => a.id),
+    ).toEqual(['art-escaped-hidden']);
 
+    // Existing legacy raw HTML matches survive without matching stripped tag/attribute names
+    expect(
+      searchArticles({
+        query: 'legacyrawhtmltoken',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-unaffected']);
+    expect(
+      searchArticles({ query: 'legacy-raw-class', sort: 'relevance' }).total,
+    ).toBe(0);
+
+    // Reader state flags and backfilled body_origin provenance match expectations
     expect(
       db
         .prepare(
-          'SELECT id, read, saved, hidden FROM articles WHERE id IN (?, ?, ?) ORDER BY id',
+          'SELECT id, read, saved, hidden, body_origin FROM articles WHERE id IN (?, ?, ?, ?) ORDER BY id',
         )
-        .all('art-escaped-visible', 'art-escaped-hidden', 'art-unaffected'),
+        .all(
+          'art-escaped-visible',
+          'art-escaped-hidden',
+          'art-legacy-wrapped',
+          'art-unaffected',
+        ),
     ).toEqual([
-      { id: 'art-escaped-hidden', read: 0, saved: 1, hidden: 1 },
-      { id: 'art-escaped-visible', read: 1, saved: 1, hidden: 0 },
-      { id: 'art-unaffected', read: 1, saved: 0, hidden: 0 },
+      {
+        id: 'art-escaped-hidden',
+        read: 0,
+        saved: 1,
+        hidden: 1,
+        body_origin: 'full',
+      },
+      {
+        id: 'art-escaped-visible',
+        read: 1,
+        saved: 1,
+        hidden: 0,
+        body_origin: 'full',
+      },
+      {
+        id: 'art-legacy-wrapped',
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        body_origin: 'full',
+      },
+      {
+        id: 'art-unaffected',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        body_origin: 'crawled',
+      },
     ]);
 
-    // Visible affected article queued for ranking refresh; hidden/unaffected not queued
+    // Visible affected articles queued for ranking refresh; hidden/unaffected not queued
     expect(
       db
         .prepare(
@@ -845,6 +971,7 @@ describe('personal search engine', () => {
         .all(),
     ).toEqual([
       { article_id: 'art-escaped-visible', heuristic_revision: null },
+      { article_id: 'art-legacy-wrapped', heuristic_revision: null },
     ]);
 
     // Affected AI metadata reset to pending; unaffected stays ready
@@ -857,6 +984,11 @@ describe('personal search engine', () => {
     ).toEqual([
       {
         article_id: 'art-escaped-visible',
+        analysis_status: 'pending',
+        processed_at: null,
+      },
+      {
+        article_id: 'art-legacy-wrapped',
         analysis_status: 'pending',
         processed_at: null,
       },
@@ -874,5 +1006,62 @@ describe('personal search engine', () => {
         .pluck()
         .all(),
     ).toEqual(['crawl-queued', 'crawl-upgraded']);
+  });
+
+  it('keeps FTS5 matches intact across INSERT OR REPLACE conflict replacements and articles rowid shifts', async () => {
+    const { searchArticles } = await import('./search');
+    const db = testDb.db;
+    const now = Date.now();
+
+    // 1. Delete an earlier row so SQLite articles.rowid diverges from article_search_map.fts_rowid,
+    //    then run VACUUM (which compacts articles rowids while leaving FTS5 / AUTOINCREMENT map rowids untouched).
+    db.prepare('DELETE FROM articles WHERE id = ?').run('article-body-only');
+    db.exec('VACUUM');
+
+    // Existing matches from before VACUUM still survive across both relevance and recent sorts + exclusions
+    expect(
+      searchArticles({ query: 'quantum', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum']);
+    expect(
+      searchArticles({ query: '-quantum', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-climate']);
+
+    // 2. INSERT OR REPLACE INTO articles (conflict replacement changes articles.rowid while keeping id)
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 90, 90, ?, ?)`,
+    ).run(
+      'article-quantum',
+      'feed-science',
+      'guid-quantum',
+      'https://example.com/quantum-replaced',
+      'Replaced Quantum Topology',
+      'Ada Lovelace',
+      'Summary after conflict replacement.',
+      '<p>Body with replacedconflictmarker and <code>Qubit&lt;Logical&gt;</code>.</p>',
+      '["physics"]',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    expect(
+      searchArticles({
+        query: 'replacedconflictmarker Logical',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-quantum']);
+    // Old summary token from before INSERT OR REPLACE must not linger as an orphan FTS row
+    expect(
+      searchArticles({ query: '"quantum computing"', sort: 'relevance' }).total,
+    ).toBe(0);
   });
 });

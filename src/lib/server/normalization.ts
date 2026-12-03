@@ -161,16 +161,23 @@ function matchesAsciiWord(
 }
 
 function findTagEnd(source: string, startIndex: number): number {
-  let quote = 0;
-  for (let i = startIndex; i < source.length; i++) {
-    const code = source.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) quote = 0;
-    } else if (code === 0x22 || code === 0x27) {
-      quote = code;
-    } else if (code === 0x3e) {
-      return i;
+  let pos = startIndex;
+  while (pos < source.length) {
+    const gt = source.indexOf('>', pos);
+    if (gt === -1) return -1;
+    let quote = 0;
+    for (let i = pos; i < gt; i++) {
+      const code = source.charCodeAt(i);
+      if (quote !== 0) {
+        if (code === quote) quote = 0;
+      } else if (code === 0x22 || code === 0x27) {
+        quote = code;
+      }
     }
+    if (quote === 0) return gt;
+    const closeQuote = source.indexOf(quote === 0x22 ? '"' : "'", gt + 1);
+    if (closeQuote === -1) return -1;
+    pos = closeQuote + 1;
   }
   return -1;
 }
@@ -212,10 +219,7 @@ function isSelfClosingOpenTag(
   while (pos >= attrStart && isAsciiWhitespace(source.charCodeAt(pos))) {
     pos--;
   }
-  if (pos < attrStart || source.charCodeAt(pos) !== 0x2f) return false;
-  if (pos === attrStart) return true;
-  const prev = source.charCodeAt(pos - 1);
-  return isAsciiWhitespace(prev) || prev === 0x22 || prev === 0x27;
+  return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
 }
 
 function unwrapCdataLinear(value: string): string {
@@ -378,4 +382,18 @@ function stripRawHtmlMarkup(value: string): string {
 export function stripHtml(value: string): string {
   const withoutTags = stripRawHtmlMarkup(value);
   return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+}
+
+export function truncateSummary(value: string, maxLength = 500): string {
+  if (maxLength <= 0) return '';
+  const escaped = stripHtml(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  if (escaped.length <= maxLength) return escaped;
+  return escaped
+    .slice(0, maxLength)
+    .replace(/&[^;]*$/, '')
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .trim();
 }

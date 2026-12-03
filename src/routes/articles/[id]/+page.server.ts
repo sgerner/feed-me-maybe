@@ -10,6 +10,10 @@ import {
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
@@ -40,6 +44,10 @@ function shouldExtractImmediatelyInAppMode(
   article: Record<string, unknown>,
   articleId: string,
 ): boolean {
+  if (article.saved && stripHtmlToText(article.content).length > 0) {
+    return false;
+  }
+
   const existingJobs = db
     .prepare(
       `
@@ -70,9 +78,16 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlToText(article.content).length;
-  const summaryLength = stripHtmlToText(article.summary).length;
-  return contentLength <= summaryLength;
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: article.summary,
+    content: article.content,
+  });
+  const cssSelector =
+    typeof article.feed_css_selector === 'string'
+      ? article.feed_css_selector
+      : '';
+  return shouldCrawlArticleBody(origin, cssSelector);
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -130,6 +145,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.body_origin = 'crawled';
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -193,14 +209,18 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             existingLength,
           )
         ) {
-          updateArticleExtractedContent(
-            params.id,
-            {
-              content: archived.content,
-              imageUrl: archived.imageUrl,
-            },
-            db,
-          );
+          if (
+            updateArticleExtractedContent(
+              params.id,
+              {
+                content: archived.content,
+                imageUrl: archived.imageUrl,
+              },
+              db,
+            )
+          ) {
+            article.body_origin = 'crawled';
+          }
         }
       } else {
         archiveFailed = true;

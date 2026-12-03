@@ -28,11 +28,20 @@ describe('Database initialization', () => {
     initializeDatabase();
 
     const db = getDb();
+    expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'body_origin' }),
       ]),
     );
+    expect(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='article_search_map'",
+        )
+        .get(),
+    ).toEqual({ name: 'article_search_map' });
     expect(db.pragma('table_info(feeds)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'fetch_full_text' }),

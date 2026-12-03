@@ -5,6 +5,7 @@ import {
   normalizeTextArray,
   parseJsonTextArray,
   stripHtml,
+  truncateSummary,
 } from './normalization';
 
 describe('provider value normalization', () => {
@@ -121,6 +122,33 @@ describe('provider value normalization', () => {
     expect(stripHtml('Visible &lt;script&gt;escapedExample()')).toBe(
       'Visible <script>escapedExample()',
     );
+    expect(
+      stripHtml(
+        'Before <script src="/bundle.js" async /> middle prose <style href="/theme.css" /> after',
+      ),
+    ).toBe('Before middle prose after');
+  });
+
+  it('escapes plain-text summaries and drops incomplete trailing entities within 500 chars', () => {
+    const shortHtml =
+      '<p>Short <code>Vec&lt;String&gt;</code> &amp; <code>a &lt; b</code> summary.</p>';
+    expect(truncateSummary(shortHtml)).toBe(
+      'Short Vec&lt;String&gt; &amp; a &lt; b summary.',
+    );
+
+    const longProse = `Intro with <code>Result&lt;T, Error&gt;</code> and <code>&lt;script&gt;init()&lt;/script&gt;</code> ${'word '.repeat(120)}`;
+    const capped = truncateSummary(`<p>${longProse}</p>`);
+    expect(capped).toContain('Result&lt;T, Error&gt;');
+    expect(capped).toContain('&lt;script&gt;init()&lt;/script&gt;');
+    expect(capped.length).toBeLessThanOrEqual(500);
+    expect(capped).not.toMatch(/&[^;]*$/);
+    expect(capped).not.toContain('<p>');
+
+    const cutInsideEntity = `<p>${'x'.repeat(497)}&amp;tail</p>`;
+    expect(truncateSummary(cutInsideEntity)).toBe('x'.repeat(497));
+
+    const exactBoundaryLt = `<p>${'x'.repeat(496)}&lt;T&gt;</p>`;
+    expect(truncateSummary(exactBoundaryLt)).toBe(`${'x'.repeat(496)}&lt;`);
   });
 
   it('scales linearly from 3000 to 12000 unclosed openers', () => {

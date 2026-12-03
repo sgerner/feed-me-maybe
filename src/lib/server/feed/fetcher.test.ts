@@ -1865,4 +1865,92 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.description).toBeUndefined();
     expect(emptyResult.link).toBeUndefined();
   });
+
+  it('classifies bodyOrigin accurately for >500-char teasers vs inline bodies and unwraps double-encoded Atom HTML content once', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const longTeaser = `Teaser paragraph with <code>Vec&lt;String&gt;</code> ${'alpha '.repeat(110)}`;
+
+    const rssXml = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Origin Feed</title>
+          <item>
+            <guid>rss-long-teaser</guid>
+            <title>Long Teaser Only</title>
+            <link>https://example.com/long-teaser</link>
+            <description><![CDATA[<p>${longTeaser}</p>]]></description>
+          </item>
+          <item>
+            <guid>rss-full-body</guid>
+            <title>Full Inline Body</title>
+            <link>https://example.com/full-body</link>
+            <description>Short summary.</description>
+            <content:encoded><![CDATA[<p>Short summary.</p><p>Extended inline body prose with extra details.</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Double Encoded Atom</title>
+        <entry>
+          <id>atom-double-body</id>
+          <title>Double Encoded Body</title>
+          <link href="https://example.com/atom-double"/>
+          <summary type="html">Brief teaser</summary>
+          <content type="html">&amp;lt;p&amp;gt;Unwrapped &amp;lt;code&amp;gt;Result&amp;amp;lt;T, E&amp;amp;gt;&amp;lt;/code&amp;gt; body.&amp;lt;/p&amp;gt;</content>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(atomXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'JSON Origin',
+            items: [
+              {
+                id: 'jf-summary-only',
+                url: 'https://example.com/jf-summary',
+                title: 'Summary Only JSON',
+                summary: longTeaser,
+              },
+              {
+                id: 'jf-full-body',
+                url: 'https://example.com/jf-full',
+                title: 'Full Body JSON',
+                content_html: `<p>${longTeaser}</p>`,
+              },
+            ],
+          }),
+        ),
+    );
+
+    const rssRes = await fetchFeed('https://example.com/origin.xml');
+    expect(rssRes.items[0]?.bodyOrigin).toBe('summary');
+    expect(rssRes.items[0]?.summary).toContain('Vec&lt;String&gt;');
+    expect(rssRes.items[1]?.bodyOrigin).toBe('full');
+
+    const atomRes = await fetchFeed('https://example.com/double.atom');
+    expect(atomRes.items[0]?.bodyOrigin).toBe('full');
+    expect(atomRes.items[0]?.content).toBe(
+      '<p>Unwrapped <code>Result&lt;T, E&gt;</code> body.</p>',
+    );
+
+    const jsonRes = await fetchFeed('https://example.com/origin.json');
+    expect(jsonRes.items[0]?.bodyOrigin).toBe('summary');
+    expect(jsonRes.items[1]?.bodyOrigin).toBe('full');
+  });
 });

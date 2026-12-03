@@ -1,3 +1,4 @@
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
   fetchFeed,
   readRetryAt,
@@ -11,7 +12,11 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { decodeHtmlEntities, stripHtml } from '#lib/server/normalization.ts';
+import {
+  decodeHtmlEntities,
+  stripHtml,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 export type RedditKind =
@@ -280,18 +285,15 @@ export function extractBestRedditImage(post: any): string | undefined {
   return undefined;
 }
 
-function escapeAngleBrackets(value: string): string {
-  return value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
 function stripHtmlOrDecode(html: string | null | undefined): string | null {
   if (!html) return null;
+  const trimmed = html.trim();
+  if (!trimmed) return null;
   // Reddit JSON feeds entity-encode selftext_html and body_html once unless raw_json=1 is used.
-  const unwrapped = /<(?:!--|\/?[a-zA-Z!])/.test(html)
-    ? html
-    : decodeHtmlEntities(html);
-  const plain = stripHtml(unwrapped);
-  return plain ? escapeAngleBrackets(plain) : null;
+  const decoded = /<(?:!--|\/?[a-zA-Z!])/.test(trimmed)
+    ? trimmed
+    : decodeHtmlEntities(trimmed).trim();
+  return decoded || null;
 }
 
 function absolutizeRedditUrl(value: unknown): string | undefined {
@@ -309,7 +311,7 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return escapeAngleBrackets(stripHtml(text).slice(0, 500).trim());
+  return truncateSummary(text);
 }
 
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
@@ -359,6 +361,13 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
   if (post.subreddit) categories.push(`r/${post.subreddit}`);
   if (post.link_flair_text) categories.push(post.link_flair_text);
 
+  const bodyOrigin: ArticleBodyOrigin =
+    cleanContent && !externalUrl
+      ? 'full'
+      : cleanContent || summary
+        ? 'summary'
+        : 'empty';
+
   return {
     guid: `reddit_${post.id}`,
     url: permalink,
@@ -366,6 +375,7 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     author: post.author ? `u/${post.author}` : undefined,
     summary,
     content: cleanContent,
+    bodyOrigin,
     imageUrl: extractBestRedditImage(post),
     externalUrl:
       externalUrl && externalUrl !== permalink ? externalUrl : undefined,
@@ -388,7 +398,7 @@ function extractCommentsPreview(commentsListing: any): any[] | undefined {
         author: c.author,
         body:
           (typeof c.body === 'string' && c.body) ||
-          stripHtmlOrDecode(c.body_html) ||
+          stripHtml(stripHtmlOrDecode(c.body_html) || '') ||
           '',
         score: c.score,
         createdAt: c.created_utc

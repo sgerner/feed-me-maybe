@@ -2025,7 +2025,7 @@ export function listRecoveryArticles(
     !normalizedSearch.standaloneNegation,
   );
   const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
+    ? 'JOIN article_search ON article_search.article_id = a.id'
     : '';
   const baseWhereParts = [
     'a.cleared_at IS NULL',
@@ -2042,7 +2042,7 @@ export function listRecoveryArticles(
     baseParams.push(normalizedSearch.ftsQuery);
   } else if (normalizedSearch?.standaloneNegation) {
     baseWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.article_id = a.id AND article_search MATCH ?)',
     );
     baseParams.push(normalizedSearch.standaloneNegation);
   }

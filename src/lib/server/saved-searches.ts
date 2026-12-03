@@ -75,7 +75,7 @@ function coerceStoredSort(query: string, rawSort: string | null): SearchSort {
   try {
     return resolveSearchSort(parseSearchQuery(query), candidate);
   } catch {
-    return candidate ?? 'recent';
+    return 'recent';
   }
 }
 
@@ -218,6 +218,20 @@ export function createSavedSearch(input: SavedSearchInput): SavedSearch {
   );
 }
 
+function parseStoredQuery(query: string): ParsedSearchQuery {
+  if (!query.trim()) {
+    return parseSearchQuery('');
+  }
+  try {
+    return parseSearchQuery(query);
+  } catch (caught) {
+    if (caught instanceof SearchQueryError) {
+      return parseSearchQuery('');
+    }
+    throw caught;
+  }
+}
+
 export function updateSavedSearch(
   id: string,
   input: {
@@ -239,15 +253,7 @@ export function updateSavedSearch(
     input.name === undefined ? existing.name : normalizeName(input.name);
   const { query, parsed } =
     input.query === undefined
-      ? (() => {
-          if (!existing.query.trim()) {
-            return {
-              query: existing.query,
-              parsed: parseSearchQuery(''),
-            };
-          }
-          return normalizeQuery(existing.query);
-        })()
+      ? { query: existing.query, parsed: parseStoredQuery(existing.query) }
       : normalizeQuery(input.query);
   const description =
     input.description === undefined

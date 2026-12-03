@@ -90,6 +90,9 @@ function getCrawlSkipOutcome(
   if (!row) {
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
+  if (row.saved && stripHtml(row.content || '').length > 0) {
+    return { status: 'skipped', upgraded: false, reason: 'article_saved' };
+  }
   if (!interactive) {
     if (!row.feed_enabled || !row.feed_fetch_full_text) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
@@ -165,6 +168,7 @@ export function updateArticleExtractedContent(
         ? `
             UPDATE articles
             SET content = ?,
+                body_origin = 'crawled',
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
@@ -175,6 +179,7 @@ export function updateArticleExtractedContent(
         : `
             UPDATE articles
             SET content = ?,
+                body_origin = 'crawled',
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}

@@ -395,5 +395,18 @@ describe('saved searches service, counts, and migration', () => {
       { id: 'legacy-filter', sort: 'recent' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
+
+    // Legacy row with invalid query syntax can still have metadata (name/pinned) updated without 400
+    db.prepare(
+      `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+       VALUES ('legacy-invalid-query', 'Broken Legacy', 'before:not-a-valid-date', '', 'relevance', 1, ?, ?)`,
+    ).run(now, now);
+    const updatedLegacy = updateSavedSearch('legacy-invalid-query', {
+      name: 'Unpinned Broken Legacy',
+      pinned: false,
+    });
+    expect(updatedLegacy.name).toBe('Unpinned Broken Legacy');
+    expect(updatedLegacy.pinned).toBe(false);
+    expect(updatedLegacy.sort).toBe('recent');
   });
 });

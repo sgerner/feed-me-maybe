@@ -1280,4 +1280,239 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
   });
+
+  it('reconciles in-place GUID edits (including shorter corrections and markup fixes) in articles and FTS5 while preserving crawled full text', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { updateArticleExtractedContent } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-guid-edits',
+      'https://example.com/guid-edits.xml',
+      'Compiler Weekly',
+      now,
+      now,
+    );
+
+    const makeLazyItem = (opts: {
+      guid: string;
+      url: string;
+      title: string;
+      author?: string;
+      categories?: string[];
+      rawSummary: string;
+      rawContent: string;
+      bodyOrigin?: 'summary' | 'full';
+    }) =>
+      attachLazySanitizedBodies(
+        {
+          guid: opts.guid,
+          url: opts.url,
+          title: opts.title,
+          author: opts.author,
+          categories: opts.categories ?? [],
+          bodyOrigin: opts.bodyOrigin,
+        },
+        {
+          rawSummary: opts.rawSummary,
+          summaryBase: opts.url,
+          rawContent: opts.rawContent,
+          contentBase: opts.url,
+        },
+      );
+
+    // Poll 1: ingest a full-body inline post + a teaser-only post
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem({
+          guid: 'guid-inline-edit',
+          url: 'https://example.com/posts/inline-edit',
+          title: 'Draft v1 Title',
+          author: 'Alice Draft',
+          categories: ['draft'],
+          rawSummary: 'Brief summary v1 with draftsummarytoken.',
+          rawContent:
+            '<p>Longer initial draft body containing obsoletev1token and <code>Vec&lt;DraftType&gt;</code> plus extra filler sentences that will be trimmed in v2.</p>',
+          bodyOrigin: 'full',
+        }),
+        makeLazyItem({
+          guid: 'guid-crawled-keep',
+          url: 'https://example.com/posts/crawled-keep',
+          title: 'Teaser Before Crawl',
+          rawSummary: 'Short RSS teaser.',
+          rawContent: '<p>Short RSS teaser.</p>',
+          bodyOrigin: 'summary',
+        }),
+      ],
+    });
+
+    const first = await ingestFeed({ feedId: 'feed-guid-edits' });
+    expect(first.articlesNew).toBe(2);
+
+    // Only the summary-origin article should have queued an article_crawl job (full inline skipped without css_selector)
+    const crawledId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'guid-crawled-keep'")
+      .pluck()
+      .get() as string;
+    const queuedCrawlArticleIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'article_crawl'",
+      )
+      .pluck()
+      .all();
+    expect(queuedCrawlArticleIds).toEqual([crawledId]);
+
+    // Simulate background full-text crawl upgrading guid-crawled-keep
+    updateArticleExtractedContent(crawledId, {
+      content:
+        '<p>Extracted Readability full article with crawledpreservedtoken and complete technical analysis.</p>',
+    });
+
+    const originalInlineId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'guid-inline-edit'")
+      .pluck()
+      .get() as string;
+
+    // Poll 2: publisher edits guid-inline-edit to a SHORTER corrected v2 body/summary/author/categories,
+    // while guid-crawled-keep still serves a short RSS teaser in the feed
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem({
+          guid: 'guid-inline-edit',
+          url: 'https://example.com/posts/inline-edit',
+          title: 'Published v2 Title',
+          author: 'Alice Final',
+          categories: ['release'],
+          rawSummary:
+            'Corrected summary v2 with <a href="/notes">notes</a> and finalsummarytoken.',
+          rawContent:
+            '<p>Concise v2 body with correctedv2token, <a href="/spec">spec</a>, and <code>Vec&lt;FinalType&gt;</code>.</p>',
+          bodyOrigin: 'full',
+        }),
+        makeLazyItem({
+          guid: 'guid-crawled-keep',
+          url: 'https://example.com/posts/crawled-keep',
+          title: 'Teaser Before Crawl',
+          rawSummary: 'Slightly tweaked short RSS teaser.',
+          rawContent: '<p>Slightly tweaked short RSS teaser.</p>',
+          bodyOrigin: 'summary',
+        }),
+      ],
+    });
+
+    const second = await ingestFeed({ feedId: 'feed-guid-edits', force: true });
+    expect(second.articlesNew).toBe(0);
+
+    const updatedInline = db
+      .prepare(
+        'SELECT title, author, categories, summary, content, body_origin FROM articles WHERE guid = ?',
+      )
+      .get('guid-inline-edit') as {
+      title: string;
+      author: string;
+      categories: string;
+      summary: string;
+      content: string;
+      body_origin: string;
+    };
+    expect(updatedInline.title).toBe('Published v2 Title');
+    expect(updatedInline.author).toBe('Alice Final');
+    expect(updatedInline.categories).toBe('["release"]');
+    expect(updatedInline.body_origin).toBe('full');
+    expect(updatedInline.summary).toContain('href="https://example.com/notes"');
+    expect(updatedInline.content).toContain('correctedv2token');
+    expect(updatedInline.content).toContain('href="https://example.com/spec"');
+
+    // FTS5 index reflects the edited GUID's new tokens and drops obsolete v1 tokens
+    expect(
+      searchArticles({ query: 'obsoletev1token', sort: 'relevance' }).total,
+    ).toBe(0);
+    expect(
+      searchArticles({ query: 'correctedv2token FinalType', sort: 'relevance' })
+        .total,
+    ).toBe(1);
+
+    // Crawled full text on guid-crawled-keep survives the shorter RSS teaser repoll
+    expect(
+      searchArticles({ query: 'crawledpreservedtoken', sort: 'relevance' })
+        .total,
+    ).toBe(1);
+    expect(
+      db
+        .prepare('SELECT body_origin FROM articles WHERE id = ?')
+        .pluck()
+        .get(crawledId),
+    ).toBe('crawled');
+
+    // Poll 3 & 4: publisher edits the <guid> value itself on the same URL+title, then edits title+body under the new GUID
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem({
+          guid: 'guid-inline-edit-rekeyed',
+          url: 'https://example.com/posts/inline-edit',
+          title: 'Published v2 Title',
+          author: 'Alice Final',
+          categories: ['release'],
+          rawSummary:
+            'Corrected summary v2 with <a href="/notes">notes</a> and finalsummarytoken.',
+          rawContent:
+            '<p>Concise v2 body with correctedv2token, <a href="/spec">spec</a>, and <code>Vec&lt;FinalType&gt;</code>.</p>',
+          bodyOrigin: 'full',
+        }),
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-guid-edits' })).articlesNew).toBe(
+      0,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem({
+          guid: 'guid-inline-edit-rekeyed',
+          url: 'https://example.com/posts/inline-edit',
+          title: 'Published v3 Post-Rekey',
+          author: 'Alice Final',
+          categories: ['release'],
+          rawSummary: 'Post-rekey summary.',
+          rawContent:
+            '<p>Updated after GUID edit with rekeyedguidtoken and <code>Slice&lt;u8&gt;</code>.</p>',
+          bodyOrigin: 'full',
+        }),
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-guid-edits' })).articlesNew).toBe(
+      0,
+    );
+    expect(
+      db
+        .prepare('SELECT id, guid, title FROM articles WHERE id = ?')
+        .get(originalInlineId),
+    ).toEqual({
+      id: originalInlineId,
+      guid: 'guid-inline-edit-rekeyed',
+      title: 'Published v3 Post-Rekey',
+    });
+    expect(
+      searchArticles({
+        query: 'rekeyedguidtoken Slice',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual([originalInlineId]);
+    expect(
+      searchArticles({ query: 'correctedv2token', sort: 'relevance' }).total,
+    ).toBe(0);
+  });
 });
