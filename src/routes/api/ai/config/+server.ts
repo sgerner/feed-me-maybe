@@ -9,8 +9,10 @@ import {
 } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
+  AI_PROCESS_JOB_TYPE,
   enqueueAiBackfill,
   enqueueAiProcess,
+  getProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -157,6 +159,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       )
       .all() as Array<{ article_id: string; feed_id: string }>;
 
+    const retryNow = Date.now();
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     for (const article of candidates) {
       const interactive = hasInteractiveCrawlUpgrade(article.article_id, db);
@@ -166,6 +170,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (
         !enqueueAiProcess(article.article_id, {
           feedId: article.feed_id,
+          now: retryNow,
           ...(interactive ? { interactive: true } : {}),
         })
       ) {
@@ -446,10 +451,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     JSON.stringify(existingCredentials) !== JSON.stringify(credentialsToStore);
   let encrypted: string | undefined;
   let nonce: string | undefined;
-  if (Object.keys(safeConfig).length > 0 || !existing || credentialsChanged) {
-    const result = encrypt(JSON.stringify(credentialsToStore));
-    encrypted = result.encrypted;
-    nonce = result.nonce;
+  if (Object.keys(credentialsToStore).length > 0) {
+    if (Object.keys(safeConfig).length > 0 || !existing || credentialsChanged) {
+      const result = encrypt(JSON.stringify(credentialsToStore));
+      encrypted = result.encrypted;
+      nonce = result.nonce;
+    }
+  } else if (!existing || credentialsChanged) {
+    encrypted = '';
+    nonce = '';
   }
 
   const previousActiveCredentials = previousActive
@@ -471,7 +481,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     let activeId: string;
     if (existing) {
       activeId = existing.id;
-      if (encrypted && nonce) {
+      if (encrypted !== undefined && nonce !== undefined) {
         db.prepare(
           'UPDATE provider_configs SET model_id = ?, api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ?, enabled = 1, updated_at = ? WHERE id = ?',
         ).run(
@@ -555,18 +565,22 @@ export const GET: RequestHandler = async ({ locals }) => {
     }
   >();
   for (const row of allSavedRows) {
-    if (!savedByProvider.has(row.provider_id)) {
+    const hasKey = hasProviderCredentials(
+      row.api_key_encrypted,
+      row.api_key_nonce,
+    );
+    const prev = savedByProvider.get(row.provider_id);
+    if (!prev) {
       savedByProvider.set(row.provider_id, {
         id: row.id,
         provider_id: row.provider_id,
         model_id: row.model_id,
         custom_base_url: row.custom_base_url,
         enabled: row.enabled,
-        has_api_key: hasProviderCredentials(
-          row.api_key_encrypted,
-          row.api_key_nonce,
-        ),
+        has_api_key: hasKey,
       });
+    } else if (!prev.has_api_key && hasKey) {
+      prev.has_api_key = true;
     }
   }
   const configRows = allSavedRows
@@ -668,12 +682,8 @@ export const GET: RequestHandler = async ({ locals }) => {
        WHERE type = 'ai_process' AND status = 'queued'`,
     )
     .get() as { oldest: number | null } | undefined;
-  const cooldownRow = db
-    .prepare(
-      "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    )
-    .get() as { due: number } | undefined;
-  const cooldownUntil = Number(cooldownRow?.due || 0);
+  const now = Date.now();
+  const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const recentFailures = db
     .prepare(
       `SELECT am.article_id, a.title, f.title AS feed_title,
@@ -714,7 +724,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       Number.isFinite(oldestQueuedRow.oldest)
         ? oldestQueuedRow.oldest
         : null,
-    aiCooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
+    aiCooldownUntil: cooldownUntil > now ? cooldownUntil : null,
     recentFailures: recentFailures.map((item) => ({
       ...item,
       title: String(item.title || 'Untitled article').slice(0, 180),

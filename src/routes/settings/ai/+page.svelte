@@ -5,6 +5,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     buildSaveAiConfigPayload,
+    isLoopbackBaseUrl,
     resolveProviderSelectionTransition,
     type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
@@ -129,21 +130,7 @@
   const showModelOptions = $derived(
     !modelSuggestionsDismissed && filteredModels.length > 0,
   );
-
-  function isLoopbackBaseUrl(value: string | null | undefined): boolean {
-    if (!value) return false;
-    try {
-      const parsed = new URL(value.trim());
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return false;
-      }
-      if (parsed.username || parsed.password) return false;
-      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-      return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-    } catch {
-      return false;
-    }
-  }
+  const isLoopbackEndpoint = $derived(isLoopbackBaseUrl(customBaseUrl));
 
   function applyConfigData(data: Record<string, any>) {
     aiEnabled = data.aiEnabled !== false;
@@ -960,7 +947,7 @@
                 autocomplete="new-password"
                 placeholder={hasSavedCredential
                   ? 'Stored securely — leave blank to keep'
-                  : isLoopbackBaseUrl(customBaseUrl)
+                  : isLoopbackEndpoint
                     ? 'Optional for loopback endpoints'
                     : 'Enter provider API key'}
                 aria-describedby="ai-credential-help"
@@ -981,7 +968,7 @@
                     autocomplete="new-password"
                     placeholder={hasSavedCredential
                       ? 'Stored securely — leave blank to keep'
-                      : isLoopbackBaseUrl(customBaseUrl)
+                      : isLoopbackEndpoint
                         ? 'Optional for loopback endpoints'
                         : 'Enter value...'}
                     aria-describedby="ai-credential-help"
@@ -992,8 +979,9 @@
           {/if}
           <p id="ai-credential-help" class="text-xs opacity-60">
             Credentials are encrypted on this server. Saving with a blank field
-            keeps an existing credential; a new configuration needs a key unless
-            using a loopback URL.
+            keeps an existing credential; loopback endpoints (localhost,
+            127.0.0.1, ::1) may omit API keys, while public endpoints require a
+            key.
           </p>
 
           <div class="pt-2">

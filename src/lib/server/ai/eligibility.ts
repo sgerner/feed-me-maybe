@@ -16,7 +16,7 @@ type ExistingArticleAiRow = {
 
 const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
-  "CASE WHEN json_valid(ui.metadata) = 1 THEN ui.metadata ELSE '{}' END";
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
 export function hasPreferenceModelAutoHide(
   articleId: string,

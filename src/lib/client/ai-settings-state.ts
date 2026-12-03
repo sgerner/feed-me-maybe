@@ -116,3 +116,57 @@ export function buildSaveAiConfigPayload(input: {
       : {}),
   };
 }
+
+function isIpv4LoopbackHost(host: string): boolean {
+  const octets = host.split('.');
+  if (octets.length !== 4) return false;
+  const parsed = octets.map((octet) =>
+    /^(0|[1-9]\d*)$/.test(octet) ? Number(octet) : Number.NaN,
+  );
+  return (
+    parsed.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) &&
+    parsed[0] === 127
+  );
+}
+
+function isIpv4MappedLoopbackHost(host: string): boolean {
+  if (!host.startsWith('::ffff:')) return false;
+  const rest = host.slice('::ffff:'.length);
+  if (isIpv4LoopbackHost(rest)) return true;
+
+  const match = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+  if (!match) return false;
+  const high = Number.parseInt(match[1], 16);
+  const low = Number.parseInt(match[2], 16);
+  return (
+    Number.isInteger(high) &&
+    Number.isInteger(low) &&
+    low >= 0 &&
+    low <= 0xffff &&
+    (high & 0xff00) === 0x7f00
+  );
+}
+
+export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
+  if (!value) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase()
+    .replace(/\.$/, '');
+  if (!host || host.includes('%')) return false;
+  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') {
+    return true;
+  }
+  return isIpv4LoopbackHost(host) || isIpv4MappedLoopbackHost(host);
+}

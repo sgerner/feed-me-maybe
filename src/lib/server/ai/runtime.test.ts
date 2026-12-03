@@ -383,4 +383,47 @@ describe('AI runtime configuration', () => {
     expect(isAiProcessingConfigured()).toBe(false);
     await expect(getConfiguredAiClient()).resolves.toBeNull();
   });
+
+  it('returns normalized getConfiguredAiModelScope for active configs and empty scope when paused or missing', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getConfiguredAiModelScope } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    expect(getConfiguredAiModelScope(db)).toEqual({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-scope' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-scope',
+      ' openai ',
+      ' gpt-4o-mini ',
+      creds.encrypted,
+      creds.nonce,
+      ' https://gateway.example/v1 ',
+      now,
+      now,
+    );
+
+    expect(getConfiguredAiModelScope(db)).toEqual({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://gateway.example/v1',
+    });
+
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+    expect(getConfiguredAiModelScope(db)).toEqual({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+  });
 });

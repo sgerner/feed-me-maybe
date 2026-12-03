@@ -9,11 +9,18 @@ import {
   hashNormalizedPromptInput,
   hashNormalizedRankingInput,
   hashPromptEquivalenceInput,
+  isSnapshotCompatibleWithScopeAndRevision,
   readPersistedPromptSnapshotForRow,
   readVerifiedPromptSnapshot,
   recordPromptSnapshot,
+  serializePromptSnapshotModelScope,
 } from './prompt-snapshots';
-import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
+import {
+  getConfiguredAiClient,
+  getConfiguredAiModelScope,
+  isAiProcessingConfigured,
+  type AiModelScope,
+} from './runtime';
 import type { ArticleScore } from './types';
 import {
   hasArticleAnalysisText,
@@ -74,6 +81,8 @@ type CachedAiMetadataRow = {
   signals: string | null;
   explanation: string | null;
 };
+
+export type AiCacheModelScope = AiModelScope;
 
 export type ProcessArticleTelemetry = {
   model?: string;
@@ -223,13 +232,95 @@ type ReusableAnalysisMatch = {
   prevRankingHash?: string;
 };
 
+const REUSABLE_SELECT_COLUMNS = `
+  SELECT a.id AS candidate_article_id,
+         a.feed_id, a.guid,
+         a.title AS article_title,
+         a.author AS article_author,
+         a.categories AS article_categories,
+         a.summary AS article_summary,
+         a.content AS article_content,
+         am.id AS meta_id,
+         am.created_at AS meta_created_at,
+         am.processed_at AS cached_processed_at,
+         am.created_at AS cached_created_at,
+         am.summary, am.topics, am.entities, am.content_type,
+         am.ai_relevance_score, am.novelty_score, am.quality_score,
+         am.likely_user_interest, am.signals, am.explanation
+  FROM article_ai_metadata am
+  JOIN articles a ON a.id = am.article_id
+`;
+
+export function buildReusableAnalysisQuery(
+  articleId: string,
+  article: Pick<ArticleAnalysisRow, 'url' | 'title' | 'content'>,
+): { sql: string; params: Array<string | number> } | null {
+  const strippedTitle = stripHtml(article.title || '');
+  const strippedContent = stripHtml(article.content || '');
+  const hasContentMatch = strippedContent.length > 100;
+  const articleUrl = (article.url || '').trim();
+  const hasUrlMatch = articleUrl.length > 0;
+
+  if (!hasUrlMatch && !hasContentMatch) {
+    return null;
+  }
+
+  const baseWhere = `
+    a.id != ?
+    AND am.analysis_status = 'ready'
+    AND am.processed_at IS NOT NULL
+  `;
+
+  if (hasUrlMatch && !hasContentMatch) {
+    return {
+      sql: `
+        ${REUSABLE_SELECT_COLUMNS}
+        WHERE ${baseWhere}
+          AND a.url = ?
+        ORDER BY am.processed_at DESC, am.created_at DESC
+      `,
+      params: [articleId, articleUrl],
+    };
+  }
+
+  if (!hasUrlMatch && hasContentMatch) {
+    return {
+      sql: `
+        ${REUSABLE_SELECT_COLUMNS}
+        WHERE ${baseWhere}
+          AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
+        ORDER BY am.processed_at DESC, am.created_at DESC
+      `,
+      params: [articleId, strippedTitle],
+    };
+  }
+
+  return {
+    sql: `
+      SELECT * FROM (
+        ${REUSABLE_SELECT_COLUMNS}
+        WHERE ${baseWhere}
+          AND a.url = ?
+        UNION ALL
+        ${REUSABLE_SELECT_COLUMNS}
+        WHERE ${baseWhere}
+          AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
+      )
+      ORDER BY cached_processed_at DESC, cached_created_at DESC
+    `,
+    params: [articleId, articleUrl, articleId, strippedTitle],
+  };
+}
+
 function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
   currentPromptInput: NormalizedArticlePromptInput,
   startedRevision: number,
+  modelScope: AiCacheModelScope,
 ): ReusableAnalysisMatch | null {
   const db = getDb();
+  const currentScopeKey = serializePromptSnapshotModelScope(modelScope);
 
   const selfCached = db
     .prepare(
@@ -270,6 +361,8 @@ function findReusableAnalysis(
       metadataId: selfCached.id,
       createdAt: selfCached.created_at,
       revision: startedRevision,
+      modelScope,
+      allowSameScopeAcrossRevisions: selfCached.analysis_status === 'ready',
     });
     if (
       verifiedSnapshot &&
@@ -288,51 +381,18 @@ function findReusableAnalysis(
     }
   }
 
-  const strippedTitle = stripHtml(article.title || '');
-  const strippedContent = stripHtml(article.content || '');
-  const hasContentMatch = strippedContent.length > 100;
-  const targetText = normalizeArticleAnalysisText(article);
-  const articleUrl = article.url || '';
+  const query = buildReusableAnalysisQuery(articleId, article);
+  if (!query) return null;
 
+  const targetText = normalizeArticleAnalysisText(article);
   const candidates = db
-    .prepare(
-      `
-        SELECT a.id AS candidate_article_id,
-               a.feed_id, a.guid,
-               a.title AS article_title,
-               a.author AS article_author,
-               a.categories AS article_categories,
-               a.summary AS article_summary,
-               a.content AS article_content,
-               am.id AS meta_id,
-               am.created_at AS meta_created_at,
-               am.summary, am.topics, am.entities, am.content_type,
-               am.ai_relevance_score, am.novelty_score, am.quality_score,
-               am.likely_user_interest, am.signals, am.explanation
-        FROM article_ai_metadata am
-        JOIN articles a ON a.id = am.article_id
-        WHERE a.id != ?
-          AND am.analysis_status = 'ready'
-          AND am.processed_at IS NOT NULL
-          AND (
-            (? != '' AND a.url = ?)
-            OR (
-              ? = 1
-              AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
-            )
-          )
-        ORDER BY am.processed_at DESC, am.created_at DESC
-      `,
-    )
-    .all(
-      articleId,
-      articleUrl,
-      articleUrl,
-      hasContentMatch ? 1 : 0,
-      strippedTitle,
-    ) as CachedAiMetadataRow[];
+    .prepare(query.sql)
+    .all(...query.params) as CachedAiMetadataRow[];
+  const seenCandidateIds = new Set<string>();
 
   for (const cached of candidates) {
+    if (seenCandidateIds.has(cached.candidate_article_id)) continue;
+    seenCandidateIds.add(cached.candidate_article_id);
     if (hasConflictingSameFeedGuid(article, cached)) continue;
     const candidateSnapshot = readPersistedPromptSnapshotForRow(
       db,
@@ -342,18 +402,24 @@ function findReusableAnalysis(
         createdAt: cached.meta_created_at,
       },
     );
-    if (
-      (!candidateSnapshot && startedRevision > 0) ||
-      (candidateSnapshot &&
-        (candidateSnapshot.r !== startedRevision ||
-          candidateSnapshot.p !==
-            hashPromptEquivalenceInput({
-              title: cached.article_title,
-              author: cached.article_author,
-              categories: cached.article_categories,
-              summary: cached.article_summary,
-              content: cached.article_content,
-            })))
+    if (!candidateSnapshot) {
+      if (startedRevision > 0 || currentScopeKey.length > 0) {
+        continue;
+      }
+    } else if (
+      !isSnapshotCompatibleWithScopeAndRevision(candidateSnapshot, {
+        revision: startedRevision,
+        modelScope,
+        allowSameScopeAcrossRevisions: true,
+      }) ||
+      candidateSnapshot.p !==
+        hashPromptEquivalenceInput({
+          title: cached.article_title,
+          author: cached.article_author,
+          categories: cached.article_categories,
+          summary: cached.article_summary,
+          content: cached.article_content,
+        })
     ) {
       continue;
     }
@@ -381,6 +447,7 @@ export async function processArticle(
 
   if (!isAiProcessingConfigured()) return;
   const startedRevision = getAiConfigRevision(db);
+  const startedModelScope = getConfiguredAiModelScope(db);
 
   const selectArticle = db.prepare(
     `
@@ -439,6 +506,7 @@ export async function processArticle(
     article,
     currentPromptInput,
     startedRevision,
+    startedModelScope,
   );
   if (reusableMatch && hasMeaningfulAnalysis(reusableMatch.analysis)) {
     analysis = reusableMatch.analysis;
@@ -536,7 +604,9 @@ export async function processArticle(
     .transaction(() => {
       if (
         !isAiProcessingConfigured() ||
-        getAiConfigRevision(db) !== startedRevision
+        getAiConfigRevision(db) !== startedRevision ||
+        serializePromptSnapshotModelScope(getConfiguredAiModelScope(db)) !==
+          serializePromptSnapshotModelScope(startedModelScope)
       ) {
         return false;
       }
@@ -662,6 +732,7 @@ export async function processArticle(
           revision: startedRevision,
           promptInput: currentPromptInput,
           rankingInput: nextRankingInput,
+          modelScope: startedModelScope,
         },
         now,
       );

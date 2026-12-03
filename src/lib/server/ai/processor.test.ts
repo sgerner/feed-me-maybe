@@ -16,6 +16,11 @@ import {
 
 vi.mock('./runtime', () => ({
   isAiProcessingConfigured: vi.fn(() => true),
+  getConfiguredAiModelScope: vi.fn(() => ({
+    providerId: '',
+    modelId: '',
+    customBaseUrl: '',
+  })),
   getConfiguredAiClient: vi.fn(async () => ({
     analyzeArticle: async () => ({
       summary: 'Enriched summary',
@@ -32,11 +37,19 @@ describe('article enrichment', () => {
     testDb = createTestDb('feed-me-maybe-ai-processor-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
     testDb.db
       .prepare("DELETE FROM app_settings WHERE key = 'ai_config_revision'")
       .run();
+    const { getConfiguredAiModelScope, isAiProcessingConfigured } =
+      await import('./runtime');
+    vi.mocked(isAiProcessingConfigured).mockReturnValue(true);
+    vi.mocked(getConfiguredAiModelScope).mockReturnValue({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
   });
 
   afterAll(() => {
@@ -1474,5 +1487,168 @@ describe('article enrichment', () => {
       summary:
         'Fresh summary #4: Story Edited While AI Disabled (Full Postmortem)',
     });
+  });
+
+  it('splits buildReusableAnalysisQuery branches cleanly for #92 index compatibility and isolates cache reuse across provider, model, custom_base_url, and unattributed rows while preserving same-scope credential rotations', async () => {
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { getConfiguredAiClient, getConfiguredAiModelScope } =
+      await import('./runtime');
+    const { buildReusableAnalysisQuery, processArticle } =
+      await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const urlOnlyQuery = buildReusableAnalysisQuery('target-art', {
+      url: 'https://shared.example/post',
+      title: 'Short Item',
+      content: 'Short teaser under 100 chars',
+    });
+    expect(urlOnlyQuery).not.toBeNull();
+    expect(urlOnlyQuery!.sql).toContain('AND a.url = ?');
+    expect(urlOnlyQuery!.sql).not.toContain('UNION ALL');
+    expect(urlOnlyQuery!.sql).not.toContain('strip_html');
+    expect(urlOnlyQuery!.params).toEqual([
+      'target-art',
+      'https://shared.example/post',
+    ]);
+
+    const contentOnlyQuery = buildReusableAnalysisQuery('content-only-art', {
+      url: '',
+      title: 'Long Item',
+      content: 'x'.repeat(120),
+    });
+    expect(contentOnlyQuery).not.toBeNull();
+    expect(contentOnlyQuery!.sql).not.toContain('AND a.url = ?');
+    expect(contentOnlyQuery!.sql).not.toContain('UNION ALL');
+    expect(contentOnlyQuery!.sql).toContain('strip_html(a.title)');
+    expect(contentOnlyQuery!.params).toEqual(['content-only-art', 'Long Item']);
+
+    const unionQuery = buildReusableAnalysisQuery('both-art', {
+      url: 'https://shared.example/both',
+      title: 'Both Item',
+      content: 'x'.repeat(120),
+    });
+    expect(unionQuery).not.toBeNull();
+    expect(unionQuery!.sql).toContain('UNION ALL');
+    expect(unionQuery!.params).toEqual([
+      'both-art',
+      'https://shared.example/both',
+      'both-art',
+      'Both Item',
+    ]);
+
+    expect(
+      buildReusableAnalysisQuery('empty-art', {
+        url: '',
+        title: 'Short',
+        content: 'Too short for content match',
+      }),
+    ).toBeNull();
+
+    insertTestFeed(db, {
+      id: 'feed-scope-a',
+      url: 'https://example.com/scope-a.xml',
+      now,
+    });
+    insertTestFeed(db, {
+      id: 'feed-scope-b',
+      url: 'https://example.com/scope-b.xml',
+      now,
+    });
+
+    // Unattributed legacy row is not reused when a concrete modelScope is active
+    insertTestArticle(db, {
+      id: 'legacy-unattributed',
+      feedId: 'feed-scope-a',
+      url: 'https://shared.example/scoped-story',
+      title: 'Scoped Story',
+      content:
+        'Long body text exceeding one hundred characters so both URL and content branches participate in reusable lookup.',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-legacy', 'legacy-unattributed', 'Unattributed summary', 0.4, 'ready', ?, ?)`,
+    ).run(now - 5000, now - 5000);
+
+    let activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: '',
+    };
+    vi.mocked(getConfiguredAiModelScope).mockImplementation(() => activeScope);
+
+    const calls: string[] = [];
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async () => {
+            const tag = `${activeScope.providerId}:${activeScope.modelId}:${activeScope.customBaseUrl}`;
+            calls.push(tag);
+            return {
+              analysis: {
+                summary: `Summary from ${tag}`,
+                relevanceScore: 0.88,
+              },
+              model: activeScope.modelId,
+            };
+          },
+        }) as never,
+    );
+
+    insertTestArticle(db, {
+      id: 'scoped-art-1',
+      feedId: 'feed-scope-b',
+      url: 'https://shared.example/scoped-story',
+      title: 'Scoped Story',
+      content:
+        'Long body text exceeding one hundred characters so both URL and content branches participate in reusable lookup.',
+      now,
+    });
+    await processArticle('scoped-art-1');
+    expect(calls).toEqual(['openai:gpt-4o-mini:']);
+
+    // Credential rotation on the SAME (providerId, modelId, customBaseUrl) reuses ready analysis across revision bump
+    advanceAiConfigRevision(now + 10, db);
+    insertTestFeed(db, {
+      id: 'feed-scope-c',
+      url: 'https://example.com/scope-c.xml',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'scoped-art-same-model',
+      feedId: 'feed-scope-c',
+      url: 'https://shared.example/scoped-story',
+      title: 'Scoped Story',
+      content:
+        'Long body text exceeding one hundred characters so both URL and content branches participate in reusable lookup.',
+      now,
+    });
+    const sameModelResult = await processArticle('scoped-art-same-model');
+    expect(sameModelResult).toEqual({ cached: true });
+    expect(calls).toEqual(['openai:gpt-4o-mini:']);
+
+    // Switching modelId isolates both self-reuse and cross-article cache reuse even without bumping ai_config_revision
+    activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4.1',
+      customBaseUrl: '',
+    };
+    await processArticle('scoped-art-1');
+    expect(calls).toEqual(['openai:gpt-4o-mini:', 'openai:gpt-4.1:']);
+
+    // Switching customBaseUrl also isolates cache reuse
+    activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4.1',
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    };
+    await processArticle('scoped-art-same-model');
+    expect(calls).toEqual([
+      'openai:gpt-4o-mini:',
+      'openai:gpt-4.1:',
+      'openai:gpt-4.1:http://127.0.0.1:11434/v1',
+    ]);
   });
 });

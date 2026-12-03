@@ -11,6 +11,12 @@ import {
 export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
 const MAX_PROMPT_SNAPSHOTS = 2000;
 
+export type PromptSnapshotModelScope = {
+  providerId?: string;
+  modelId?: string;
+  customBaseUrl?: string;
+};
+
 export type PersistedPromptSnapshot = {
   /** `article_ai_metadata.id` recorded when this analysis was committed. */
   m: string;
@@ -22,7 +28,19 @@ export type PersistedPromptSnapshot = {
   p: string;
   /** Deterministic SHA-256 hex prefix of canonical ranking fields. */
   k: string;
+  /** Optional normalized `(providerId, modelId, customBaseUrl)` scope key. */
+  s?: string;
 };
+
+export function serializePromptSnapshotModelScope(
+  scope?: PromptSnapshotModelScope | null,
+): string {
+  const providerId = scope?.providerId?.trim() || '';
+  const modelId = scope?.modelId?.trim() || '';
+  const customBaseUrl = scope?.customBaseUrl?.trim() || '';
+  if (!providerId && !modelId && !customBaseUrl) return '';
+  return `${providerId}\n${modelId}\n${customBaseUrl}`;
+}
 
 type SnapshotStoreState = {
   hydrated: boolean;
@@ -96,7 +114,8 @@ function isValidSnapshotRecord(
     typeof candidate.p === 'string' &&
     candidate.p.length > 0 &&
     typeof candidate.k === 'string' &&
-    candidate.k.length > 0
+    candidate.k.length > 0 &&
+    (candidate.s === undefined || typeof candidate.s === 'string')
   );
 }
 
@@ -163,6 +182,7 @@ export function recordPromptSnapshot(
     revision: number;
     promptInput: NormalizedArticlePromptInput;
     rankingInput: NormalizedArticleRankingInput;
+    modelScope?: PromptSnapshotModelScope | null;
   },
   now = Date.now(),
 ): void {
@@ -173,6 +193,7 @@ export function recordPromptSnapshot(
       entries.delete(oldestKey);
     }
   }
+  const scopeKey = serializePromptSnapshotModelScope(options.modelScope);
   entries.delete(articleId);
   entries.set(articleId, {
     m: options.metadataId,
@@ -180,6 +201,7 @@ export function recordPromptSnapshot(
     r: options.revision,
     p: hashNormalizedPromptInput(options.promptInput),
     k: hashNormalizedRankingInput(options.rankingInput),
+    ...(scopeKey ? { s: scopeKey } : {}),
   });
   persistStore(db, entries, now);
 }
@@ -201,6 +223,24 @@ export function readPersistedPromptSnapshotForRow(
   return entry;
 }
 
+export function isSnapshotCompatibleWithScopeAndRevision(
+  entry: PersistedPromptSnapshot | null,
+  options: {
+    revision: number;
+    modelScope?: PromptSnapshotModelScope | null;
+    allowSameScopeAcrossRevisions?: boolean;
+  },
+): entry is PersistedPromptSnapshot {
+  const currentScopeKey = serializePromptSnapshotModelScope(options.modelScope);
+  if (!entry) return false;
+  const entryScopeKey = entry.s || '';
+  if (entryScopeKey !== currentScopeKey) return false;
+  if (entry.r === options.revision) return true;
+  return Boolean(
+    options.allowSameScopeAcrossRevisions && currentScopeKey.length > 0,
+  );
+}
+
 export function readVerifiedPromptSnapshot(
   db: Database.Database,
   articleId: string,
@@ -208,10 +248,20 @@ export function readVerifiedPromptSnapshot(
     metadataId: string;
     createdAt: number;
     revision: number;
+    modelScope?: PromptSnapshotModelScope | null;
+    allowSameScopeAcrossRevisions?: boolean;
   },
 ): { promptHash: string; rankingHash: string } | null {
   const entry = readPersistedPromptSnapshotForRow(db, articleId, options);
-  if (!entry || entry.r !== options.revision) return null;
+  if (
+    !isSnapshotCompatibleWithScopeAndRevision(entry, {
+      revision: options.revision,
+      modelScope: options.modelScope,
+      allowSameScopeAcrossRevisions: options.allowSameScopeAcrossRevisions,
+    })
+  ) {
+    return null;
+  }
   return {
     promptHash: entry.p,
     rankingHash: entry.k,

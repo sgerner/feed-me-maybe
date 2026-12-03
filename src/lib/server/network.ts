@@ -41,12 +41,70 @@ export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
   return err instanceof SafeFetchError && err.code !== 'dns_failure';
 }
 
-export function retryAtFromHeader(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
-  return Number.isSafeInteger(time) && time > 0 ? time : undefined;
+const DUPLICATE_RETRY_AFTER_SPLIT =
+  /(?<!\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)),/i;
+const DATE_LIKE_RETRY_AFTER =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4}\s+\d{2}:\d{2}|\d{4}-\d{2}-\d{2}(?:[T\s]|$))/i;
+
+function parseSingleRetryAt(
+  part: string,
+  now: number,
+  maxRetryAt: number | undefined,
+): number | undefined {
+  if (!part || part.startsWith('-') || part.startsWith('+')) return undefined;
+
+  if (/^\d+(?:\.\d+)?$/.test(part)) {
+    const numeric = Number(part);
+    if (Number.isNaN(numeric) || numeric < 0) return undefined;
+    if (maxRetryAt !== undefined) {
+      return now + Math.min(Math.round(numeric * 1000), maxRetryAt - now);
+    }
+    const target = now + Math.round(numeric * 1000);
+    return Number.isSafeInteger(target) ? target : undefined;
+  }
+
+  if (!DATE_LIKE_RETRY_AFTER.test(part)) return undefined;
+
+  const parsed = Date.parse(part);
+  if (!Number.isFinite(parsed) || parsed < now) return undefined;
+  const rounded = Math.round(parsed);
+  if (maxRetryAt !== undefined) {
+    return Math.min(rounded, maxRetryAt);
+  }
+  return Number.isSafeInteger(rounded) ? rounded : undefined;
+}
+
+export function retryAtFromHeader(
+  value: string | null | undefined,
+  now = Date.now(),
+  maxDelayMs?: number,
+): number | undefined {
+  if (
+    !value ||
+    !Number.isFinite(now) ||
+    (maxDelayMs !== undefined && !Number.isFinite(maxDelayMs))
+  ) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+
+  const maxRetryAt =
+    maxDelayMs !== undefined
+      ? now + Math.max(0, Math.round(maxDelayMs))
+      : undefined;
+  let latest: number | undefined;
+  for (const rawPart of trimmed.split(DUPLICATE_RETRY_AFTER_SPLIT)) {
+    const candidate = parseSingleRetryAt(rawPart.trim(), now, maxRetryAt);
+    if (
+      candidate !== undefined &&
+      Number.isSafeInteger(candidate) &&
+      candidate > 0
+    ) {
+      latest = latest === undefined ? candidate : Math.max(latest, candidate);
+    }
+  }
+  return latest;
 }
 
 const PRIVATE_IP_BLOCKLIST = new net.BlockList();
@@ -72,10 +130,9 @@ PRIVATE_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
 PRIVATE_IP_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6');
 PRIVATE_IP_BLOCKLIST.addSubnet('2001:db8::', 32, 'ipv6');
 
-const IPV4_LOOPBACK_ALLOWLIST = new net.BlockList();
-IPV4_LOOPBACK_ALLOWLIST.addSubnet('127.0.0.0', 8, 'ipv4');
-const IPV6_LOOPBACK_ALLOWLIST = new net.BlockList();
-IPV6_LOOPBACK_ALLOWLIST.addAddress('::1', 'ipv6');
+const LOOPBACK_IP_ALLOWLIST = new net.BlockList();
+LOOPBACK_IP_ALLOWLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+LOOPBACK_IP_ALLOWLIST.addAddress('::1', 'ipv6');
 
 export function isPrivateIpAddress(address: string): boolean {
   const normalized = address.replace(/^\[|\]$/g, '').split('%')[0];
@@ -84,17 +141,15 @@ export function isPrivateIpAddress(address: string): boolean {
   return PRIVATE_IP_BLOCKLIST.check(normalized, family === 4 ? 'ipv4' : 'ipv6');
 }
 
-function isLoopbackIpAddress(address: string): boolean {
+export function isLoopbackIpAddress(address: string): boolean {
   const unbracketed = address.replace(/^\[|\]$/g, '');
   if (unbracketed.includes('%')) return false;
   const family = net.isIP(unbracketed);
-  if (family === 4) {
-    return IPV4_LOOPBACK_ALLOWLIST.check(unbracketed, 'ipv4');
-  }
-  if (family === 6) {
-    return IPV6_LOOPBACK_ALLOWLIST.check(unbracketed, 'ipv6');
-  }
-  return false;
+  if (family === 0) return false;
+  return LOOPBACK_IP_ALLOWLIST.check(
+    unbracketed,
+    family === 4 ? 'ipv4' : 'ipv6',
+  );
 }
 
 function normalizeHostname(hostname: string): string {
@@ -500,12 +555,7 @@ export async function fetchSafe(
       }
       const nextTarget = await resolvePublicNetworkUrl(
         new URL(location, target.url),
-        {
-          allowLoopback:
-            allowLoopback &&
-            (normalizeHostname(target.url.hostname) === 'localhost' ||
-              isLoopbackIpAddress(normalizeHostname(target.url.hostname))),
-        },
+        { allowLoopback: allowLoopback && isLoopbackUrl(target.url) },
       );
       if (target.url.origin !== nextTarget.url.origin) {
         const headers = new Headers(requestInit.headers);

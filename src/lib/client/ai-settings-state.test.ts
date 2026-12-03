@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AiProvider } from '#lib/server/ai/types.ts';
 import {
   buildSaveAiConfigPayload,
+  isLoopbackBaseUrl,
   resolveProviderSelectionTransition,
 } from './ai-settings-state';
 
@@ -169,5 +170,33 @@ describe('AI settings provider transitions', () => {
       config: {},
       customBaseUrl: 'https://deepseek-proxy.example/v1',
     });
+  });
+
+  it('matches server loopback rules across localhost, IPv4 127.0.0.0/8, IPv6 ::1, and IPv4-mapped IPv6 loopback URLs', () => {
+    expect(isLoopbackBaseUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://localhost.:8443/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://127.255.255.254:8080/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[0:0:0:0:0:0:0:1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://[::ffff:127.255.255.254]:8443/v1')).toBe(
+      true,
+    );
+    expect(isLoopbackBaseUrl('http://[::ffff:7f00:1]:11434/v1')).toBe(true);
+
+    expect(isLoopbackBaseUrl('')).toBe(false);
+    expect(isLoopbackBaseUrl(null)).toBe(false);
+    expect(isLoopbackBaseUrl(undefined)).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::ffff:8.8.8.8]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::ffff:10.0.0.1]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::1%25lo0]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://10.0.0.5:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://user:pass@127.0.0.1:11434/v1')).toBe(
+      false,
+    );
+    expect(isLoopbackBaseUrl('ws://127.0.0.1:11434/v1')).toBe(false);
   });
 });

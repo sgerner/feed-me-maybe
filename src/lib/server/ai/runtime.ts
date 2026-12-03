@@ -22,6 +22,12 @@ type ProviderConfigRow = {
   custom_base_url: string | null;
 };
 
+export type AiModelScope = {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+};
+
 export function isAiProcessingConfigured(db = getDb()): boolean {
   const config = getProviderConfig(db);
   return Boolean(
@@ -32,6 +38,15 @@ export function isAiProcessingConfigured(db = getDb()): boolean {
       config.custom_base_url,
     ),
   );
+}
+
+export function getConfiguredAiModelScope(db = getDb()): AiModelScope {
+  const config = getProviderConfig(db);
+  return {
+    providerId: config?.provider_id?.trim() || '',
+    modelId: config?.model_id?.trim() || '',
+    customBaseUrl: config?.custom_base_url?.trim() || '',
+  };
 }
 
 function getProviderConfig(db = getDb()) {
