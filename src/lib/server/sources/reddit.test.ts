@@ -441,6 +441,47 @@ describe('parseRedditPost', () => {
   it('unwraps one entity layer on selftext_html and body_html into sanitized HTML while stripping scripts and keeping double-escaped generics intact in capped summaries', async () => {
     const { formatContent } = await import('#lib/utils/format.ts');
 
+    const selfPost = parseRedditPost({
+      id: 'html1',
+      title: 'Rust Generics on Reddit',
+      permalink: '/r/rust/comments/html1/rust_generics/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;fn main() {}&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+    });
+    expect(selfPost.content).toContain(
+      '<p>Prefer <code>Vec&lt;String&gt;</code> &amp; check <code>a &lt; b</code></p>',
+    );
+    expect(selfPost.content).toContain(
+      '<pre tabindex="0"><code>fn main() {}</code></pre>',
+    );
+    expect(selfPost.content).not.toContain('script');
+    expect(selfPost.summary).toContain('Vec&lt;String&gt;');
+
+    const scriptOnlyPost = parseRedditPost({
+      id: 'html2',
+      title: 'Script Only',
+      permalink: '/r/test/comments/html2/script_only/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;script&gt;alert(1)&lt;/script&gt;',
+    });
+    expect(scriptOnlyPost.content).toBeUndefined();
+    expect(scriptOnlyPost.summary).toBe('Script Only');
+
+    const unsafeImagePost = parseRedditPost({
+      id: 'html3',
+      title: 'Unsafe Image Attributes',
+      permalink: '/r/test/comments/html3/unsafe_image/',
+      is_self: true,
+      selftext: '',
+      selftext_html: '&lt;img src="javascript:alert(1)" onerror="alert(1)"&gt;',
+    });
+    expect(unsafeImagePost.content ?? '').not.toContain('javascript:');
+    expect(unsafeImagePost.content ?? '').not.toContain('onerror');
+
     const longComment = parseRedditPost(
       {
         id: 'com_html1',
@@ -646,6 +687,61 @@ describe('fetchRedditSource', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('extracts comment previews from body_html when body is empty while stripping scripts', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify([
+          {
+            data: {
+              children: [
+                {
+                  kind: 't3',
+                  data: {
+                    id: 'thread_html1',
+                    title: 'Thread With HTML Comment Preview',
+                    permalink: '/r/rust/comments/thread_html1/story/',
+                    is_self: true,
+                    selftext: 'Post intro',
+                  },
+                },
+              ],
+            },
+          },
+          {
+            data: {
+              children: [
+                {
+                  kind: 't1',
+                  data: {
+                    id: 'c_html_only',
+                    author: 'ferris',
+                    body: '',
+                    body_html:
+                      '&lt;div class="md"&gt;&lt;script&gt;nope()&lt;/script&gt;&lt;p&gt;Comment body from body_html &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;',
+                    score: 42,
+                  },
+                },
+              ],
+            },
+          },
+        ]),
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const result = await fetchRedditSource(
+      normalizeRedditUrl(
+        'https://www.reddit.com/r/rust/comments/thread_html1/story/',
+      ),
+    );
+    expect(result.success).toBe(true);
+    expect(result.items[0]?.summary).toContain('Comment body from body_html');
+    expect(result.items[0]?.summary).toContain('Vec&lt;String&gt;');
+    expect(result.items[0]?.summary).not.toContain('nope');
   });
 
   it('returns success with items for a valid listing', async () => {

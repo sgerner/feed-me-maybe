@@ -457,7 +457,7 @@ describe('Database initialization', () => {
         });
         const matchHits = restored
           .prepare(
-            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id WHERE article_search MATCH ?',
+            'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
           )
           .get('"quorumrestorecheck"') as { count: number };
         expect(matchHits.count).toBe(1);
@@ -512,13 +512,29 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
 
+      const orphanMapPath = join(directory, 'orphan-map.db');
+      copyFileSync(stagedPath, orphanMapPath);
+      const orphanMapDb = new Database(orphanMapPath);
+      try {
+        orphanMapDb
+          .prepare('DELETE FROM article_search_map WHERE article_id = ?')
+          .run('backup-fts-article');
+      } finally {
+        orphanMapDb.close();
+      }
+      expect(() => dockerHarness.run(orphanMapPath)).toThrow(
+        /article_search row parity mismatch/,
+      );
+
       const blankFtsPath = join(directory, 'blank-fts.db');
       copyFileSync(stagedPath, blankFtsPath);
       const blankFtsDb = new Database(blankFtsPath);
       try {
         registerDbFunctions(blankFtsDb);
         const row = blankFtsDb
-          .prepare('SELECT rowid FROM article_search WHERE article_id = ?')
+          .prepare(
+            'SELECT fts_rowid AS rowid FROM article_search_map WHERE article_id = ?',
+          )
           .get('backup-fts-article') as { rowid: number };
         blankFtsDb
           .prepare('DELETE FROM article_search WHERE rowid = ?')

@@ -65,11 +65,11 @@ function unwrapLegacyEscapedHtml(
 
   if (isSummary && (decoded.length > 500 || isTruncatedSummary)) {
     const truncated = truncateSummary(decoded);
-    return truncated && truncated !== value ? truncated : null;
+    return truncated !== value ? truncated : null;
   }
 
   const sanitized = sanitizeHtml(decoded, articleUrl || undefined).trim();
-  return sanitized && sanitized !== value ? sanitized : null;
+  return sanitized !== value ? sanitized : null;
 }
 
 const migrations: Migration[] = [
@@ -933,6 +933,7 @@ const migrations: Migration[] = [
         'UPDATE articles SET summary = ?, content = ? WHERE id = ?',
       );
       const affectedRows: typeof candidateRows = [];
+      const unwrappedIds: string[] = [];
 
       for (const row of candidateRows) {
         const hadEscapedAngle =
@@ -956,8 +957,112 @@ const migrations: Migration[] = [
             unwrappedContent ?? (row.content || ''),
             row.id,
           );
+          unwrappedIds.push(row.id);
         }
         affectedRows.push(row);
+      }
+
+      if (unwrappedIds.length > 0 && hasColumn(db, 'articles', 'body_origin')) {
+        const refreshUnwrappedBodyOrigin = db.prepare(`
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
+            )
+            THEN 'crawled'
+            WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+             AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'empty'
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 0
+            )
+             AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+             AND (
+               length(TRIM(strip_html(COALESCE(content, '')))) <
+                 length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+               OR (
+                 LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+               )
+             )
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'summary'
+            WHEN (
+              length(TRIM(strip_html(COALESCE(content, '')))) <=
+                length(TRIM(strip_html(COALESCE(summary, ''))))
+              OR (
+                length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+                AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+                AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+                AND substr(
+                  TRIM(strip_html(COALESCE(content, ''))),
+                  1,
+                  length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+                ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+              )
+            )
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'summary'
+            ELSE 'full'
+          END
+          WHERE id = ?
+            AND COALESCE(body_origin, '') != 'crawled'
+        `);
+        for (const unwrappedId of unwrappedIds) {
+          refreshUnwrappedBodyOrigin.run(unwrappedId);
+        }
       }
 
       const queueRankingRefresh = db.prepare(

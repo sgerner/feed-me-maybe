@@ -1772,7 +1772,11 @@ describe('personal search engine', () => {
          (?, 'feed-science', 'https://example.com/hidden-escaped', 'Hidden escaped item', 'Hidden Author',
           '&lt;p&gt;Hidden summary&lt;/p&gt;',
           '&lt;div&gt;&lt;p&gt;Hidden escaped body&lt;/p&gt;&lt;/div&gt;',
-          '["systems"]', ?, ?, 0, 0, 1, 0, 40, 40, ?, ?)`,
+          '["systems"]', ?, ?, 0, 0, 1, 0, 40, 40, ?, ?),
+         (?, 'feed-science', 'https://example.com/script-only-escaped', 'Script only wrapper', 'Sec Auditor',
+          '&lt;p&gt;&lt;!-- stripped comment --&gt;&lt;/p&gt;',
+          '&lt;div&gt;&lt;script&gt;window.__ONLY_SCRIPT__ = "onlyscriptleak";&lt;/script&gt;&lt;/div&gt;',
+          '["security"]', ?, ?, 0, 0, 0, 0, 60, 60, ?, ?)`,
     ).run(
       'article-legacy-escaped',
       now - 5_000,
@@ -1789,6 +1793,11 @@ describe('personal search engine', () => {
       now - 3_000,
       now - 3_000,
       now - 3_000,
+      'article-script-only-escaped',
+      now - 2_500,
+      now - 2_500,
+      now - 2_500,
+      now - 2_500,
     );
     db.prepare(
       `INSERT INTO article_ai_metadata
@@ -1860,6 +1869,15 @@ describe('personal search engine', () => {
       '<p>Rust <code>Vec&lt;String&gt;</code> ownership guide</p>',
     );
 
+    const strippedEmpty = db
+      .prepare('SELECT summary, content FROM articles WHERE id = ?')
+      .get('article-script-only-escaped') as {
+      summary: string;
+      content: string;
+    };
+    expect(strippedEmpty.content).not.toContain('onlyscriptleak');
+    expect(strippedEmpty.content).not.toContain('&lt;script&gt;');
+
     expect(
       searchArticles({ query: 'Pin', sort: 'relevance' }).articles.map(
         (a) => a.id,
@@ -1868,6 +1886,12 @@ describe('personal search engine', () => {
     expect(
       searchArticles({
         query: 'forbiddenpayload',
+        sort: 'relevance',
+      }).articles,
+    ).toEqual([]);
+    expect(
+      searchArticles({
+        query: 'onlyscriptleak',
         sort: 'relevance',
       }).articles,
     ).toEqual([]);
@@ -1896,7 +1920,11 @@ describe('personal search engine', () => {
         )
         .pluck()
         .all(),
-    ).toEqual(['article-legacy-escaped', 'article-raw-generics']);
+    ).toEqual([
+      'article-legacy-escaped',
+      'article-raw-generics',
+      'article-script-only-escaped',
+    ]);
 
     // Simulate worker processing, then close and reopen DB for second startup verification
     db.prepare(
@@ -1945,11 +1973,89 @@ describe('personal search engine', () => {
       db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
     ).toBe(0);
     db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
-    db.prepare('DELETE FROM articles WHERE id IN (?, ?, ?)').run(
+    db.prepare('DELETE FROM articles WHERE id IN (?, ?, ?, ?)').run(
       'article-legacy-escaped',
       'article-raw-generics',
       'article-hidden-escaped',
+      'article-script-only-escaped',
     );
+
+    // Also verify conditional v17 `body_origin` refresh during v18 + second startup on an isolated DB copy
+    const { copyFileSync, mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    db.pragma('wal_checkpoint(TRUNCATE)');
+    const v17Dir = mkdtempSync(join(tmpdir(), 'feed-me-maybe-v17-v18-'));
+    const v17DbPath = join(v17Dir, 'upgrade.db');
+    copyFileSync(testDb.dbPath, v17DbPath);
+    const savedDbUrl = process.env.DATABASE_URL;
+    try {
+      closeDb();
+      process.env.DATABASE_URL = v17DbPath;
+      let v17Db = getDb();
+      v17Db.exec(`
+        ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT 'summary';
+        DROP TRIGGER IF EXISTS articles_search_after_insert;
+        DROP TRIGGER IF EXISTS articles_search_after_delete;
+        DROP TRIGGER IF EXISTS articles_search_after_update;
+        DROP TRIGGER IF EXISTS feeds_search_after_update;
+        DROP TABLE IF EXISTS article_search;
+        DROP TABLE IF EXISTS article_search_map;
+        DELETE FROM schema_migrations WHERE version IN (18, 19);
+        INSERT OR REPLACE INTO schema_migrations (version, name, applied_at)
+        VALUES (17, 'article_body_origin_provenance', ${now - 1_000});
+      `);
+      v17Db
+        .prepare(
+          `INSERT INTO articles
+            (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+           VALUES
+            ('v17-teaser-wrapped', 'feed-science', 'https://example.com/v17-teaser', 'Teaser Wrapped',
+             '<p>Short teaser</p>', '&lt;div class="entry"&gt;&lt;p&gt;Short teaser&lt;/p&gt;&lt;/div&gt;', 'full', ?, ?, ?, ?),
+            ('v17-empty-wrapped', 'feed-science', 'https://example.com/v17-empty', 'Empty Wrapped',
+             '&lt;section&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;/section&gt;', '&lt;section&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;/section&gt;', 'full', ?, ?, ?, ?),
+            ('v17-crawled-wrapped', 'feed-science', 'https://example.com/v17-crawled', 'Crawled Wrapped',
+             '<p>Short teaser</p>', '&lt;div class="entry"&gt;&lt;p&gt;Short teaser&lt;/p&gt;&lt;/div&gt;', 'crawled', ?, ?, ?, ?)`,
+        )
+        .run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+      initializeDatabase();
+      closeDb();
+      initializeDatabase();
+      v17Db = getDb();
+
+      expect(
+        v17Db
+          .prepare(
+            "SELECT id, summary, content, body_origin FROM articles WHERE id IN ('v17-teaser-wrapped', 'v17-empty-wrapped', 'v17-crawled-wrapped') ORDER BY id ASC",
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: 'v17-crawled-wrapped',
+          summary: '<p>Short teaser</p>',
+          content: '<div><p>Short teaser</p></div>',
+          body_origin: 'crawled',
+        },
+        {
+          id: 'v17-empty-wrapped',
+          summary: '',
+          content: '',
+          body_origin: 'empty',
+        },
+        {
+          id: 'v17-teaser-wrapped',
+          summary: '<p>Short teaser</p>',
+          content: '<div><p>Short teaser</p></div>',
+          body_origin: 'summary',
+        },
+      ]);
+    } finally {
+      closeDb();
+      process.env.DATABASE_URL = savedDbUrl;
+      db = getDb();
+      rmSync(v17Dir, { recursive: true, force: true });
+    }
 
     // Trigger rowid churn via DELETE + INSERT OR REPLACE + VACUUM
     db.prepare('DELETE FROM articles WHERE id = ?').run('article-rejected');
