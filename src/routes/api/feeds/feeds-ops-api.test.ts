@@ -870,6 +870,61 @@ describe('feed settings, refresh, and batch APIs', () => {
     );
     expect(badPatch.status).toBe(400);
     expect((await badPatch.json()).field).toBe('cookie_header');
+
+    // 6. Changing URL to a different origin without supplying new credentials drops previous origin's saved secrets
+    db.prepare(
+      `UPDATE feeds
+       SET auth_username = ?, auth_password = ?, cookie_header = ?, user_agent = ?
+       WHERE id = 'feed-secrets'`,
+    ).run(
+      'alice',
+      protectFeedSecret('members-only-pass'),
+      protectFeedSecret('sid=members-only-cookie'),
+      'PortableUA/1.0',
+    );
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://other-publisher.example.org/rss.xml');
+      expect(opts?.authorization).toBeUndefined();
+      expect(opts?.cookie).toBeUndefined();
+      expect(opts?.userAgent).toBe('PortableUA/1.0');
+      return {
+        success: true,
+        subscriptionUrl: url,
+        title: 'Other Publisher',
+        items: [],
+      };
+    });
+
+    const crossOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://other-publisher.example.org/rss.xml',
+          auth_username: 'alice',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(crossOriginPatch.status).toBe(200);
+    const crossOriginBody = await crossOriginPatch.json();
+    expect(crossOriginBody.feed).toMatchObject({
+      url: 'https://other-publisher.example.org/rss.xml',
+      auth_username: '',
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'PortableUA/1.0',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-secrets'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+    });
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {

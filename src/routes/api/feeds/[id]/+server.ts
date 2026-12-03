@@ -21,6 +21,7 @@ import {
   validateFeedCookieHeader,
   validateFeedUserAgent,
 } from '#lib/server/feed-auth.ts';
+import { isSameFeedAuthScope } from '#lib/server/feed-preview.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
@@ -302,6 +303,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
+  const crossOriginUrlChange =
+    parsedBodyUrl !== undefined &&
+    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
+  const newPasswordExplicitlyProvided =
+    (typeof body.auth_password === 'string' &&
+      explicitPasswordValidation.value.length > 0) ||
+    embeddedPassword.length > 0;
+  const newCookieExplicitlyProvided =
+    typeof body.cookie_header === 'string' && cookieValidation.value.length > 0;
+
   let nextAuthUsername = existing.auth_username ?? '';
   if (body.auth_username === null) {
     nextAuthUsername = '';
@@ -309,6 +320,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       nextAuthUsername !== (existing.auth_username ?? '');
     updates.push('auth_username = ?');
     values.push('');
+  } else if (
+    crossOriginUrlChange &&
+    !newPasswordExplicitlyProvided &&
+    !hadEmbeddedUrlCredentials &&
+    (body.auth_username === undefined ||
+      explicitUsernameValidation.value === (existing.auth_username ?? ''))
+  ) {
+    nextAuthUsername = '';
+    if (existing.auth_username) {
+      authOrHeadersChanged = true;
+      updates.push('auth_username = ?');
+      values.push('');
+    }
   } else if (body.auth_username !== undefined) {
     nextAuthUsername =
       explicitUsernameValidation.value.length > 0
@@ -326,7 +350,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(nextAuthUsername);
   }
 
-  let effectivePlainPassword = revealFeedSecret(existing.auth_password);
+  let effectivePlainPassword = crossOriginUrlChange
+    ? ''
+    : revealFeedSecret(existing.auth_password);
   const clearPasswordRequested =
     body.auth_password === null || body.clear_auth_password === true;
   if (
@@ -347,6 +373,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     authOrHeadersChanged = true;
     updates.push('auth_password = ?');
     values.push(protectFeedSecret(embeddedPassword));
+  } else if (crossOriginUrlChange && existing.auth_password) {
+    effectivePlainPassword = '';
+    authOrHeadersChanged = true;
+    updates.push('auth_password = ?');
+    values.push('');
   } else if (
     body.auth_password !== undefined ||
     body.clear_auth_password !== undefined
@@ -354,13 +385,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     updates.push('auth_password = auth_password');
   }
 
-  let effectivePlainCookie = revealFeedSecret(existing.cookie_header);
+  let effectivePlainCookie = crossOriginUrlChange
+    ? ''
+    : revealFeedSecret(existing.cookie_header);
   const clearCookieRequested =
     body.cookie_header === null || body.clear_cookie_header === true;
-  if (
-    typeof body.cookie_header === 'string' &&
-    cookieValidation.value.length > 0
-  ) {
+  if (newCookieExplicitlyProvided) {
     effectivePlainCookie = cookieValidation.value;
     authOrHeadersChanged = true;
     updates.push('cookie_header = ?');
@@ -368,6 +398,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   } else if (clearCookieRequested) {
     effectivePlainCookie = '';
     authOrHeadersChanged ||= Boolean(existing.cookie_header);
+    updates.push('cookie_header = ?');
+    values.push('');
+  } else if (crossOriginUrlChange && existing.cookie_header) {
+    effectivePlainCookie = '';
+    authOrHeadersChanged = true;
     updates.push('cookie_header = ?');
     values.push('');
   } else if (

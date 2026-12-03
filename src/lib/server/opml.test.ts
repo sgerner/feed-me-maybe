@@ -820,4 +820,82 @@ describe('parseOpml', () => {
       },
     ]);
   });
+
+  it('never leaks usernames, passwords, cookies, ciphertexts, or legacy URL credentials in GET /api/opml/export responses', async () => {
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
+    const { protectFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, site_url, category, source_type, source_metadata,
+        auth_username, auth_password, cookie_header, user_agent,
+        created_at, updated_at
+      ) VALUES
+        (?, ?, ?, ?, ?, 'rss', '{}', ?, ?, ?, ?, ?, ?),
+        (?, ?, ?, ?, ?, 'reddit', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'opml-secret-rss',
+      'https://legacy-user:legacy-pass@vault.example.com/feed.xml',
+      'Vault Dispatch',
+      'https://site-user:site-pass@vault.example.com/home',
+      'Private',
+      'explicit-vault-user',
+      protectFeedSecret('explicit-vault-password'),
+      protectFeedSecret('vault_session=ultra-secret-cookie'),
+      'VaultAgent/1.0',
+      now,
+      now,
+      'opml-secret-reddit',
+      'https://www.reddit.com/r/privatesub',
+      'r/privatesub',
+      'https://www.reddit.com/r/privatesub',
+      'Social',
+      JSON.stringify({
+        originalUrl:
+          'https://reddit-user:reddit-pass@old.reddit.com/r/privatesub',
+        redditKind: 'subreddit',
+        subreddit: 'privatesub',
+      }),
+      'reddit-api-user',
+      protectFeedSecret('reddit-api-pass'),
+      protectFeedSecret('reddit_session=secret-reddit-cookie'),
+      'RedditCustomUA/2.0',
+      now,
+      now,
+    );
+
+    const response = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-check' },
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+
+    expect(xml).toContain('xmlUrl="https://vault.example.com/feed.xml"');
+    expect(xml).toContain('htmlUrl="https://vault.example.com/home"');
+    expect(xml).toContain('xmlUrl="https://old.reddit.com/r/privatesub"');
+    expect(xml).toContain('fmmUserAgent="VaultAgent/1.0"');
+    expect(xml).toContain('fmmUserAgent="RedditCustomUA/2.0"');
+
+    for (const forbidden of [
+      'legacy-user',
+      'legacy-pass',
+      'site-user',
+      'site-pass',
+      'explicit-vault-user',
+      'explicit-vault-password',
+      'ultra-secret-cookie',
+      'reddit-user',
+      'reddit-pass',
+      'reddit-api-user',
+      'reddit-api-pass',
+      'secret-reddit-cookie',
+      'CURLOPT_COOKIE',
+      'v1:',
+    ]) {
+      expect(xml).not.toContain(forbidden);
+    }
+  });
 });

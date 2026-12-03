@@ -545,6 +545,7 @@ export type DiscoveredFeedCandidate = {
   siteUrl?: string;
   description?: string;
   fetchResult: FetchResult;
+  usedSensitiveAuthHeaders?: boolean;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
@@ -729,6 +730,9 @@ export async function discoverAndValidateFeedSource(input: {
         siteUrl: entry.fetchResult.link,
         description: coerceText(entry.fetchResult.description) || undefined,
         fetchResult: entry.fetchResult,
+        ...(entry.usedSensitiveAuthHeaders !== undefined
+          ? { usedSensitiveAuthHeaders: entry.usedSensitiveAuthHeaders }
+          : {}),
       });
     }
   } else {
@@ -744,6 +748,7 @@ export async function discoverAndValidateFeedSource(input: {
         siteUrl: result.link,
         description: coerceText(result.description) || undefined,
         fetchResult: result,
+        usedSensitiveAuthHeaders: hasSensitiveAuthHeaders,
       },
     ];
   }

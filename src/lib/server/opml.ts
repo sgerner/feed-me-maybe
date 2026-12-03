@@ -68,14 +68,17 @@ type ExistingOpmlFeedRow = {
 };
 
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
-  const xmlUrl = getExportUrl(feed);
+  const xmlUrl = redactUrlCredentials(getExportUrl(feed));
   const attrs: string[] = [
     `text="${escapeXml(feed.title || xmlUrl)}"`,
     'type="rss"',
     `xmlUrl="${escapeXml(xmlUrl)}"`,
   ];
   if (feed.site_url) {
-    attrs.push(`htmlUrl="${escapeXml(feed.site_url)}"`);
+    const cleanSiteUrl = redactUrlCredentials(feed.site_url.trim());
+    if (cleanSiteUrl) {
+      attrs.push(`htmlUrl="${escapeXml(cleanSiteUrl)}"`);
+    }
   }
   if (feed.description) {
     attrs.push(`description="${escapeXml(feed.description)}"`);

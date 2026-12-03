@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
 
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
@@ -362,6 +363,62 @@ export function buildPublisherArticleRequestOptions(
     ...(cookie ? { cookie } : {}),
     ...(userAgent ? { userAgent } : {}),
   };
+}
+
+export type ValidatedFeedAuthRequestFields = {
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+  explicitUsernameProvided: boolean;
+  explicitPasswordProvided: boolean;
+};
+
+export function validateFeedAuthRequestFields(
+  body: Record<string, unknown>,
+):
+  | { valid: true; value: ValidatedFeedAuthRequestFields }
+  | { valid: false; error: string; field: FeedAuthField } {
+  const usernameValidation = validateFeedAuthUsername(body.auth_username);
+  if (!usernameValidation.valid) return usernameValidation;
+
+  const passwordValidation = validateFeedAuthPassword(body.auth_password);
+  if (!passwordValidation.valid) return passwordValidation;
+
+  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
+  if (!cookieValidation.valid) return cookieValidation;
+
+  const userAgentValidation = validateFeedUserAgent(body.user_agent);
+  if (!userAgentValidation.valid) return userAgentValidation;
+
+  return {
+    valid: true,
+    value: {
+      authUsername: usernameValidation.value,
+      authPassword: passwordValidation.value,
+      cookieHeader: cookieValidation.value,
+      userAgent: userAgentValidation.value,
+      explicitUsernameProvided: usernameValidation.value.length > 0,
+      explicitPasswordProvided: passwordValidation.value.length > 0,
+    },
+  };
+}
+
+export function buildFeedAuthCacheFingerprint(input?: {
+  authorization?: string | null;
+  cookie?: string | null;
+  userAgent?: string | null;
+}): string {
+  const authorization = input?.authorization?.trim() ?? '';
+  const cookie = input?.cookie?.trim() ?? '';
+  const userAgent = input?.userAgent?.trim() ?? '';
+  if (!authorization && !cookie && !userAgent) {
+    return '';
+  }
+  return crypto
+    .createHash('sha256')
+    .update(`${authorization}\u0000${cookie}\u0000${userAgent}`, 'utf8')
+    .digest('hex');
 }
 
 export function redactFeedSecrets<

@@ -7,14 +7,19 @@ import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import {
+  buildFeedAuthCacheFingerprint,
   extractFeedUrlCredentials,
+  getHttpOrigin,
   protectFeedSecret,
   redactFeedSecrets,
+  redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
   validateFeedAuthPassword,
+  validateFeedAuthRequestFields,
   validateFeedAuthUsername,
-  validateFeedCookieHeader,
-  validateFeedUserAgent,
+  type FeedAuthField,
+  type ResolvedFeedOutboundHeaders,
+  type ValidatedFeedAuthRequestFields,
 } from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
@@ -23,9 +28,235 @@ import {
   getAllFeedHealth,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
+import {
+  deleteCachedFeedPreview,
+  getCachedFeedPreview,
+  isFeedUrlAlreadySubscribed,
+  isSameFeedAuthScope,
+  type CachedPreviewStream,
+} from '#lib/server/feed-preview.ts';
+import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
+
+const MAX_MULTI_SUBSCRIBE_URLS = 20;
+
+type CandidateAuthContext = {
+  cleanUrl: string;
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+  outboundHeaders: ResolvedFeedOutboundHeaders;
+  authFingerprint: string;
+};
+
+type ResolvedStreamToPersist = {
+  requestedUrl: string;
+  sourceType: 'reddit' | 'rss';
+  normalizedUrl: string;
+  sourceMetadata: string;
+  useProxy: boolean;
+  fetchResult: FetchResult;
+  defaultTitle: string;
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+  authFingerprint: string;
+};
+
+function resolveCandidateAuthContext(
+  rawUrl: string,
+  authFields: ValidatedFeedAuthRequestFields,
+  originScopeUrl: string | null,
+):
+  | { valid: true; context: CandidateAuthContext }
+  | { valid: false; error: string; field: FeedAuthField | 'url' } {
+  const extracted = extractFeedUrlCredentials(rawUrl.trim());
+  let cleanUrl: string;
+  try {
+    cleanUrl = normalizeFeedUrl(validatePublicUrl(extracted.cleanUrl).href);
+  } catch {
+    return {
+      valid: false,
+      error: 'Only public http/https feed URLs are supported',
+      field: 'url',
+    };
+  }
+
+  const urlUsernameValidation = validateFeedAuthUsername(extracted.username);
+  if (!urlUsernameValidation.valid) {
+    return {
+      valid: false,
+      error: urlUsernameValidation.error,
+      field: 'auth_username',
+    };
+  }
+  const urlPasswordValidation = validateFeedAuthPassword(extracted.password);
+  if (!urlPasswordValidation.valid) {
+    return {
+      valid: false,
+      error: urlPasswordValidation.error,
+      field: 'auth_password',
+    };
+  }
+
+  const allowTopLevelSensitive =
+    !originScopeUrl || isSameFeedAuthScope(cleanUrl, originScopeUrl);
+  const authUsername =
+    allowTopLevelSensitive && authFields.explicitUsernameProvided
+      ? authFields.authUsername
+      : urlUsernameValidation.value ||
+        (allowTopLevelSensitive ? authFields.authUsername : '');
+  const authPassword =
+    allowTopLevelSensitive && authFields.explicitPasswordProvided
+      ? authFields.authPassword
+      : urlPasswordValidation.value ||
+        (allowTopLevelSensitive ? authFields.authPassword : '');
+  const cookieHeader = allowTopLevelSensitive ? authFields.cookieHeader : '';
+  const userAgent = authFields.userAgent;
+
+  const outboundHeaders = resolvePlainFeedOutboundHeaders({
+    authUsername,
+    authPassword,
+    cookieHeader,
+    userAgent,
+  });
+
+  return {
+    valid: true,
+    context: {
+      cleanUrl,
+      authUsername,
+      authPassword,
+      cookieHeader,
+      userAgent,
+      outboundHeaders,
+      authFingerprint: buildFeedAuthCacheFingerprint(outboundHeaders),
+    },
+  };
+}
+
+function scopePersistedStreamCredentials(
+  context: CandidateAuthContext,
+  resolvedNormalizedUrl: string,
+): {
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+} {
+  const sameOrigin = isSameFeedAuthScope(
+    resolvedNormalizedUrl,
+    context.cleanUrl,
+  );
+  return {
+    authUsername: sameOrigin ? context.authUsername : '',
+    authPassword: sameOrigin ? context.authPassword : '',
+    cookieHeader: sameOrigin ? context.cookieHeader : '',
+    userAgent: context.userAgent,
+  };
+}
+
+function toPersistableStream(
+  context: CandidateAuthContext,
+  cached: CachedPreviewStream,
+): ResolvedStreamToPersist {
+  const scopedAuth = scopePersistedStreamCredentials(
+    context,
+    cached.normalizedUrl,
+  );
+  return {
+    requestedUrl: context.cleanUrl,
+    sourceType: cached.sourceType,
+    normalizedUrl: cached.normalizedUrl,
+    sourceMetadata: cached.sourceMetadata,
+    useProxy: cached.useProxy,
+    fetchResult: cached.fetchResult,
+    defaultTitle: cached.defaultTitle,
+    authFingerprint: context.authFingerprint,
+    ...scopedAuth,
+  };
+}
+
+function persistFeedStream(input: {
+  db: ReturnType<typeof getDb>;
+  id: string;
+  stream: ResolvedStreamToPersist;
+  requestedTitle: string;
+  category: string;
+  fetchFullText: boolean;
+  cssSelector: string;
+  nowMs: number;
+}): void {
+  const {
+    db,
+    id,
+    stream,
+    requestedTitle,
+    category,
+    fetchFullText,
+    cssSelector,
+    nowMs,
+  } = input;
+  const resolvedTitle =
+    requestedTitle ||
+    coerceText(stream.fetchResult.title) ||
+    coerceText(stream.defaultTitle);
+  const feedDescription = coerceText(stream.fetchResult.description);
+  const encryptedPassword = stream.authPassword
+    ? protectFeedSecret(stream.authPassword)
+    : '';
+  const encryptedCookie = stream.cookieHeader
+    ? protectFeedSecret(stream.cookieHeader)
+    : '';
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, description, site_url, icon_url,
+        category, source_type, source_metadata, use_proxy,
+        fetch_full_text, css_selector,
+        auth_username, auth_password, cookie_header, user_agent,
+        etag, last_modified_header, last_fetch_status, last_fetch_at,
+        poll_interval_mins, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+    ).run(
+      id,
+      stream.normalizedUrl,
+      coerceText(resolvedTitle),
+      requestedTitle ? 1 : 0,
+      feedDescription,
+      stream.fetchResult.link || '',
+      stream.fetchResult.imageUrl || '',
+      category || '',
+      stream.sourceType,
+      stream.sourceMetadata,
+      stream.useProxy ? 1 : 0,
+      fetchFullText ? 1 : 0,
+      cssSelector,
+      stream.authUsername,
+      encryptedPassword,
+      encryptedCookie,
+      stream.userAgent,
+      stream.fetchResult.etag || null,
+      stream.fetchResult.lastModified || null,
+      nowMs,
+      nowMs,
+      nowMs,
+    );
+  }).immediate();
+
+  commitFetchedFeedResult({
+    feedId: id,
+    fetchResult: stream.fetchResult,
+    startedAt: nowMs,
+    customTitle: Boolean(requestedTitle),
+    fetchCountSinceChange: 0,
+  });
+}
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) {
@@ -92,19 +323,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
-  const requestedUrl = body.url;
   const category =
     typeof body.category === 'string' ? body.category.trim() : '';
   const requestedTitle =
     typeof body.title === 'string' ? body.title.trim() : '';
-  let title = requestedTitle;
-
-  if (!requestedUrl || typeof requestedUrl !== 'string') {
-    return Response.json(
-      { error: 'Feed URL is required', field: 'url' },
-      { status: 400 },
-    );
-  }
 
   let fetchFullText = false;
   if (body.fetch_full_text !== undefined) {
@@ -138,98 +360,274 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     cssSelector = selectorValidation.normalized;
   }
 
-  const explicitUsernameValidation = validateFeedAuthUsername(
-    body.auth_username,
-  );
-  if (!explicitUsernameValidation.valid) {
+  const authFieldsValidation = validateFeedAuthRequestFields(body);
+  if (!authFieldsValidation.valid) {
     return Response.json(
       {
-        error: explicitUsernameValidation.error,
-        field: explicitUsernameValidation.field,
+        error: authFieldsValidation.error,
+        field: authFieldsValidation.field,
       },
       { status: 400 },
     );
   }
+  const authFields = authFieldsValidation.value;
 
-  const explicitPasswordValidation = validateFeedAuthPassword(
-    body.auth_password,
-  );
-  if (!explicitPasswordValidation.valid) {
-    return Response.json(
-      {
-        error: explicitPasswordValidation.error,
-        field: explicitPasswordValidation.field,
-      },
-      { status: 400 },
-    );
+  let originScopeUrl: string | null = null;
+  if (body.origin_url !== undefined && body.origin_url !== null) {
+    if (typeof body.origin_url !== 'string') {
+      return Response.json(
+        { error: 'origin_url must be a string', field: 'url' },
+        { status: 400 },
+      );
+    }
+    if (body.origin_url.trim()) {
+      const cleanOrigin = extractFeedUrlCredentials(
+        body.origin_url.trim(),
+      ).cleanUrl;
+      if (!getHttpOrigin(cleanOrigin)) {
+        return Response.json(
+          {
+            error: 'Only public http/https feed URLs are supported',
+            field: 'url',
+          },
+          { status: 400 },
+        );
+      }
+      originScopeUrl = cleanOrigin;
+    }
   }
-
-  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
-  if (!cookieValidation.valid) {
-    return Response.json(
-      { error: cookieValidation.error, field: cookieValidation.field },
-      { status: 400 },
-    );
-  }
-
-  const userAgentValidation = validateFeedUserAgent(body.user_agent);
-  if (!userAgentValidation.valid) {
-    return Response.json(
-      { error: userAgentValidation.error, field: userAgentValidation.field },
-      { status: 400 },
-    );
-  }
-
-  const extractedUrl = extractFeedUrlCredentials(requestedUrl);
-  const urlUsernameValidation = validateFeedAuthUsername(extractedUrl.username);
-  if (!urlUsernameValidation.valid) {
-    return Response.json(
-      { error: urlUsernameValidation.error, field: 'auth_username' },
-      { status: 400 },
-    );
-  }
-  const urlPasswordValidation = validateFeedAuthPassword(extractedUrl.password);
-  if (!urlPasswordValidation.valid) {
-    return Response.json(
-      { error: urlPasswordValidation.error, field: 'auth_password' },
-      { status: 400 },
-    );
-  }
-
-  // Strip URL-embedded credentials before validatePublicUrl while preserving
-  // validatePublicUrl's own credential and private-network checks.
-  let url: string;
-  try {
-    url = normalizeFeedUrl(validatePublicUrl(extractedUrl.cleanUrl).href);
-  } catch {
-    return Response.json(
-      { error: 'Only public http/https feed URLs are supported', field: 'url' },
-      { status: 400 },
-    );
-  }
-
-  const explicitUsernameProvided = explicitUsernameValidation.value.length > 0;
-  const explicitPasswordProvided = explicitPasswordValidation.value.length > 0;
-  let effectiveUsername = explicitUsernameProvided
-    ? explicitUsernameValidation.value
-    : urlUsernameValidation.value;
-  let effectivePassword = explicitPasswordProvided
-    ? explicitPasswordValidation.value
-    : urlPasswordValidation.value;
-  const cookieHeader = cookieValidation.value;
-  const userAgent = userAgentValidation.value;
-  const outboundHeaders = resolvePlainFeedOutboundHeaders({
-    authUsername: effectiveUsername,
-    authPassword: effectivePassword,
-    cookieHeader,
-    userAgent,
-  });
 
   const db = getDb();
-  const now = new Date();
-  const nowMs = now.getTime();
-  const id = crypto.randomUUID();
+  const nowMs = Date.now();
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
+
+  if (body.urls !== undefined) {
+    if (!Array.isArray(body.urls) || body.urls.length === 0) {
+      return Response.json(
+        { error: 'At least one feed URL is required', field: 'url' },
+        { status: 400 },
+      );
+    }
+    if (body.urls.length > MAX_MULTI_SUBSCRIBE_URLS) {
+      return Response.json(
+        {
+          error: `Cannot subscribe to more than ${MAX_MULTI_SUBSCRIBE_URLS} feeds at once`,
+          field: 'url',
+        },
+        { status: 400 },
+      );
+    }
+
+    const dedupedContexts: CandidateAuthContext[] = [];
+    const seenRequestedKeys = new Set<string>();
+    for (const rawEntry of body.urls) {
+      if (typeof rawEntry !== 'string' || !rawEntry.trim()) {
+        return Response.json(
+          { error: 'Feed URL is required', field: 'url' },
+          { status: 400 },
+        );
+      }
+      const resolvedContext = resolveCandidateAuthContext(
+        rawEntry,
+        authFields,
+        originScopeUrl,
+      );
+      if (!resolvedContext.valid) {
+        return Response.json(
+          { error: resolvedContext.error, field: resolvedContext.field },
+          { status: 400 },
+        );
+      }
+
+      const candidateUrl = resolvedContext.context.cleanUrl;
+      const dedupeKey = isRedditUrl(candidateUrl)
+        ? normalizeRedditUrl(candidateUrl).normalizedUrl
+        : candidateUrl;
+      if (!seenRequestedKeys.has(dedupeKey)) {
+        seenRequestedKeys.add(dedupeKey);
+        dedupedContexts.push(resolvedContext.context);
+      }
+    }
+
+    for (const candidateContext of dedupedContexts) {
+      if (isFeedUrlAlreadySubscribed(candidateContext.cleanUrl, db)) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+    }
+
+    const resolvedStreams: ResolvedStreamToPersist[] = [];
+    const seenCanonicalUrls = new Set<string>();
+    for (const candidateContext of dedupedContexts) {
+      const candidateUrl = candidateContext.cleanUrl;
+      const cached = getCachedFeedPreview(
+        candidateUrl,
+        proxyBaseUrl,
+        nowMs,
+        candidateContext.authFingerprint,
+      );
+      let resolved: ResolvedStreamToPersist;
+
+      if (cached) {
+        resolved = toPersistableStream(candidateContext, cached);
+      } else {
+        const discovered = await discoverAndValidateFeedSource({
+          url: candidateUrl,
+          proxyBaseUrl,
+          ...(candidateContext.outboundHeaders.authorization
+            ? { authorization: candidateContext.outboundHeaders.authorization }
+            : {}),
+          ...(candidateContext.outboundHeaders.cookie
+            ? { cookie: candidateContext.outboundHeaders.cookie }
+            : {}),
+          ...(candidateContext.outboundHeaders.userAgent
+            ? { userAgent: candidateContext.outboundHeaders.userAgent }
+            : {}),
+        });
+        if (!discovered.ok) {
+          if (discovered.sourceType === 'reddit') {
+            recordAppError({
+              source: 'api.feeds.create',
+              error: new Error(discovered.error || 'Reddit validation failed'),
+              details: {
+                url: candidateUrl,
+                proxyConfigured: Boolean(proxyBaseUrl),
+                proxyUsed: discovered.useProxy,
+              },
+              path: '/api/feeds',
+              method: 'POST',
+            });
+          }
+          return Response.json(
+            { error: redactUrlCredentials(discovered.error), field: 'url' },
+            { status: 422 },
+          );
+        }
+        if (
+          discovered.sourceType === 'rss' &&
+          discovered.candidates.length > 1
+        ) {
+          return Response.json(
+            {
+              error:
+                'Multiple feeds were found at this website; select individual stream URLs',
+              field: 'url',
+            },
+            { status: 422 },
+          );
+        }
+        const scopedAuth = scopePersistedStreamCredentials(
+          candidateContext,
+          discovered.normalizedUrl,
+        );
+        resolved = {
+          requestedUrl: candidateUrl,
+          sourceType: discovered.sourceType,
+          normalizedUrl: discovered.normalizedUrl,
+          sourceMetadata: discovered.sourceMetadata,
+          useProxy: discovered.useProxy,
+          fetchResult: discovered.fetchResult,
+          defaultTitle: discovered.defaultTitle,
+          authFingerprint: candidateContext.authFingerprint,
+          ...scopedAuth,
+        };
+      }
+
+      if (isFeedUrlAlreadySubscribed(resolved.normalizedUrl, db)) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+
+      if (!seenCanonicalUrls.has(resolved.normalizedUrl)) {
+        seenCanonicalUrls.add(resolved.normalizedUrl);
+        resolvedStreams.push(resolved);
+      }
+    }
+
+    const createdIds: string[] = [];
+    const singleCustomTitle =
+      resolvedStreams.length === 1 ? requestedTitle : '';
+    try {
+      for (const stream of resolvedStreams) {
+        const id = crypto.randomUUID();
+        persistFeedStream({
+          db,
+          id,
+          stream,
+          requestedTitle: singleCustomTitle,
+          category,
+          fetchFullText,
+          cssSelector,
+          nowMs,
+        });
+        createdIds.push(id);
+        deleteCachedFeedPreview(
+          stream.requestedUrl,
+          proxyBaseUrl,
+          stream.authFingerprint,
+        );
+        deleteCachedFeedPreview(
+          stream.normalizedUrl,
+          proxyBaseUrl,
+          stream.authFingerprint,
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      if (msg.includes('UNIQUE constraint')) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+      return Response.json({ error: 'Failed to create feed' }, { status: 500 });
+    }
+
+    wakePoller();
+    const createdFeeds = createdIds
+      .map(
+        (createdId) =>
+          db.prepare('SELECT * FROM feeds WHERE id = ?').get(createdId) as
+            Record<string, unknown> | undefined,
+      )
+      .filter((row): row is Record<string, unknown> => Boolean(row))
+      .map((row) => redactFeedSecrets(row));
+    return Response.json(
+      { feed: createdFeeds[0] ?? null, feeds: createdFeeds },
+      { status: 201 },
+    );
+  }
+
+  const requestedUrl = body.url;
+  if (
+    !requestedUrl ||
+    typeof requestedUrl !== 'string' ||
+    !requestedUrl.trim()
+  ) {
+    return Response.json(
+      { error: 'Feed URL is required', field: 'url' },
+      { status: 400 },
+    );
+  }
+
+  const resolvedContext = resolveCandidateAuthContext(
+    requestedUrl,
+    authFields,
+    originScopeUrl,
+  );
+  if (!resolvedContext.valid) {
+    return Response.json(
+      { error: resolvedContext.error, field: resolvedContext.field },
+      { status: 400 },
+    );
+  }
+  const candidateContext = resolvedContext.context;
+  const url = candidateContext.cleanUrl;
+  const id = crypto.randomUUID();
 
   const existing = isRedditUrl(url)
     ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
@@ -241,146 +639,138 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const discovered = await discoverAndValidateFeedSource({
+  let resolvedStream: ResolvedStreamToPersist;
+  const cached = getCachedFeedPreview(
     url,
     proxyBaseUrl,
-    ...(outboundHeaders.authorization
-      ? { authorization: outboundHeaders.authorization }
-      : {}),
-    ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
-    ...(outboundHeaders.userAgent
-      ? { userAgent: outboundHeaders.userAgent }
-      : {}),
-  });
-  if (!discovered.ok) {
-    if (discovered.sourceType === 'reddit') {
-      recordAppError({
-        source: 'api.feeds.create',
-        error: new Error(discovered.error || 'Reddit validation failed'),
-        details: {
-          url,
-          proxyConfigured: Boolean(proxyBaseUrl),
-          proxyUsed: discovered.useProxy,
-        },
-        path: '/api/feeds',
-        method: 'POST',
-      });
+    nowMs,
+    candidateContext.authFingerprint,
+  );
+  if (cached) {
+    if (isFeedUrlAlreadySubscribed(cached.normalizedUrl, db)) {
+      return Response.json(
+        { error: 'Feed URL already exists', field: 'url' },
+        { status: 409 },
+      );
     }
-    return Response.json(
-      {
-        error: discovered.error,
-        field: 'url',
-      },
-      { status: 422 },
-    );
-  }
-
-  if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
-    const placeholders = discovered.candidates.map(() => '?').join(', ');
-    const existingRows = db
-      .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
-      .all(
-        ...discovered.candidates.map((candidate) => candidate.url),
-      ) as Array<{
-      url: string;
-    }>;
-    const existingUrls = new Set(existingRows.map((row) => row.url));
-
-    return Response.json(
-      {
-        candidates: discovered.candidates.map((candidate) => ({
-          url: candidate.url,
-          title: candidate.title,
-          type: candidate.type,
-          format: candidate.format,
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
-          ...(candidate.description
-            ? { description: candidate.description }
-            : {}),
-          alreadySubscribed: existingUrls.has(candidate.url),
-        })),
-      },
-      { status: 200 },
-    );
-  }
-
-  const {
-    sourceType,
-    normalizedUrl,
-    sourceMetadata,
-    useProxy,
-    fetchResult,
-    defaultTitle,
-  } = discovered;
-  if (!title) title = coerceText(fetchResult.title) || coerceText(defaultTitle);
-  const feedDescription = coerceText(fetchResult.description);
-
-  if (
-    extractedUrl.hadEmbeddedCredentials &&
-    !explicitUsernameProvided &&
-    !explicitPasswordProvided
-  ) {
-    try {
-      if (new URL(normalizedUrl).origin !== new URL(url).origin) {
-        effectiveUsername = '';
-        effectivePassword = '';
+    resolvedStream = toPersistableStream(candidateContext, cached);
+  } else {
+    const discovered = await discoverAndValidateFeedSource({
+      url,
+      proxyBaseUrl,
+      ...(candidateContext.outboundHeaders.authorization
+        ? { authorization: candidateContext.outboundHeaders.authorization }
+        : {}),
+      ...(candidateContext.outboundHeaders.cookie
+        ? { cookie: candidateContext.outboundHeaders.cookie }
+        : {}),
+      ...(candidateContext.outboundHeaders.userAgent
+        ? { userAgent: candidateContext.outboundHeaders.userAgent }
+        : {}),
+    });
+    if (!discovered.ok) {
+      if (discovered.sourceType === 'reddit') {
+        recordAppError({
+          source: 'api.feeds.create',
+          error: new Error(discovered.error || 'Reddit validation failed'),
+          details: {
+            url,
+            proxyConfigured: Boolean(proxyBaseUrl),
+            proxyUsed: discovered.useProxy,
+          },
+          path: '/api/feeds',
+          method: 'POST',
+        });
       }
-    } catch {
-      effectiveUsername = '';
-      effectivePassword = '';
+      return Response.json(
+        {
+          error: redactUrlCredentials(discovered.error),
+          field: 'url',
+        },
+        { status: 422 },
+      );
     }
+
+    if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
+      const cleanCandidateUrls = discovered.candidates.map((candidate) =>
+        redactUrlCredentials(candidate.url),
+      );
+      const placeholders = cleanCandidateUrls.map(() => '?').join(', ');
+      const existingRows = db
+        .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
+        .all(...cleanCandidateUrls) as Array<{
+        url: string;
+      }>;
+      const existingUrls = new Set(existingRows.map((row) => row.url));
+
+      return Response.json(
+        {
+          candidates: discovered.candidates.map((candidate) => {
+            const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+            return {
+              url: cleanCandidateUrl,
+              title:
+                candidate.title === candidate.url
+                  ? cleanCandidateUrl
+                  : candidate.title,
+              type: candidate.type,
+              format: candidate.format,
+              ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+              ...(candidate.siteUrl
+                ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
+                : {}),
+              ...(candidate.description
+                ? { description: candidate.description }
+                : {}),
+              alreadySubscribed: existingUrls.has(cleanCandidateUrl),
+            };
+          }),
+        },
+        { status: 200 },
+      );
+    }
+
+    if (isFeedUrlAlreadySubscribed(discovered.normalizedUrl, db)) {
+      return Response.json(
+        { error: 'Feed URL already exists', field: 'url' },
+        { status: 409 },
+      );
+    }
+
+    const scopedAuth = scopePersistedStreamCredentials(
+      candidateContext,
+      discovered.normalizedUrl,
+    );
+    resolvedStream = {
+      requestedUrl: url,
+      sourceType: discovered.sourceType,
+      normalizedUrl: discovered.normalizedUrl,
+      sourceMetadata: discovered.sourceMetadata,
+      useProxy: discovered.useProxy,
+      fetchResult: discovered.fetchResult,
+      defaultTitle: discovered.defaultTitle,
+      authFingerprint: candidateContext.authFingerprint,
+      ...scopedAuth,
+    };
   }
 
   try {
-    const encryptedPassword = effectivePassword
-      ? protectFeedSecret(effectivePassword)
-      : '';
-    const encryptedCookie = cookieHeader ? protectFeedSecret(cookieHeader) : '';
-
-    db.transaction(() => {
-      db.prepare(
-        `INSERT INTO feeds (
-          id, url, title, custom_title, description, site_url, icon_url,
-          category, source_type, source_metadata, use_proxy,
-          fetch_full_text, css_selector,
-          auth_username, auth_password, cookie_header, user_agent,
-          etag, last_modified_header, last_fetch_status, last_fetch_at,
-          poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
-      ).run(
-        id,
-        normalizedUrl,
-        coerceText(title),
-        requestedTitle ? 1 : 0,
-        feedDescription,
-        fetchResult.link || '',
-        fetchResult.imageUrl || '',
-        category || '',
-        sourceType,
-        sourceMetadata,
-        useProxy ? 1 : 0,
-        fetchFullText ? 1 : 0,
-        cssSelector,
-        effectiveUsername,
-        encryptedPassword,
-        encryptedCookie,
-        userAgent,
-        fetchResult.etag || null,
-        fetchResult.lastModified || null,
-        nowMs,
-        nowMs,
-        nowMs,
-      );
-    }).immediate();
-
-    commitFetchedFeedResult({
-      feedId: id,
-      fetchResult,
-      startedAt: nowMs,
-      customTitle: Boolean(requestedTitle),
-      fetchCountSinceChange: 0,
+    persistFeedStream({
+      db,
+      id,
+      stream: resolvedStream,
+      requestedTitle,
+      category,
+      fetchFullText,
+      cssSelector,
+      nowMs,
     });
+    deleteCachedFeedPreview(url, proxyBaseUrl, resolvedStream.authFingerprint);
+    deleteCachedFeedPreview(
+      resolvedStream.normalizedUrl,
+      proxyBaseUrl,
+      resolvedStream.authFingerprint,
+    );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     if (msg.includes('UNIQUE constraint')) {
