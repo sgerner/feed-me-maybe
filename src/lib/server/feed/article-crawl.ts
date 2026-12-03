@@ -1,6 +1,9 @@
-import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import {
+  fetchPublisherArticle,
+  isGarbageContent,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -14,12 +17,22 @@ import {
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import {
+  getRankingFeedbackRevision,
+  markArticleForRankingRefresh,
+} from '#lib/server/ranking-freshness.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
+import {
+  countUserContentIds,
+  restoresUserContentIds,
+  sanitizeHtml,
+  stripHtmlToText,
+} from '#lib/utils/format.ts';
 
 export type ArticleUpgradeSource =
-  'background' | 'app_open' | 'manual' | 'archive';
+  'background' | 'background_crawl' | 'app_open' | 'manual' | 'archive';
+
+export type ContentUpgradeSource = ArticleUpgradeSource;
 
 export type ArticleContentCommitOutcome =
   | {
@@ -52,6 +65,8 @@ export type ArticleContentCommitOutcome =
       upgraded: false;
       queuedWork: false;
     };
+
+export type ContentUpgradeOutcome = ArticleContentCommitOutcome;
 
 export type ArticleCrawlOutcome =
   | {
@@ -88,6 +103,7 @@ export type ArticleCrawlRow = {
   external_url: string | null;
   summary: string | null;
   content: string | null;
+  body_origin?: string | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -101,25 +117,94 @@ export type ArticleCrawlRow = {
   feed_css_selector: string | null;
 };
 
-const ARTICLE_CRAWL_SELECT_SQL = `
-  SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
-         a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-         a.cleared_at,
-         f.enabled AS feed_enabled,
-         f.use_proxy AS feed_use_proxy,
-         f.fetch_full_text AS feed_fetch_full_text,
-         f.css_selector AS feed_css_selector
-  FROM articles a
-  JOIN feeds f ON f.id = a.feed_id
-  WHERE a.id = ?
-`;
+const bodyOriginColumnCache = new WeakMap<object, boolean>();
+
+export function hasArticleBodyOriginColumn(db = getDb()): boolean {
+  const cached = bodyOriginColumnCache.get(db);
+  if (cached !== undefined) return cached;
+  const columns = db.pragma('table_info(articles)') as Array<{ name?: string }>;
+  const supported = columns.some((col) => col.name === 'body_origin');
+  bodyOriginColumnCache.set(db, supported);
+  return supported;
+}
+
+export function hasStoredFullArticleText(article: {
+  body_origin?: unknown;
+  summary?: unknown;
+  content?: unknown;
+}): boolean {
+  const rawContent = typeof article.content === 'string' ? article.content : '';
+  const contentText = stripHtml(rawContent);
+  if (!contentText || isGarbageContent(rawContent)) {
+    return false;
+  }
+
+  const origin =
+    typeof article.body_origin === 'string' ? article.body_origin.trim() : '';
+  if (origin === 'empty' || origin === 'summary') {
+    return false;
+  }
+  if (origin === 'full' || origin === 'crawled' || origin === 'extracted') {
+    return true;
+  }
+
+  const rawSummary = typeof article.summary === 'string' ? article.summary : '';
+  const summaryText = stripHtml(rawSummary);
+  return contentText.length > summaryText.length;
+}
+
+export function shouldExtractArticleFullText(article: {
+  body_origin?: unknown;
+  summary?: unknown;
+  content?: unknown;
+  saved?: unknown;
+  feed_css_selector?: unknown;
+}): boolean {
+  const rawContent = typeof article.content === 'string' ? article.content : '';
+  if (article.saved && stripHtml(rawContent).length > 0) {
+    return false;
+  }
+
+  const origin =
+    typeof article.body_origin === 'string' ? article.body_origin.trim() : '';
+  if (origin === 'crawled' || origin === 'extracted') {
+    return false;
+  }
+  if (origin === 'full') {
+    const cssSelector =
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector.trim()
+        : '';
+    return Boolean(cssSelector);
+  }
+
+  return !hasStoredFullArticleText(article);
+}
 
 export function getArticleCrawlRow(
   articleId: string,
   db = getDb(),
 ): ArticleCrawlRow | undefined {
-  return db.prepare(ARTICLE_CRAWL_SELECT_SQL).get(articleId) as
-    ArticleCrawlRow | undefined;
+  const bodyOriginExpr = hasArticleBodyOriginColumn(db)
+    ? 'a.body_origin'
+    : "'' AS body_origin";
+  return db
+    .prepare(
+      `
+        SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+               ${bodyOriginExpr},
+               a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
+               a.cleared_at,
+               f.enabled AS feed_enabled,
+               f.use_proxy AS feed_use_proxy,
+               f.fetch_full_text AS feed_fetch_full_text,
+               f.css_selector AS feed_css_selector
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as ArticleCrawlRow | undefined;
 }
 
 function getCrawlSkipOutcome(
@@ -135,11 +220,19 @@ function getCrawlSkipOutcome(
     }
     if (
       row.cleared_at != null ||
-      row.hidden ||
+      (row.hidden && !row.saved) ||
       row.rejected ||
       row.thumbs_down
     ) {
       return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
+    }
+    if (
+      row.saved &&
+      row.hidden &&
+      stripHtml(row.content || '').length > 0 &&
+      stripHtml(row.content || '').length > stripHtml(row.summary || '').length
+    ) {
+      return { status: 'skipped', upgraded: false, reason: 'article_saved' };
     }
   }
   return null;
@@ -186,6 +279,9 @@ export function updateArticleExtractedContent(
 ): boolean {
   const commitNow = options.now ?? Date.now();
   const hasExpectedContent = 'expectedContent' in options;
+  const bodyOriginSetClause = hasArticleBodyOriginColumn(db)
+    ? "body_origin = 'crawled',\n                "
+    : '';
   const whereClause = hasExpectedContent
     ? 'WHERE id = ? AND content IS ?'
     : 'WHERE id = ?';
@@ -205,7 +301,7 @@ export function updateArticleExtractedContent(
         ? `
             UPDATE articles
             SET content = ?,
-                image_url = COALESCE(NULLIF(image_url, ''), ?),
+                ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
                 jev_error = '',
@@ -215,7 +311,7 @@ export function updateArticleExtractedContent(
         : `
             UPDATE articles
             SET content = ?,
-                image_url = COALESCE(NULLIF(image_url, ''), ?),
+                ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}
           `,
@@ -260,30 +356,47 @@ function getStoredPlainTextLength(
   );
 }
 
+export type CommitArticleContentUpgradeOptions = {
+  content: string;
+  imageUrl?: string | null;
+  expectedContent?: string | null;
+  expectedCurrentContent?: string | null;
+  allowFootnoteIdRestore?: boolean;
+  allowFootnoteIdRepair?: boolean;
+  interactive?: boolean;
+  source?: ArticleUpgradeSource;
+  settleCrawl?: boolean;
+  recordCrawlIfMissing?: boolean;
+  now?: number;
+};
+
 export function commitArticleContentUpgrade(
   articleId: string,
-  options: {
-    content: string;
-    imageUrl?: string | null;
-    expectedContent?: string | null;
-    allowFootnoteIdRestore?: boolean;
-    interactive?: boolean;
-    source?: ArticleUpgradeSource;
-    settleCrawl?: boolean;
-    recordCrawlIfMissing?: boolean;
-    now?: number;
-  },
+  options: CommitArticleContentUpgradeOptions,
   db = getDb(),
 ): ArticleContentCommitOutcome {
   const commitNow = options.now ?? Date.now();
+  const isBackgroundSource =
+    options.source === 'background' || options.source === 'background_crawl';
+  const interactive =
+    options.interactive ??
+    (options.source !== undefined ? !isBackgroundSource : false);
   const source: ArticleUpgradeSource =
-    options.source ?? (options.interactive ? 'app_open' : 'background');
-  const hasExpectedContent = 'expectedContent' in options;
+    options.source ?? (interactive ? 'app_open' : 'background');
+  const hasExpectedContent =
+    'expectedContent' in options || 'expectedCurrentContent' in options;
+  const expectedContentValue =
+    'expectedContent' in options
+      ? options.expectedContent
+      : options.expectedCurrentContent;
+  const allowFootnoteRestore = Boolean(
+    options.allowFootnoteIdRestore || options.allowFootnoteIdRepair,
+  );
 
   return db
     .transaction((): ArticleContentCommitOutcome => {
       const fresh = getArticleCrawlRow(articleId, db);
-      const freshSkip = getCrawlSkipOutcome(fresh, options.interactive);
+      const freshSkip = getCrawlSkipOutcome(fresh, interactive);
       if (freshSkip || !fresh) {
         return {
           status: 'skipped',
@@ -293,7 +406,12 @@ export function commitArticleContentUpgrade(
         };
       }
 
-      const extractedPlainLength = stripHtml(options.content).length;
+      const baseUrl = getArticlePublisherTargetUrl(fresh) || '';
+      const sanitizedContent = options.content
+        ? sanitizeHtml(options.content, baseUrl)
+        : '';
+      const extractedPlainText = stripHtml(sanitizedContent);
+      const extractedPlainLength = extractedPlainText.length;
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
@@ -307,14 +425,19 @@ export function commitArticleContentUpgrade(
           stripHtmlToText(fresh.summary).length,
         );
         const canApplyMarkupOnly =
-          (Boolean(options.allowFootnoteIdRestore) &&
-            restoresUserContentIds(
-              options.content,
+          (allowFootnoteRestore &&
+            (restoresUserContentIds(
+              sanitizedContent,
               fresh.content,
               existingUiLength,
-            )) ||
+            ) ||
+              (extractedPlainLength === previousLength &&
+                previousLength > 0 &&
+                extractedPlainText === stripHtml(fresh.content || '') &&
+                countUserContentIds(sanitizedContent) >
+                  countUserContentIds(fresh.content)))) ||
           (previousLength === 0 &&
-            options.content.trim().length > 0 &&
+            sanitizedContent.trim().length > 0 &&
             !(fresh.content || '').trim());
 
         if (!canApplyMarkupOnly) {
@@ -332,11 +455,11 @@ export function commitArticleContentUpgrade(
         const applied = updateArticleExtractedContent(
           articleId,
           {
-            content: options.content,
+            content: sanitizedContent,
             imageUrl: options.imageUrl,
             now: commitNow,
             ...(hasExpectedContent
-              ? { expectedContent: options.expectedContent }
+              ? { expectedContent: expectedContentValue ?? null }
               : {}),
           },
           db,
@@ -358,7 +481,7 @@ export function commitArticleContentUpgrade(
           status: 'upgraded',
           upgraded: true,
           bodyReplaced: false,
-          content: options.content,
+          content: sanitizedContent,
           imageUrl: nextImageUrl,
           extractedLength: extractedPlainLength,
           previousLength,
@@ -376,12 +499,12 @@ export function commitArticleContentUpgrade(
       const applied = updateArticleExtractedContent(
         articleId,
         {
-          content: options.content,
+          content: sanitizedContent,
           imageUrl: options.imageUrl,
           now: commitNow,
           deleteJevJobs: true,
           ...(hasExpectedContent
-            ? { expectedContent: options.expectedContent }
+            ? { expectedContent: expectedContentValue ?? null }
             : {}),
         },
         db,
@@ -445,7 +568,7 @@ export function commitArticleContentUpgrade(
         baseEligible &&
         (isVisible ||
           Boolean(fresh.saved) ||
-          (Boolean(options.interactive) &&
+          (interactive &&
             !hasExplicitHide(articleId) &&
             existingAi?.analysis_status !== 'ready'));
 
@@ -455,12 +578,12 @@ export function commitArticleContentUpgrade(
       if (
         eligibleForAi &&
         isAiProcessingConfigured() &&
-        hasArticleAnalysisText(fresh.summary, options.content)
+        hasArticleAnalysisText(fresh.summary, sanitizedContent)
       ) {
         const aiJob = enqueueAiProcess(articleId, {
           feedId: fresh.feed_id,
           now: commitNow,
-          interactive: options.interactive,
+          interactive,
         });
         if (aiJob) {
           queuedAi = true;
@@ -492,8 +615,16 @@ export function commitArticleContentUpgrade(
       }
 
       if (isVisible) {
-        if (options.interactive) {
-          if (markArticleForRankingRefresh(articleId, undefined, commitNow)) {
+        if (interactive) {
+          const currentRevision = getRankingFeedbackRevision(db);
+          if (
+            markArticleForRankingRefresh(articleId, currentRevision, commitNow)
+          ) {
+            db.prepare(
+              `UPDATE ranking_refresh_queue
+               SET heuristic_revision = ?
+               WHERE article_id = ? AND requested_revision = ?`,
+            ).run(currentRevision, articleId, currentRevision);
             queuedWork = true;
           }
         } else if (!queuedAi) {
@@ -512,7 +643,7 @@ export function commitArticleContentUpgrade(
         status: 'upgraded',
         upgraded: true,
         bodyReplaced: true,
-        content: options.content,
+        content: sanitizedContent,
         imageUrl: nextImageUrl,
         extractedLength: extractedPlainLength,
         previousLength,
@@ -520,6 +651,14 @@ export function commitArticleContentUpgrade(
       };
     })
     .immediate();
+}
+
+export function applyArticleContentUpgrade(
+  articleId: string,
+  options: CommitArticleContentUpgradeOptions,
+  db = getDb(),
+): ContentUpgradeOutcome {
+  return commitArticleContentUpgrade(articleId, options, db);
 }
 
 export async function crawlAndSaveArticleFullText(

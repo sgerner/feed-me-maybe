@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   discoverAndValidateFeedSource,
+  normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import {
@@ -32,7 +33,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   let url: string;
   try {
-    url = normalizeFeedUrl(validatePublicUrl(requestedUrl.trim()).href);
+    url = normalizeFeedUrl(
+      validatePublicUrl(normalizeFeedInputUrl(requestedUrl)).href,
+    );
   } catch {
     return Response.json(
       { error: 'Only public http/https feed URLs are supported', field: 'url' },

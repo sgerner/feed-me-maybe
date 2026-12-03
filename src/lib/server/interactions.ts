@@ -13,6 +13,7 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import {
   enqueueAiForEligibleArticles,
+  enqueueCrawlForRecoveredArticles,
   settleIneligibleArticleAiWork,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -324,11 +325,15 @@ export function recordInteraction(
         if (type === 'hide' || type === 'thumbs_down') {
           settleIneligibleArticleAiWork([articleId], { now, db });
         }
+        const crawlQueued =
+          type === 'boost'
+            ? enqueueCrawlForRecoveredArticles([articleId], { now, db })
+            : 0;
         const aiQueued =
           type === 'save' || type === 'boost' || type === 'thumbs_up'
-            ? enqueueAiForEligibleArticles([articleId], { now })
+            ? enqueueAiForEligibleArticles([articleId], { now, db })
             : 0;
-        return { skipped: false as const, aiQueued };
+        return { skipped: false as const, aiQueued: aiQueued + crawlQueued };
       }
 
       if (type === 'open' && !firstOpen) {
@@ -374,11 +379,15 @@ export function recordInteraction(
       if (type === 'unsave' || type === 'open') {
         settleIneligibleArticleAiWork([articleId], { now, db });
       }
+      const crawlQueued =
+        type === 'unhide'
+          ? enqueueCrawlForRecoveredArticles([articleId], { now, db })
+          : 0;
       const aiQueued =
         type === 'unhide'
-          ? enqueueAiForEligibleArticles([articleId], { now })
+          ? enqueueAiForEligibleArticles([articleId], { now, db })
           : 0;
-      return { skipped: false as const, aiQueued };
+      return { skipped: false as const, aiQueued: aiQueued + crawlQueued };
     })
     .immediate();
 

@@ -32,7 +32,14 @@ const proxyMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
-vi.mock('#lib/server/feed/fetcher.ts', () => fetcherMocks);
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    ...fetcherMocks,
+  };
+});
 vi.mock('#lib/server/sources/reddit.ts', () => redditMocks);
 vi.mock('#lib/server/proxy.ts', () => proxyMocks);
 
@@ -43,8 +50,11 @@ describe('feed settings, refresh, and batch APIs', () => {
     testDb = createTestDb('feed-me-maybe-feeds-ops-api-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    clearFeedPreviewCache();
     pollerMocks.wakePoller.mockReset();
     pollerMocks.scheduleNextPoll.mockReset();
     fetcherMocks.fetchFeed.mockReset();
@@ -750,12 +760,12 @@ describe('feed settings, refresh, and batch APIs', () => {
               ('resume-batch', 'https://resume2.example/rss', 1, 0, ?, ?)`,
     ).run(now, now, now, now);
 
-    // Seed 30 unread visible articles + 1 read article on resume-single (fetch_full_text = 1)
+    // Seed 105 unread visible articles + 1 read article on resume-single (fetch_full_text = 1)
     const insertArticle = db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    for (let i = 0; i < 30; i += 1) {
+    for (let i = 0; i < 105; i += 1) {
       insertArticle.run(
         `rs-unread-${i}`,
         'resume-single',
@@ -853,7 +863,7 @@ describe('feed settings, refresh, and batch APIs', () => {
         .get(),
     ).toBe(0);
 
-    // Re-enable resume-single via PATCH -> caps crawl backfill to 25 and queues AI for already-crawled rs-unread-0
+    // Re-enable resume-single via PATCH -> caps crawl backfill to 100 and queues AI for already-crawled rs-unread-0
     const singleResume = await PATCH(
       requestEvent('PATCH', { enabled: true }, { id: 'resume-single' }),
     );
@@ -865,7 +875,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       )
       .pluck()
       .all() as string[];
-    expect(singleCrawls).toHaveLength(25);
+    expect(singleCrawls).toHaveLength(98);
     expect(singleCrawls).not.toContain('rs-already-read');
     expect(singleCrawls).not.toContain('rs-unread-0');
 
@@ -880,7 +890,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       .all() as string[];
     expect(singleAi).toContain('rs-unread-0');
     expect(singleAi).not.toContain('rs-already-read');
-    expect(singleAi.length).toBeLessThanOrEqual(25);
+    expect(singleAi.length).toBeLessThanOrEqual(100);
 
     // Re-enable resume-batch via POST /api/feeds/batch -> queues ai_process for unread visible & unread saved-hidden, skips read
     const batchResume = await batchPost(
@@ -898,6 +908,336 @@ describe('feed settings, refresh, and batch APIs', () => {
       .pluck()
       .all();
     expect(batchAi).toEqual(['rb-unread-saved-hidden', 'rb-unread-vis']);
+  });
+
+  it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run('feed-patch-proxy', 'https://old.example/rss', 'Old', now, now);
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+    fetcherMocks.fetchFeed
+      .mockResolvedValueOnce({ success: false, items: [], error: '403' })
+      .mockResolvedValueOnce({
+        success: true,
+        subscriptionUrl: 'https://blocked.example/feed.xml',
+        title: 'Blocked Feed',
+        items: [],
+      });
+
+    // UI settings form sends use_proxy: false when proxy was already off (0)
+    const fallbackRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'blocked.example/feed.xml', use_proxy: false },
+        { id: 'feed-patch-proxy' },
+      ),
+    );
+    expect(fallbackRes.status).toBe(200);
+    const fallbackData = await fallbackRes.json();
+    expect(fallbackData.feed).toMatchObject({
+      url: 'https://blocked.example/feed.xml',
+      use_proxy: 1,
+    });
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(2);
+
+    // Now existing.use_proxy === 1; explicitly sending use_proxy: false must NOT re-enable proxy via fallback
+    fetcherMocks.fetchFeed.mockReset();
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'Direct fetch blocked',
+    });
+
+    const disableProxyRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'another-blocked.example/rss.xml', use_proxy: false },
+        { id: 'feed-patch-proxy' },
+      ),
+    );
+    expect(disableProxyRes.status).toBe(422);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns candidates on multi-feed discovery in PATCH /api/feeds/[id] excluding the current feed from alreadySubscribed, then saves the confirmed candidate', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-editing',
+      'https://multi-edit.example/posts.xml',
+      'Editing Feed',
+      now,
+      now,
+      'feed-other',
+      'https://multi-edit.example/taken.xml',
+      'Other Subscribed Feed',
+      now,
+      now,
+    );
+
+    const postsResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/posts.xml',
+      title: 'Posts Stream',
+      description: 'Main articles',
+      format: 'rss' as const,
+      items: [],
+    };
+    const takenResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/taken.xml',
+      title: 'Taken Stream',
+      description: 'Already subscribed elsewhere',
+      format: 'rss' as const,
+      items: [],
+    };
+    const notesResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/notes.atom',
+      title: 'Notes Stream',
+      description: 'Short updates',
+      format: 'atom' as const,
+      items: [
+        {
+          guid: 'note-1',
+          url: 'https://multi-edit.example/notes/1',
+          title: 'Cached Note 1',
+          categories: [],
+        },
+      ],
+    };
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      ...postsResult,
+      discoveredFeeds: [
+        {
+          url: 'https://multi-edit.example/posts.xml',
+          linkTitle: 'Posts Stream',
+          format: 'rss',
+          useProxy: false,
+          autoEnabledProxy: false,
+          fetchResult: postsResult,
+        },
+        {
+          url: 'https://multi-edit.example/taken.xml',
+          linkTitle: 'Taken Stream',
+          format: 'rss',
+          useProxy: false,
+          autoEnabledProxy: false,
+          fetchResult: takenResult,
+        },
+        {
+          url: 'https://multi-edit.example/notes.atom',
+          linkTitle: 'Notes Stream',
+          format: 'atom',
+          useProxy: true,
+          autoEnabledProxy: true,
+          fetchResult: notesResult,
+        },
+      ],
+    });
+
+    const discoveryRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'multi-edit.example', category: 'Updated' },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(discoveryRes.status).toBe(200);
+    const discoveryBody = await discoveryRes.json();
+    expect(discoveryBody.feed).toBeUndefined();
+    expect(discoveryBody.candidates).toEqual([
+      {
+        url: 'https://multi-edit.example/posts.xml',
+        title: 'Posts Stream',
+        type: 'rss',
+        format: 'rss',
+        description: 'Main articles',
+        alreadySubscribed: false,
+      },
+      {
+        url: 'https://multi-edit.example/taken.xml',
+        title: 'Taken Stream',
+        type: 'rss',
+        format: 'rss',
+        description: 'Already subscribed elsewhere',
+        alreadySubscribed: true,
+      },
+      {
+        url: 'https://multi-edit.example/notes.atom',
+        title: 'Notes Stream',
+        type: 'atom',
+        format: 'atom',
+        description: 'Short updates',
+        alreadySubscribed: false,
+      },
+    ]);
+
+    // DB was not mutated before confirmation
+    expect(
+      db
+        .prepare('SELECT url, category FROM feeds WHERE id = ?')
+        .get('feed-editing'),
+    ).toEqual({
+      url: 'https://multi-edit.example/posts.xml',
+      category: '',
+    });
+
+    // Confirming the selected candidate reuses #265's parsed-feed cache with zero extra fetchFeed calls and preserves per-candidate proxy fallback
+    const confirmRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://multi-edit.example/notes.atom',
+          category: 'Updated',
+        },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(confirmRes.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+    const confirmBody = await confirmRes.json();
+    expect(confirmBody.feed).toMatchObject({
+      url: 'https://multi-edit.example/notes.atom',
+      title: 'Notes Stream',
+      category: 'Updated',
+      use_proxy: 1,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-editing'),
+    ).toBe(1);
+  });
+
+  it('recovers from expired preview cache on PATCH candidate confirmation with direct fetch, proxy fallback, stream title protection, and idempotent same-URL confirm', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, custom_title, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
+    ).run(
+      'feed-stale-patch',
+      'https://stale-patch.example/posts.xml',
+      'Shared Publication',
+      now,
+      now,
+    );
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    // Simulate confirming the already-current stream URL with no other field edits (idempotent 200)
+    const sameUrlConfirm = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://stale-patch.example/posts.xml',
+          discover: false,
+          candidateTitle: 'Main Posts',
+        },
+        { id: 'feed-stale-patch' },
+      ),
+    );
+    expect(sameUrlConfirm.status).toBe(200);
+    expect((await sameUrlConfirm.json()).feed).toMatchObject({
+      id: 'feed-stale-patch',
+      url: 'https://stale-patch.example/posts.xml',
+    });
+
+    // Simulate cache expiry before confirming a different candidate stream that requires proxy fallback
+    clearFeedPreviewCache();
+    const patchFetchCalls: Array<{
+      url: string;
+      discover?: boolean;
+      proxyBaseUrl?: string;
+    }> = [];
+    fetcherMocks.fetchFeed
+      .mockImplementationOnce(async (url, opts) => {
+        patchFetchCalls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+        });
+        return {
+          success: false,
+          items: [],
+          httpStatus: 403,
+          error: 'Blocked directly',
+        };
+      })
+      .mockImplementationOnce(async (url, opts) => {
+        patchFetchCalls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+        });
+        return {
+          success: true,
+          subscriptionUrl: 'https://stale-patch.example/advisories.atom',
+          title: 'Shared Publication',
+          format: 'atom',
+          items: [
+            {
+              guid: 'adv-1',
+              url: 'https://stale-patch.example/advisories/1',
+              title: 'Advisory 1',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+    const stalePatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://stale-patch.example/advisories.atom',
+          discover: false,
+          candidateTitle: 'Security Advisories',
+          use_proxy: false,
+        },
+        { id: 'feed-stale-patch' },
+      ),
+    );
+    expect(stalePatchRes.status).toBe(200);
+    const stalePatchBody = await stalePatchRes.json();
+    expect(stalePatchBody.feed).toMatchObject({
+      id: 'feed-stale-patch',
+      url: 'https://stale-patch.example/advisories.atom',
+      title: 'Security Advisories',
+      custom_title: 1,
+      use_proxy: 1,
+    });
+    expect(patchFetchCalls).toEqual([
+      {
+        url: 'https://stale-patch.example/advisories.atom',
+        discover: false,
+        proxyBaseUrl: undefined,
+      },
+      {
+        url: 'https://stale-patch.example/advisories.atom',
+        discover: false,
+        proxyBaseUrl: 'https://proxy.test',
+      },
+    ]);
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {
