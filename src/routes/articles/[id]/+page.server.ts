@@ -189,7 +189,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
     );
@@ -238,7 +238,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
               content: archived.content,
               imageUrl: archived.imageUrl,
               deleteQueuedJevJobs: Boolean(article.hidden),
-              markReadyAiStale: promptChanged,
+              markReadyAiStale:
+                promptChanged && (!article.hidden || Boolean(article.saved)),
             },
             db,
           );
@@ -255,9 +256,16 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             });
             updateHeuristicScore(params.id);
             refreshCombinedScore(params.id);
+            const archiveAiStatus = db
+              .prepare(
+                'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+              )
+              .pluck()
+              .get(params.id) as string | undefined;
+            const keepArchiveReadyAi =
+              archiveAiStatus === 'ready' && !promptChanged;
             if (
-              archivedLength > existingLength &&
-              promptChanged &&
+              !keepArchiveReadyAi &&
               isAiProcessingConfigured() &&
               hasArticleAnalysisText(
                 (article.summary as string | null) ?? null,

@@ -117,7 +117,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         expectedContent: article.content,
         clearJev: shouldRefreshRanking,
         deleteQueuedJevJobs: Boolean(fresh.hidden),
-        markReadyAiStale: promptChanged,
+        markReadyAiStale:
+          promptChanged && (!fresh.hidden || Boolean(fresh.saved)),
       },
       db,
     );

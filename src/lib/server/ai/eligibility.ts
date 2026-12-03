@@ -15,6 +15,33 @@ type ExistingArticleAiRow = {
 };
 
 const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
+const SAFE_INTERACTION_METADATA_SQL =
+  "CASE WHEN json_valid(ui.metadata) = 1 THEN ui.metadata ELSE '{}' END";
+
+export function hasPreferenceModelAutoHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  if (!articleId) return false;
+  const row = db
+    .prepare(
+      `SELECT CASE
+         WHEN ui.interaction_type = 'hide'
+           AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.auto'), 0) = 1
+           AND json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.reason') = 'preference_model'
+         THEN 1
+         ELSE 0
+       END AS is_pref_auto_hide
+       FROM user_interactions ui
+       WHERE ui.article_id = ?
+         AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
+       ORDER BY ui.timestamp DESC, ui.rowid DESC
+       LIMIT 1`,
+    )
+    .get(articleId) as { is_pref_auto_hide: number } | undefined;
+  return row?.is_pref_auto_hide === 1;
+}
 
 /**
  * True when an article is not explicitly hidden and has a completed interactive
@@ -97,11 +124,15 @@ function evaluateRowAiEligibility(
     return true;
   }
 
+  if (hasExplicitHide(articleId)) {
+    return false;
+  }
+
   if (row.saved) {
     return true;
   }
 
-  if (hasExplicitHide(articleId)) {
+  if (row.analysis_status === 'ready' && row.processed_at != null) {
     return false;
   }
 
@@ -113,8 +144,7 @@ function evaluateRowAiEligibility(
   }
 
   return (
-    Boolean(row.read) &&
-    (row.analysis_status !== 'ready' || row.processed_at == null)
+    Boolean(row.read) && !hasPreferenceModelAutoHide(articleId, options.db)
   );
 }
 

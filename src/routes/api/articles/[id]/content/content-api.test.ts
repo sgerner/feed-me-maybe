@@ -532,11 +532,13 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual(['art-prefix-rank-change']);
   });
 
-  it('enforces session auth, supports interactive hide_on_open upgrades, blocks explicit manual_hide, and marks ready metadata stale when AI is disabled', async () => {
+  it('enforces session auth, aligns interactive hide_on_open with #219/#221, blocks manual_hide and background preference_model auto-hide, and marks ready metadata stale when AI is disabled', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const { isAiProcessingConfigured } =
       await import('#lib/server/ai/runtime.ts');
+    const { canAnalyzeExistingArticle } =
+      await import('#lib/server/ai/eligibility.ts');
     const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
     const db = getDb();
     const now = Date.now();
@@ -551,15 +553,15 @@ describe('POST /api/articles/[id]/content', () => {
       'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
     ).run('feed-int', 'https://example.com/int.xml', 'Interactive', now, now);
 
-    // 1. hide_on_open article (read = 1, hidden = 1, no manual_hide) -> preserves ready summary and queues interactive AI
+    // 1a. Unanalyzed hide_on_open article (read = 1, hidden = 1, saved = 0) -> queues interactive AI enrichment
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
        VALUES ('art-hide-open', 'feed-int', 'https://example.com/ho', 'Hide On Open', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
-      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
-       VALUES ('meta-ho', 'art-hide-open', 'Preserved hide_on_open summary', 'ready', ?, ?)`,
-    ).run(now, now);
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-ho', 'art-hide-open', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now);
 
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
       title: 'Hide On Open',
@@ -575,23 +577,60 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
-        )
-        .get('art-hide-open'),
-    ).toEqual({
-      analysis_status: 'ready',
-      summary: 'Preserved hide_on_open summary',
-      processed_at: null,
-    });
-    expect(
-      db
-        .prepare(
           "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hide-open'",
         )
         .get(),
     ).toEqual({ status: 'queued', interactive: 1 });
+    expect(canAnalyzeExistingArticle('art-hide-open', { db })).toBe(true);
 
-    // 2. Explicitly hidden unsaved article (manual_hide) -> saves text & FTS5, queues 0 AI jobs
+    // 1b. Already-ready unsaved hide_on_open article (#219/#221) -> preserves ready metadata & jev_score with 0 AI jobs
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, jev_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hide-open-ready', 'feed-int', 'https://example.com/ho-ready', 'Hide On Open Ready', 'Short stub', '<p>Short stub</p>', 1, 1, 0, 0.88, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-ho-ready', 'art-hide-open-ready', 'Preserved hide_on_open summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Hide On Open Ready',
+      content:
+        '<article><p>Expanded publisher body for an already-ready hide_on_open article.</p></article>',
+      imageUrl: undefined,
+    });
+    const hoReadyRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hide-open-ready' },
+    } as Parameters<typeof POST>[0]);
+    expect(hoReadyRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hide-open-ready'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved hide_on_open summary',
+      processed_at: now,
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-hide-open-ready'),
+    ).toBe(0.88);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hide-open-ready'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 2a. Explicitly hidden unsaved article (manual_hide) -> saves text & FTS5, queues 0 AI jobs
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
        VALUES ('art-explicit-hide', 'feed-int', 'https://example.com/eh', 'Explicit Hide', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
@@ -621,10 +660,21 @@ describe('POST /api/articles/[id]/content', () => {
         .get(),
     ).toBe(0);
 
-    // 3. Content upgrade while AI is disabled marks ready metadata stale (processed_at = NULL) so backfill re-enqueues it when AI is re-enabled
+    // 2b. Preference-model auto-hidden article without interactive upgrade -> blocked from background AI
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
-       VALUES ('art-ai-off', 'feed-int', 'https://example.com/off', 'Edited While Disabled', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+       VALUES ('art-pref-hide', 'feed-int', 'https://example.com/ph', 'Pref Auto Hide', 'Short stub', '<p>Substantive body text</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-ph', 'art-pref-hide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(now);
+    expect(canAnalyzeExistingArticle('art-pref-hide', { db })).toBe(false);
+
+    // 3. Content upgrade while AI is disabled marks ready metadata stale (processed_at = NULL) on visible read & saved articles so backfill re-enqueues when AI is re-enabled
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-ai-off', 'feed-int', 'https://example.com/off', 'Edited While Disabled', 'Short stub', '<p>Short stub</p>', 1, 0, 0, ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)

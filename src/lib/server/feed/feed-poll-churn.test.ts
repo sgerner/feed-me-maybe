@@ -275,7 +275,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     }));
 
     let topCommentBody = 'Initial top comment with 5 upvotes';
-    feedResponses.set(`${redditUrl}.json`, () => ({
+    feedResponses.set(`${redditUrl}.json?raw_json=1`, () => ({
       contentType: 'application/json',
       body: JSON.stringify([
         {
@@ -594,7 +594,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(llmCalls).toHaveLength(4);
     expect(systemOneCalls).toHaveLength(3);
 
-    // Enable fetch_full_text and open hideOpenId in the reader with hide_on_open = 'true'
+    // Enable fetch_full_text and open hideOpenId (already analyzed) + unanalyzedHideOpenId in the reader with hide_on_open = 'true'
     db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
       'mixed-feed',
     );
@@ -607,36 +607,26 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       } as Parameters<typeof readerLoad>[0]),
     ).rejects.toMatchObject({ status: 401 });
 
-    const pageData = (await readerLoad({
+    const readyHideOpenPage = (await readerLoad({
       params: { id: hideOpenId },
       locals: { sessionId: 'sess-reader' },
       url: new URL(`http://localhost/articles/${hideOpenId}`),
     } as Parameters<typeof readerLoad>[0])) as {
-      article: { read: number; hidden: number; ai_summary: string | null };
+      article: {
+        read: number;
+        hidden: number;
+        ai_summary: string | null;
+        combined_score: number | null;
+      };
     };
 
-    // Reader open hid the article via hide_on_open, preserved last-good AI summary while replacement is queued, and queued interactive ai_process
-    expect(pageData.article.read).toBe(1);
-    expect(pageData.article.hidden).toBe(1);
-    expect(pageData.article.ai_summary).toBe(
+    // 1. Already-ready hide_on_open article (#219/#221) preserves ready AI metadata and combined_score with 0 extra LLM/SystemOne calls
+    expect(readyHideOpenPage.article.read).toBe(1);
+    expect(readyHideOpenPage.article.hidden).toBe(1);
+    expect(readyHideOpenPage.article.ai_summary).toBe(
       'AI summary: Interactive Hide On Open Item',
     );
-    expect(
-      db
-        .prepare(
-          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
-        )
-        .get(hideOpenId),
-    ).toEqual({
-      analysis_status: 'ready',
-      processed_at: null,
-    });
-
-    await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
-    expect(llmCalls).toHaveLength(5);
-    expect(llmCalls[4]?.prompt).toContain(
-      'Complete full-text publisher investigation loaded interactively on reader open',
-    );
+    expect(readyHideOpenPage.article.combined_score).not.toBeNull();
     expect(
       db
         .prepare(
@@ -645,6 +635,109 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
         .get(hideOpenId),
     ).toEqual({
       analysis_status: 'ready',
+      hasProcessedAt: 1,
+    });
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    expect(llmCalls).toHaveLength(4);
+    expect(systemOneCalls).toHaveLength(3);
+
+    // 2. Unanalyzed hide_on_open teaser opened in reader runs initial full-text AI enrichment with 0 SystemOne calls
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-unanalyzed', 'mixed-feed', 'item-hoo-unanalyzed', 'https://mixed.example/hide-on-open', 'Unanalyzed Hide On Open Item', 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?)`,
+    ).run(cursorNow, cursorNow, cursorNow);
+
+    const unanalyzedPage = (await readerLoad({
+      params: { id: 'art-hoo-unanalyzed' },
+      locals: { sessionId: 'sess-reader' },
+      url: new URL('http://localhost/articles/art-hoo-unanalyzed'),
+    } as Parameters<typeof readerLoad>[0])) as {
+      article: { read: number; hidden: number; ai_summary: string | null };
+    };
+    expect(unanalyzedPage.article.read).toBe(1);
+    expect(unanalyzedPage.article.hidden).toBe(1);
+    expect(unanalyzedPage.article.ai_summary).toBeNull();
+
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    expect(llmCalls).toHaveLength(5);
+    expect(systemOneCalls).toHaveLength(3);
+    expect(llmCalls[4]?.prompt).toContain(
+      'Complete full-text publisher investigation loaded interactively on reader open',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at IS NOT NULL as hasProcessedAt FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-unanalyzed'),
+    ).toEqual({
+      analysis_status: 'ready',
+      hasProcessedAt: 1,
+    });
+
+    // 3. Visible reader open (hide_on_open = 'false') on an already-read, already-ready teaser preserves last-good summary and jev_score with 0 SystemOne calls until replacement succeeds
+    db.prepare(
+      "UPDATE app_settings SET value = 'false', updated_at = ? WHERE key = 'hide_on_open'",
+    ).run(cursorNow);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, read_at, jev_score, fetched_at, created_at, updated_at)
+       VALUES ('art-visible-reader', 'mixed-feed', 'item-visible-reader', 'https://mixed.example/hide-on-open', 'Visible Reader Upgrade Item', 'Short teaser.', '<p>Short teaser.</p>', 1, ?, 0.85, ?, ?, ?)`,
+    ).run(cursorNow, cursorNow, cursorNow, cursorNow);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('open-visible-reader', 'art-visible-reader', 'open', ?)`,
+    ).run(cursorNow);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-visible-reader', 'art-visible-reader', 'Last-good teaser summary', 'ready', ?, ?)`,
+    ).run(cursorNow, cursorNow);
+
+    const visibleReaderPage = (await readerLoad({
+      params: { id: 'art-visible-reader' },
+      locals: { sessionId: 'sess-reader' },
+      url: new URL('http://localhost/articles/art-visible-reader'),
+    } as Parameters<typeof readerLoad>[0])) as {
+      article: {
+        read: number;
+        hidden: number;
+        ai_summary: string | null;
+        jev_score: number | null;
+      };
+    };
+    expect(visibleReaderPage.article.read).toBe(1);
+    expect(visibleReaderPage.article.hidden).toBe(0);
+    expect(visibleReaderPage.article.jev_score).toBe(0.85);
+    expect(visibleReaderPage.article.ai_summary).toBe(
+      'Last-good teaser summary',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-visible-reader'),
+    ).toEqual({
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+
+    await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
+    expect(llmCalls).toHaveLength(6);
+    expect(systemOneCalls).toHaveLength(3);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-visible-reader'),
+    ).toEqual({ jev_score: 0.85 });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at IS NOT NULL as hasProcessedAt FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-visible-reader'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'AI summary: Visible Reader Upgrade Item',
       hasProcessedAt: 1,
     });
   });

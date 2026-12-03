@@ -377,7 +377,7 @@ export async function crawlAndSaveArticleFullText(
           now: commitNow,
           clearJev: shouldClearJev,
           deleteQueuedJevJobs: Boolean(fresh.hidden),
-          markReadyAiStale: promptChanged,
+          markReadyAiStale: promptChanged && (!fresh.hidden || isSaved),
         },
         db,
       );
