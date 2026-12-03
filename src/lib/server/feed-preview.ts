@@ -29,6 +29,7 @@ export type CachedPreviewStream = {
   normalizedUrl: string;
   sourceMetadata: string;
   useProxy: boolean;
+  autoEnabledProxy: boolean;
   fetchResult: FetchResult;
   defaultTitle: string;
   format: FeedFormat | 'reddit';
@@ -129,6 +130,7 @@ export function cacheDiscoveredFeedPreview(input: {
         normalizedUrl: discovered.normalizedUrl,
         sourceMetadata: discovered.sourceMetadata,
         useProxy: discovered.useProxy,
+        autoEnabledProxy: discovered.autoEnabledProxy,
         fetchResult: stripDiscoveredFeeds(discovered.fetchResult),
         defaultTitle: discovered.defaultTitle,
         format: 'reddit',
@@ -155,7 +157,8 @@ export function cacheDiscoveredFeedPreview(input: {
         sourceType: 'rss',
         normalizedUrl: candidate.url,
         sourceMetadata: '{}',
-        useProxy: discovered.useProxy,
+        useProxy: candidate.useProxy,
+        autoEnabledProxy: candidate.autoEnabledProxy,
         fetchResult: stripDiscoveredFeeds(candidate.fetchResult),
         defaultTitle,
         format: candidate.format,

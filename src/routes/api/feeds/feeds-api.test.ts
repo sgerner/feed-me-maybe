@@ -38,6 +38,9 @@ describe('POST /api/feeds discovery timeout budgets', () => {
 
   beforeEach(async () => {
     testDb.reset();
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    clearFeedPreviewCache();
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { fetchRedditSource } = await import('#lib/server/sources/reddit.ts');
     vi.mocked(fetchFeed).mockReset();

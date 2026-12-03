@@ -43,8 +43,11 @@ describe('feed settings, refresh, and batch APIs', () => {
     testDb = createTestDb('feed-me-maybe-feeds-ops-api-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    clearFeedPreviewCache();
     pollerMocks.wakePoller.mockReset();
     pollerMocks.scheduleNextPoll.mockReset();
     fetcherMocks.fetchFeed.mockReset();
@@ -828,9 +831,17 @@ describe('feed settings, refresh, and batch APIs', () => {
       title: 'Notes Stream',
       description: 'Short updates',
       format: 'atom' as const,
-      items: [],
+      items: [
+        {
+          guid: 'note-1',
+          url: 'https://multi-edit.example/notes/1',
+          title: 'Cached Note 1',
+          categories: [],
+        },
+      ],
     };
 
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
     fetcherMocks.fetchFeed.mockResolvedValueOnce({
       ...postsResult,
       discoveredFeeds: [
@@ -838,18 +849,24 @@ describe('feed settings, refresh, and batch APIs', () => {
           url: 'https://multi-edit.example/posts.xml',
           linkTitle: 'Posts Stream',
           format: 'rss',
+          useProxy: false,
+          autoEnabledProxy: false,
           fetchResult: postsResult,
         },
         {
           url: 'https://multi-edit.example/taken.xml',
           linkTitle: 'Taken Stream',
           format: 'rss',
+          useProxy: false,
+          autoEnabledProxy: false,
           fetchResult: takenResult,
         },
         {
           url: 'https://multi-edit.example/notes.atom',
           linkTitle: 'Notes Stream',
           format: 'atom',
+          useProxy: true,
+          autoEnabledProxy: true,
           fetchResult: notesResult,
         },
       ],
@@ -902,8 +919,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       category: '',
     });
 
-    // Confirming the selected candidate saves the new URL and settings
-    fetcherMocks.fetchFeed.mockResolvedValueOnce(notesResult);
+    // Confirming the selected candidate reuses #265's parsed-feed cache with zero extra fetchFeed calls and preserves per-candidate proxy fallback
     const confirmRes = await PATCH(
       requestEvent(
         'PATCH',
@@ -915,12 +931,20 @@ describe('feed settings, refresh, and batch APIs', () => {
       ),
     );
     expect(confirmRes.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
     const confirmBody = await confirmRes.json();
     expect(confirmBody.feed).toMatchObject({
       url: 'https://multi-edit.example/notes.atom',
       title: 'Notes Stream',
       category: 'Updated',
+      use_proxy: 1,
     });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-editing'),
+    ).toBe(1);
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {

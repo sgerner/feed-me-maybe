@@ -15,6 +15,7 @@ import {
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import {
+  cacheDiscoveredFeedPreview,
   deleteCachedFeedPreview,
   getCachedFeedPreview,
   isFeedUrlAlreadySubscribed,
@@ -468,6 +469,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         url: string;
       }>;
       const existingUrls = new Set(existingRows.map((row) => row.url));
+      cacheDiscoveredFeedPreview({
+        requestedUrl: url,
+        discovered,
+        proxyBaseUrl,
+        nowMs,
+      });
 
       return Response.json(
         {

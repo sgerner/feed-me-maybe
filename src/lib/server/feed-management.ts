@@ -549,6 +549,8 @@ export type DiscoveredFeedCandidate = {
   mimeType?: string;
   siteUrl?: string;
   description?: string;
+  useProxy: boolean;
+  autoEnabledProxy: boolean;
   fetchResult: FetchResult;
 };
 
@@ -670,7 +672,8 @@ export async function discoverAndValidateFeedSource(input: {
   let result = await fetchFeed(url, {
     discover: true,
     proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
-    deadline: canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    fallbackProxyBaseUrl: canFallbackToProxy ? proxyBaseUrl : undefined,
+    deadline: overallDeadline,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
@@ -714,6 +717,8 @@ export async function discoverAndValidateFeedSource(input: {
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
         description: coerceText(entry.fetchResult.description) || undefined,
+        useProxy: Boolean(useProxy || entry.useProxy),
+        autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
         fetchResult: entry.fetchResult,
       });
     }
@@ -729,6 +734,8 @@ export async function discoverAndValidateFeedSource(input: {
         type: format,
         siteUrl: result.link,
         description: coerceText(result.description) || undefined,
+        useProxy,
+        autoEnabledProxy,
         fetchResult: result,
       },
     ];
@@ -741,8 +748,8 @@ export async function discoverAndValidateFeedSource(input: {
     sourceType: 'rss',
     normalizedUrl: primary.url,
     sourceMetadata: '{}',
-    useProxy,
-    autoEnabledProxy,
+    useProxy: primary.useProxy,
+    autoEnabledProxy: primary.autoEnabledProxy,
     fetchResult: primary.fetchResult,
     defaultTitle:
       primaryFeedTitle || (primary.title !== primary.url ? primary.title : ''),

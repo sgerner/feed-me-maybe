@@ -7,6 +7,11 @@ import {
   normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
+import {
+  cacheDiscoveredFeedPreview,
+  deleteCachedFeedPreview,
+  getCachedFeedPreview,
+} from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
@@ -209,6 +214,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   let urlChanged = false;
   let validatedUrlResult: FetchResult | null = null;
+  let consumedPreviewUrls: string[] = [];
+  let resolvedProxyBaseUrl: string | undefined;
   if (body.url !== undefined) {
     let url: string;
     try {
@@ -224,12 +231,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     if (url !== existing.url) {
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
+      resolvedProxyBaseUrl = proxyBaseUrl;
       const requestedUseProxy =
         typeof body.use_proxy === 'boolean'
           ? body.use_proxy
           : Boolean(existing.use_proxy);
       const explicitlyDisabledProxy =
         body.use_proxy === false && Boolean(existing.use_proxy);
+      const allowProxyFallback = !requestedUseProxy && !explicitlyDisabledProxy;
       const isReddit = isRedditUrl(url);
       if (
         (existing.source_type === 'reddit' || isReddit) &&
@@ -241,67 +250,107 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
 
-      const discovered = await discoverAndValidateFeedSource({
-        url,
-        proxyBaseUrl,
-        requestedUseProxy,
-        allowProxyFallback: !requestedUseProxy && !explicitlyDisabledProxy,
-      });
-      if (!discovered.ok) {
-        return Response.json({ error: discovered.error }, { status: 422 });
+      const cached = getCachedFeedPreview(url, proxyBaseUrl);
+      const canReuseCachedPreview =
+        cached !== null &&
+        (requestedUseProxy
+          ? cached.useProxy
+          : !cached.useProxy || allowProxyFallback);
+
+      let resolvedSourceType: 'reddit' | 'rss';
+      let resolvedSourceMetadata: string;
+      let resolvedAutoEnabledProxy: boolean;
+      let resolvedDefaultTitle: string;
+
+      if (canReuseCachedPreview && cached) {
+        consumedPreviewUrls = [url, cached.normalizedUrl];
+        url = cached.normalizedUrl;
+        validatedUrlResult = cached.fetchResult;
+        resolvedSourceType = cached.sourceType;
+        resolvedSourceMetadata = cached.sourceMetadata;
+        resolvedAutoEnabledProxy =
+          cached.autoEnabledProxy ||
+          (!requestedUseProxy && cached.useProxy && allowProxyFallback);
+        resolvedDefaultTitle = cached.defaultTitle;
+      } else {
+        const discovered = await discoverAndValidateFeedSource({
+          url,
+          proxyBaseUrl,
+          requestedUseProxy,
+          allowProxyFallback,
+        });
+        if (!discovered.ok) {
+          return Response.json({ error: discovered.error }, { status: 422 });
+        }
+
+        if (
+          discovered.sourceType === 'rss' &&
+          discovered.candidates.length > 1
+        ) {
+          const placeholders = discovered.candidates.map(() => '?').join(', ');
+          const existingRows = db
+            .prepare(
+              `SELECT url FROM feeds WHERE id != ? AND url IN (${placeholders})`,
+            )
+            .all(
+              params.id,
+              ...discovered.candidates.map((candidate) => candidate.url),
+            ) as Array<{ url: string }>;
+          const existingUrls = new Set(existingRows.map((row) => row.url));
+          cacheDiscoveredFeedPreview({
+            requestedUrl: url,
+            discovered,
+            proxyBaseUrl,
+          });
+
+          return Response.json(
+            {
+              candidates: discovered.candidates.map((candidate) => ({
+                url: candidate.url,
+                title: candidate.title,
+                type: candidate.type,
+                format: candidate.format,
+                ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+                ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
+                ...(candidate.description
+                  ? { description: candidate.description }
+                  : {}),
+                alreadySubscribed: existingUrls.has(candidate.url),
+              })),
+            },
+            { status: 200 },
+          );
+        }
+
+        consumedPreviewUrls = [url, discovered.normalizedUrl];
+        url = discovered.normalizedUrl;
+        validatedUrlResult = discovered.fetchResult;
+        resolvedSourceType = discovered.sourceType;
+        resolvedSourceMetadata = discovered.sourceMetadata;
+        resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
+        resolvedDefaultTitle = discovered.defaultTitle;
       }
 
-      if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
-        const placeholders = discovered.candidates.map(() => '?').join(', ');
-        const existingRows = db
-          .prepare(
-            `SELECT url FROM feeds WHERE id != ? AND url IN (${placeholders})`,
-          )
-          .all(
-            params.id,
-            ...discovered.candidates.map((candidate) => candidate.url),
-          ) as Array<{ url: string }>;
-        const existingUrls = new Set(existingRows.map((row) => row.url));
-
-        return Response.json(
-          {
-            candidates: discovered.candidates.map((candidate) => ({
-              url: candidate.url,
-              title: candidate.title,
-              type: candidate.type,
-              format: candidate.format,
-              ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-              ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
-              ...(candidate.description
-                ? { description: candidate.description }
-                : {}),
-              alreadySubscribed: existingUrls.has(candidate.url),
-            })),
-          },
-          { status: 200 },
-        );
-      }
-
-      url = discovered.normalizedUrl;
-      validatedUrlResult = discovered.fetchResult;
-      if (discovered.sourceType === 'reddit') {
+      if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
-        values.push(discovered.sourceMetadata);
+        values.push(resolvedSourceMetadata);
       }
-      if (discovered.autoEnabledProxy) {
+      if (resolvedAutoEnabledProxy) {
         nextUseProxy = true;
       }
       if (url !== existing.url) {
         urlChanged = true;
-        if (discovered.sourceType === 'rss') {
+        if (resolvedSourceType === 'rss') {
           updates.push('description = ?', 'site_url = ?', 'icon_url = ?');
           values.push(
-            coerceText(discovered.fetchResult.description),
-            discovered.fetchResult.link ?? '',
-            discovered.fetchResult.imageUrl ?? '',
+            coerceText(validatedUrlResult.description),
+            validatedUrlResult.link ?? '',
+            validatedUrlResult.imageUrl ?? '',
           );
         }
-        const discoveredTitle = coerceText(discovered.fetchResult.title);
+        const discoveredTitle =
+          coerceText(validatedUrlResult.title) ||
+          coerceText(resolvedDefaultTitle);
         if (!nextCustomTitle && discoveredTitle) {
           updates.push('title = ?');
           values.push(discoveredTitle);
@@ -320,8 +369,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
         values.push(
           url,
-          discovered.fetchResult.etag || null,
-          discovered.fetchResult.lastModified || null,
+          validatedUrlResult.etag || null,
+          validatedUrlResult.lastModified || null,
         );
       }
     }
@@ -428,6 +477,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
+  }
+
+  for (const previewUrl of consumedPreviewUrls) {
+    deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
   }
 
   if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {

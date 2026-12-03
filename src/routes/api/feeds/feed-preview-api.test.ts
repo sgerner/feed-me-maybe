@@ -601,6 +601,8 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
           linkTitle: 'Release Notes',
           mimeType: 'application/atom+xml',
           format: 'atom',
+          useProxy: true,
+          autoEnabledProxy: true,
           fetchResult: releasesResult,
         },
         {
@@ -674,12 +676,18 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         url: string;
         title: string;
         category: string;
+        use_proxy: number;
       }>;
     };
     expect(createdPayload.feeds).toHaveLength(2);
-    expect(createdPayload.feeds.map((f) => f.url)).toEqual([
-      'https://pub.example.com/essays.xml',
-      'https://pub.example.com/releases.atom',
+    expect(
+      createdPayload.feeds.map((f) => ({
+        url: f.url,
+        use_proxy: f.use_proxy,
+      })),
+    ).toEqual([
+      { url: 'https://pub.example.com/essays.xml', use_proxy: 0 },
+      { url: 'https://pub.example.com/releases.atom', use_proxy: 1 },
     ]);
     expect(
       createdPayload.feeds.every((f) => f.category === 'Engineering'),
