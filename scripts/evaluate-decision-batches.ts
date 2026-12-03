@@ -8,50 +8,54 @@
  *   node --experimental-strip-types scripts/evaluate-decision-batches.ts cohort.json batches.jsonl --batch-size 4
  */
 
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { JEV_DECISION_QUESTIONS } from '../src/lib/server/ai/decision-input.ts';
+import {
+  appendJsonl,
+  type BackoffCliFlags,
+  type BackoffOptions,
+  completedCallKeys,
+  computeRateLimitDelayMs,
+  consumeBackoffFlag,
+  createFailureTracker,
+  type EvaluationErrorRecord,
+  FORMAT_VERSION,
+  formatCliError,
+  formatEvaluationError,
+  isObject,
+  type JsonRecord,
+  type Label,
+  type ParsedCohortRow,
+  parseRetryAfterMs,
+  postSystemOne,
+  type Provider,
+  type ProviderConfig,
+  readCohortFile,
+  readJsonl,
+  readProviderKeys,
+  resolveBackoffSettings,
+  responseUsageTokens,
+  type RetryMeta,
+  sha256,
+  SYSTEMONE_PROVIDERS,
+  toBackoffOptions,
+} from './evaluation-common.ts';
 
-const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
-const JEV_MODEL = 'jev-latest';
-const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
-const SUBQ_MODEL = 'subq-snap-preview';
-const FORMAT_VERSION = 1;
-const REQUEST_TIMEOUT_MS = 30_000;
-const PROVIDERS = [
-  {
-    provider: 'jev',
-    model: JEV_MODEL,
-    endpoint: JEV_ENDPOINT,
-    keyFileEnv: 'JEV_API_KEY_FILE',
-  },
-  {
-    provider: 'subq',
-    model: SUBQ_MODEL,
-    endpoint: SUBQ_ENDPOINT,
-    keyFileEnv: 'SUBQ_API_KEY_FILE',
-  },
-] as const;
+export { type BackoffOptions, computeRateLimitDelayMs, parseRetryAfterMs };
 
-type Provider = (typeof PROVIDERS)[number]['provider'];
-type Label = 0 | 1 | null;
-type JsonRecord = Record<string, unknown>;
-type InputRow = {
-  id: string;
-  label: Label;
-  baseline: JsonRecord | null;
-  state: {
+type InputRow = ParsedCohortRow<
+  JsonRecord | null,
+  {
     reader_profile: JsonRecord;
     candidate: JsonRecord;
-  };
-};
+  }
+>;
 type ProfileGroup = {
   profileHash: string;
   readerProfile: JsonRecord;
   rows: InputRow[];
 };
-type ProviderConfig = (typeof PROVIDERS)[number];
 type BatchRowScore = {
   rowId: string;
   label: Label;
@@ -82,20 +86,8 @@ type BatchRecord = {
   responseBytes: number | null;
   usageTokens: Record<string, number> | null;
   rows: BatchRowScore[];
-  error?: { name: string; message: string; status?: number };
+  error?: EvaluationErrorRecord;
 };
-
-function isObject(value: unknown): value is JsonRecord {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function sha256(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
@@ -112,49 +104,18 @@ function readCohort(path: string): {
   rows: InputRow[];
   hash: string;
 } {
-  const source = readFileSync(path, 'utf8');
-  let value: unknown;
-  try {
-    value = JSON.parse(source);
-  } catch (error) {
-    throw new Error(`Input is not valid JSON: ${errorMessage(error)}`, {
-      cause: error,
-    });
-  }
-  if (!isObject(value) || !Array.isArray(value.rows)) {
-    throw new Error('Input must be an object with a rows array');
-  }
-
-  const ids = new Set<string>();
-  const rows = value.rows.map((raw, index): InputRow => {
-    if (!isObject(raw)) throw new Error(`rows[${index}] must be an object`);
-    const id = String(raw.id ?? '').trim();
-    if (!id) throw new Error(`rows[${index}].id must be non-empty`);
-    if (ids.has(id)) throw new Error(`Duplicate row id: ${id}`);
-    ids.add(id);
-    if (raw.label !== null && raw.label !== 0 && raw.label !== 1) {
-      throw new Error(`rows[${index}].label must be 0, 1, or null`);
-    }
-    if (
-      !isObject(raw.state) ||
-      !isObject(raw.state.reader_profile) ||
-      !isObject(raw.state.candidate)
-    ) {
-      throw new Error(
-        `rows[${index}].state must contain reader_profile and candidate objects`,
-      );
-    }
-    return {
-      id,
-      label: raw.label,
-      baseline: isObject(raw.baseline) ? raw.baseline : null,
-      state: {
-        reader_profile: raw.state.reader_profile,
-        candidate: raw.state.candidate,
-      },
-    };
+  const { rows, hash } = readCohortFile<
+    JsonRecord | null,
+    { reader_profile: JsonRecord; candidate: JsonRecord }
+  >(path, {
+    parseBaseline: (rawBaseline) =>
+      isObject(rawBaseline) ? rawBaseline : null,
+    parseState: (rawState) => ({
+      reader_profile: rawState.reader_profile,
+      candidate: rawState.candidate,
+    }),
   });
-  return { rows, hash: sha256(source) };
+  return { rows, hash };
 }
 
 function groupByProfile(rows: InputRow[]): ProfileGroup[] {
@@ -170,18 +131,6 @@ function groupByProfile(rows: InputRow[]): ProfileGroup[] {
     groups.set(profileHash, group);
   }
   return [...groups.values()];
-}
-
-function readKeyFromFile(
-  envName: 'JEV_API_KEY_FILE' | 'SUBQ_API_KEY_FILE',
-): string {
-  const path = process.env[envName]?.trim();
-  if (!path) {
-    throw new Error(`${envName} must point to a file containing the API key`);
-  }
-  const key = readFileSync(path, 'utf8').trim();
-  if (!key) throw new Error(`${envName} points to an empty API key file`);
-  return key;
 }
 
 function batchQuestions(candidateKeys: string[]): JsonRecord {
@@ -211,23 +160,6 @@ function makeRequest(group: ProfileGroup, rows: InputRow[], model: string) {
     questions: batchQuestions(candidateKeys),
   };
   return { body, candidateKeys, serialized: JSON.stringify(body) };
-}
-
-function responseUsageTokens(data: unknown): Record<string, number> | null {
-  if (!isObject(data) || !isObject(data.usage)) return null;
-  const tokens: Record<string, number> = {};
-  for (const [key, value] of Object.entries(data.usage)) {
-    if (!/token/i.test(key)) continue;
-    if (
-      typeof value !== 'number' &&
-      (typeof value !== 'string' || !value.trim())
-    ) {
-      continue;
-    }
-    const number = Number(value);
-    if (Number.isFinite(number)) tokens[key] = number;
-  }
-  return Object.keys(tokens).length ? tokens : null;
 }
 
 function blankRows(rows: InputRow[], candidateKeys: string[]): BatchRowScore[] {
@@ -270,58 +202,7 @@ function fillScores(
   }
 }
 
-function safeMessage(error: unknown, apiKey: string): string {
-  return errorMessage(error)
-    .replaceAll(apiKey, '[redacted]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 400);
-}
-
-function readJsonl(path: string): JsonRecord[] {
-  if (!existsSync(path)) return [];
-  const records: JsonRecord[] = [];
-  readFileSync(path, 'utf8')
-    .split(/\r?\n/)
-    .forEach((line, index) => {
-      if (!line.trim()) return;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (isObject(parsed)) records.push(parsed);
-      } catch (error) {
-        throw new Error(
-          `Invalid JSONL at ${path}:${index + 1}: ${errorMessage(error)}`,
-          { cause: error },
-        );
-      }
-    });
-  return records;
-}
-
-function appendJsonl(path: string, record: JsonRecord): void {
-  mkdirSync(dirname(resolve(path)), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(record)}\n`, 'utf8');
-}
-
-function completedBatchKeys(
-  records: JsonRecord[],
-  cohortHash: string,
-): Set<string> {
-  return new Set(
-    records
-      .filter(
-        (record) =>
-          record.recordType === 'batch' &&
-          record.cohortHash === cohortHash &&
-          record.experimentHash === EXPERIMENT_HASH &&
-          record.status === 'ok' &&
-          typeof record.callKey === 'string',
-      )
-      .map((record) => String(record.callKey)),
-  );
-}
-
-async function callBatch(
+export async function callBatch(
   group: ProfileGroup,
   rows: InputRow[],
   candidateKeys: string[],
@@ -334,7 +215,10 @@ async function callBatch(
   batchSize: number,
   config: ProviderConfig,
   apiKey: string,
+  options: BackoffOptions = {},
+  retryMeta?: RetryMeta,
 ): Promise<BatchRecord> {
+  const settings = resolveBackoffSettings({}, options);
   const startedAt = Date.now();
   const record: BatchRecord = {
     recordType: 'batch',
@@ -362,46 +246,23 @@ async function callBatch(
   };
 
   try {
-    const response = await fetch(config.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+    const { data } = await postSystemOne({
+      endpoint: config.endpoint,
+      apiKey,
       body: serializedBody,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      settings,
+      retryMeta,
+      onResponseBytes: (bytes) => {
+        record.responseBytes = bytes;
+      },
     });
-    const responseText = await response.text();
-    record.responseBytes = Buffer.byteLength(responseText, 'utf8');
-    if (!response.ok) {
-      const error = new Error(`HTTP ${response.status}`);
-      Object.assign(error, { status: response.status });
-      throw error;
-    }
-
-    let data: unknown;
-    try {
-      data = JSON.parse(responseText);
-    } catch {
-      throw new Error(
-        'API returned a successful response that was not valid JSON',
-      );
-    }
     record.usageTokens = responseUsageTokens(data);
     record.resolvedModel =
       isObject(data) && typeof data.model === 'string' ? data.model : null;
     fillScores(data, candidateKeys, record.rows);
     record.status = 'ok';
   } catch (error) {
-    const status =
-      isObject(error) && typeof error.status === 'number'
-        ? error.status
-        : undefined;
-    record.error = {
-      name: error instanceof Error ? error.name : 'Error',
-      message: safeMessage(error, apiKey),
-      ...(status === undefined ? {} : { status }),
-    };
+    record.error = formatEvaluationError(error, [apiKey]);
   }
   record.latencyMs = Date.now() - startedAt;
   return record;
@@ -413,10 +274,17 @@ function parseArgs(args: string[]) {
   }
   const positionals: string[] = [];
   let batchSize: 4 | 8 = 4;
+  const backoffFlags: BackoffCliFlags = {
+    backoffBaseMs: null,
+    maxBackoffMs: null,
+  };
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     const inlineBatchSize = argument.match(/^--batch-size=(\d+)$/);
-    if (argument === '--batch-size' || inlineBatchSize) {
+    const nextIndex = consumeBackoffFlag(args, index, backoffFlags);
+    if (nextIndex !== null) {
+      index = nextIndex;
+    } else if (argument === '--batch-size' || inlineBatchSize) {
       const value = Number(
         inlineBatchSize ? inlineBatchSize[1] : args[++index],
       );
@@ -438,6 +306,8 @@ function parseArgs(args: string[]) {
     inputPath: positionals[0],
     outputPath: positionals[1],
     batchSize,
+    backoffBaseMs: backoffFlags.backoffBaseMs,
+    maxBackoffMs: backoffFlags.maxBackoffMs,
   };
 }
 
@@ -445,7 +315,7 @@ function printHelp(): void {
   process.stdout.write(
     [
       'Usage:',
-      '  node --experimental-strip-types scripts/evaluate-decision-batches.ts INPUT.json OUTPUT.jsonl [--batch-size 4|8]',
+      '  node --experimental-strip-types scripts/evaluate-decision-batches.ts INPUT.json OUTPUT.jsonl [--batch-size 4|8] [--backoff-base-ms MS] [--max-backoff-ms MS]',
       '',
       'The input rows must contain transformed compact_packed reader profiles and candidates.',
       'Rows are grouped by reader-profile hash; a request never mixes profile groups.',
@@ -455,10 +325,10 @@ function printHelp(): void {
   );
 }
 
-const EXPERIMENT_HASH = sha256(
+export const EXPERIMENT_HASH = sha256(
   stableJson({
     formatVersion: FORMAT_VERSION,
-    models: PROVIDERS.map(({ provider, model, endpoint }) => ({
+    models: SYSTEMONE_PROVIDERS.map(({ provider, model, endpoint }) => ({
       provider,
       model,
       endpoint,
@@ -470,23 +340,30 @@ const EXPERIMENT_HASH = sha256(
   }),
 );
 
-async function run(args: string[]): Promise<void> {
+export async function run(
+  args: string[],
+  options: BackoffOptions = {},
+): Promise<void> {
   const parsed = parseArgs(args);
   if (parsed.help) {
     printHelp();
     return;
   }
 
+  const settings = resolveBackoffSettings(parsed, options);
+  const effectiveOptions = toBackoffOptions(settings);
   const inputPath = resolve(parsed.inputPath);
   const outputPath = resolve(parsed.outputPath);
   const { rows, hash: cohortHash } = readCohort(inputPath);
   const profileGroups = groupByProfile(rows);
-  const keys = {
-    jev: readKeyFromFile('JEV_API_KEY_FILE'),
-    subq: readKeyFromFile('SUBQ_API_KEY_FILE'),
-  };
+  const keys = readProviderKeys();
   const existing = readJsonl(outputPath);
-  const completed = completedBatchKeys(existing, cohortHash);
+  const completed = completedCallKeys(
+    existing,
+    'batch',
+    cohortHash,
+    EXPERIMENT_HASH,
+  );
   appendJsonl(outputPath, {
     recordType: 'run',
     formatVersion: FORMAT_VERSION,
@@ -494,7 +371,7 @@ async function run(args: string[]): Promise<void> {
     experimentHash: EXPERIMENT_HASH,
     startedAt: new Date().toISOString(),
     batchSize: parsed.batchSize,
-    providers: PROVIDERS.map(({ provider, model, endpoint }) => ({
+    providers: SYSTEMONE_PROVIDERS.map(({ provider, model, endpoint }) => ({
       provider,
       model,
       endpoint,
@@ -503,7 +380,7 @@ async function run(args: string[]): Promise<void> {
     profileGroupCount: profileGroups.length,
   });
 
-  let failures = 0;
+  const failureTracker = createFailureTracker(settings, 'batch');
   let fatalError: string | null = null;
   groupsLoop: for (
     let groupIndex = 0;
@@ -517,7 +394,7 @@ async function run(args: string[]): Promise<void> {
       offset += parsed.batchSize, batchIndex += 1
     ) {
       const batchRows = group.rows.slice(offset, offset + parsed.batchSize);
-      for (const config of PROVIDERS) {
+      for (const config of SYSTEMONE_PROVIDERS) {
         const { body, candidateKeys } = makeRequest(
           group,
           batchRows,
@@ -539,6 +416,8 @@ async function run(args: string[]): Promise<void> {
         );
         if (completed.has(callKey)) continue;
 
+        await failureTracker.waitForCooldown(config.provider);
+        const retryMeta: RetryMeta = {};
         const record = await callBatch(
           group,
           batchRows,
@@ -552,6 +431,8 @@ async function run(args: string[]): Promise<void> {
           parsed.batchSize,
           config,
           keys[config.provider],
+          effectiveOptions,
+          retryMeta,
         );
         appendJsonl(outputPath, record as unknown as JsonRecord);
         const summary = `${record.status.toUpperCase()} ${record.provider} group=${groupIndex} batch=${batchIndex} rows=${batchRows.length} ${record.latencyMs}ms ${record.requestBytes} bytes`;
@@ -560,29 +441,21 @@ async function run(args: string[]): Promise<void> {
         );
         if (record.status === 'ok') {
           completed.add(callKey);
+          failureTracker.recordSuccess(config.provider);
           continue;
         }
 
-        failures += 1;
-        const status = record.error?.status;
-        if (status === 401 || status === 403) {
-          fatalError = `${record.provider} authentication failed with HTTP ${status}; stopped before further calls`;
-          break groupsLoop;
-        }
-        if (
-          status !== undefined &&
-          status >= 400 &&
-          status < 500 &&
-          status !== 408 &&
-          status !== 429
-        ) {
-          fatalError = `${record.provider} returned HTTP ${status}; stopped before further calls`;
-          break groupsLoop;
-        }
+        fatalError = failureTracker.recordFailure(
+          config.provider,
+          record.error?.status,
+          retryMeta,
+        );
+        if (fatalError) break groupsLoop;
       }
     }
   }
 
+  const failures = failureTracker.failures;
   process.stdout.write(
     `Recorded ${failures} failed batch call(s); rerun to resume missing successful batches.\n`,
   );
@@ -591,7 +464,15 @@ async function run(args: string[]): Promise<void> {
     throw new Error(`${failures} batch call(s) failed and were recorded`);
 }
 
-run(process.argv.slice(2)).catch((error) => {
-  process.stderr.write(`evaluate-decision-batches: ${errorMessage(error)}\n`);
-  process.exitCode = 1;
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  run(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(
+      `evaluate-decision-batches: ${formatCliError(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}
