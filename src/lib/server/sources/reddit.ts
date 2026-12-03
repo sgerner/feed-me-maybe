@@ -1,5 +1,6 @@
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
 import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
+import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
   areEquivalentRedditTargetUrls,
   buildCaughtFetchErrorResult,
@@ -9,6 +10,7 @@ import {
   readRetryAt,
   type FetchResult,
   type FetchedItem,
+  type RawFetchedBodies,
 } from '#lib/server/feed/fetcher.ts';
 import {
   MAX_JSON_RESPONSE_BYTES,
@@ -16,12 +18,12 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
+import { stripHtml, truncateSummary } from '#lib/server/normalization.ts';
 import {
   decodeHtmlEntities,
-  stripHtml,
-  truncateSummary,
-} from '#lib/server/normalization.ts';
-import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  formatContent,
+  sanitizeHtml,
+} from '#lib/utils/format.ts';
 
 export { isRedditUrl };
 
@@ -299,6 +301,72 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
   }
 }
 
+const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
+
+function getRedditRawBodies(item: FetchedItem): RawFetchedBodies | undefined {
+  if (typeof feedFetcher.getRawFetchedItemBodies === 'function') {
+    return feedFetcher.getRawFetchedItemBodies(item);
+  }
+  return (item as FetchedItem & { [RAW_FETCHED_BODIES]?: RawFetchedBodies })[
+    RAW_FETCHED_BODIES
+  ];
+}
+
+function attachRedditLazyBodies(
+  item: Omit<FetchedItem, 'summary' | 'content'>,
+  bodies: RawFetchedBodies,
+  renderers: {
+    renderSummary: () => string | undefined;
+    renderContent: () => string | undefined;
+  },
+): FetchedItem {
+  let sanitizedSummary: string | undefined;
+  let summaryComputed = false;
+  let sanitizedContent: string | undefined;
+  let contentComputed = false;
+  const target = { ...item } as FetchedItem & {
+    [RAW_FETCHED_BODIES]?: RawFetchedBodies;
+  };
+  Object.defineProperty(target, RAW_FETCHED_BODIES, {
+    value: bodies,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperties(target, {
+    summary: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!summaryComputed) {
+          summaryComputed = true;
+          sanitizedSummary = renderers.renderSummary();
+        }
+        return sanitizedSummary;
+      },
+      set(value: string | undefined) {
+        summaryComputed = true;
+        sanitizedSummary = value;
+      },
+    },
+    content: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!contentComputed) {
+          contentComputed = true;
+          sanitizedContent = renderers.renderContent();
+        }
+        return sanitizedContent;
+      },
+      set(value: string | undefined) {
+        contentComputed = true;
+        sanitizedContent = value;
+      },
+    },
+  });
+  return target;
+}
+
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
   return truncateSummary(text);
@@ -516,7 +584,21 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     '';
 
   const baseUrl = permalink || 'https://www.reddit.com';
-  const cleanContent = renderRedditBody(post, baseUrl);
+  const rawHtmlCandidate =
+    stripHtmlOrDecode(post?.selftext_html) ||
+    stripHtmlOrDecode(post?.body_html) ||
+    '';
+  const rawMarkdown =
+    (typeof post?.selftext === 'string' && post.selftext.trim()
+      ? post.selftext
+      : '') ||
+    (typeof post?.body === 'string' && post.body.trim() ? post.body : '');
+  const rawBodySource = rawHtmlCandidate || rawMarkdown;
+  const hasUsableBody = Boolean(
+    rawBodySource &&
+    (stripHtml(rawBodySource) ||
+      /<(?:img|video|picture|figure|svg)\b/i.test(rawBodySource)),
+  );
 
   const rawAuthor =
     typeof post.author === 'string'
@@ -559,12 +641,27 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
             : 'Reddit comment'
       : '(untitled Reddit post)');
 
-  const cleanSummary = cleanContent
-    ? cleanContent
-    : title
-      ? sanitizeHtml(escapeTextForHtml(title), baseUrl)
-      : '';
-  const summary = cleanSummary ? capSummary(cleanSummary) : undefined;
+  const rawContent = hasUsableBody ? rawBodySource : '';
+  const rawSummary = rawContent || title || '';
+
+  let renderedBodyComputed = false;
+  let renderedBody: string | undefined;
+  const getRenderedContent = (): string | undefined => {
+    if (!renderedBodyComputed) {
+      renderedBodyComputed = true;
+      renderedBody = renderRedditBody(post, baseUrl);
+    }
+    return renderedBody;
+  };
+  const getRenderedSummary = (): string | undefined => {
+    const cleanContent = getRenderedContent();
+    const cleanSummary = cleanContent
+      ? cleanContent
+      : title
+        ? sanitizeHtml(escapeTextForHtml(title), baseUrl)
+        : '';
+    return cleanSummary ? capSummary(cleanSummary) : undefined;
+  };
 
   const categories: string[] = [];
   if (decodedSubreddit) categories.push(`r/${decodedSubreddit}`);
@@ -588,28 +685,38 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       : undefined;
 
   const bodyOrigin: ArticleBodyOrigin =
-    cleanContent && !externalUrl
+    hasUsableBody && !externalUrl
       ? 'full'
-      : cleanContent || summary
+      : hasUsableBody || Boolean(title)
         ? 'summary'
         : 'empty';
 
-  return {
-    guid: resolveRedditFullname(post, normalizedKind, isComment),
-    url: permalink,
-    title,
-    author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
-    summary,
-    content: cleanContent,
-    bodyOrigin,
-    imageUrl: extractBestRedditImage(post),
-    externalUrl,
-    commentsUrl,
-    categories,
-    publishedAt: post.created_utc
-      ? new Date(post.created_utc * 1000)
-      : undefined,
-  };
+  return attachRedditLazyBodies(
+    {
+      guid: resolveRedditFullname(post, normalizedKind, isComment),
+      url: permalink,
+      title,
+      author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
+      bodyOrigin,
+      imageUrl: extractBestRedditImage(post),
+      externalUrl,
+      commentsUrl,
+      categories,
+      publishedAt: post.created_utc
+        ? new Date(post.created_utc * 1000)
+        : undefined,
+    },
+    {
+      rawSummary,
+      summaryBase: baseUrl,
+      rawContent,
+      contentBase: baseUrl,
+    },
+    {
+      renderSummary: getRenderedSummary,
+      renderContent: getRenderedContent,
+    },
+  );
 }
 
 function extractCommentsPreview(commentsListing: any): any[] | undefined {
@@ -645,7 +752,7 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
     const postChild = postListing?.data?.children?.[0];
     const post = postChild?.data;
     if (post) {
-      const item = parseRedditPost(post, postChild?.kind);
+      let item = parseRedditPost(post, postChild?.kind);
       const comments = extractCommentsPreview(commentsListing);
       if (comments) {
         const commentsText = comments
@@ -663,17 +770,58 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
           .filter(Boolean)
           .join('\n---\n');
         if (commentsText) {
-          const combined = [
-            item.summary,
+          const existingBodies = getRedditRawBodies(item);
+          const baseUrl =
+            existingBodies?.summaryBase || item.url || 'https://www.reddit.com';
+          const baseSummary = existingBodies?.rawSummary
+            ? capSummary(existingBodies.rawSummary)
+            : '';
+          const combinedRawSummary = [
+            baseSummary,
             'Top comments:',
-            renderRedditMarkdown(
-              commentsText,
-              item.url || 'https://www.reddit.com',
-            ),
+            commentsText,
           ]
             .filter(Boolean)
             .join('\n\n');
-          item.summary = capSummary(combined);
+          const postItem = item;
+          item = attachRedditLazyBodies(
+            {
+              guid: postItem.guid,
+              url: postItem.url,
+              title: postItem.title,
+              author: postItem.author,
+              bodyOrigin: postItem.bodyOrigin === 'full' ? 'full' : 'summary',
+              imageUrl: postItem.imageUrl,
+              externalUrl: postItem.externalUrl,
+              commentsUrl: postItem.commentsUrl,
+              categories: postItem.categories,
+              publishedAt: postItem.publishedAt,
+            },
+            {
+              rawSummary: combinedRawSummary,
+              summaryBase: baseUrl,
+              rawContent: existingBodies?.rawContent || '',
+              contentBase: existingBodies?.contentBase || baseUrl,
+            },
+            {
+              renderContent: () => postItem.content,
+              renderSummary: () => {
+                const renderedPostSummary = postItem.summary || '';
+                const renderedComments = renderRedditMarkdown(
+                  commentsText,
+                  baseUrl,
+                );
+                const combined = [
+                  renderedPostSummary,
+                  'Top comments:',
+                  renderedComments,
+                ]
+                  .filter(Boolean)
+                  .join('\n\n');
+                return combined ? capSummary(combined) : undefined;
+              },
+            },
+          );
         }
       }
       items.push(item);

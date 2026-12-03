@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
+  cancelActiveFetchLogsForFeeds,
   discoverAndValidateFeedSource,
   getFeedHealth,
   isGenericFeedFormatLabel,
@@ -465,12 +466,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         if (!result.changes) return 0;
 
         if (disabledNow) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
         }
 
         if (urlChanged) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           // Retry delays belong to the previous subscription URL.
           db.prepare(
             `UPDATE jobs SET status = 'completed', completed_at = ?

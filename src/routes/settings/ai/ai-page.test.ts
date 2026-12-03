@@ -780,4 +780,233 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     );
     expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
   });
+
+  it('isolates customBaseUrl across provider switches, restores savedCustomBaseUrl when returning, and sends confirmCustomBaseUrl when edited', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-openai-gw',
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://openai-gateway.example/v1',
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-updated',
+                provider_id: body.providerId,
+                model_id: body.modelId,
+                custom_base_url:
+                  typeof body.customBaseUrl === 'string' && body.customBaseUrl
+                    ? body.customBaseUrl
+                    : null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+          };
+        },
+      });
+
+    const getCustomBaseInput = () =>
+      Array.from(target.querySelectorAll('input[type="url"]'))[0] as
+        HTMLInputElement | undefined;
+    expect(getCustomBaseInput()?.value).toBe(
+      'https://openai-gateway.example/v1',
+    );
+
+    // Switch to Anthropic: clears OpenAI's custom_base_url so it does not bleed across providers
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(getCustomBaseInput()?.value).toBe('');
+
+    // Switch back to OpenAI: restores OpenAI's saved custom_base_url
+    typeQuery('gpt-model-02');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(getCustomBaseInput()?.value).toBe(
+      'https://openai-gateway.example/v1',
+    );
+
+    // Switch to Anthropic again, enter credential + new custom URL, and save -> sends confirmCustomBaseUrl: true
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const envInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement;
+    envInput.value = 'sk-ant-123';
+    envInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const urlInput = getCustomBaseInput()!;
+    urlInput.value = 'https://anthropic-proxy.example/v1';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Save Configuration',
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toBeDefined();
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-5-haiku',
+        config: { ANTHROPIC_API_KEY: 'sk-ant-123' },
+        customBaseUrl: 'https://anthropic-proxy.example/v1',
+        confirmCustomBaseUrl: true,
+      },
+    ]);
+  });
+
+  it('shows optional credential placeholders for loopback endpoints across API-key and env-var providers without missing-key warnings', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-loopback-keyless',
+              provider_id: 'openai',
+              model_id: 'llama3.2:latest',
+              custom_base_url: 'http://127.0.0.1:11434/v1',
+              enabled: 1,
+              has_api_key: false,
+              model_available: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+        },
+      });
+
+    // Keyless loopback config shows optional placeholder and does NOT warn about missing stored credentials
+    expect(target.textContent).not.toContain(
+      'Stored credentials could not be read',
+    );
+    const openAiCredInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    expect(openAiCredInput?.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+
+    // Switching to Anthropic and typing a loopback URL updates env-var placeholder to Optional for loopback endpoints and saves without a key
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const anthropicCredInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement;
+    expect(anthropicCredInput.getAttribute('placeholder')).toBe(
+      'Enter value...',
+    );
+
+    const urlInput = target.querySelector(
+      'input[type="url"]',
+    ) as HTMLInputElement;
+    urlInput.value = 'http://localhost:11434/v1';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    expect(anthropicCredInput.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Save Configuration',
+    ) as HTMLButtonElement;
+    saveButton.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-5-haiku',
+        config: {},
+        customBaseUrl: 'http://localhost:11434/v1',
+        confirmCustomBaseUrl: true,
+      },
+    ]);
+  });
+
+  it('supports custom model overrides without customBaseUrl and clears custom model input cleanly', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, input, Event } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-custom-no-url',
+              provider_id: 'openai',
+              model_id: 'ft:gpt-4o-mini:acme:1',
+              custom_base_url: null,
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+        },
+      },
+    );
+
+    const customModelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('ft:gpt-4o-mini:acme:1');
+    expect(customModelInput.value).toBe('ft:gpt-4o-mini:acme:1');
+
+    // Editing custom model ID to a different unlisted model while customBaseUrl remains empty submits the new custom model ID
+    customModelInput.value = 'ft:gpt-4o-mini:acme:2';
+    customModelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Save Configuration',
+    ) as HTMLButtonElement;
+    saveButton.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies[0]).toEqual({
+      providerId: 'openai',
+      modelId: 'ft:gpt-4o-mini:acme:2',
+      config: {},
+      customBaseUrl: '',
+    });
+  });
 });
