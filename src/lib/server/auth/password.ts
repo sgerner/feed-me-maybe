@@ -26,7 +26,3 @@ function timingSafeEqual(a: string, b: string): boolean {
   }
   return crypto.timingSafeEqual(encodedA, encodedB);
 }
-
-export function isPasswordSet(): boolean {
-  return Boolean(getAppPassword());
-}

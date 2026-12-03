@@ -79,6 +79,7 @@ export const articles = sqliteTable(
     bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),
@@ -152,6 +153,12 @@ export const articles = sqliteTable(
     ];
   },
 );
+
+// ── Article Search FTS5 Row-Key Map ──
+export const articleSearchMap = sqliteTable('article_search_map', {
+  ftsRowid: integer('fts_rowid').primaryKey({ autoIncrement: true }),
+  articleId: text('article_id').notNull().unique(),
+});
 
 // ── Article AI Metadata ──
 export const articleAiMetadata = sqliteTable('article_ai_metadata', {
@@ -273,6 +280,11 @@ export const jobs = sqliteTable(
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_article_lookup').on(
+        table.type,
+        jobArticleIdExpr,
+        table.status,
+      ),
       index('idx_jobs_active_article_lookup')
         .on(table.type, jobArticleIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),

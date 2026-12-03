@@ -58,30 +58,71 @@ docker start feed-me-maybe
 
 Use the SQLite backup API through the app's installed `better-sqlite3` package
 to perform an online backup without stopping the container. The runtime image
-does not include the `sqlite3` command-line program.
+does not include the `sqlite3` command-line program. Each invocation uses its
+own staging directory. The staged copy switches to `journal_mode = DELETE`
+so the resulting standalone snapshot can be verified from a read-only mount.
 
-```bash
-# Perform the online backup inside the running container
-docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); await db.backup('/tmp/feed-me-maybe.backup.db'); db.close();"
+Save the following as `backup-feed-me-maybe.sh` and run
+`sh backup-feed-me-maybe.sh ./backups`. Set `CONTAINER` if your container has a
+different name.
 
-# Copy the backup out of the container
-docker cp feed-me-maybe:/tmp/feed-me-maybe.backup.db ./feed-me-maybe-$(date +%Y%m%d).db
-docker exec feed-me-maybe rm -f /tmp/feed-me-maybe.backup.db
+```sh
+#!/bin/sh
+set -eu
+
+container=${CONTAINER:-feed-me-maybe}
+backup_dir=${1:-.}
+mkdir -p "$backup_dir"
+destination="$backup_dir/feed-me-maybe-$(date +%Y%m%d-%H%M%S).db"
+local_stage=$(mktemp "$backup_dir/.feed-me-maybe.XXXXXXXX")
+remote_stage=''
+cleanup() {
+  rm -f -- "$local_stage"
+  if [ -n "$remote_stage" ]; then
+    docker exec "$container" rm -rf -- "$remote_stage"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+remote_stage=$(docker exec "$container" mktemp -d /tmp/feed-me-maybe-backup.XXXXXXXX)
+docker exec -i -e BACKUP_TARGET="$remote_stage/snapshot.db" "$container" \
+  node --input-type=module <<'JS'
+import Database from 'better-sqlite3';
+
+const target = process.env.BACKUP_TARGET;
+const source = new Database('/app/data/feed-me-maybe.db', { readonly: true });
+try {
+  await source.backup(target);
+} finally {
+  source.close();
+}
+const staged = new Database(target);
+try {
+  if (staged.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+    throw new Error('Could not set rollback journal mode on the backup');
+  }
+} finally {
+  staged.close();
+}
+JS
+docker cp "$container:$remote_stage/snapshot.db" "$local_stage"
+# Publish only a complete snapshot. A concurrent run keeps its own output.
+if ! ln "$local_stage" "$destination"; then
+  echo "Could not publish backup at $destination" >&2
+  exit 1
+fi
 ```
 
 ### Method 4: Automated Cron Backup
 
-Add a cron job to back up the database daily:
+Save the script above at `/usr/local/bin/backup-feed-me-maybe.sh` or adjust the
+path below. Add this line with `crontab -e` to back up daily at 2 AM and retain
+30 days of backups.
 
-```bash
-# Edit crontab
-crontab -e
-
-# Add this line (daily backup at 2 AM)
-0 2 * * * docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); await db.backup('/tmp/feed-me-maybe.backup.db'); db.close();" && docker cp feed-me-maybe:/tmp/feed-me-maybe.backup.db /backups/feed-me-maybe-$(date +\%Y\%m\%d).db && docker exec feed-me-maybe rm -f /tmp/feed-me-maybe.backup.db && find /backups -name "feed-me-maybe-*.db" -mtime +30 -delete
+```cron
+0 2 * * * /bin/sh /usr/local/bin/backup-feed-me-maybe.sh /backups && find /backups -name 'feed-me-maybe-*.db' -mtime +30 -delete
 ```
-
-This keeps 30 days of backups and removes older ones automatically.
 
 ## Restore Procedure
 
@@ -89,8 +130,10 @@ Stop every process using the destination database and keep it stopped until
 the restore completes. Keep a separate copy of the current database and any
 matching WAL file before replacing them. A WAL is part of its original
 database snapshot and must never be reused with a standalone backup. The
-restore commands set ownership to UID and GID 1000 for the standard image’s
-`node` user. Adjust those IDs if you run the container with a custom user.
+restore commands set ownership on `/app/data` recursively to UID and GID 1000
+for the standard image’s `node` user so fresh host bind mounts allow WAL and
+SHM file creation on startup. Adjust those IDs if you run the container with a
+custom user.
 
 ### From File Copy
 
@@ -98,18 +141,19 @@ restore commands set ownership to UID and GID 1000 for the standard image’s
 # Stop the container
 docker stop feed-me-maybe
 
-# Copy the backup into the volume
+# Copy the backup into the volume (use the -%H%M%S folder created during backup)
 docker run --rm \
   --volumes-from feed-me-maybe \
-  -v "$(pwd)/backups/feed-me-maybe-20250101:/source:ro" \
+  -v "$(pwd)/backups/feed-me-maybe-20250101-120000:/source:ro" \
   alpine sh -ec 'test -s /source/feed-me-maybe.db
+    mkdir -p /app/data
     cp /source/feed-me-maybe.db /app/data/feed-me-maybe.db.restore
     rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
     mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
     if [ -f /source/feed-me-maybe.db-wal ]; then
       cp /source/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-wal
     fi
-    chown 1000:1000 /app/data/feed-me-maybe.db*'
+    chown -R 1000:1000 /app/data'
 
 # Start the container
 docker start feed-me-maybe
@@ -126,10 +170,11 @@ docker run --rm \
   --volumes-from feed-me-maybe \
   -v "$(pwd)/feed-me-maybe-20250101.db:/backup.db:ro" \
   alpine sh -ec 'test -s /backup.db
+    mkdir -p /app/data
     cp /backup.db /app/data/feed-me-maybe.db.restore
     rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
     mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
-    chown 1000:1000 /app/data/feed-me-maybe.db'
+    chown -R 1000:1000 /app/data'
 
 # Start the container
 docker start feed-me-maybe
@@ -144,11 +189,18 @@ credentials remain readable.
 ```bash
 # Stop the dev server (Ctrl+C)
 
-# Restore from backup
-cp /path/to/backup/feed-me-maybe-20250101.db ./data/feed-me-maybe.db
+# Point to either a file-copy backup's feed-me-maybe.db or a standalone .db backup
+backup_db="/path/to/backups/feed-me-maybe-20250101-120000/feed-me-maybe.db"
+test -s "$backup_db"
+mkdir -p ./data
 
-# Remove stale WAL/SHM files
+# Clear stale WAL/SHM sidecars first, then copy the database and any matching WAL
 rm -f ./data/feed-me-maybe.db-wal ./data/feed-me-maybe.db-shm
+cp "$backup_db" ./data/feed-me-maybe.db.restore
+mv ./data/feed-me-maybe.db.restore ./data/feed-me-maybe.db
+if [ -f "${backup_db}-wal" ]; then
+  cp "${backup_db}-wal" ./data/feed-me-maybe.db-wal
+fi
 
 # Restart the dev server
 npm run dev
@@ -156,16 +208,131 @@ npm run dev
 
 ## Verifying a Backup
 
-After restoring, verify the database is intact:
+After restoring, run the verification command below to check SQLite integrity,
+core table counts, and `article_search` FTS5 parity and query health against
+`/app/data/feed-me-maybe.db`.
+
+To audit a standalone rollback-mode snapshot without replacing the live
+database, first make the snapshot file visible inside the container — either
+copy it into `/tmp` (`docker cp ./feed-me-maybe-20250101.db feed-me-maybe:/tmp/verify.backup.db`,
+and remove it afterward with `docker exec feed-me-maybe rm -f /tmp/verify.backup.db`)
+or reference a backup directory mounted into the container (for example
+`-v /backups:/backups:ro`, which works on read-only `0555` mounts because online
+backups reset `journal_mode = DELETE`) — then set `BACKUP_DB` to that
+container-visible path on a preceding line (for example
+`BACKUP_DB=/tmp/verify.backup.db`) or edit `-e BACKUP_DB=...` directly so
+`docker exec` forwards it into the container:
 
 ```bash
-# Check database integrity
-docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); console.log(db.pragma('integrity_check')); db.close();"
-# Expected result: [{ integrity_check: 'ok' }]
-
-# Check table counts
-docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); for (const table of ['feeds', 'articles', 'sessions']) console.log(table + ': ' + db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count); db.close();"
+# Check database integrity, table counts, and article_search FTS5 parity.
+# Defaults to /app/data/feed-me-maybe.db; set BACKUP_DB beforehand (for example
+# BACKUP_DB=/tmp/verify.backup.db) or edit -e BACKUP_DB=... to check a snapshot.
+docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "
+  import Database from 'better-sqlite3';
+  const dbPath = process.env.BACKUP_DB;
+  if (!dbPath) {
+    throw new Error('BACKUP_DB must be passed into the container (e.g. docker exec -e BACKUP_DB=/app/data/feed-me-maybe.db)');
+  }
+  const plain = (value) =>
+    String(value ?? '')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
+      .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
+        const lower = m.toLowerCase();
+        if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
+        if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
+        return ' ';
+      })
+      .replace(/\s+/g, ' ')
+      .trim();
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const integrity = db.pragma('integrity_check', { simple: true });
+    if (integrity !== 'ok') {
+      throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
+    }
+    const counts = Object.fromEntries(
+      ['feeds', 'articles', 'sessions', 'article_search_map', 'article_search'].map((table) => [
+        table,
+        db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count,
+      ]),
+    );
+    const missingSearch = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search_map m ON m.article_id = a.id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE m.fts_rowid IS NULL OR s.rowid IS NULL OR s.article_id != a.id',
+      )
+      .get().count;
+    const orphanSearch = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM article_search s LEFT JOIN article_search_map m ON m.fts_rowid = s.rowid LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN feeds f ON f.id = a.feed_id WHERE m.fts_rowid IS NULL OR a.id IS NULL OR f.id IS NULL OR s.article_id != a.id',
+      )
+      .get().count;
+    const orphanMap = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM article_search_map m LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE a.id IS NULL OR f.id IS NULL OR s.rowid IS NULL',
+      )
+      .get().count;
+    if (missingSearch > 0 || orphanSearch > 0 || orphanMap > 0 || counts.articles !== counts.article_search || counts.articles !== counts.article_search_map) {
+      throw new Error(
+        'article_search row parity mismatch: ' +
+          JSON.stringify({ articles: counts.articles, article_search_map: counts.article_search_map, article_search: counts.article_search, missingSearch, orphanSearch, orphanMap }),
+      );
+    }
+    const suspectRows = db
+      .prepare(
+        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
+      )
+      .all();
+    const blankSearch = suspectRows.filter(
+      (row) =>
+        (String(row.title ?? '').trim() && !String(row.s_title ?? '').trim()) ||
+        (String(row.author ?? '').trim() && !String(row.s_author ?? '').trim()) ||
+        (plain(row.summary) && !String(row.s_summary ?? '').trim()) ||
+        (plain(row.content) && !String(row.s_content ?? '').trim()),
+    );
+    if (blankSearch.length > 0) {
+      throw new Error('article_search contains blank text for non-empty articles: ' + blankSearch.length);
+    }
+    const sampleRows = db
+      .prepare(
+        \"SELECT a.title, a.author, a.summary, a.content FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE TRIM(COALESCE(a.title, '') || COALESCE(a.author, '') || COALESCE(a.summary, '') || COALESCE(a.content, '')) != '' LIMIT 25\",
+      )
+      .all();
+    let sampleToken = null;
+    for (const row of sampleRows) {
+      const text = [row.title, row.author, plain(row.summary), plain(row.content)].join(' ');
+      const match = text.match(/[\p{L}\p{N}]+/u);
+      if (match) {
+        sampleToken = match[0];
+        break;
+      }
+    }
+    const matchQuery = db.prepare(
+      'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
+    );
+    const matchCount = matchQuery.get('\"' + (sampleToken ?? 'healthcheck') + '\"').count;
+    if (sampleToken && matchCount < 1) {
+      throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
+    }
+    console.log({ dbPath, integrity, ...counts, matchToken: sampleToken, matchCount });
+  } finally {
+    db.close();
+  }
+"
 ```
+
+> **Warning: External writes require `strip_html`.** Do not `INSERT`, `UPDATE`, or
+> `DELETE` rows in `articles` or `feeds` from standalone `sqlite3` CLI sessions,
+> Python scripts, or ad-hoc `better-sqlite3` connections unless you register a
+> deterministic `strip_html` SQL function first. The FTS5 sync triggers
+> (`articles_search_after_insert`, `articles_search_after_update`,
+> `articles_search_after_delete`, and `feeds_search_after_update` in
+> `src/lib/server/db/migrate.ts`) call `strip_html(...)`, which the server
+> registers on startup via `registerDbFunctions()` in `src/lib/server/db/index.ts`.
+> External writes without `strip_html` fail with `no such function: strip_html`,
+> and registering an empty stub corrupts `article_search` with blank text.
 
 ## Backup Best Practices
 

@@ -790,6 +790,34 @@ const migrations: Migration[] = [
   },
   {
     version: 14,
+    name: 'article_job_lookup_index',
+    apply: (db) => {
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+         ON jobs(
+           type,
+           CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END,
+           status
+         )`,
+      ).run();
+    },
+  },
+  {
+    version: 15,
+    name: 'articles_comments_url',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET comments_url = url
+        WHERE (comments_url IS NULL OR comments_url = '')
+          AND url LIKE '%reddit.com/%/comments/%'
+      `);
+    },
+  },
+  {
+    version: 16,
     name: 'reconcile_fts_map_body_origin_and_escaped_html',
     apply: (db) => {
       const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
@@ -875,7 +903,7 @@ const migrations: Migration[] = [
         affectedRows.push(row);
       }
 
-      // 3. Ensure articles.body_origin exists and backfill provenance on existing rows.
+      // 3. Ensure articles.body_origin exists and backfill provenance ahead of any job history pruning.
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
       db.prepare(
         `
@@ -897,6 +925,11 @@ const migrations: Migration[] = [
                          ELSE 0 END = 1
             ) THEN 'crawled'
             WHEN length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
+                 OR (
+                   length(strip_html(COALESCE(content, ''))) = 0
+                   AND length(strip_html(COALESCE(summary, ''))) = 0
+                   AND length(trim(COALESCE(content, ''))) > 0
+                 )
               THEN 'full'
             ELSE 'summary'
           END
@@ -904,30 +937,69 @@ const migrations: Migration[] = [
         `,
       ).run();
 
-      // 4. Create article_search_map, rebuild article_search with strip_html, and install decoupled triggers.
+      // 4. Prune skipped or non-upgraded article_crawl tombstones after provenance backfill.
+      db.prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = 'article_crawl'
+            AND (
+              status = 'skipped'
+              OR (
+                status = 'completed'
+                AND (
+                  CASE WHEN json_valid(result) = 1
+                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                       ELSE 0 END = 0
+                  OR CASE WHEN json_valid(result) = 1
+                          THEN json_extract(result, '$.status') END IN ('skipped', 'unchanged')
+                )
+              )
+            )
+        `,
+      ).run();
+
+      // 5. Queue AI metadata & ranking refresh on escaped-angle / unwrapped legacy HTML rows.
+      const queueRankingRefresh = db.prepare(
+        `
+          INSERT INTO ranking_refresh_queue
+            (article_id, requested_revision, heuristic_revision, not_before, created_at)
+          VALUES (?, ?, NULL, ?, ?)
+          ON CONFLICT(article_id) DO UPDATE SET
+            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+            heuristic_revision = NULL,
+            not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
+        `,
+      );
+      const markAiMetadataPending = db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+        `,
+      );
+
+      for (const row of affectedRows) {
+        markAiMetadataPending.run(row.id);
+
+        if (
+          row.feed_enabled &&
+          row.cleared_at == null &&
+          !row.hidden &&
+          !row.rejected &&
+          !row.thumbs_down
+        ) {
+          queueRankingRefresh.run(row.id, revision, now, now);
+        }
+      }
+
+      // 6. Settle the stable article_search_map row-key contract and triggers, then perform one final FTS rebuild.
       db.exec(`
         CREATE TABLE IF NOT EXISTS article_search_map (
           fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
           article_id TEXT NOT NULL UNIQUE
         );
-
-        DELETE FROM article_search;
-        DELETE FROM article_search_map;
-
-        INSERT INTO article_search_map(article_id)
-        SELECT a.id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        ORDER BY a.rowid;
-
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        JOIN article_search_map m ON m.article_id = a.id;
 
         CREATE TRIGGER articles_search_after_insert
         AFTER INSERT ON articles
@@ -1006,64 +1078,25 @@ const migrations: Migration[] = [
           JOIN article_search_map m ON m.article_id = a.id
           WHERE a.feed_id = NEW.id;
         END;
+
+        DELETE FROM article_search;
+        DELETE FROM article_search_map;
+
+        INSERT INTO article_search_map(article_id)
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        ORDER BY a.rowid;
+
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        JOIN article_search_map m ON m.article_id = a.id;
       `);
-
-      // 5. Queue AI metadata & ranking refresh on escaped-angle / unwrapped legacy HTML rows.
-      const queueRankingRefresh = db.prepare(
-        `
-          INSERT INTO ranking_refresh_queue
-            (article_id, requested_revision, heuristic_revision, not_before, created_at)
-          VALUES (?, ?, NULL, ?, ?)
-          ON CONFLICT(article_id) DO UPDATE SET
-            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
-            heuristic_revision = NULL,
-            not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
-        `,
-      );
-      const markAiMetadataPending = db.prepare(
-        `
-          UPDATE article_ai_metadata
-          SET analysis_status = 'pending',
-              analysis_error = '',
-              processed_at = NULL
-          WHERE article_id = ?
-        `,
-      );
-
-      for (const row of affectedRows) {
-        markAiMetadataPending.run(row.id);
-
-        if (
-          row.feed_enabled &&
-          row.cleared_at == null &&
-          !row.hidden &&
-          !row.rejected &&
-          !row.thumbs_down
-        ) {
-          queueRankingRefresh.run(row.id, revision, now, now);
-        }
-      }
-
-      // 6. Clear skipped or non-upgraded article_crawl tombstones while preserving upgraded/active crawls.
-      db.prepare(
-        `
-          DELETE FROM jobs
-          WHERE type = 'article_crawl'
-            AND (
-              status = 'skipped'
-              OR (
-                status = 'completed'
-                AND (
-                  CASE WHEN json_valid(result) = 1
-                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
-                       ELSE 0 END = 0
-                  OR CASE WHEN json_valid(result) = 1
-                          THEN json_extract(result, '$.status') END IN ('skipped', 'unchanged')
-                )
-              )
-            )
-        `,
-      ).run();
     },
   },
 ];
@@ -1127,6 +1160,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
@@ -1236,6 +1270,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.articleId') END,
+       status
+     )`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

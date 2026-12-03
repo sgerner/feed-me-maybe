@@ -654,7 +654,29 @@ describe('personal search engine', () => {
     ).toHaveLength(0);
   });
 
-  it('reconciles article_search_map, body_origin, legacy HTML, and escaped angle-bracket FTS5 rows idempotently in Migration 14', async () => {
+  it('projects externalUrl and commentsUrl on search results', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      'UPDATE articles SET external_url = ?, comments_url = ? WHERE id = ?',
+    ).run(
+      'https://publisher.example/quantum-paper',
+      'https://news.ycombinator.com/item?id=4242',
+      'article-quantum',
+    );
+
+    const res = searchArticles({ query: 'quantum', sort: 'relevance' });
+    const match = res.articles.find((item) => item.id === 'article-quantum');
+    expect(match).toMatchObject({
+      id: 'article-quantum',
+      externalUrl: 'https://publisher.example/quantum-paper',
+      commentsUrl: 'https://news.ycombinator.com/item?id=4242',
+    });
+  });
+
+  it('reconciles article_search_map, body_origin, legacy HTML, and escaped angle-bracket FTS5 rows idempotently in Migration 16', async () => {
     const { searchArticles } = await import('./search');
     const { listRecoveryArticles } =
       await import('#lib/server/article-state.ts');
@@ -825,8 +847,8 @@ describe('personal search engine', () => {
               ('crawl-queued', 'article_crawl', 'queued', '{"articleId":"art-unaffected"}', '{}', ?, NULL)`,
     ).run(now, now, now, now, now, now, now);
 
-    // Re-run Migration 14 via initializeDatabase() and verify idempotency on second startup call
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    // Re-run Migration 16 via initializeDatabase() and verify idempotency on second startup call
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
     initializeDatabase();
 
