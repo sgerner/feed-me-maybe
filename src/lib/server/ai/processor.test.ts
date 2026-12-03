@@ -34,6 +34,11 @@ describe('article enrichment', () => {
 
   beforeEach(() => {
     testDb.reset();
+    testDb.db
+      .prepare(
+        "DELETE FROM app_settings WHERE key IN ('ai_config_revision', 'ai_enabled')",
+      )
+      .run();
   });
 
   afterAll(() => {
@@ -987,5 +992,473 @@ describe('article enrichment', () => {
         .pluck()
         .get(),
     ).toBe('Freshly analyzed short blurb');
+  });
+
+  it('isolates reusable analysis cache across provider, model, and custom base URL changes while preserving hits across credential revisions and guarding mid-flight config changes', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+    const longBody =
+      'Comprehensive compiler optimization writeup with register allocation benchmarks and loop vectorization numbers. '.repeat(
+        4,
+      );
+
+    insertTestFeed(db, {
+      id: 'feed-iso-a',
+      url: 'https://example.com/iso-a.xml',
+      now,
+    });
+    insertTestFeed(db, {
+      id: 'feed-iso-b',
+      url: 'https://example.com/iso-b.xml',
+      now,
+    });
+
+    const setActiveConfig = (opts: {
+      providerId: string;
+      modelId: string;
+      customBaseUrl?: string | null;
+      revision: number;
+    }) => {
+      db.prepare('DELETE FROM provider_configs').run();
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 'enc', 'nonce', ?, 1, ?, ?)`,
+      ).run(
+        `cfg-${opts.revision}`,
+        opts.providerId,
+        opts.modelId,
+        opts.customBaseUrl ?? null,
+        now + opts.revision,
+        now + opts.revision,
+      );
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_config_revision', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(String(opts.revision), now + opts.revision);
+    };
+
+    // 1. Analyze original article under openrouter / deepseek-chat / gateway-a
+    setActiveConfig({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1/',
+      revision: 1,
+    });
+
+    insertTestArticle(db, {
+      id: 'iso-orig',
+      feedId: 'feed-iso-a',
+      guid: 'g-iso-1',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now,
+    });
+
+    let llmCallCount = 0;
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async () => {
+            llmCallCount += 1;
+            const active = db
+              .prepare(
+                'SELECT provider_id, model_id, custom_base_url FROM provider_configs WHERE enabled = 1 LIMIT 1',
+              )
+              .get() as {
+              provider_id: string;
+              model_id: string;
+              custom_base_url: string | null;
+            };
+            return {
+              analysis: {
+                summary: `Summary from ${active.provider_id}:${active.model_id}@${active.custom_base_url ?? 'default'}`,
+                topics: ['compilers'],
+                relevanceScore: 0.88,
+                noveltyScore: 0.77,
+                qualityScore: 0.91,
+                signals: ['technical_depth'],
+              },
+              // Upstream snapshot model ID differs from configured alias
+              model: `${active.model_id}-20261101`,
+              usage: { total_tokens: 150 },
+            };
+          },
+        }) as never,
+    );
+
+    const firstTelemetry = await processArticle('iso-orig');
+    expect(firstTelemetry?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT provider_id, model_id, custom_base_url, summary FROM article_ai_metadata WHERE article_id = 'iso-orig'",
+        )
+        .get(),
+    ).toEqual({
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+      custom_base_url: 'https://gateway-a.example/v1',
+      summary:
+        'Summary from openrouter:deepseek/deepseek-chat@https://gateway-a.example/v1/',
+    });
+
+    // 2. Credential rotation on the SAME provider/model/base URL (advancing ai_config_revision) still reuses cache
+    setActiveConfig({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1',
+      revision: 2,
+    });
+    insertTestArticle(db, {
+      id: 'iso-same-scope-hit',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-2',
+      url: 'https://mirror.example/compiler-post',
+      title: '  <h1>compiler vectorization deep dive</h1> ',
+      content: `<article>${longBody}</article>`,
+      now: now + 10,
+    });
+    const rotatedKeyHit = await processArticle('iso-same-scope-hit');
+    expect(rotatedKeyHit).toEqual({ cached: true });
+    expect(llmCallCount).toBe(1);
+
+    // 3. Switching model_id within same provider isolates cache -> calls new model
+    setActiveConfig({
+      providerId: 'openrouter',
+      modelId: 'anthropic/claude-3.5-sonnet',
+      customBaseUrl: 'https://gateway-a.example/v1',
+      revision: 3,
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-model',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-3',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 20,
+    });
+    const diffModelRes = await processArticle('iso-diff-model');
+    expect(diffModelRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(2);
+
+    // 4. Switching provider_id isolates cache -> calls new provider
+    setActiveConfig({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: null,
+      revision: 4,
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-provider',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-4',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 30,
+    });
+    const diffProviderRes = await processArticle('iso-diff-provider');
+    expect(diffProviderRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(3);
+
+    // 5. Switching custom_base_url on same provider+model isolates cache
+    setActiveConfig({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://custom-proxy.example/v1',
+      revision: 5,
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-baseurl',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-5',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 40,
+    });
+    const diffBaseRes = await processArticle('iso-diff-baseurl');
+    expect(diffBaseRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(4);
+
+    // 6. Switching back to original openrouter/deepseek-chat/gateway-a skips newer entries from other models and reuses matching entry
+    setActiveConfig({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1',
+      revision: 6,
+    });
+    insertTestArticle(db, {
+      id: 'iso-return-original',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-6',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 50,
+    });
+    const returnRes = await processArticle('iso-return-original');
+    expect(returnRes).toEqual({ cached: true });
+    expect(llmCallCount).toBe(4);
+    expect(
+      db
+        .prepare(
+          "SELECT summary, provider_id, model_id FROM article_ai_metadata WHERE article_id = 'iso-return-original'",
+        )
+        .get(),
+    ).toEqual({
+      summary:
+        'Summary from openrouter:deepseek/deepseek-chat@https://gateway-a.example/v1/',
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+    });
+
+    // 7. Mid-flight ai_config_revision / provider switch discards stale responses and stale errors
+    insertTestArticle(db, {
+      id: 'iso-midflight-ok',
+      feedId: 'feed-iso-a',
+      url: 'https://unique.example/midflight-ok',
+      title: 'Midflight Success Story',
+      content: 'Unique body text for midflight revision test.',
+      now: now + 60,
+    });
+    insertTestArticle(db, {
+      id: 'iso-midflight-err',
+      feedId: 'feed-iso-a',
+      url: 'https://unique.example/midflight-err',
+      title: 'Midflight Error Story',
+      content: 'Unique body text for midflight error test.',
+      now: now + 70,
+    });
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        setActiveConfig({
+          providerId: 'openai',
+          modelId: 'gpt-4o-mini',
+          revision: 7,
+        });
+        return { summary: 'Stale response', relevanceScore: 0.9 };
+      },
+    } as never);
+    await processArticle('iso-midflight-ok');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'iso-midflight-ok'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        setActiveConfig({
+          providerId: 'deepseek',
+          modelId: 'deepseek-chat',
+          revision: 8,
+        });
+        throw new Error('Stale HTTP 401');
+      },
+    } as never);
+    await expect(processArticle('iso-midflight-err')).resolves.toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'iso-midflight-err'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
+
+  it('maintains indexed B-tree SEARCH plans with zero table SCANs on a populated ANALYZEd database', async () => {
+    const { buildReusableAnalysisQuery } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+    const longBody = `${'Populated benchmark article body text for SQLite planner verification. '.repeat(3)}end`;
+
+    db.transaction(() => {
+      for (let f = 1; f <= 5; f += 1) {
+        insertTestFeed(db, {
+          id: `pop-feed-${f}`,
+          url: `https://example.com/pop-${f}.xml`,
+          title: `Populated Feed ${f}`,
+          now,
+        });
+      }
+
+      const insertArt = db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertMeta = db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+      );
+
+      // 1,500 articles where ~96% share the active ('openai', 'gpt-4o-mini') 'ready' scope
+      for (let i = 0; i < 1500; i += 1) {
+        const id = `pop-art-${i}`;
+        const feedId = `pop-feed-${(i % 5) + 1}`;
+        const isFailure = i % 25 === 0;
+        const status = isFailure
+          ? i % 50 === 0
+            ? 'failed'
+            : 'skipped'
+          : 'ready';
+        const ts = now - i * 1000;
+        insertArt.run(
+          id,
+          feedId,
+          `guid-${i}`,
+          `https://articles.example/story-${i}`,
+          `Article Headline Number ${i} — Systems Report`,
+          'Summary snippet',
+          longBody,
+          ts,
+          ts,
+          ts,
+        );
+        insertMeta.run(
+          `pop-meta-${i}`,
+          id,
+          isFailure ? '' : `Summary ${i}`,
+          'openai',
+          'gpt-4o-mini',
+          status,
+          isFailure ? 'Upstream timeout' : '',
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    // Populate sqlite_stat1 so SQLite knows 96% of article_ai_metadata rows match ('ready', 'openai', 'gpt-4o-mini')
+    db.exec('ANALYZE');
+
+    const activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: '',
+    };
+
+    const urlOnly = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: 'https://articles.example/story-42',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: 'Short body',
+      },
+      activeScope,
+    );
+    const urlPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${urlOnly.sql}`)
+        .all(...urlOnly.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      urlPlan.some((d) => d.includes('SEARCH a USING INDEX idx_articles_url')),
+    ).toBe(true);
+    expect(urlPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const titleOnly = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: '',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: longBody,
+      },
+      activeScope,
+    );
+    const titlePlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${titleOnly.sql}`)
+        .all(...titleOnly.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      titlePlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(titlePlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const unionBoth = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: 'https://articles.example/story-42',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: longBody,
+      },
+      activeScope,
+    );
+    const unionPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${unionBoth.sql}`)
+        .all(...unionBoth.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_url'),
+      ),
+    ).toBe(true);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(unionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    // Status count query from GET /api/ai/config uses covering index
+    const statusGroupPlan = (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT analysis_status, COUNT(*) AS count
+           FROM article_ai_metadata
+           GROUP BY analysis_status`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      statusGroupPlan.some((d) =>
+        d.includes(
+          'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+        ),
+      ),
+    ).toBe(true);
+
+    // Recent failures 3-table join query from GET /api/ai/config uses status+recency index with zero table SCANs
+    const recentFailuresPlan = (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT am.article_id, a.title, f.title AS feed_title,
+                  am.analysis_status, am.analysis_error, am.processed_at
+           FROM article_ai_metadata am
+           JOIN articles a ON a.id = am.article_id
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE am.analysis_status IN ('failed', 'skipped')
+             AND COALESCE(am.analysis_error, '') != ''
+           ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+           LIMIT 12`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      recentFailuresPlan.some((d) =>
+        d.includes('idx_article_ai_metadata_status_recency'),
+      ),
+    ).toBe(true);
+    expect(recentFailuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
   });
 });

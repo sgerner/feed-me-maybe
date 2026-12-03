@@ -152,6 +152,213 @@ describe('Database initialization', () => {
     }
   });
 
+  it('upgrades a populated production v13 database to migration 14 with normalized titles, provider/model backfill, triggers, and indexes', async () => {
+    const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
+    const upgradeDbPath = join(upgradeDir, 'prod-v13.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb, registerDbFunctions } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+
+    try {
+      // Seed a baseline schema, then strip Migration 14 columns/triggers/indexes
+      // to match the exact production Migration 13 database layout.
+      closeDb();
+      process.env.DATABASE_URL = upgradeDbPath;
+      initializeDatabase();
+      closeDb();
+
+      const rawV13 = new Database(upgradeDbPath);
+      try {
+        registerDbFunctions(rawV13);
+        rawV13.pragma('foreign_keys = OFF');
+        rawV13.exec(`
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+          DROP INDEX IF EXISTS idx_articles_url;
+          DROP INDEX IF EXISTS idx_articles_normalized_title;
+          DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          ALTER TABLE articles DROP COLUMN normalized_title;
+          ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN model_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DELETE FROM schema_migrations WHERE version >= 14;
+        `);
+        rawV13.pragma('foreign_keys = ON');
+
+        expect(
+          rawV13
+            .prepare('SELECT version FROM schema_migrations ORDER BY version')
+            .pluck()
+            .all(),
+        ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+        const now = Date.now();
+        rawV13
+          .prepare(
+            'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+          )
+          .run('v13-feed', 'https://example.com/v13.xml', 'V13 Feed', now, now);
+
+        rawV13
+          .prepare(
+            `INSERT INTO provider_configs
+             (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+             VALUES ('cfg-inactive', 'deepseek', 'deepseek-chat', 'enc', 'nonce', NULL, 0, ?, ?),
+                    ('cfg-active', 'openrouter', 'anthropic/claude-3.5-haiku', 'enc', 'nonce', 'https://gateway.example/v1///', 1, ?, ?)`,
+          )
+          .run(now - 1000, now - 1000, now, now);
+
+        const over239Title = `<h1>${'A'.repeat(255)}</h1>`;
+        const insertV13Article = rawV13.prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, 'v13-feed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        insertV13Article.run(
+          'v13-html-title',
+          'g-1',
+          'https://example.com/v13-1',
+          '  <strong>Breaking &amp; Systems</strong>  ',
+          'Summary 1',
+          'Body 1',
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-long-title',
+          'g-2',
+          'https://example.com/v13-2',
+          over239Title,
+          'Summary 2',
+          'Body 2',
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-failed-art',
+          'g-3',
+          'https://example.com/v13-3',
+          'Failed Story',
+          'Summary 3',
+          'Body 3',
+          now,
+          now,
+          now,
+        );
+
+        rawV13
+          .prepare(
+            `INSERT INTO article_ai_metadata
+             (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+             VALUES
+               ('m-ready', 'v13-html-title', 'Existing ready summary', 'ready', '', ?, ?),
+               ('m-pending', 'v13-long-title', '', 'pending', '', NULL, ?),
+               ('m-failed', 'v13-failed-art', '', 'failed', 'HTTP 429', ?, ?)`,
+          )
+          .run(now, now, now, now, now);
+      } finally {
+        rawV13.close();
+      }
+
+      // Run startup upgrade from Migration 13 -> Migration 14
+      initializeDatabase();
+      const upgraded = getDb();
+
+      expect(
+        upgraded
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
+
+      // Existing v13 titles backfilled accurately
+      expect(
+        upgraded
+          .prepare('SELECT id, normalized_title FROM articles ORDER BY id')
+          .all(),
+      ).toEqual([
+        { id: 'v13-failed-art', normalized_title: 'failed story' },
+        { id: 'v13-html-title', normalized_title: 'breaking & systems' },
+        { id: 'v13-long-title', normalized_title: 'a'.repeat(239) },
+      ]);
+
+      // Ready AI metadata backfilled with active provider/model/normalized base URL; non-ready untouched
+      expect(
+        upgraded
+          .prepare(
+            `SELECT article_id, analysis_status, provider_id, model_id, custom_base_url
+             FROM article_ai_metadata
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          article_id: 'v13-failed-art',
+          analysis_status: 'failed',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+        {
+          article_id: 'v13-html-title',
+          analysis_status: 'ready',
+          provider_id: 'openrouter',
+          model_id: 'anthropic/claude-3.5-haiku',
+          custom_base_url: 'https://gateway.example/v1',
+        },
+        {
+          article_id: 'v13-long-title',
+          analysis_status: 'pending',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+      ]);
+
+      // Post-upgrade INSERT and UPDATE triggers maintain normalized_title
+      const postNow = Date.now();
+      upgraded
+        .prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+           VALUES ('v14-inserted', 'v13-feed', 'g-4', 'https://example.com/v14-4', '<em>New &amp; Improved</em>', ?, ?, ?)`,
+        )
+        .run(postNow, postNow, postNow);
+      expect(
+        upgraded
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'v14-inserted'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('new & improved');
+
+      upgraded
+        .prepare("UPDATE articles SET title = ? WHERE id = 'v14-inserted'")
+        .run('<h2>Updated Headline</h2>');
+      expect(
+        upgraded
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'v14-inserted'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('updated headline');
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
   it('registers deterministic strip_html on in-memory SQLite connections', async () => {
     const { registerDbFunctions } = await import('./index');
     const memoryDb = new Database(':memory:');

@@ -762,11 +762,68 @@ const migrations: Migration[] = [
         'normalized_title',
         "TEXT NOT NULL DEFAULT ''",
       );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'provider_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'model_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'custom_base_url',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+
+      const aiEnabledRow = db
+        .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
+        .get() as { value: string } | undefined;
+      if (aiEnabledRow?.value !== 'false') {
+        const activeProvider = db
+          .prepare(
+            `SELECT provider_id, model_id, custom_base_url
+             FROM provider_configs
+             WHERE enabled = 1
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1`,
+          )
+          .get() as
+          | {
+              provider_id: string;
+              model_id: string;
+              custom_base_url: string | null;
+            }
+          | undefined;
+        if (activeProvider) {
+          const normalizedBaseUrl = (activeProvider.custom_base_url ?? '')
+            .trim()
+            .replace(/\/+$/, '');
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET provider_id = ?, model_id = ?, custom_base_url = ?
+             WHERE analysis_status = 'ready'
+               AND provider_id = ''
+               AND model_id = ''`,
+          ).run(
+            activeProvider.provider_id.trim(),
+            activeProvider.model_id.trim(),
+            normalizedBaseUrl,
+          );
+        }
+      }
+
       db.exec(`
         UPDATE articles
         SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239));
 
-        CREATE TRIGGER IF NOT EXISTS articles_normalized_title_after_insert
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+        CREATE TRIGGER articles_normalized_title_after_insert
         AFTER INSERT ON articles
         BEGIN
           UPDATE articles
@@ -774,7 +831,8 @@ const migrations: Migration[] = [
           WHERE rowid = NEW.rowid;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS articles_normalized_title_after_update
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+        CREATE TRIGGER articles_normalized_title_after_update
         AFTER UPDATE OF title ON articles
         WHEN OLD.title IS NOT NEW.title
         BEGIN
@@ -855,9 +913,28 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'articles', 'normalized_title', "TEXT NOT NULL DEFAULT ''");
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', provider_id TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '', custom_base_url TEXT NOT NULL DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
   ).run();
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'provider_id',
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'model_id',
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'custom_base_url',
+    "TEXT NOT NULL DEFAULT ''",
+  );
   db.transaction(() => {
     ensureColumn(db, 'article_ai_metadata', 'signals', "TEXT DEFAULT '[]'");
     const hasPositive = hasColumn(

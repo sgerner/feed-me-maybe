@@ -112,27 +112,126 @@ function truncateError(error: unknown): string {
   );
 }
 
+export type AiCacheModelScope = {
+  providerId?: string | null;
+  modelId?: string | null;
+  customBaseUrl?: string | null;
+};
+
+export type ActiveAiAnalysisScope = {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+  revision: number;
+};
+
+function normalizeScopeBaseUrl(value: string | null | undefined): string {
+  return (value ?? '').trim().replace(/\/+$/, '');
+}
+
+function normalizeCacheModelScope(scope?: AiCacheModelScope): {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+} {
+  return {
+    providerId: (scope?.providerId ?? '').trim(),
+    modelId: (scope?.modelId ?? '').trim(),
+    customBaseUrl: normalizeScopeBaseUrl(scope?.customBaseUrl),
+  };
+}
+
+export function getActiveAiAnalysisScope(db = getDb()): ActiveAiAnalysisScope {
+  const revisionRow = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'ai_config_revision'")
+    .get() as { value: string | null } | undefined;
+  const parsedRevision = Number(revisionRow?.value || 0);
+  const revision =
+    Number.isSafeInteger(parsedRevision) && parsedRevision >= 0
+      ? parsedRevision
+      : 0;
+
+  const setting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
+    .get() as { value: string } | undefined;
+  if (setting?.value === 'false') {
+    return { providerId: '', modelId: '', customBaseUrl: '', revision };
+  }
+
+  const config = db
+    .prepare(
+      `SELECT provider_id, model_id, custom_base_url
+       FROM provider_configs
+       WHERE enabled = 1
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`,
+    )
+    .get() as
+    | {
+        provider_id: string;
+        model_id: string;
+        custom_base_url: string | null;
+      }
+    | undefined;
+
+  return {
+    providerId: config?.provider_id.trim() ?? '',
+    modelId: config?.model_id.trim() ?? '',
+    customBaseUrl: normalizeScopeBaseUrl(config?.custom_base_url),
+    revision,
+  };
+}
+
+function isSameAiAnalysisScope(
+  left: ActiveAiAnalysisScope,
+  right: ActiveAiAnalysisScope,
+): boolean {
+  return (
+    left.revision === right.revision &&
+    left.providerId === right.providerId &&
+    left.modelId === right.modelId &&
+    left.customBaseUrl === right.customBaseUrl
+  );
+}
+
 function markAnalysisFailed(
   articleId: string,
   status: 'failed' | 'skipped',
   message: string,
+  scope?: AiCacheModelScope,
 ): void {
   const db = getDb();
   const now = Date.now();
+  const { providerId, modelId, customBaseUrl } =
+    normalizeCacheModelScope(scope);
   const existing = db
     .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
     .get(articleId) as { id: string } | undefined;
 
   if (existing) {
     db.prepare(
-      'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
-    ).run(status, message, now, articleId);
+      `UPDATE article_ai_metadata
+       SET analysis_status = ?, analysis_error = ?,
+           provider_id = ?, model_id = ?, custom_base_url = ?,
+           processed_at = ?
+       WHERE article_id = ?`,
+    ).run(status, message, providerId, modelId, customBaseUrl, now, articleId);
   } else {
     db.prepare(
       `INSERT INTO article_ai_metadata
-       (id, article_id, analysis_status, analysis_error, processed_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(crypto.randomUUID(), articleId, status, message, now, now);
+       (id, article_id, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      crypto.randomUUID(),
+      articleId,
+      providerId,
+      modelId,
+      customBaseUrl,
+      status,
+      message,
+      now,
+      now,
+    );
   }
 }
 
@@ -175,12 +274,15 @@ const REUSABLE_CANDIDATE_COLUMNS = `
 export function buildReusableAnalysisQuery(
   articleId: string,
   article: Pick<ArticleAnalysisRow, 'url' | 'title' | 'content'>,
+  scope?: AiCacheModelScope,
 ): { sql: string; params: string[] } {
   const strippedTitle = stripHtml(article.title || '');
   const strippedContent = stripHtml(article.content || '');
   const hasContentMatch = strippedContent.length > 100;
   const articleUrl = article.url || '';
   const hasUrlMatch = articleUrl !== '';
+  const { providerId, modelId, customBaseUrl } =
+    normalizeCacheModelScope(scope);
 
   if (!hasUrlMatch && !hasContentMatch) {
     return { sql: '', params: [] };
@@ -191,13 +293,16 @@ export function buildReusableAnalysisQuery(
       sql: `
         SELECT ${REUSABLE_CANDIDATE_COLUMNS}
         FROM articles a
-        JOIN article_ai_metadata am ON am.article_id = a.id
+        CROSS JOIN article_ai_metadata am ON am.article_id = a.id
         WHERE a.url = ?
           AND a.id != ?
           AND am.analysis_status = 'ready'
+          AND am.provider_id = ?
+          AND am.model_id = ?
+          AND am.custom_base_url = ?
         ORDER BY am.processed_at DESC, am.created_at DESC
       `,
-      params: [articleUrl, articleId],
+      params: [articleUrl, articleId, providerId, modelId, customBaseUrl],
     };
   }
 
@@ -206,13 +311,16 @@ export function buildReusableAnalysisQuery(
       sql: `
         SELECT ${REUSABLE_CANDIDATE_COLUMNS}
         FROM articles a
-        JOIN article_ai_metadata am ON am.article_id = a.id
+        CROSS JOIN article_ai_metadata am ON am.article_id = a.id
         WHERE a.normalized_title = LOWER(SUBSTR(?, 1, 239))
           AND a.id != ?
           AND am.analysis_status = 'ready'
+          AND am.provider_id = ?
+          AND am.model_id = ?
+          AND am.custom_base_url = ?
         ORDER BY am.processed_at DESC, am.created_at DESC
       `,
-      params: [strippedTitle, articleId],
+      params: [strippedTitle, articleId, providerId, modelId, customBaseUrl],
     };
   }
 
@@ -222,22 +330,39 @@ export function buildReusableAnalysisQuery(
              am.processed_at AS cached_processed_at,
              am.created_at AS cached_created_at
       FROM articles a
-      JOIN article_ai_metadata am ON am.article_id = a.id
+      CROSS JOIN article_ai_metadata am ON am.article_id = a.id
       WHERE a.url = ?
         AND a.id != ?
         AND am.analysis_status = 'ready'
+        AND am.provider_id = ?
+        AND am.model_id = ?
+        AND am.custom_base_url = ?
       UNION ALL
       SELECT ${REUSABLE_CANDIDATE_COLUMNS},
              am.processed_at AS cached_processed_at,
              am.created_at AS cached_created_at
       FROM articles a
-      JOIN article_ai_metadata am ON am.article_id = a.id
+      CROSS JOIN article_ai_metadata am ON am.article_id = a.id
       WHERE a.normalized_title = LOWER(SUBSTR(?, 1, 239))
         AND a.id != ?
         AND am.analysis_status = 'ready'
+        AND am.provider_id = ?
+        AND am.model_id = ?
+        AND am.custom_base_url = ?
       ORDER BY cached_processed_at DESC, cached_created_at DESC
     `,
-    params: [articleUrl, articleId, strippedTitle, articleId],
+    params: [
+      articleUrl,
+      articleId,
+      providerId,
+      modelId,
+      customBaseUrl,
+      strippedTitle,
+      articleId,
+      providerId,
+      modelId,
+      customBaseUrl,
+    ],
   };
 }
 
@@ -265,9 +390,10 @@ function isEquivalentAnalysisText(
 function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
+  scope: AiCacheModelScope,
 ): Partial<ArticleScore> | null {
   const db = getDb();
-  const { sql, params } = buildReusableAnalysisQuery(articleId, article);
+  const { sql, params } = buildReusableAnalysisQuery(articleId, article, scope);
   if (!sql) return null;
 
   const targetText = normalizeArticleAnalysisText(article);
@@ -311,6 +437,7 @@ export async function processArticle(
   const db = getDb();
 
   if (!isAiProcessingConfigured()) return;
+  const startedScope = getActiveAiAnalysisScope(db);
 
   const selectArticle = db.prepare(
     `
@@ -332,6 +459,7 @@ export async function processArticle(
       articleId,
       'skipped',
       'Article does not contain readable text',
+      startedScope,
     );
     return;
   }
@@ -341,7 +469,7 @@ export async function processArticle(
   let usage: Record<string, number> | undefined;
   let cached = false;
 
-  const reusable = findReusableAnalysis(articleId, article);
+  const reusable = findReusableAnalysis(articleId, article, startedScope);
   if (reusable && hasMeaningfulAnalysis(reusable)) {
     analysis = reusable;
     cached = true;
@@ -349,11 +477,21 @@ export async function processArticle(
     try {
       const client = await getConfiguredAiClient();
       if (!client) {
+        if (
+          !isAiProcessingConfigured() ||
+          !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
+        ) {
+          return;
+        }
         markAnalysisFailed(
           articleId,
           'skipped',
           'AI provider configuration is incomplete',
+          startedScope,
         );
+        return;
+      }
+      if (!isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))) {
         return;
       }
       const input = {
@@ -376,8 +514,14 @@ export async function processArticle(
         analysis = await client.analyzeArticle(input);
       }
     } catch (error) {
+      if (
+        !isAiProcessingConfigured() ||
+        !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
+      ) {
+        return;
+      }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message);
+      markAnalysisFailed(articleId, 'failed', message, startedScope);
       throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
         cause: error,
       });
@@ -385,8 +529,14 @@ export async function processArticle(
   }
 
   if (!hasMeaningfulAnalysis(analysis)) {
+    if (
+      !isAiProcessingConfigured() ||
+      !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
+    ) {
+      return;
+    }
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message);
+    markAnalysisFailed(articleId, 'failed', message, startedScope);
     throw new Error(`AI analysis failed for ${articleId}: ${message}`);
   }
 
@@ -404,7 +554,12 @@ export async function processArticle(
 
   const committed = db
     .transaction(() => {
-      if (!isAiProcessingConfigured()) return false;
+      if (
+        !isAiProcessingConfigured() ||
+        !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
+      ) {
+        return false;
+      }
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current || shouldSkipArticleAnalysis(current)) return false;
@@ -425,7 +580,9 @@ export async function processArticle(
           UPDATE article_ai_metadata
           SET summary = ?, topics = ?, entities = ?, content_type = ?,
               ai_relevance_score = ?, novelty_score = ?, quality_score = ?, likely_user_interest = ?,
-              signals = ?, explanation = ?, analysis_status = 'ready', analysis_error = '', processed_at = ?
+              signals = ?, explanation = ?,
+              provider_id = ?, model_id = ?, custom_base_url = ?,
+              analysis_status = 'ready', analysis_error = '', processed_at = ?
           WHERE article_id = ?
         `,
         ).run(
@@ -439,6 +596,9 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
+          startedScope.providerId,
+          startedScope.modelId,
+          startedScope.customBaseUrl,
           now,
           articleId,
         );
@@ -448,9 +608,9 @@ export async function processArticle(
           INSERT INTO article_ai_metadata (
             id, article_id, summary, topics, entities, content_type,
             ai_relevance_score, novelty_score, quality_score, likely_user_interest,
-            signals, explanation, processed_at, created_at
-            , analysis_status, analysis_error
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
+            signals, explanation, provider_id, model_id, custom_base_url,
+            processed_at, created_at, analysis_status, analysis_error
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
         `,
         ).run(
           crypto.randomUUID(),
@@ -465,6 +625,9 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
+          startedScope.providerId,
+          startedScope.modelId,
+          startedScope.customBaseUrl,
           now,
           now,
         );
