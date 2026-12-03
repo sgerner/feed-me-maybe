@@ -15,8 +15,12 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { decodeHtmlEntities, stripHtml } from '#lib/server/normalization.ts';
-import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
+import {
+  decodeHtmlEntities,
+  formatContent,
+  sanitizeHtml,
+} from '#lib/utils/format.ts';
 
 export { isRedditUrl };
 
