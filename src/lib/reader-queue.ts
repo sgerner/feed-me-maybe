@@ -2,6 +2,15 @@ export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
 
 const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
+const PROTECTED_ARTICLES_QUEUE_PARAMS = new Set([
+  'page',
+  'offset',
+  'limit',
+  'excludeIds',
+  'excludeId',
+  'feedId',
+  'cursor',
+]);
 
 export type ArticlesQueuePagination = {
   kind: 'articles';
@@ -102,6 +111,16 @@ export function validateStreamOrigin(value: unknown): string | null {
     return `${target.pathname}${target.search}${target.hash}`;
   } catch {
     return null;
+  }
+}
+
+export function isSavedStreamOrigin(value: string | null | undefined): boolean {
+  const valid = validateStreamOrigin(value);
+  if (!valid) return false;
+  try {
+    return new URL(valid, INTERNAL_ORIGIN).pathname === '/saved';
+  } catch {
+    return false;
   }
 }
 
@@ -411,23 +430,18 @@ export function buildQueueNextPageRequest(
   if (pagination.kind === 'articles') {
     if (!pagination.nextCursor) return null;
     const params = new URLSearchParams();
+    if (pagination.params) {
+      for (const [key, value] of Object.entries(pagination.params)) {
+        if (PROTECTED_ARTICLES_QUEUE_PARAMS.has(key)) continue;
+        params.set(key, value);
+      }
+    }
+    if (isSavedStreamOrigin(queue.source)) {
+      params.set('saved', '1');
+    }
     params.set('limit', String(pagination.limit ?? 25));
     if (pagination.feedId) {
       params.set('feedId', pagination.feedId);
-    }
-    if (pagination.params) {
-      for (const [key, value] of Object.entries(pagination.params)) {
-        if (
-          key === 'page' ||
-          key === 'offset' ||
-          key === 'excludeIds' ||
-          key === 'excludeId' ||
-          key === 'cursor'
-        ) {
-          continue;
-        }
-        params.set(key, value);
-      }
     }
     params.set('cursor', pagination.nextCursor);
     return `/api/articles?${params.toString()}`;

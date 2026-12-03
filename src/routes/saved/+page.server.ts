@@ -2,20 +2,71 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { encodeArticleCursor } from '#lib/server/ranking.ts';
 
-export const load: PageServerLoad = async ({ locals }) => {
+type SavedRowWithCursor = OfflineArticle & {
+  _cursor_ts: number;
+};
+
+export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
   const db = getDb();
-  const articles = db
+  const page = Math.max(
+    1,
+    parseInt(url.searchParams.get('page') || '1', 10) || 1,
+  );
+  const limit = 25;
+  const offset = (page - 1) * limit;
+  const snapshotAt = Date.now();
+  const whereClause =
+    'a.saved = 1 AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+
+  const totalResult = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`,
+    )
+    .get(snapshotAt) as { count: number };
+
+  const initialRows = db
     .prepare(
       `
-    SELECT a.id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down,
+    SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down,
+           COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS _cursor_ts,
            f.title as feed_title, f.open_mode as feed_open_mode
     FROM articles a JOIN feeds f ON f.id = a.feed_id
-    WHERE a.saved = 1
+    WHERE ${whereClause}
     ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+    LIMIT ? OFFSET ?
   `,
     )
-    .all() as OfflineArticle[];
-  return { articles };
+    .all(snapshotAt, limit + 1, offset) as SavedRowWithCursor[];
+
+  const initialHasMore = initialRows.length > limit;
+  const pageRows = initialRows.slice(0, limit);
+  const lastRow = pageRows.at(-1);
+  const nextCursor =
+    initialHasMore && lastRow
+      ? encodeArticleCursor({
+          sort: 'newest',
+          snapshotAt,
+          timestamp: Number(lastRow._cursor_ts ?? 0),
+          id: String(lastRow.id),
+        })
+      : null;
+  const articles = pageRows.map(({ _cursor_ts, ...article }) => {
+    void _cursor_ts;
+    return article as OfflineArticle;
+  });
+  const totalArticles = totalResult.count;
+  const totalPages = Math.max(1, Math.ceil(totalArticles / limit));
+
+  return {
+    articles,
+    page,
+    totalPages,
+    totalArticles,
+    initialHasMore,
+    nextCursor,
+    snapshotAt,
+  };
 };

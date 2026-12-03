@@ -13,8 +13,10 @@ export type BuildArticlesStreamUrlOptions = {
 const OMITTED_CURSOR_QUERY_KEYS = new Set([
   'page',
   'offset',
+  'limit',
   'excludeIds',
   'excludeId',
+  'feedId',
   'cursor',
 ]);
 

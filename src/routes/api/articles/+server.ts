@@ -5,6 +5,7 @@ import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
   ArticleCursorError,
   decodeArticleCursor,
+  encodeArticleCursor,
   parseArticleSort,
   parseStrictArticleSort,
   queryGlobalArticlePage,
@@ -12,6 +13,11 @@ import {
   type ArticleCursor,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
+
+type SavedCursorRow = Record<string, unknown> & {
+  id: string;
+  _cursor_ts: number;
+};
 
 export const GET: RequestHandler = async ({ locals, url }) => {
   if (!locals.sessionId) {
@@ -25,6 +31,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   );
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
+  const savedOnly = url.searchParams.get('saved') === '1';
   const rawSort = url.searchParams.get('sort');
   const rawCursor = url.searchParams.get('cursor');
   const requestedIds = url.searchParams.getAll('id');
@@ -68,7 +75,21 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   let decodedCursor: ArticleCursor | undefined;
   if (rawCursor !== null) {
     try {
-      sort = parseStrictArticleSort(rawSort);
+      if (savedOnly) {
+        if (
+          rawSort !== null &&
+          rawSort !== '' &&
+          rawSort !== 'newest' &&
+          rawSort !== 'latest'
+        ) {
+          throw new ArticleCursorError(
+            'Saved articles cursor only supports newest sort',
+          );
+        }
+        sort = 'newest';
+      } else {
+        sort = parseStrictArticleSort(rawSort);
+      }
       decodedCursor = decodeArticleCursor(rawCursor, sort);
       if (
         rawSnapshotAt !== null &&
@@ -92,6 +113,101 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     }
   } else {
     sort = parseArticleSort(rawSort);
+  }
+
+  if (savedOnly) {
+    let savedWhere = 'a.saved = 1';
+    const savedParams: unknown[] = [];
+
+    if (feedId) {
+      savedWhere += ' AND a.feed_id = ?';
+      savedParams.push(feedId);
+    }
+
+    if (isArticleIdRequest) {
+      const articleIds = Array.from(
+        new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
+      ).slice(0, 100);
+      if (articleIds.length === 0) {
+        return Response.json({ articles: [], nextCursor: null });
+      }
+      const placeholders = articleIds.map(() => '?').join(', ');
+      const articles = db
+        .prepare(
+          `
+          SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+                 a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
+                 a.thumbs_up, a.thumbs_down,
+                 f.title as feed_title, f.open_mode as feed_open_mode
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE ${savedWhere} AND a.id IN (${placeholders})
+          ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        `,
+        )
+        .all(...savedParams, ...articleIds);
+      return Response.json({ articles, nextCursor: null });
+    }
+
+    const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
+    if (
+      savedSnapshotAt !== undefined &&
+      Number.isSafeInteger(savedSnapshotAt)
+    ) {
+      savedWhere +=
+        ' AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+      savedParams.push(savedSnapshotAt);
+    }
+
+    if (decodedCursor) {
+      savedWhere +=
+        ' AND (COALESCE(a.saved_at, a.updated_at, a.fetched_at), a.id) < (?, ?)';
+      savedParams.push(decodedCursor.timestamp, decodedCursor.id);
+    } else if (excludeIds.length > 0) {
+      savedWhere += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
+      savedParams.push(...excludeIds);
+    }
+
+    const rows = db
+      .prepare(
+        `
+        SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
+               a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
+               a.thumbs_up, a.thumbs_down,
+               COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS _cursor_ts,
+               f.title as feed_title, f.open_mode as feed_open_mode
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${savedWhere}
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        LIMIT ? OFFSET ?
+      `,
+      )
+      .all(
+        ...savedParams,
+        limit + 1,
+        decodedCursor ? 0 : effectiveOffset,
+      ) as SavedCursorRow[];
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows.at(-1);
+    const cursorSnapshotAt = savedSnapshotAt ?? Date.now();
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeArticleCursor({
+            sort: 'newest',
+            snapshotAt: cursorSnapshotAt,
+            timestamp: Number(lastRow._cursor_ts ?? 0),
+            id: String(lastRow.id),
+          })
+        : null;
+    const articles = pageRows.map(({ _cursor_ts, ...article }) => {
+      void _cursor_ts;
+      return article;
+    });
+
+    return Response.json({ articles, nextCursor });
   }
 
   const category = url.searchParams.get('category');
