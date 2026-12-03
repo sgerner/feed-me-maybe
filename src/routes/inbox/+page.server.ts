@@ -4,7 +4,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   buildGlobalStreamFilter,
   parseArticleSort,
-  queryGlobalArticleRanking,
+  queryGlobalArticlePage,
 } from '#lib/server/ranking.ts';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -26,21 +26,23 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     )
     .get(...params) as { count: number };
   const limit = 25;
-  const articles = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    params,
-    limit,
-    0,
+  const pageResult = queryGlobalArticlePage(db, {
+    category,
     sort,
-  );
+    unreadOnly: true,
+    snapshotAt,
+    limit,
+    offset: 0,
+  });
 
   return {
     category,
     sort,
-    articles,
+    articles: pageResult.articles,
     totalPages: Math.max(1, Math.ceil(totalResult.count / limit)),
     totalArticles: totalResult.count,
+    initialHasMore: pageResult.hasMore,
+    nextCursor: pageResult.nextCursor,
     snapshotAt,
   };
 };

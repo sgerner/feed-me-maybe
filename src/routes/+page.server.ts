@@ -2,9 +2,8 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  buildGlobalStreamFilter,
   parseArticleSort,
-  queryGlobalArticleRanking,
+  queryGlobalArticlePage,
 } from '#lib/server/ranking.ts';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -23,27 +22,22 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const limit = 25;
   const offset = (page - 1) * limit;
   const snapshotAt = Date.now();
-  const { whereClause, params } = buildGlobalStreamFilter({
-    category,
-    snapshotAt,
-  });
 
-  const initialRows = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    params,
-    limit + 1,
-    offset,
+  const pageResult = queryGlobalArticlePage(db, {
+    category,
     sort,
-  );
-  const articles = initialRows.slice(0, limit);
+    snapshotAt,
+    limit,
+    offset,
+  });
 
   return {
     category,
     sort,
-    articles,
+    articles: pageResult.articles,
     page,
-    initialHasMore: initialRows.length > limit,
+    initialHasMore: pageResult.hasMore,
+    nextCursor: pageResult.nextCursor,
     snapshotAt,
   };
 };

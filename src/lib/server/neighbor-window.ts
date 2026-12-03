@@ -5,6 +5,103 @@ export type ArticleNeighbors = {
   next: string | null;
 };
 
+export function queryKeysetNeighbors(
+  db: Database.Database,
+  options: {
+    fromClause: string;
+    whereClause: string;
+    whereParams?: ReadonlyArray<string | number>;
+    sortExpr: string;
+    idExpr?: string;
+    targetSortValue: number;
+    articleId: string;
+    ascending?: boolean;
+  },
+): ArticleNeighbors {
+  const idExpr = options.idExpr ?? 'a.id';
+  const whereParams = options.whereParams ?? [];
+  const ascending = Boolean(options.ascending);
+
+  const seekNeighbor = (seekHigher: boolean): string | null => {
+    const boundOp = seekHigher ? '>=' : '<=';
+    const tupleOp = seekHigher ? '>' : '<';
+    const order = seekHigher ? 'ASC' : 'DESC';
+    const row = db
+      .prepare(
+        `
+        SELECT ${idExpr} AS id
+        FROM ${options.fromClause}
+        WHERE ${options.whereClause}
+          AND ${options.sortExpr} ${boundOp} ?
+          AND (${options.sortExpr}, ${idExpr}) ${tupleOp} (?, ?)
+        ORDER BY ${options.sortExpr} ${order}, ${idExpr} ${order}
+        LIMIT 1
+      `,
+      )
+      .get(
+        ...whereParams,
+        options.targetSortValue,
+        options.targetSortValue,
+        options.articleId,
+      ) as { id: string } | undefined;
+    return row?.id ?? null;
+  };
+
+  return {
+    previous: seekNeighbor(!ascending),
+    next: seekNeighbor(ascending),
+  };
+}
+
+export function queryRankedFeedKeysetNeighbors(
+  db: Database.Database,
+  options: {
+    articleId: string;
+    feedId: string;
+    unreadOnly: boolean;
+    scoreExpr: string;
+    targetScoreExpr: string;
+    timestampExpr: string;
+    targetTimestampExpr: string;
+  },
+): ArticleNeighbors {
+  const unreadClause = options.unreadOnly ? 'AND a.read = 0' : '';
+  const row = db
+    .prepare(
+      `
+      SELECT
+        (
+          SELECT a.id
+          FROM articles a
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND a.feed_id = target.feed_id ${unreadClause}
+            AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
+              > (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
+          ORDER BY ${options.scoreExpr} ASC, ${options.timestampExpr} ASC, a.id ASC
+          LIMIT 1
+        ) AS previous_id,
+        (
+          SELECT a.id
+          FROM articles a
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND a.feed_id = target.feed_id ${unreadClause}
+            AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
+              < (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
+          ORDER BY ${options.scoreExpr} DESC, ${options.timestampExpr} DESC, a.id DESC
+          LIMIT 1
+        ) AS next_id
+      FROM articles target
+      JOIN feeds f ON f.id = target.feed_id
+      WHERE target.id = ? AND target.feed_id = ?
+    `,
+    )
+    .get(options.articleId, options.feedId) as
+    { previous_id: string | null; next_id: string | null } | undefined;
+
+  return {
+    previous: row?.previous_id ?? null,
+    next: row?.next_id ?? null,
+  };
+}
+
 export function queryWindowNeighbors(
   db: Database.Database,
   options: {

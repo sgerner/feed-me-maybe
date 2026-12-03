@@ -3,10 +3,17 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
+  ArticleCursorError,
   buildGlobalStreamFilter,
+  decodeArticleCursor,
   parseArticleSort,
-  queryGlobalArticleRanking,
+  parseStrictArticleSort,
+  queryGlobalArticlePage,
   queryGlobalArticleRankingByIds,
+  savedOrderByClause,
+  savedTimestampExpression,
+  type ArticleCursor,
+  type ArticleSort,
 } from '#lib/server/ranking.ts';
 
 export const GET: RequestHandler = async ({ locals, url }) => {
@@ -22,7 +29,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
-  const sort = parseArticleSort(url.searchParams.get('sort'));
+  const rawSort = url.searchParams.get('sort');
+  const rawCursor = url.searchParams.get('cursor');
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
   const rawLimit = url.searchParams.get('limit');
@@ -51,9 +59,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     excludeIds.length > 0 ? Math.max(0, offset - excludeIds.length) : offset;
 
   const rawSnapshotAt = url.searchParams.get('snapshotAt');
-  const snapshotAt =
-    rawSnapshotAt && /^\d{1,13}$/.test(rawSnapshotAt)
+  const parsedSnapshotAt =
+    rawSnapshotAt !== null && /^\d{1,15}$/.test(rawSnapshotAt)
       ? Number(rawSnapshotAt)
+      : undefined;
+  const snapshotAt =
+    parsedSnapshotAt !== undefined && Number.isSafeInteger(parsedSnapshotAt)
+      ? parsedSnapshotAt
       : undefined;
 
   if (savedOnly) {
@@ -83,16 +95,15 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
-          ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+          ORDER BY ${savedOrderByClause('a')}
         `,
         )
         .all(...savedParams, ...articleIds);
       return Response.json({ articles });
     }
 
-    if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
-      savedWhere +=
-        ' AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+    if (snapshotAt !== undefined) {
+      savedWhere += ` AND ${savedTimestampExpression('a')} <= ?`;
       savedParams.push(snapshotAt);
     }
 
@@ -111,7 +122,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        ORDER BY ${savedOrderByClause('a')}
         LIMIT ? OFFSET ?
       `,
       )
@@ -120,22 +131,34 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     return Response.json({ articles });
   }
 
-  if (feedId && !isArticleIdRequest) {
-    return Response.json({
-      articles: getFeedArticles({
-        feedId,
-        page,
-        limit,
-        offset: effectiveOffset,
-        unreadOnly,
-        sort,
-        snapshotAt:
-          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
-            ? snapshotAt
-            : undefined,
-        excludeIds,
-      }).articles,
-    });
+  let sort: ArticleSort;
+  let decodedCursor: ArticleCursor | undefined;
+  if (rawCursor !== null) {
+    try {
+      sort = parseStrictArticleSort(rawSort);
+      decodedCursor = decodeArticleCursor(rawCursor, sort);
+      if (
+        rawSnapshotAt !== null &&
+        rawSnapshotAt !== '' &&
+        snapshotAt !== decodedCursor.snapshotAt
+      ) {
+        throw new ArticleCursorError(
+          'Cursor snapshot does not match requested snapshotAt',
+        );
+      }
+    } catch (err: unknown) {
+      return Response.json(
+        {
+          error:
+            err instanceof ArticleCursorError
+              ? err.message
+              : 'Invalid article cursor',
+        },
+        { status: 400 },
+      );
+    }
+  } else {
+    sort = parseArticleSort(rawSort);
   }
 
   const category = url.searchParams.get('category');
@@ -158,25 +181,58 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         articleIds,
         sort,
       ),
+      nextCursor: null,
     });
   }
 
-  const { whereClause, params } = buildGlobalStreamFilter({
-    category,
-    unreadOnly,
-    feedId,
-    snapshotAt,
-    excludeIds,
-  });
+  const effectiveSnapshotAt =
+    decodedCursor?.snapshotAt ?? snapshotAt ?? Date.now();
 
-  const articles = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    params,
-    limit,
-    effectiveOffset,
-    sort,
-  );
+  if (feedId) {
+    try {
+      const feedResult = getFeedArticles({
+        feedId,
+        page,
+        limit,
+        offset: effectiveOffset,
+        unreadOnly,
+        sort,
+        snapshotAt: effectiveSnapshotAt,
+        cursor: decodedCursor,
+        excludeIds,
+      });
+      return Response.json({
+        articles: feedResult.articles,
+        nextCursor: feedResult.nextCursor,
+      });
+    } catch (err: unknown) {
+      if (err instanceof ArticleCursorError) {
+        return Response.json({ error: err.message }, { status: 400 });
+      }
+      throw err;
+    }
+  }
 
-  return Response.json({ articles });
+  try {
+    const pageResult = queryGlobalArticlePage(db, {
+      category: category ?? undefined,
+      unreadOnly,
+      sort,
+      snapshotAt: effectiveSnapshotAt,
+      cursor: decodedCursor,
+      limit,
+      offset: effectiveOffset,
+      excludeIds,
+    });
+
+    return Response.json({
+      articles: pageResult.articles,
+      nextCursor: pageResult.nextCursor,
+    });
+  } catch (err: unknown) {
+    if (err instanceof ArticleCursorError) {
+      return Response.json({ error: err.message }, { status: 400 });
+    }
+    throw err;
+  }
 };

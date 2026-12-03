@@ -387,5 +387,34 @@ describe('feed article queries', () => {
       articles: Array<{ id: string }>;
     };
     expect(excluded.articles.map((a) => a.id)).toEqual(['f1-old-unread']);
+
+    // thumbs_down = 1 articles are excluded from getFeedArticles and GET /api/articles?feedId=...
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, thumbs_down, heuristic_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('f1-thumbs-down', 'feed-one', 'https://example.com/1/td', 'Rejected Story', 0, 1, 99, ?, ?, ?, ?)`,
+    ).run(now - 50, now - 50, now, now);
+
+    const pagedFeedIds: string[] = [];
+    let nextCursor: string | null = null;
+    do {
+      const pageUrl = new URL(
+        `http://localhost/api/articles?feedId=feed-one&sort=ranked&limit=1&snapshotAt=${now}`,
+      );
+      if (nextCursor) pageUrl.searchParams.set('cursor', nextCursor);
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url: pageUrl,
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      pagedFeedIds.push(...body.articles.map((a) => a.id));
+      nextCursor = body.nextCursor;
+    } while (nextCursor);
+
+    expect(pagedFeedIds).toEqual(['f1-read', 'f1-old-unread', 'f1-new-unread']);
+    expect(pagedFeedIds).not.toContain('f1-thumbs-down');
   });
 });

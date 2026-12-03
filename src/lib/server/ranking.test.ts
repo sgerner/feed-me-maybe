@@ -195,4 +195,183 @@ describe('ranking recency boost for undated articles', () => {
       offlineJson.articles[1].offline_rank_score,
     );
   });
+
+  it('preserves prolific-feed diversity ranks, unread snapshot stability, timestamp ties, and HTTP 400 cursor validation across GET /api/articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const {
+      ArticleCursorError,
+      decodeArticleCursor,
+      encodeArticleCursor,
+      queryGlobalArticlePage,
+    } = await import('./ranking');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+
+    const db = getDb();
+    const snapshotAt = Math.floor(Date.now() / 1000) * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?), (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'prolific-feed',
+      'https://prolific.example/rss',
+      'Prolific Feed',
+      'Systems',
+      snapshotAt,
+      snapshotAt,
+      'peer-feed',
+      'https://peer.example/rss',
+      'Peer Feed',
+      'Systems',
+      snapshotAt,
+      snapshotAt,
+    );
+
+    // Insert 10 stories on prolific-feed (diversity penalty caps at rank 7+) and 3 on peer-feed
+    for (let i = 1; i <= 10; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, read, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'prolific-feed', ?, ?, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        `pro-${i.toString().padStart(2, '0')}`,
+        `https://prolific.example/${i}`,
+        `Prolific ${i}`,
+        95 - i,
+        snapshotAt - i * 1_000,
+        snapshotAt - i * 1_000,
+        snapshotAt,
+        snapshotAt,
+      );
+    }
+    for (const [idx, score] of [
+      [1, 88],
+      [2, 81],
+      [3, 74],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, read, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'peer-feed', ?, ?, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        `peer-${idx}`,
+        `https://peer.example/${idx}`,
+        `Peer ${idx}`,
+        score,
+        snapshotAt - 5_000,
+        snapshotAt - 5_000,
+        snapshotAt,
+        snapshotAt,
+      );
+    }
+
+    const fullSnapshotOrder = queryGlobalArticlePage<{ id: string }>(db, {
+      category: 'Systems',
+      unreadOnly: true,
+      sort: 'ranked',
+      snapshotAt,
+      limit: 50,
+    }).articles.map((row) => row.id);
+    expect(fullSnapshotOrder).toHaveLength(13);
+
+    // Page through with limit=4 while marking page-1 items read mid-session (`read_at >= snapshotAt`)
+    const collectedIds: string[] = [];
+    let cursor: string | null = null;
+    let pageCount = 0;
+    do {
+      const url = new URL('http://localhost/api/articles');
+      url.searchParams.set('category', 'Systems');
+      url.searchParams.set('unread', '1');
+      url.searchParams.set('sort', 'ranked');
+      url.searchParams.set('limit', '4');
+      url.searchParams.set('snapshotAt', String(snapshotAt));
+      if (cursor) url.searchParams.set('cursor', cursor);
+
+      const res = await getArticlesApi({
+        locals: { sessionId: 'sess' },
+        url,
+      } as never);
+      expect(res.status).toBe(200);
+      const payload = (await res.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      collectedIds.push(...payload.articles.map((row) => row.id));
+      cursor = payload.nextCursor;
+      if (pageCount === 0) {
+        // Mark the first two prolific-feed items read after snapshotAt; remaining pages must keep exact diversity order
+        recordInteraction(payload.articles[0].id, 'open');
+        recordInteraction(payload.articles[1].id, 'open');
+      }
+      pageCount += 1;
+    } while (cursor);
+
+    expect(collectedIds).toEqual(fullSnapshotOrder);
+
+    // Chronological tie-breaking on identical timestamps across cursor pages
+    const tieTs = snapshotAt - 20_000;
+    for (const id of ['tie-a', 'tie-b', 'tie-c']) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, read, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'peer-feed', ?, ?, 0, 50, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://peer.example/${id}`,
+        id,
+        tieTs,
+        tieTs,
+        snapshotAt,
+        snapshotAt,
+      );
+    }
+
+    const newestFull = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'newest',
+      snapshotAt,
+      limit: 50,
+    }).articles.map((row) => row.id);
+    const newestPaged: string[] = [];
+    let newestCursor: string | undefined;
+    for (;;) {
+      const pageRes = queryGlobalArticlePage<{ id: string }>(db, {
+        sort: 'newest',
+        snapshotAt,
+        cursor: newestCursor,
+        limit: 5,
+      });
+      newestPaged.push(...pageRes.articles.map((row) => row.id));
+      if (!pageRes.nextCursor) break;
+      newestCursor = pageRes.nextCursor;
+    }
+    expect(newestPaged).toEqual(newestFull);
+
+    // Cursor validation errors return 400
+    const validRankedCursor = encodeArticleCursor({
+      sort: 'ranked',
+      snapshotAt,
+      score: 80,
+      timestamp: snapshotAt,
+      id: 'pro-01',
+    });
+    expect(decodeArticleCursor(validRankedCursor, 'ranked')).toMatchObject({
+      sort: 'ranked',
+      snapshotAt,
+      id: 'pro-01',
+    });
+    expect(() => decodeArticleCursor(validRankedCursor, 'newest')).toThrow(
+      ArticleCursorError,
+    );
+
+    for (const badUrl of [
+      'http://localhost/api/articles?cursor=not-valid-json!!!',
+      `http://localhost/api/articles?sort=newest&cursor=${validRankedCursor}`,
+      `http://localhost/api/articles?sort=invalid&cursor=${validRankedCursor}`,
+      `http://localhost/api/articles?sort=ranked&snapshotAt=${snapshotAt + 1000}&cursor=${validRankedCursor}`,
+    ]) {
+      const badRes = await getArticlesApi({
+        locals: { sessionId: 'sess' },
+        url: new URL(badUrl),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

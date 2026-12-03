@@ -7,6 +7,7 @@ import {
   chronologicalOrderByClause,
   diversifiedOrderByClause,
   diversifiedScoreExpression,
+  savedOrderByClause,
 } from '#lib/server/ranking.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
@@ -26,13 +27,12 @@ export const GET: RequestHandler = async ({ locals }) => {
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,
                    f.enabled AS feed_enabled`;
-  const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
       `SELECT ${columns}
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
-       ${savedSort}
+       ORDER BY ${savedOrderByClause('a')}
        LIMIT ?`,
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];

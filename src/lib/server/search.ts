@@ -1,5 +1,9 @@
 import { getDb } from '#lib/server/db/index.ts';
-import { queryWindowNeighbors } from '#lib/server/neighbor-window.ts';
+import {
+  queryKeysetNeighbors,
+  queryWindowNeighbors,
+} from '#lib/server/neighbor-window.ts';
+import { effectiveTimestampExpression } from '#lib/server/ranking.ts';
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
@@ -305,7 +309,7 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
 }
 
 function dateExpression(): string {
-  return 'COALESCE(a.published_at, a.fetched_at)';
+  return effectiveTimestampExpression('a');
 }
 
 type QueryParts = {
@@ -317,7 +321,7 @@ type QueryParts = {
 
 function buildQueryParts(
   parsed: ParsedSearchQuery,
-  includeUnreadArticleId?: string,
+  anchorArticleId?: string,
 ): QueryParts {
   const { filters } = parsed;
   const params: Array<string | number> = [];
@@ -366,25 +370,58 @@ function buildQueryParts(
     params.push(filters.after);
   }
   if (filters.unread) {
-    if (includeUnreadArticleId && !filters.read) {
+    if (anchorArticleId && !filters.read) {
       where.push('(a.read = 0 OR a.id = ?)');
-      params.push(includeUnreadArticleId);
+      params.push(anchorArticleId);
     } else {
       where.push('a.read = 0');
     }
   }
-  if (filters.read) where.push('a.read = 1');
-  if (filters.saved) where.push('a.saved = 1');
+  if (filters.read) {
+    if (anchorArticleId && !filters.unread) {
+      where.push('(a.read = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.read = 1');
+    }
+  }
+  if (filters.saved) {
+    if (anchorArticleId) {
+      where.push('(a.saved = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.saved = 1');
+    }
+  }
   if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
     where.push('f.enabled = 1');
   }
   // Hidden articles are discoverable through an explicit state filter, and
   // saved bookmarks remain findable under is:saved even if previously hidden.
   if (!filters.hidden && !filters.rejected && !filters.saved) {
-    where.push('a.hidden = 0');
+    if (anchorArticleId) {
+      where.push('(a.hidden = 0 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.hidden = 0');
+    }
   }
-  if (filters.hidden) where.push('a.hidden = 1');
-  if (filters.rejected) where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+  if (filters.hidden) {
+    if (anchorArticleId) {
+      where.push('(a.hidden = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.hidden = 1');
+    }
+  }
+  if (filters.rejected) {
+    if (anchorArticleId) {
+      where.push('(a.rejected = 1 OR a.thumbs_down = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+    }
+  }
 
   return { from, where: where.join(' AND '), params, hasPositiveFts };
 }
@@ -706,30 +743,145 @@ export function searchArticles(
   };
 }
 
+function hadPriorSearchState(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+  stateField: 'read' | 'saved' | 'hidden' | 'rejected',
+): boolean {
+  const historyExpr =
+    stateField === 'rejected'
+      ? "(json_extract(ash.before_state, '$.rejected') = 1 OR json_extract(ash.before_state, '$.thumbsDown') = 1)"
+      : `json_extract(ash.before_state, '$.${stateField}') = 1`;
+  const interactionType =
+    stateField === 'rejected'
+      ? 'thumbs_down'
+      : stateField === 'saved'
+        ? 'save'
+        : stateField === 'hidden'
+          ? 'hide'
+          : 'read';
+
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND ${historyExpr}
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type = ?
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId, interactionType) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
 export function findSearchNeighbors(
   articleId: string,
   options: { query?: string; sort?: string | null } = {},
 ): { previous: string | null; next: string | null } {
   try {
+    const db = getDb();
     const rawQuery = options.query || '';
     const parsed = parseSearchQuery(rawQuery);
-    const parts = buildQueryParts(parsed, articleId);
+    const liveParts = buildQueryParts(parsed);
+    const anchoredParts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
+    const sort: SearchSort = !liveParts.hasPositiveFts
+      ? 'recent'
+      : rawSort === 'recent' || rawSort === 'relevance'
         ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
+        : 'relevance';
+
+    const target = db
+      .prepare(
+        `
+        SELECT ${dateExpression()} AS ts,
+               a.read,
+               a.saved,
+               a.hidden,
+               a.rejected,
+               a.thumbs_down
+        ${anchoredParts.from}
+        WHERE a.id = ? AND ${anchoredParts.where}
+      `,
+      )
+      .get(articleId, ...anchoredParts.params) as
+      | {
+          ts: number;
+          read: number;
+          saved: number;
+          hidden: number;
+          rejected: number;
+          thumbs_down: number;
+        }
+      | undefined;
+    if (!target) {
       return { previous: null, next: null };
     }
 
-    return queryWindowNeighbors(getDb(), {
-      withCtes: [buildMatchedSearchCte(parts, sort)],
+    const { filters } = parsed;
+    if (filters.unread && filters.read) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.saved &&
+      !target.saved &&
+      !hadPriorSearchState(db, articleId, 'saved')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.hidden &&
+      !target.hidden &&
+      !hadPriorSearchState(db, articleId, 'hidden')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.rejected &&
+      !target.rejected &&
+      !target.thumbs_down &&
+      !hadPriorSearchState(db, articleId, 'rejected')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.read &&
+      !target.read &&
+      !hadPriorSearchState(db, articleId, 'read')
+    ) {
+      return { previous: null, next: null };
+    }
+
+    if (!liveParts.hasPositiveFts) {
+      const fromWithoutKeyword = liveParts.from.replace(/^FROM\s+/i, '');
+      return queryKeysetNeighbors(db, {
+        fromClause: fromWithoutKeyword,
+        whereClause: liveParts.where,
+        whereParams: liveParts.params,
+        sortExpr: dateExpression(),
+        idExpr: 'a.id',
+        targetSortValue: target.ts,
+        articleId,
+      });
+    }
+
+    return queryWindowNeighbors(db, {
+      withCtes: [buildMatchedSearchCte(anchoredParts, sort)],
       fromClause: 'matched',
-      orderBy: buildMatchedOrderBy(parts.hasPositiveFts, sort),
-      params: parts.params,
+      orderBy: buildMatchedOrderBy(anchoredParts.hasPositiveFts, sort),
+      params: anchoredParts.params,
       articleId,
     });
   } catch {
