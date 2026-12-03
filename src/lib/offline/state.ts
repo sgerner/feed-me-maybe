@@ -6,6 +6,11 @@ import type {
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
+export type OfflineVisibilityOptions = {
+  filter?: OfflineVisibilityFilter;
+  category?: string | null;
+};
+
 export function isValidOfflineHideReason(
   value: unknown,
 ): value is OfflineHideReason {
@@ -41,15 +46,31 @@ export function matchesOfflineVisibility(
     rejected?: boolean | number | null;
     thumbs_down?: boolean | number | null;
     feed_enabled?: boolean | number | null;
+    feed_category?: string | null;
     cleared_at?: number | null;
     saved?: boolean | number | null;
   },
-  filter: OfflineVisibilityFilter = 'visible',
+  filterOrOptions:
+    OfflineVisibilityFilter | OfflineVisibilityOptions = 'visible',
 ): boolean {
-  const isSaved = Boolean(article.saved);
+  const filter =
+    typeof filterOrOptions === 'string'
+      ? filterOrOptions
+      : (filterOrOptions.filter ?? 'visible');
+  const category =
+    typeof filterOrOptions === 'string'
+      ? ''
+      : (filterOrOptions.category?.trim().toLowerCase() ?? '');
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.thumbs_down || article.rejected);
-  if (article.cleared_at != null && !isSaved) return false;
+  if (article.cleared_at != null && !article.saved) return false;
+  if (
+    category &&
+    article.feed_category !== undefined &&
+    (article.feed_category?.trim().toLowerCase() ?? '') !== category
+  ) {
+    return false;
+  }
   if (filter === 'hidden') return isHidden;
   if (filter === 'rejected') return isRejected;
   if (article.feed_enabled === false || article.feed_enabled === 0)
