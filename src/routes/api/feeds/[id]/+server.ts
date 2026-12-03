@@ -26,6 +26,7 @@ import {
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
+  stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -519,6 +520,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             nextFetchFullText &&
             (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
           ) {
+            if (cssSelectorChanged || useProxyChanged) {
+              stampLegacyCrawlJobSettingsForFeed(
+                params.id,
+                {
+                  cssSelector: existing.css_selector,
+                  useProxy: existing.use_proxy,
+                },
+                db,
+              );
+            }
             crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(

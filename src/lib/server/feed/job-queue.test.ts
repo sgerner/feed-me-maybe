@@ -3908,6 +3908,77 @@ describe('feed job queue', () => {
       // post-1 stayed 'summary' with a settled marker and was NOT re-queued on another cycle
       await runDueJobs({ now: baseNow + 240_000, maxJobs: 10 });
       expect(crawlSpy).toHaveBeenCalledTimes(34);
+
+      // Simulate legacy pre-provenance payloads (missing $.cssSelector / $.useProxy) on all 34 settled jobs,
+      // plus one >30d pruned crawled article (no job row) that must NOT re-crawl when css_selector is added.
+      db.prepare(
+        `UPDATE jobs
+         SET payload = json_object('articleId', json_extract(payload, '$.articleId'), 'feedId', 'feed-durable-backfill')
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-durable-backfill'`,
+      ).run();
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at
+         ) VALUES (
+           'durable-pruned-crawled', 'feed-durable-backfill', 'https://durable-backfill.example/pruned-old',
+           'Pruned 40d Crawled', 'Teaser', '<p>40-day-old crawled body with pruned job row.</p>', 'crawled', 0, ?, ?, ?
+         )`,
+      ).run(
+        baseNow - 40 * 86_400_000,
+        baseNow - 40 * 86_400_000,
+        baseNow - 40 * 86_400_000,
+      );
+
+      const { stampLegacyCrawlJobSettingsForFeed } =
+        await import('./job-queue');
+      stampLegacyCrawlJobSettingsForFeed('feed-durable-backfill', {
+        cssSelector: '',
+        useProxy: false,
+      });
+      db.prepare(
+        `UPDATE feeds SET css_selector = 'article.v2-body' WHERE id = 'feed-durable-backfill'`,
+      ).run();
+
+      // Changing css_selector queues bounded first batch of 25 across crawled + stub articles (with force=true),
+      // and runDueJobs durably drains the remaining 9 across batches reusing settled rows (still 34 job rows total)
+      // while leaving the >30d pruned crawled article untouched!
+      crawlSpy.mockClear();
+      crawlSpy.mockImplementation(async (url: string) => ({
+        title: 'Selector V2 Story',
+        content: `<p>Clean selector-v2 prose extracted for ${url} replacing older Readability chrome cleanly.</p>`,
+        selectorMatched: true,
+      }));
+
+      expect(
+        enqueueUnreadStubCrawlsForFeed('feed-durable-backfill', {
+          now: baseNow + 300_000,
+          clearTombstones: true,
+          reextractCrawledWithSelector: true,
+        }),
+      ).toBe(25);
+
+      await runDueJobs({ now: baseNow + 360_000, maxJobs: 20 });
+      await runDueJobs({ now: baseNow + 420_000, maxJobs: 20 });
+      await runDueJobs({ now: baseNow + 480_000, maxJobs: 20 });
+
+      expect(crawlSpy).toHaveBeenCalledTimes(34);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs
+             WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-durable-backfill'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(34);
+      expect(
+        db
+          .prepare(
+            `SELECT content FROM articles WHERE id = 'durable-pruned-crawled'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe('<p>40-day-old crawled body with pruned job row.</p>');
     } finally {
       crawlSpy.mockRestore();
     }

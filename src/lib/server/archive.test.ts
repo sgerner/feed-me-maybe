@@ -1217,6 +1217,12 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
     });
+    expect(
+      validateCssSelector(' .beiträge , .übersicht > .--custom#--main-entry '),
+    ).toEqual({
+      valid: true,
+      normalized: '.beiträge , .übersicht > .--custom#--main-entry',
+    });
 
     for (const invalid of [
       'div[',
@@ -1235,6 +1241,8 @@ describe('archive fetching safety and challenge detection', () => {
       'a[title="escaped\\"]',
       'div:not([title="unclosed\\"])',
       'a[data-x=foo\\]',
+      '.bad\u009fident',
+      '.bad\u00a1ident',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }

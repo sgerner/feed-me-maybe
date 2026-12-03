@@ -767,6 +767,30 @@ describe('Database initialization', () => {
           now,
           now,
         );
+        insertArt.run(
+          'pr166-feed-full-token',
+          'https://legacy.example/14',
+          'PR 166 Feed Full Token',
+          'Same length',
+          '<p>Same length</p>',
+          'feed_full',
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'pr166-feed-excerpt-token',
+          'https://legacy.example/15',
+          'PR 166 Feed Excerpt Token',
+          '',
+          '<p>Excerpt body</p>',
+          'feed_excerpt',
+          0,
+          now,
+          now,
+          now,
+        );
 
         const insertJob = raw.prepare(
           `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
@@ -841,6 +865,8 @@ describe('Database initialization', () => {
         'pr110-content-extracted': 'crawled',
         'pr166-extracted': 'crawled',
         'pr166-feed': 'full',
+        'pr166-feed-excerpt-token': 'summary',
+        'pr166-feed-full-token': 'full',
         'pr166-summary-empty': 'empty',
       });
     } finally {
@@ -856,14 +882,16 @@ describe('Database initialization', () => {
     }
   });
 
-  it('classifies legacy and ambiguous article bodies from job history before pruning >30-day jobs and retains unread stub markers', async () => {
+  it('classifies legacy and ambiguous article bodies from job history before pruning >30-day jobs and retains unread stub/selector markers', async () => {
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { enqueueArticleCrawlBackfill } =
+      await import('#lib/server/feed/job-queue.ts');
     const db = getDb();
     const now = 1_800_000_000_000;
     const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
 
     db.prepare(
-      'INSERT OR REPLACE INTO feeds (id, url, title, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
     ).run(
       'feed-prune-classify',
       'https://prune-classify.example/rss',
@@ -871,21 +899,40 @@ describe('Database initialization', () => {
       fortyDaysAgo,
       fortyDaysAgo,
     );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-prune-selector',
+      'https://prune-selector.example/rss',
+      'Prune Selector Feed',
+      'article.prose',
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
 
     const longTeaser =
       'Truncated single-block summary teaser sentence. '.repeat(14);
+    const multiBlockBody = `<p>${'Detailed opening paragraph in legacy inline post. '.repeat(6)}</p><h2>Section</h2><p>${'Follow-up analysis paragraph with structured markup. '.repeat(6)}</p>`;
+    const multiBlockSummary = multiBlockBody
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 500)
+      .trim();
     const insertArticle = db.prepare(
       `INSERT OR REPLACE INTO articles (
          id, feed_id, url, title, summary, content, body_origin, read, cleared_at,
          fetched_at, created_at, updated_at
-       ) VALUES (?, 'feed-prune-classify', ?, ?, ?, ?, '', ?, NULL, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
     );
     insertArticle.run(
       'prune-upgraded-crawl',
+      'feed-prune-classify',
       'https://prune-classify.example/1',
       'Upgraded 40d Ago',
       'Teaser',
       '<p>Full crawled publisher body stored 40 days ago before body_origin existed.</p>',
+      '',
       0,
       fortyDaysAgo,
       fortyDaysAgo,
@@ -893,32 +940,116 @@ describe('Database initialization', () => {
     );
     insertArticle.run(
       'prune-unchanged-unread-stub',
+      'feed-prune-classify',
       'https://prune-classify.example/2',
       'Unchanged Unread Stub 40d Ago',
       'Short teaser',
       '<p>Short teaser plus publisher boilerplate</p>',
+      '',
       0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-unchanged-read-stub',
+      'feed-prune-classify',
+      'https://prune-classify.example/2b',
+      'Unchanged Read Stub 40d Ago',
+      'Short teaser',
+      '<p>Short teaser on read item</p>',
+      '',
+      1,
       fortyDaysAgo,
       fortyDaysAgo,
       fortyDaysAgo,
     );
     insertArticle.run(
       'prune-long-teaser',
+      'feed-prune-classify',
       'https://prune-classify.example/3',
       'Ambiguous >500 Teaser',
       `${longTeaser.slice(0, 497).trimEnd()}…`,
       `<p>${longTeaser}</p>`,
-      0,
+      '',
+      1,
       fortyDaysAgo,
       fortyDaysAgo,
       fortyDaysAgo,
     );
     insertArticle.run(
       'prune-iframe-embed',
+      'feed-prune-classify',
       'https://prune-classify.example/4',
       'Embedded Video Post',
       '',
       '<iframe src="https://video.example/embed/1"></iframe>',
+      '',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-multiblock-full',
+      'feed-prune-classify',
+      'https://prune-classify.example/5',
+      'Ambiguous Multi-Block Full',
+      multiBlockSummary,
+      multiBlockBody,
+      '',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-short-note',
+      'feed-prune-classify',
+      'https://prune-classify.example/6',
+      'Short Standalone Note',
+      '',
+      '<p>Shipped v3.1 hotfix.</p>',
+      '',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-empty-html',
+      'feed-prune-classify',
+      'https://prune-classify.example/7',
+      'Whitespace Only HTML',
+      '',
+      '<div>   </div>',
+      '',
+      1,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-legacy-extracted-token',
+      'feed-prune-classify',
+      'https://prune-classify.example/8',
+      'Legacy Extracted Token',
+      'Teaser',
+      '<p>Previously extracted article text</p>',
+      'extracted',
+      0,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertArticle.run(
+      'prune-selector-unchanged-full',
+      'feed-prune-selector',
+      'https://prune-selector.example/1',
+      'Custom Selector Unchanged Full',
+      'Short teaser',
+      multiBlockBody,
+      '',
       0,
       fortyDaysAgo,
       fortyDaysAgo,
@@ -945,6 +1076,8 @@ describe('Database initialization', () => {
       JSON.stringify({
         articleId: 'prune-unchanged-unread-stub',
         feedId: 'feed-prune-classify',
+        cssSelector: '',
+        useProxy: false,
       }),
       JSON.stringify({ upgraded: false }),
       fortyDaysAgo - 1_000,
@@ -955,6 +1088,30 @@ describe('Database initialization', () => {
       JSON.stringify({
         articleId: 'prune-unchanged-unread-stub',
         feedId: 'feed-prune-classify',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({ upgraded: false }),
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertJob.run(
+      'read-stub-marker',
+      JSON.stringify({
+        articleId: 'prune-unchanged-read-stub',
+        feedId: 'feed-prune-classify',
+      }),
+      JSON.stringify({ upgraded: false }),
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+    insertJob.run(
+      'selector-full-marker',
+      JSON.stringify({
+        articleId: 'prune-selector-unchanged-full',
+        feedId: 'feed-prune-selector',
+        cssSelector: 'article.prose',
+        useProxy: false,
       }),
       JSON.stringify({ upgraded: false }),
       fortyDaysAgo,
@@ -968,30 +1125,48 @@ describe('Database initialization', () => {
         db
           .prepare(
             `SELECT id, body_origin FROM articles
-             WHERE feed_id = 'feed-prune-classify'
+             WHERE feed_id IN ('feed-prune-classify', 'feed-prune-selector')
              ORDER BY id ASC`,
           )
           .all() as Array<{ id: string; body_origin: string }>
       ).map((row) => [row.id, row.body_origin]),
     );
     expect(origins).toEqual({
+      'prune-empty-html': 'empty',
       'prune-iframe-embed': 'full',
+      'prune-legacy-extracted-token': 'crawled',
       'prune-long-teaser': 'summary',
+      'prune-multiblock-full': 'full',
+      'prune-selector-unchanged-full': 'full',
+      'prune-short-note': 'full',
+      'prune-unchanged-read-stub': 'summary',
       'prune-unchanged-unread-stub': 'summary',
       'prune-upgraded-crawl': 'crawled',
     });
 
-    // Upgraded crawl job >30d is pruned (provenance is now durably persisted on articles.body_origin),
-    // while ONLY the newest completed marker for the unread non-cleared stub is retained.
+    // Upgraded crawl job >30d and read-stub marker >30d are pruned, while ONLY the newest
+    // completed marker for unread stubs and custom-selector unread full items is retained.
     const remainingJobIds = db
       .prepare(
         `SELECT id FROM jobs
-         WHERE id IN ('old-upgraded-job', 'older-stub-marker', 'newest-stub-marker')
+         WHERE id IN (
+           'old-upgraded-job',
+           'older-stub-marker',
+           'newest-stub-marker',
+           'read-stub-marker',
+           'selector-full-marker'
+         )
          ORDER BY id ASC`,
       )
       .pluck()
       .all();
-    expect(remainingJobIds).toEqual(['newest-stub-marker']);
+    expect(remainingJobIds).toEqual([
+      'newest-stub-marker',
+      'selector-full-marker',
+    ]);
+
+    // Backfill after >30-day pruning must NOT re-crawl any classified or marker-retained article
+    expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
   });
 
   it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {

@@ -10,6 +10,7 @@ import {
 } from '#lib/server/feed/article-crawl.ts';
 import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
+  ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
   enqueueAiProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
@@ -54,12 +55,39 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     }
 
     if (failure?.retryable === true && failure.error) {
+      const failedAt = Date.now();
+      settleArticleCrawlJob(params.id, 'failed', {
+        feedId: article.feed_id,
+        recordIfMissing: true,
+        now: failedAt,
+        errorMessage: failure.error,
+        result: {
+          upgraded: false,
+          status: 'failed',
+          source: 'manual',
+          retryable: true,
+          permanent: false,
+          cooldownUntil: Math.max(
+            failedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+            failure.retryAt ?? 0,
+          ),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
+            : {}),
+          ...(failure.httpStatus !== undefined
+            ? { httpStatus: failure.httpStatus }
+            : {}),
+        },
+      });
       return Response.json(
         {
           error: failure.error,
           retryable: true,
           ...(failure.httpStatus !== undefined
             ? { httpStatus: failure.httpStatus }
+            : {}),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
             : {}),
         },
         { status: 502 },

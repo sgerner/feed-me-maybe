@@ -2030,7 +2030,7 @@ describe('feed ingester identity and duplicate handling', () => {
       '<article><p>Complete 40-day-old publisher article body extracted by Readability with full context and citations.</p></article>';
     db.prepare(
       `UPDATE articles
-       SET content = ?, body_origin = 'crawled', updated_at = ?
+       SET content = ?, image_url = 'https://guid-edits.example/crawled-hero.jpg', body_origin = 'crawled', updated_at = ?
        WHERE id = ?`,
     ).run(crawledPublisherHtml, fortyDaysAgo, crawledRow.id);
     db.prepare(
@@ -2050,8 +2050,8 @@ describe('feed ingester identity and duplicate handling', () => {
         .get(crawledRow.id),
     ).toBe(0);
 
-    // 2. Repoll with shorter retraction + <a href> repair + JSON Feed metadata updates on guid-editable,
-    //    omitted optional metadata on a follow-up repoll, and an edited teaser on guid-crawled
+    // 2. Repoll with shorter RSS retraction (where summary === content -> bodyOrigin='summary') + <a href> repair +
+    //    JSON Feed metadata updates on guid-editable, and an edited teaser + new RSS thumbnail on guid-crawled
     commitFetchedFeedResult({
       feedId: 'feed-guid-edits',
       fetchResult: {
@@ -2063,10 +2063,10 @@ describe('feed ingester identity and duplicate handling', () => {
             title: 'Corrected Headline',
             author: 'Updated Editor',
             summary:
-              'Draft summary with <a href="https://guid-edits.example/docs">linked reference</a>.',
+              'Correction: we retracted our earlier claim; see <a href="https://guid-edits.example/errata">errata</a>.',
             content:
-              '<p>Retraction: see <a href="https://guid-edits.example/errata">errata</a>.</p>',
-            bodyOrigin: 'full',
+              '<p>Correction: we retracted our earlier claim; see <a href="https://guid-edits.example/errata">errata</a>.</p>',
+            bodyOrigin: 'summary',
             imageUrl: 'https://guid-edits.example/cover-v2.jpg',
             externalUrl: 'https://external.example/v2',
             categories: ['engineering', 'errata'],
@@ -2078,6 +2078,7 @@ describe('feed ingester identity and duplicate handling', () => {
             summary: 'Slightly edited RSS teaser on repoll.',
             content: '<p>Slightly edited RSS teaser on repoll.</p>',
             bodyOrigin: 'summary',
+            imageUrl: 'https://guid-edits.example/rss-thumb-override.jpg',
             categories: ['systems'],
           },
         ],
@@ -2094,25 +2095,85 @@ describe('feed ingester identity and duplicate handling', () => {
       url: 'https://guid-edits.example/post-1-corrected',
       title: 'Corrected Headline',
       author: 'Updated Editor',
-      body_origin: 'full',
+      body_origin: 'summary',
       image_url: 'https://guid-edits.example/cover-v2.jpg',
       external_url: 'https://external.example/v2',
       categories: JSON.stringify(['engineering', 'errata']),
     });
     expect(editedAfterRetraction.summary).toContain(
-      'href="https://guid-edits.example/docs"',
+      'retracted our earlier claim',
     );
     expect(editedAfterRetraction.content).toContain(
       'href="https://guid-edits.example/errata"',
     );
-
-    // Crawled body remained untouched even after >30d job history was pruned!
+    // FTS5 article_search reflects the retracted text and drops the stale draft text
     expect(
       db
-        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .prepare(
+          `SELECT COUNT(*) FROM article_search WHERE article_search MATCH '"retracted"'`,
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // Teaser-only feed downgrade (where summary did NOT change) must NOT clobber an inline full article
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-teaser-downgrade-guard',
+            url: 'https://guid-edits.example/post-guard',
+            title: 'Full Syndicated Post',
+            summary: 'Constant summary blurb.',
+            content:
+              '<p>Full syndicated multi-sentence article body initially published in the RSS feed.</p>',
+            bodyOrigin: 'full',
+            categories: [],
+          },
+        ],
+      },
+    });
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-teaser-downgrade-guard',
+            url: 'https://guid-edits.example/post-guard',
+            title: 'Full Syndicated Post',
+            summary: 'Constant summary blurb.',
+            content: '<p>Constant summary blurb.</p>',
+            bodyOrigin: 'summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(
+      db
+        .prepare(
+          `SELECT body_origin, content FROM articles WHERE guid = 'guid-teaser-downgrade-guard'`,
+        )
+        .get(),
+    ).toEqual({
+      body_origin: 'full',
+      content:
+        '<p>Full syndicated multi-sentence article body initially published in the RSS feed.</p>',
+    });
+
+    // Crawled body AND crawled hero image_url remained untouched even after >30d job history was pruned!
+    expect(
+      db
+        .prepare(
+          'SELECT content, image_url, body_origin FROM articles WHERE id = ?',
+        )
         .get(crawledRow.id),
     ).toEqual({
       content: crawledPublisherHtml,
+      image_url: 'https://guid-edits.example/crawled-hero.jpg',
       body_origin: 'crawled',
     });
 

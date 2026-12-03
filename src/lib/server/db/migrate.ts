@@ -800,9 +800,22 @@ const migrations: Migration[] = [
                 AND json_extract(j.result, '$.upgraded') = 1
             )
             THEN 'crawled'
-            WHEN content_source = 'extracted' THEN 'crawled'
-            WHEN content_source = 'feed' THEN 'full'
-            WHEN content_source = 'summary' THEN
+            WHEN content_source IN ('extracted', 'crawled') THEN 'crawled'
+            WHEN content_source = 'empty' THEN 'empty'
+            WHEN content_source IN ('feed', 'feed_full') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'full'
+              END
+            WHEN content_source IN ('summary', 'feed_summary', 'feed_excerpt') THEN
               CASE
                 WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
                  AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
@@ -818,7 +831,10 @@ const migrations: Migration[] = [
             ELSE body_origin
           END
           WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
-            AND COALESCE(content_source, '') IN ('extracted', 'feed', 'summary');
+            AND COALESCE(content_source, '') IN (
+              'extracted', 'crawled', 'feed', 'feed_full',
+              'summary', 'feed_summary', 'feed_excerpt', 'empty'
+            );
         `);
       }
 
@@ -845,7 +861,6 @@ const migrations: Migration[] = [
               AND json_extract(j.result, '$.upgraded') = 1
           )
           THEN 'crawled'
-          WHEN body_origin = 'feed' THEN 'full'
           WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
            AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
@@ -855,6 +870,8 @@ const migrations: Migration[] = [
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
           THEN 'empty'
+          WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+          WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
           WHEN EXISTS (
             SELECT 1 FROM jobs j
             WHERE j.type = 'article_crawl'
@@ -865,6 +882,25 @@ const migrations: Migration[] = [
               AND json_extract(j.result, '$.upgraded') = 0
           )
            AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+           AND (
+             length(TRIM(strip_html(COALESCE(content, '')))) <
+               length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+             OR (
+               LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+             )
+           )
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
            AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'

@@ -100,6 +100,7 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare(
       `UPDATE articles
        SET body_origin = CASE
+         WHEN body_origin = 'extracted' THEN 'crawled'
          WHEN EXISTS (
            SELECT 1 FROM jobs j
            WHERE j.type = 'article_crawl'
@@ -118,6 +119,8 @@ export function pruneOperationalHistory(now: number): void {
           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
          THEN 'empty'
+         WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+         WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
          WHEN EXISTS (
            SELECT 1 FROM jobs j
            WHERE j.type = 'article_crawl'
@@ -128,6 +131,25 @@ export function pruneOperationalHistory(now: number): void {
              AND json_extract(j.result, '$.upgraded') = 0
          )
           AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+          AND (
+            length(TRIM(strip_html(COALESCE(content, '')))) <
+              length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+            OR (
+              LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
@@ -197,6 +219,14 @@ export function pruneOperationalHistory(now: number): void {
                    AND a.cleared_at IS NULL
                    AND (
                      a.body_origin IN ('empty', 'summary')
+                     OR (
+                       a.body_origin = 'full'
+                       AND EXISTS (
+                         SELECT 1 FROM feeds f
+                         WHERE f.id = a.feed_id
+                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+                       )
+                     )
                      OR (
                        COALESCE(a.body_origin, '') = ''
                        AND length(strip_html(COALESCE(a.content, ''))) <=

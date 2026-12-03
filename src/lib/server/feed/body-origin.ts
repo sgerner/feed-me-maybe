@@ -26,7 +26,8 @@ export function isArticleBodyOrigin(
 
 /**
  * Normalize legacy or incompatible provenance strings (including reconciled
- * `content_source` values `'extracted'` and `'feed'`) into `ArticleBodyOrigin`.
+ * `content_source` values `'extracted'`, `'feed'`, `'feed_full'`,
+ * `'feed_summary'`, and `'feed_excerpt'`) into `ArticleBodyOrigin`.
  */
 export function normalizeLegacyBodyOrigin(
   origin: unknown,
@@ -39,10 +40,16 @@ export function normalizeLegacyBodyOrigin(
   if (origin === 'extracted') {
     return 'crawled';
   }
-  if (origin === 'feed') {
-    return 'full';
+  if (origin === 'feed' || origin === 'feed_full') {
+    return inferBodyOriginFromText(summary, content) === 'empty'
+      ? 'empty'
+      : 'full';
   }
-  if (origin === 'summary') {
+  if (
+    origin === 'summary' ||
+    origin === 'feed_summary' ||
+    origin === 'feed_excerpt'
+  ) {
     return inferBodyOriginFromText(summary, content) === 'empty'
       ? 'empty'
       : 'summary';

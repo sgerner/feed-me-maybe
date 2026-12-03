@@ -395,26 +395,49 @@ describe('POST /api/articles/[id]/content', () => {
       body_origin: 'crawled',
     });
 
-    // Transient publisher HTTP 429 surfaces 502 with diagnostic message
+    // Transient publisher HTTP 429 with Retry-After surfaces 502 with retryAt and persists Retry-After
+    // so an immediate reader open (/articles/[id]) honors the publisher deadline instead of re-fetching.
+    const retryAfterDeadline = Date.now() + 90_000;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-manual-429', 'feed-shorter-sel', 'https://example.com/rate-limited-post', 'Rate Limited Post', 'Short stub', '<p>Short stub</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now);
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
       title: '',
       content: '',
       retryable: true,
       httpStatus: 429,
+      retryAt: retryAfterDeadline,
       error: 'Publisher rate limited requests (HTTP 429)',
     });
     const transientRes = await POST({
       locals: { sessionId: 'sess-1' },
-      params: { id: 'art-shorter-sel' },
+      params: { id: 'art-manual-429' },
       request: new Request(
-        'http://localhost/api/articles/art-shorter-sel/content',
+        'http://localhost/api/articles/art-manual-429/content',
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ force: true }),
+          body: JSON.stringify({}),
         },
       ),
     } as Parameters<typeof POST>[0]);
     expect(transientRes.status).toBe(502);
+    const transientJson = (await transientRes.json()) as {
+      error: string;
+      retryAt?: number;
+    };
+    expect(transientJson.retryAt).toBe(retryAfterDeadline);
+
+    const { load: loadArticlePage } =
+      await import('../../../../articles/[id]/+page.server');
+    vi.mocked(fetchPublisherArticle).mockClear();
+    const pageData = (await loadArticlePage({
+      params: { id: 'art-manual-429' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-manual-429?mode=app'),
+    } as never)) as { crawlStatus: string };
+    expect(pageData.crawlStatus).toBe('failed');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
   });
 });

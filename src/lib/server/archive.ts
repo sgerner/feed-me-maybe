@@ -1097,15 +1097,40 @@ function splitTopLevelCommas(
   return { parts };
 }
 
-function isCssIdentStartChar(ch: string): boolean {
-  const code = ch.codePointAt(0) ?? 0;
-  return /[A-Za-z_]/.test(ch) || code >= 0x80;
+function isNonAsciiCssIdentCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00b7 ||
+    (cp >= 0x00c0 && cp <= 0x00d6) ||
+    (cp >= 0x00d8 && cp <= 0x00f6) ||
+    (cp >= 0x00f8 && cp <= 0x037d) ||
+    (cp >= 0x037f && cp <= 0x1fff) ||
+    (cp >= 0x200c && cp <= 0x200d) ||
+    (cp >= 0x203f && cp <= 0x2040) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd) ||
+    cp >= 0x10000
+  );
 }
 
-function isCssIdentBodyChar(ch: string, allowColon: boolean): boolean {
-  const code = ch.codePointAt(0) ?? 0;
-  if (code >= 0x80) return true;
-  return allowColon ? /[A-Za-z0-9_:-]/.test(ch) : /[A-Za-z0-9_-]/.test(ch);
+function isCssIdentStartCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    cp === 0x5f ||
+    isNonAsciiCssIdentCodePoint(cp)
+  );
+}
+
+function isCssIdentBodyCodePoint(cp: number, allowColon: boolean): boolean {
+  return (
+    isCssIdentStartCodePoint(cp) ||
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x2d ||
+    (allowColon && cp === 0x3a)
+  );
 }
 
 function consumeCssEscape(input: string, slashIndex: number): number | null {
@@ -1149,17 +1174,15 @@ function consumeCssIdentifier(
       const escapedEnd = consumeCssEscape(input, i + 1);
       if (escapedEnd === null) return null;
       i = escapedEnd;
-    } else if (isCssIdentStartChar(next)) {
-      const cp = next.codePointAt(0) ?? 0;
-      i += 1 + (cp > 0xffff ? 2 : 1);
     } else {
-      return null;
+      const cp = input.codePointAt(i + 1) ?? 0;
+      if (!isCssIdentStartCodePoint(cp)) return null;
+      i += 1 + (cp > 0xffff ? 2 : 1);
     }
-  } else if (isCssIdentStartChar(input[i])) {
-    const cp = input.codePointAt(i) ?? 0;
-    i += cp > 0xffff ? 2 : 1;
   } else {
-    return null;
+    const cp = input.codePointAt(i) ?? 0;
+    if (!isCssIdentStartCodePoint(cp)) return null;
+    i += cp > 0xffff ? 2 : 1;
   }
 
   while (i < input.length) {
@@ -1167,11 +1190,10 @@ function consumeCssIdentifier(
       const escapedEnd = consumeCssEscape(input, i);
       if (escapedEnd === null) return null;
       i = escapedEnd;
-    } else if (isCssIdentBodyChar(input[i], allowColon)) {
-      const cp = input.codePointAt(i) ?? 0;
-      i += cp > 0xffff ? 2 : 1;
     } else {
-      break;
+      const cp = input.codePointAt(i) ?? 0;
+      if (!isCssIdentBodyCodePoint(cp, allowColon)) break;
+      i += cp > 0xffff ? 2 : 1;
     }
   }
 

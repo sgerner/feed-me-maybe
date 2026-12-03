@@ -886,7 +886,11 @@ export function commitFetchedFeedResult(options: {
           return false;
         }
         const lowerLen = Number(existing.content_length_lower || 0);
-        if (lowerLen > existingSummary.length + 50) {
+        if (
+          lowerLen > existingSummary.length + 50 &&
+          stripHtml(candidateSummary).trim() ===
+            stripHtml(existingSummary).trim()
+        ) {
           return false;
         }
       }
@@ -1264,7 +1268,10 @@ export function commitFetchedFeedResult(options: {
       if (
         item.imageUrl &&
         (!existing.image_url ||
-          (isPopulatedGuidMatch && item.imageUrl !== existing.image_url))
+          (isPopulatedGuidMatch &&
+            !(existing.saved && existing.image_url) &&
+            !checkIsCrawledBody() &&
+            item.imageUrl !== existing.image_url))
       ) {
         articleUpdates.push('image_url = ?');
         params.push(item.imageUrl);

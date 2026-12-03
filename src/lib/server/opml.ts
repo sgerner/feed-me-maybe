@@ -7,6 +7,7 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
+  stampLegacyCrawlJobSettingsForFeed,
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
@@ -1163,6 +1164,16 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             } else if (shouldBackfillCrawls) {
+              if (cssSelectorChanged || useProxyChanged) {
+                stampLegacyCrawlJobSettingsForFeed(
+                  existing.id,
+                  {
+                    cssSelector: existingCssSelector,
+                    useProxy: existingUseProxy,
+                  },
+                  db,
+                );
+              }
               queuedCrawls = enqueueUnreadStubCrawlsForFeed(existing.id, {
                 now,
                 clearTombstones: cssSelectorChanged || useProxyChanged,
