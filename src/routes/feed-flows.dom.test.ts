@@ -247,8 +247,10 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     ).find((btn) => btn.textContent?.trim() === 'Cancel')!;
     const backdrop = busyDialog.parentElement as HTMLDivElement;
 
-    expect(busyCloseBtn.disabled).toBe(true);
-    expect(cancelBtn.disabled).toBe(true);
+    expect(busyCloseBtn.hasAttribute('disabled')).toBe(false);
+    expect(busyCloseBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(cancelBtn.hasAttribute('disabled')).toBe(false);
+    expect(cancelBtn.getAttribute('aria-disabled')).toBe('true');
 
     // Escape key blocked while busy
     env.document.dispatchEvent(
@@ -281,7 +283,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     );
     await vi.waitFor(() => {
       flushSync();
-      expect(busyCloseBtn.disabled).toBe(false);
+      expect(busyCloseBtn.getAttribute('aria-disabled')).not.toBe('true');
     });
 
     env.document.dispatchEvent(

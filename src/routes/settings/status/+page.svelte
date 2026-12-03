@@ -114,7 +114,7 @@
     retryingCrawls = true;
     try {
       const queued = await retryFailedCrawls();
-      if (queued !== null) {
+      if (queued !== false) {
         try {
           await refreshAll();
         } catch {

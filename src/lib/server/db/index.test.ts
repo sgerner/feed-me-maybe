@@ -308,7 +308,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -317,7 +317,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -332,6 +348,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -562,11 +607,11 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 16 with single body_origin provenance', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'feed-db-v16-upgrade-'));
+  it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 17 with single body_origin provenance', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-db-v17-upgrade-'));
     const previousUrl = process.env.DATABASE_URL;
     try {
-      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 17, 22, 162)
+      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 18, 22, 162)
       //    plus #166 content_source and #110 content_extracted columns and ambiguous rows.
       const legacyPath = join(directory, 'legacy-v13.db');
       const { closeDb, registerDbFunctions } = await import('./index');
@@ -583,7 +628,7 @@ describe('Database initialization', () => {
           DELETE FROM schema_migrations WHERE version >= 14;
           INSERT INTO schema_migrations (version, name, applied_at) VALUES
             (14, 'sibling_pr_138_migration', ${now}),
-            (17, 'sibling_pr_187_migration', ${now}),
+            (18, 'sibling_pr_163_migration', ${now}),
             (22, 'sibling_pr_92_migration', ${now}),
             (162, 'sibling_pr_162_migration', ${now});
           ALTER TABLE articles ADD COLUMN content_source TEXT DEFAULT '';
@@ -842,6 +887,7 @@ describe('Database initialization', () => {
       expect(appliedVersions).toContain(15);
       expect(appliedVersions).toContain(16);
       expect(appliedVersions).toContain(17);
+      expect(appliedVersions).toContain(18);
       expect(appliedVersions).toContain(22);
       expect(appliedVersions).toContain(162);
 
