@@ -1829,12 +1829,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden || cachedArticle?.thumbs_down
+                cachedArticle?.hidden ||
+                  cachedArticle?.rejected ||
+                  cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden || cachedArticle.thumbs_down
+            {cachedArticle.hidden ||
+            cachedArticle.rejected ||
+            cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
