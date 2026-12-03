@@ -1198,11 +1198,60 @@
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = [...digests].sort(
+    const sorted = [...digests].sort(
       (left, right) =>
         Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
         right.updatedAt - left.updatedAt,
-    )[0]?.payload;
+    );
+    const params = new URLSearchParams(location.search);
+    const rawDays = params.get('days') || params.get('windowDays');
+    const requestedDays =
+      rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
+    const requestedCategory = (params.get('category') || '').trim();
+    const requestedFeedId = (
+      params.get('feedId') ||
+      params.get('feed') ||
+      ''
+    ).trim();
+    /** @param {CachedDigest} entry */
+    const matchesScope = (entry) => {
+      const payload = entry && entry.payload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return !requestedCategory && !requestedFeedId;
+      }
+      const entryCategory =
+        typeof payload.category === 'string' ? payload.category.trim() : '';
+      const entryFeedId =
+        typeof payload.feedId === 'string' ? payload.feedId.trim() : '';
+      if (requestedCategory) return entryCategory === requestedCategory;
+      if (requestedFeedId) return entryFeedId === requestedFeedId;
+      return !entryCategory && !entryFeedId;
+    };
+    /** @param {CachedDigest} entry */
+    const matchesWindow = (entry) => {
+      if (entry.id === 'briefing-' + requestedDays) return true;
+      const payload = entry && entry.payload;
+      return Boolean(
+        payload &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload) &&
+        payload.windowDays === requestedDays,
+      );
+    };
+    const scopedWindowMatches = sorted.filter(
+      (entry) => matchesScope(entry) && matchesWindow(entry),
+    );
+    const windowMatches = sorted.filter(matchesWindow);
+    const scopeMatches = sorted.filter(matchesScope);
+    const matched =
+      scopedWindowMatches.find(isAiDigestEntry) ||
+      scopedWindowMatches[0] ||
+      windowMatches.find(isAiDigestEntry) ||
+      windowMatches[0] ||
+      scopeMatches.find(isAiDigestEntry) ||
+      scopeMatches[0] ||
+      sorted[0];
+    const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
         ? rawPayload

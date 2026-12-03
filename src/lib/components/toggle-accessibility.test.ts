@@ -25,6 +25,7 @@ vi.mock('$app/state', () => ({
 }));
 
 vi.mock('$app/navigation', () => ({
+  afterNavigate: vi.fn(),
   beforeNavigate: vi.fn(),
   goto: vi.fn(),
   invalidate: vi.fn(),
@@ -727,7 +728,9 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         themes: [],
         activeFeeds: [{ feedId: 'f-work', title: 'Work Feed', count: 2 }],
         inclusionCounts: {
+          windowArticles: 2,
           eligibleArticles: 2,
+          excludedArticles: 0,
           read: 1,
           unread: 1,
           visibleUnread: 1,

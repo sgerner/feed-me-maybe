@@ -23,6 +23,7 @@ export {
 export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
+  CachedDigest,
   OfflineArticle,
   OfflineJsonValue,
   OfflineMutationType,

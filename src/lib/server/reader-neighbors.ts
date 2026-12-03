@@ -1,6 +1,11 @@
 import type Database from 'better-sqlite3';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
-import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
+import {
+  CALM_BRIEFING_MAX_DAYS,
+  CALM_BRIEFING_MIN_DAYS,
+  getCachedDigestNeighbors,
+  WEEKLY_DIGEST_WINDOW_DAYS,
+} from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
   HIDDEN_FEED_CONTENT_LIMIT,
@@ -397,22 +402,37 @@ export function resolveStreamNeighbors(
 
   if (pathname === '/digest') {
     const rawDays =
-      fromUrl.searchParams.get('days') ||
+      fromUrl.searchParams.get('days') ??
       fromUrl.searchParams.get('windowDays');
-    const parsedDays =
-      rawDays !== null && rawDays !== '' && /^\d+$/.test(rawDays)
-        ? Number(rawDays)
-        : null;
+    let parsedDays: number | null = null;
+    if (rawDays !== null && rawDays !== '') {
+      const trimmed = rawDays.trim();
+      const numericDays = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (
+        !Number.isInteger(numericDays) ||
+        numericDays < CALM_BRIEFING_MIN_DAYS ||
+        numericDays > CALM_BRIEFING_MAX_DAYS
+      ) {
+        return {
+          returnPath: validFrom,
+          neighbors: { previous: null, next: null },
+        };
+      }
+      parsedDays = numericDays;
+    }
     const category = fromUrl.searchParams.get('category')?.trim() || null;
     const feedId =
       (
         fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
       )?.trim() || null;
     const signature = fromUrl.searchParams.get('signature')?.trim() || null;
+    const effectiveWindowDays =
+      parsedDays ??
+      (category || feedId || signature ? null : WEEKLY_DIGEST_WINDOW_DAYS);
     return {
       returnPath: validFrom,
       neighbors: getCachedDigestNeighbors(article.id, {
-        windowDays: parsedDays,
+        windowDays: effectiveWindowDays,
         category,
         feedId,
         signature,
