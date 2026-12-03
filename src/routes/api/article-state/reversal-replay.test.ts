@@ -73,6 +73,7 @@ import { POST as postArticleState } from './+server';
 import { POST as postArticleStateUndo } from './undo/+server';
 import { GET as getRecovery } from './recovery/+server';
 import { POST as postInteractions } from '../interactions/+server';
+import { GET as getSearch } from '../search/+server';
 import { POST as postSettings } from '../settings/+server';
 import { load as loadReaderArticle } from '../../articles/[id]/+page.server';
 import {
@@ -80,6 +81,7 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   replayOfflineMutations,
+  retryBlockedOfflineMutations,
 } from '#lib/offline/outbox.ts';
 import { cacheArticles, getCachedArticles } from '#lib/offline/store.ts';
 
@@ -219,6 +221,16 @@ describe('cross-entry-point reversal and replay integration', () => {
       boosted: true,
       hidden: false,
     });
+    const searchBoostedRes = await getSearch({
+      locals: { sessionId: 'session-test' },
+      url: new URL('http://localhost/api/search?q=Boost+Upgrade'),
+    } as never);
+    const searchBoostedJson = (await searchBoostedRes.json()) as {
+      articles: Array<{ id: string; thumbsUp: number; boosted: number }>;
+    };
+    expect(
+      searchBoostedJson.articles.find((item) => item.id === 'ep-boost'),
+    ).toMatchObject({ thumbsUp: 1, boosted: 1 });
     const boostedAuthorMem = db
       .prepare(
         "SELECT strength, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'author:ada_lovelace' AND polarity = 'positive'",
@@ -246,6 +258,16 @@ describe('cross-entry-point reversal and replay integration', () => {
       thumbsUp: true,
       boosted: false,
     });
+    const searchAfterUndoRes = await getSearch({
+      locals: { sessionId: 'session-test' },
+      url: new URL('http://localhost/api/search?q=Boost+Upgrade'),
+    } as never);
+    const searchAfterUndoJson = (await searchAfterUndoRes.json()) as {
+      articles: Array<{ id: string; thumbsUp: number; boosted: number }>;
+    };
+    expect(
+      searchAfterUndoJson.articles.find((item) => item.id === 'ep-boost'),
+    ).toMatchObject({ thumbsUp: 1, boosted: 0 });
     const afterUndoBoostMem = db
       .prepare(
         "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'author:ada_lovelace' AND polarity = 'positive'",
@@ -749,6 +771,61 @@ describe('cross-entry-point reversal and replay integration', () => {
     expect(getArticleState('off-coalesce')).toMatchObject({
       hidden: false,
       rejected: false,
+    });
+
+    // Orthogonal domain ('save') with older queuedAt still succeeds (200), while conflicted same-domain outbox item recovers on retryBlockedOfflineMutations (#171)
+    const orthogonalSaveRes = await jsonPost(
+      postInteractions,
+      'http://localhost/api/interactions',
+      {
+        articleId: 'off-coalesce',
+        type: 'save',
+        queuedAt: latestUpdatedAt - 5_000,
+      },
+      {
+        'x-offline-idempotency-key': 'orthogonal-save-key-1',
+        'x-offline-protocol': 'v1',
+      },
+    );
+    expect(orthogonalSaveRes.status).toBe(200);
+    expect(getArticleState('off-coalesce')?.saved).toBe(true);
+
+    await enqueueOfflineMutation('reader-scope', {
+      articleId: 'off-coalesce',
+      type: 'thumbs_down',
+      queuedAt: latestUpdatedAt - 5_000,
+    });
+    const conflictReplay = await replayOfflineMutations('reader-scope', {
+      fetchImpl: routeFetch,
+      now: latestUpdatedAt + 100,
+    });
+    expect(conflictReplay).toMatchObject({
+      state: 'blocked',
+      conflicts: 1,
+      remaining: 1,
+    });
+
+    const recoveredReplay = await retryBlockedOfflineMutations('reader-scope', {
+      fetchImpl: async (input, init) => {
+        const urlStr = String(input);
+        if (urlStr === '/api/interactions') {
+          return routeFetch(input, init);
+        }
+        return Response.json({ articles: [], savedArticles: [] });
+      },
+      now: latestUpdatedAt + 10_000,
+    });
+    expect(recoveredReplay).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      conflicts: 0,
+      remaining: 0,
+    });
+    expect(getArticleState('off-coalesce')).toMatchObject({
+      saved: true,
+      hidden: true,
+      rejected: true,
+      thumbsDown: true,
     });
   });
 

@@ -43,6 +43,8 @@
     id: string;
     feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     summary?: string | null;
     image_url?: string | null;
@@ -59,6 +61,7 @@
     read?: boolean | null;
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
     rejected?: boolean | null;
   };
@@ -177,6 +180,14 @@
         (article.feed_id as string | null) ??
         null,
       url: String(article.url || ''),
+      external_url:
+        (article.externalUrl as string | null) ??
+        (article.external_url as string | null) ??
+        null,
+      comments_url:
+        (article.commentsUrl as string | null) ??
+        (article.comments_url as string | null) ??
+        null,
       title: String(article.title || 'Untitled'),
       summary: (article.summary as string | null) ?? null,
       image_url:
@@ -223,6 +234,7 @@
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      boosted: Boolean(article.boosted),
       thumbs_down: Boolean(
         article.thumbsDown ?? article.thumbs_down ?? article.rejected,
       ),

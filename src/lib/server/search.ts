@@ -28,6 +28,8 @@ export type SearchArticle = {
   id: string;
   feedId: string;
   url: string;
+  externalUrl: string | null;
+  commentsUrl: string | null;
   title: string;
   author: string | null;
   summary: string | null;
@@ -39,6 +41,7 @@ export type SearchArticle = {
   saved: number;
   hidden: number;
   thumbsUp: number;
+  boosted: number;
   thumbsDown: number;
   rejected: number;
   readAt: number | null;
@@ -399,9 +402,9 @@ function limitValue(limit: number | undefined): number {
 }
 
 const BASE_ARTICLE_COLUMNS = `
-  a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url,
+  a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
   a.categories, a.published_at, a.fetched_at, a.read, a.saved,
-  a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
+  a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.read_at, a.saved_at, a.hidden_at, a.rejected_at, a.state_version,
   a.heuristic_score, a.combined_score,
   f.title AS feed_title, f.url AS feed_url, f.category AS feed_category,
@@ -441,6 +444,8 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     id: String(row.id),
     feedId: String(row.feed_id),
     url: String(row.url),
+    externalUrl: (row.external_url as string | null) ?? null,
+    commentsUrl: (row.comments_url as string | null) ?? null,
     title: String(row.title || ''),
     author: (row.author as string | null) ?? null,
     summary: (row.summary as string | null) ?? null,
@@ -452,6 +457,7 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     saved: Number(row.saved),
     hidden: Number(row.hidden),
     thumbsUp: Number(row.thumbs_up),
+    boosted: Number(row.boosted || 0),
     thumbsDown: Number(row.thumbs_down),
     rejected: Number(row.rejected || row.thumbs_down),
     readAt: (row.read_at as number | null) ?? null,

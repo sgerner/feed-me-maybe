@@ -1,7 +1,7 @@
 const CARD_CONTROL_SELECTOR =
-  'button, summary, [data-article-overflow], [data-card-action-cluster]';
+  'button, summary, [data-article-overflow], [data-card-action-cluster], [data-card-action]';
 const CARD_INTERACTIVE_SELECTOR =
-  'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster]';
+  'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster], [data-card-action]';
 const OPEN_OVERFLOW_SELECTOR = '[data-article-overflow][open]';
 
 export const DEFAULT_SWIPE_COOLDOWN_MS = 300;
@@ -162,7 +162,9 @@ export function shouldPreventCardBodyMiddleMouseDown(
 /**
  * Resolves `.article-card-body` `click` and `auxclick` events while ignoring
  * `a.article-card-link` targets, active text selections, post-swipe clicks,
- * and unsupported button/modifier combinations.
+ * and unsupported button/modifier combinations. When `articleOpenMode` is
+ * `'tab'`, `writeQueue` is `false` because cards open their resolved external
+ * destination (`external_url` when present, otherwise `url`) directly.
  */
 export function resolveCardBodyClickAction(
   event: CardBodyMouseEventLike,

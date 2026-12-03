@@ -1,4 +1,3 @@
-import { buildProxyRequestUrl } from '#lib/proxy.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 
 const PROXY_ENV_KEYS = ['PROXY_BASE_URL', 'REDDIT_BASE_URL'] as const;
@@ -17,15 +16,6 @@ export function getConfiguredProxyBaseUrl(): string | undefined {
     }
   }
   return undefined;
-}
-
-export function buildProxiedUrl(
-  targetUrl: string,
-  proxyBaseUrl?: string,
-): string {
-  return proxyBaseUrl
-    ? buildProxyRequestUrl(proxyBaseUrl, targetUrl)
-    : targetUrl;
 }
 
 export function hasConfiguredProxy(): boolean {

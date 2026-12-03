@@ -105,7 +105,7 @@ export function applyMutationToArticle(
       return {
         ...article,
         thumbs_up: true,
-        ...(article.boosted !== undefined ? { boosted: true } : {}),
+        boosted: true,
         thumbs_down: false,
         ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,

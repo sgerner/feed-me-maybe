@@ -68,10 +68,16 @@ describe('offline article visibility', () => {
     expect(applyMutationToArticle(liked, 'unthumbs_up')).toMatchObject({
       thumbs_up: false,
     });
-    expect(applyMutationToArticle(base, 'boost')).toMatchObject({
+    const boostedBase = applyMutationToArticle(base, 'boost');
+    expect(boostedBase).toMatchObject({
       thumbs_up: true,
+      boosted: true,
       thumbs_down: false,
       hidden: false,
+    });
+    expect(applyMutationToArticle(boostedBase, 'unthumbs_up')).toMatchObject({
+      thumbs_up: false,
+      boosted: false,
     });
 
     expect(mutationDedupeKey('article-1', 'thumbs_up')).toBe(
