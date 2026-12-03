@@ -712,4 +712,416 @@ describe('article enrichment', () => {
         .get(),
     ).toBe('Freshly analyzed short blurb');
   });
+
+  it('discards late responses and stale errors when ai_config_revision advances mid-flight', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-rev',
+      url: 'https://example.com/rev',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'late-success',
+      feedId: 'feed-rev',
+      url: 'https://example.com/late-success',
+      title: 'Late Success',
+      content: 'Readable body text for revision guard test',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'late-error',
+      feedId: 'feed-rev',
+      url: 'https://example.com/late-error',
+      title: 'Late Error',
+      content: 'Readable body text for stale error test',
+      now,
+    });
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        advanceAiConfigRevision(now, db);
+        return {
+          summary: 'Stale provider summary',
+          relevanceScore: 0.9,
+        };
+      },
+    } as never);
+
+    await processArticle('late-success');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'late-success'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        advanceAiConfigRevision(now + 1, db);
+        throw new Error('AI provider returned HTTP 401');
+      },
+    } as never);
+
+    await expect(processArticle('late-error')).resolves.toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'late-error'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
+
+  it('normalizes prompt and ranking equivalence across HTML wrappers, entities, summary prefixes, and window caps', async () => {
+    const {
+      areArticlePromptInputsEquivalent,
+      areArticleRankingInputsEquivalent,
+      areRankingExcerptsEquivalent,
+    } = await import('./prompts');
+
+    const longBodyA = `${'Detailed opening analysis paragraph with technical substance. '.repeat(38)}Tail version one.`;
+    const longBodyB = `${'Detailed opening analysis paragraph with technical substance. '.repeat(38)}Tail version two.`;
+    expect(longBodyA.length).toBeGreaterThan(2300);
+
+    // Cosmetic HTML wrappers, entities, duplicated >=1600-char summary prefix, and >2200-char tail changes are equivalent.
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: 'Deep\u00a0Dive &amp; Notes',
+          summary: `<p>${longBodyA}</p>`,
+          content: `<p>${longBodyA}</p>`,
+        },
+        {
+          title: 'Deep Dive & Notes',
+          summary: '',
+          content: `<article><div class="prose"><p>${longBodyB}</p></div></article>`,
+        },
+      ),
+    ).toBe(true);
+
+    expect(
+      areRankingExcerptsEquivalent(
+        {
+          summary:
+            'Detailed opening analysis paragraph with technical substance.',
+          content: `<p>${longBodyA}</p>`,
+        },
+        {
+          summary: '',
+          content: `<article><p>${longBodyB}</p></article>`,
+        },
+      ),
+    ).toBe(true);
+
+    // Substantive edits inside the 1600-char / 2200-char windows or category changes are NOT equivalent.
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: 'Story',
+          summary: 'Original lead',
+          content: '<p>Original lead and details.</p>',
+        },
+        {
+          title: 'Story',
+          summary: 'Revised lead',
+          content: '<p>Revised lead and new findings.</p>',
+        },
+      ),
+    ).toBe(false);
+
+    expect(
+      areArticleRankingInputsEquivalent(
+        {
+          title: 'Story',
+          summary: 'Lead',
+          content: '<p>Lead body</p>',
+          categories: ['ai', 'systems'],
+        },
+        {
+          title: 'Story',
+          summary: 'Lead',
+          content: '<p>Lead body</p>',
+          categories: ['finance'],
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it('reuses persisted prompt-verified metadata without wiping jev_score, refuses unverified self-reuse, preserves ready status on transient re-analysis errors, and enriches read=1 items', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { readAnalyzedPromptSnapshots, deleteAnalyzedPromptSnapshot } =
+      await import('./prompt-snapshots');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-snap',
+      url: 'https://example.com/snap',
+      title: 'Snapshot Feed',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'snap-story',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/1',
+      title: 'Verified Self Reuse Story',
+      summary: 'Concrete details for persisted prompt snapshot verification.',
+      content:
+        '<p>Concrete details for persisted prompt snapshot verification.</p>',
+      jevScore: 0.88,
+      now,
+    });
+
+    const analyzeMock = vi.fn(async () => ({
+      summary: 'Initial LLM summary',
+      topics: ['verification'],
+      relevanceScore: 0.85,
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    // 1. Initial analysis calls LLM and persists cryptographic prompt snapshot.
+    await processArticle('snap-story');
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+    expect(readAnalyzedPromptSnapshots(db)['snap-story']).toBeDefined();
+
+    // Restore a fresh Jev score and simulate a cosmetic HTML edit + pending reset (e.g., across process restart).
+    db.prepare(
+      'UPDATE articles SET content = ?, jev_score = 0.92 WHERE id = ?',
+    ).run(
+      '<article><div><p>Concrete   details for persisted prompt snapshot verification.</p></div></article>',
+      'snap-story',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'pending' WHERE article_id = ?",
+    ).run('snap-story');
+
+    const reused = await processArticle('snap-story');
+    expect(reused).toEqual({ cached: true });
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('snap-story'),
+    ).toBe(0.92);
+
+    // 2. Without persisted prompt-match evidence (even when analysis_status = 'ready' and processed_at IS NOT NULL after restart),
+    // processor refuses self-reuse instead of trusting an unverified row!
+    deleteAnalyzedPromptSnapshot('snap-story', db, now + 1);
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Re-verified after missing prompt snapshot',
+      topics: ['verified'],
+      relevanceScore: 0.87,
+    });
+    const reanalyzedWithoutSnapshot = await processArticle('snap-story');
+    expect(reanalyzedWithoutSnapshot?.cached).toBeUndefined();
+    expect(analyzeMock).toHaveBeenCalledTimes(2);
+
+    // Also after an AI-disabled edit with processed_at = NULL and missing snapshot,
+    // processor refuses self-reuse AND preserves last-good 'ready' status on transient errors.
+    deleteAnalyzedPromptSnapshot('snap-story', db, now + 2);
+    db.prepare('UPDATE articles SET content = ?, summary = ? WHERE id = ?').run(
+      '<p>Substantially updated story body written while AI was disabled.</p>',
+      'Substantially updated story body written while AI was disabled.',
+      'snap-story',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'ready', processed_at = NULL WHERE article_id = ?",
+    ).run('snap-story');
+
+    // Simulate transient provider failure during re-analysis: processArticle catch path keeps 'ready' metadata intact!
+    analyzeMock.mockRejectedValueOnce(
+      new Error('AI provider returned HTTP 503'),
+    );
+    await expect(processArticle('snap-story')).rejects.toThrow('HTTP 503');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('snap-story'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Re-verified after missing prompt snapshot',
+    });
+
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Refreshed summary after body edit',
+      topics: ['refreshed'],
+      relevanceScore: 0.9,
+    });
+    const refreshed = await processArticle('snap-story');
+    expect(refreshed?.cached).toBeUndefined();
+    expect(analyzeMock).toHaveBeenCalledTimes(4);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at IS NOT NULL AS has_processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('snap-story'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Refreshed summary after body edit',
+      has_processed_at: 1,
+    });
+
+    // 3. Read articles (read=1, hidden=0) still enrich normally via processArticle when queued interactively or before opening.
+    insertTestArticle(db, {
+      id: 'read-interactive',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/read-open',
+      title: 'Read Article Enrichment',
+      content:
+        '<p>Opened by reader and still enriched without a blanket read gate.</p>',
+      read: true,
+      hidden: false,
+      now,
+    });
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Interactive read article summary',
+      topics: ['reader'],
+      relevanceScore: 0.75,
+    });
+    await processArticle('read-interactive');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('read-interactive'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Interactive read article summary',
+    });
+
+    // 4. Direct content edit while AI was disabled is detected by enqueueAiBackfill via tracked prompt snapshots
+    // while keeping analysis_status = 'ready' readable until replacement succeeds.
+    db.prepare('UPDATE articles SET content = ?, summary = ? WHERE id = ?').run(
+      '<p>Direct SQLite content edit while AI was disabled.</p>',
+      'Direct SQLite content edit while AI was disabled.',
+      'snap-story',
+    );
+    const { enqueueAiBackfill, enqueueAiProcess, settleArticleCrawlJob } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+
+    const backfilledCount = enqueueAiBackfill({ limit: 10 });
+    expect(backfilledCount).toBeGreaterThanOrEqual(1);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('snap-story'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Refreshed summary after body edit',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process'",
+        )
+        .pluck()
+        .all(),
+    ).toContain('snap-story');
+
+    // 5. Interactive reader open with hide_on_open = 'true' completes initial AI enrichment, while explicit hide settles pending as skipped.
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    insertTestArticle(db, {
+      id: 'hide-on-open-reader',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/hide-on-open',
+      title: 'Hide On Open Reader Story',
+      content:
+        '<p>Opened interactively with hide-on-open enabled so initial enrichment should finish.</p>',
+      jevScore: 0.84,
+      read: false,
+      hidden: false,
+      now,
+    });
+
+    recordInteraction('hide-on-open-reader', 'open');
+    db.prepare('UPDATE articles SET jev_score = 0.84 WHERE id = ?').run(
+      'hide-on-open-reader',
+    );
+    settleArticleCrawlJob('hide-on-open-reader', 'completed', {
+      result: { upgraded: true, source: 'app_open' },
+      recordIfMissing: true,
+    });
+    const readerJob = enqueueAiProcess('hide-on-open-reader', {
+      feedId: 'feed-snap',
+    });
+    expect(readerJob).not.toBeNull();
+
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Summary for hide-on-open reader story',
+      topics: ['reader'],
+      relevanceScore: 0.8,
+    });
+    await processArticle('hide-on-open-reader');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('hide-on-open-reader'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Summary for hide-on-open reader story',
+    });
+    expect(
+      db
+        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+        .get('hide-on-open-reader'),
+    ).toEqual({ hidden: 1, jev_score: 0.84 });
+
+    // Explicit manual hide blocks enrichment, removes queued ai_process jobs, and settles pending metadata as skipped.
+    insertTestArticle(db, {
+      id: 'explicit-hide-story',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/explicit-hide',
+      title: 'Explicitly Hidden Story',
+      content: '<p>Explicitly dismissed by the user.</p>',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, created_at)
+       VALUES ('meta-explicit-hide', 'explicit-hide-story', '', 'pending', '', ?)`,
+    ).run(now);
+    enqueueAiProcess('explicit-hide-story', { feedId: 'feed-snap' });
+    recordInteraction('explicit-hide-story', 'hide');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('explicit-hide-story'),
+    ).toBe('skipped');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get('explicit-hide-story'),
+    ).toBe(0);
+  });
 });

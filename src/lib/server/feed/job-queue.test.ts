@@ -33,7 +33,7 @@ describe('feed job queue', () => {
     testDb.reset();
     const db = testDb.db;
     db.prepare(
-      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%' OR key = 'ai_enabled'",
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%' OR key IN ('ai_enabled', 'ai_config_revision')",
     ).run();
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
     const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
@@ -1952,6 +1952,186 @@ describe('feed job queue', () => {
     } finally {
       fetchPubSpy.mockRestore();
     }
+  });
+
+  it('resets queued ai_process retry backoff and clears cooldown when ai_config_revision advances', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { advanceAiConfigRevision, getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const {
+      AI_PROCESS_JOB_TYPE,
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      setProviderCooldown,
+    } = await import('./job-queue');
+
+    const db = getDb();
+    const now = 500_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-rev', 'https://example.com/rss', 'Revision Feed', now, now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'art-rev-retry',
+      'feed-rev',
+      'https://example.com/art-rev-retry',
+      'Retry Article',
+      'Summary text',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('meta-rev-retry', 'art-rev-retry', 'failed', 'Old 429 error', now);
+
+    const job = enqueueAiProcess('art-rev-retry', {
+      feedId: 'feed-rev',
+      now,
+    })!;
+    // Simulate a job already queued in retry backoff (which enqueueAiBackfill skips)
+    db.prepare(
+      'UPDATE jobs SET attempts = 3, scheduled_at = ?, error_message = ? WHERE id = ?',
+    ).run(now + 900_000, 'Old 429 error', job.id);
+    setProviderCooldown(AI_PROCESS_JOB_TYPE, now + 900_000);
+
+    // enqueueAiBackfill skips articles that already have a queued job
+    expect(enqueueAiBackfill({ now: now + 100 })).toBe(0);
+    expect(getJob(job.id)?.attempts).toBe(3);
+    expect(getJob(job.id)?.scheduledAt).toBe(now + 900_000);
+
+    const nextRev = advanceAiConfigRevision(now + 200, db);
+    expect(nextRev).toBe(1);
+    expect(getAiConfigRevision(db)).toBe(1);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db)).toBe(0);
+
+    const updatedJob = getJob(job.id)!;
+    expect(updatedJob.status).toBe('queued');
+    expect(updatedJob.attempts).toBe(0);
+    expect(updatedJob.scheduledAt).toBe(now + 200);
+    expect(updatedJob.errorMessage).toBe('');
+
+    const meta = db
+      .prepare(
+        'SELECT analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-rev-retry');
+    expect(meta).toEqual({ analysis_status: 'pending', analysis_error: '' });
+  });
+
+  it('ignores stale HTTP 401 and 429 errors from older ai_config_revision and requeues immediately', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const {
+      AI_PROCESS_JOB_TYPE,
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+    } = await import('./job-queue');
+
+    const db = getDb();
+    const now = 600_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-stale', 'https://example.com/rss', 'Stale Feed', now, now);
+
+    for (const [idx, status] of [401, 429].entries()) {
+      const articleId = `art-stale-${status}`;
+      const stepNow = now + idx * 10_000;
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        articleId,
+        'feed-stale',
+        `https://example.com/${articleId}`,
+        `Stale ${status}`,
+        'Body',
+        stepNow,
+        stepNow,
+        stepNow,
+        stepNow,
+      );
+
+      const job = enqueueAiProcess(articleId, {
+        feedId: 'feed-stale',
+        now: stepNow,
+      })!;
+
+      aiMocks.processArticle.mockImplementationOnce(async () => {
+        // Admin saves rotated credentials / new provider while old worker call is in flight
+        advanceAiConfigRevision(stepNow + 50, db);
+        throw new ProviderHttpError(`Stale HTTP ${status}`, status, 120_000);
+      });
+
+      await runDueJobs({ now: stepNow + 100, maxJobs: 1 });
+
+      // Must NOT lock out the newly saved provider and must NOT fail permanently
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db)).toBe(0);
+      const requeued = getJob(job.id)!;
+      expect(requeued.status).toBe('queued');
+      expect(requeued.attempts).toBe(0);
+      expect(requeued.scheduledAt).toBe(stepNow + 100);
+
+      // Next worker tick runs immediately against the new revision and completes
+      aiMocks.processArticle.mockResolvedValueOnce(undefined);
+      await runDueJobs({ now: stepNow + 100, maxJobs: 1 });
+      expect(getJob(job.id)?.status).toBe('completed');
+    }
+  });
+
+  it('requeues interrupted ai_process job immediately when an older ai_config_revision finishes late', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+
+    const db = getDb();
+    const now = 700_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-late', 'https://example.com/rss', 'Late Feed', now, now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'art-late-ok',
+      'feed-late',
+      'https://example.com/art-late-ok',
+      'Late Response',
+      'Body',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const job = enqueueAiProcess('art-late-ok', {
+      feedId: 'feed-late',
+      now,
+    })!;
+
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      advanceAiConfigRevision(now + 20, db);
+    });
+
+    await runDueJobs({ now: now + 50, maxJobs: 1 });
+
+    const requeued = getJob(job.id)!;
+    expect(requeued.status).toBe('queued');
+    expect(requeued.attempts).toBe(0);
+    expect(requeued.scheduledAt).toBe(now + 50);
+
+    aiMocks.processArticle.mockResolvedValueOnce(undefined);
+    await runDueJobs({ now: now + 50, maxJobs: 1 });
+    expect(getJob(job.id)?.status).toBe('completed');
   });
 
   it('sets provider_cooldown_ai_process on HTTP 200 { error: { code: 429 } } and blocks due ai_process claims until expiry', async () => {

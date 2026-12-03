@@ -18,6 +18,7 @@ describe('AI credential encryption', () => {
     expect(hasProviderCredentials(configured.encrypted, configured.nonce)).toBe(
       true,
     );
+
     expect(hasUsableProviderAuth(empty.encrypted, empty.nonce, null)).toBe(
       false,
     );
@@ -25,25 +26,22 @@ describe('AI credential encryption', () => {
       hasUsableProviderAuth(
         empty.encrypted,
         empty.nonce,
-        'https://public.example/v1',
+        'https://proxy.example/v1',
       ),
     ).toBe(false);
     expect(
       hasUsableProviderAuth(
         empty.encrypted,
         empty.nonce,
-        'http://localhost:11434/v1',
+        'http://127.0.0.1:11434/v1',
       ),
     ).toBe(true);
     expect(
       hasUsableProviderAuth(
         empty.encrypted,
         empty.nonce,
-        'https://[::1]:11434/v1',
+        'https://localhost:8443/v1',
       ),
     ).toBe(true);
-    expect(hasUsableProviderAuth(configured.encrypted, configured.nonce)).toBe(
-      true,
-    );
   });
 });

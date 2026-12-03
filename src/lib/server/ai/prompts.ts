@@ -1,4 +1,5 @@
-import { stripHtml } from '#lib/server/normalization.ts';
+import crypto from 'node:crypto';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import type { ArticleAnalysisInput } from './types';
 
 export const ARTICLE_ANALYSIS_SIGNAL_TAGS = [
@@ -43,6 +44,7 @@ const MAX_TITLE_CHARS = 240;
 const MAX_META_CHARS = 160;
 const MAX_SUMMARY_CHARS = 520;
 const MAX_CONTENT_CHARS = 1600;
+export const MAX_RANKING_EXCERPT_CHARS = 2200;
 
 function truncatePlainText(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
@@ -58,6 +60,26 @@ function joinList(values: string[] | undefined, limit: number): string {
     .filter(Boolean)
     .slice(0, limit);
   return items.join(', ');
+}
+
+function normalizeCategoriesInput(
+  categories: readonly string[] | string | null | undefined,
+): string[] {
+  if (!categories) return [];
+  if (typeof categories === 'string') {
+    return parseJsonTextArray(categories);
+  }
+  return categories.map((item) => String(item));
+}
+
+function isSummaryIncludedInContent(summary: string, content: string): boolean {
+  return Boolean(
+    summary &&
+    (summary === content ||
+      (summary.length >= MAX_CONTENT_CHARS &&
+        content.slice(0, MAX_CONTENT_CHARS) ===
+          summary.slice(0, MAX_CONTENT_CHARS))),
+  );
 }
 
 export const ARTICLE_ANALYSIS_SYSTEM_PROMPT = `You are an article classifier for a personal reader.
@@ -79,6 +101,37 @@ export type NormalizedArticleAnalysisText = {
   content: string;
 };
 
+export type PromptEquivalenceInput = {
+  title?: string | null;
+  author?: string | null;
+  categories?: readonly string[] | string | null;
+  summary?: string | null;
+  content?: string | null;
+};
+
+export type NormalizedArticlePromptInput = {
+  title: string;
+  author: string;
+  categories: string;
+  summary: string;
+  content: string;
+};
+
+export type RankingEquivalenceInput = {
+  title?: string | null;
+  author?: string | null;
+  categories?: readonly string[] | string | null;
+  summary?: string | null;
+  content?: string | null;
+};
+
+export type NormalizedArticleRankingInput = {
+  title: string;
+  author: string;
+  categories: string;
+  excerpt: string;
+};
+
 export function hasArticleAnalysisText(
   summary: string | null | undefined,
   content: string | null | undefined,
@@ -94,7 +147,7 @@ export function normalizeArticleAnalysisText(article: {
   const title = stripHtml(article.title || '').toLowerCase();
   const summary = stripHtml(article.summary || '');
   const content = stripHtml(article.content || '');
-  const summaryIsIncluded = Boolean(summary && summary === content);
+  const summaryIsIncluded = isSummaryIncludedInContent(summary, content);
   return {
     title: truncatePlainText(title, MAX_TITLE_CHARS),
     summary:
@@ -105,15 +158,120 @@ export function normalizeArticleAnalysisText(article: {
   };
 }
 
+export function normalizeArticlePromptInput(
+  article: PromptEquivalenceInput,
+): NormalizedArticlePromptInput {
+  const rawSummary = stripHtml(article.summary || '');
+  const rawContent = stripHtml(article.content || '');
+  const summaryIncluded = isSummaryIncludedInContent(rawSummary, rawContent);
+  return {
+    title: clipText(article.title || '', MAX_TITLE_CHARS),
+    author: clipText(article.author || '', MAX_META_CHARS),
+    categories: joinList(normalizeCategoriesInput(article.categories), 6),
+    summary:
+      summaryIncluded || !rawSummary
+        ? ''
+        : truncatePlainText(rawSummary, MAX_SUMMARY_CHARS),
+    content: rawContent ? truncatePlainText(rawContent, MAX_CONTENT_CHARS) : '',
+  };
+}
+
+export function areNormalizedPromptInputsEqual(
+  left: NormalizedArticlePromptInput,
+  right: NormalizedArticlePromptInput,
+): boolean {
+  return (
+    left.title === right.title &&
+    left.author === right.author &&
+    left.categories === right.categories &&
+    left.summary === right.summary &&
+    left.content === right.content
+  );
+}
+
+export function areArticlePromptInputsEquivalent(
+  left: PromptEquivalenceInput,
+  right: PromptEquivalenceInput,
+): boolean {
+  return areNormalizedPromptInputsEqual(
+    normalizeArticlePromptInput(left),
+    normalizeArticlePromptInput(right),
+  );
+}
+
+export function hashArticlePromptInput(
+  article: PromptEquivalenceInput,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(normalizeArticlePromptInput(article)))
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export function normalizeRankingExcerpt(article: {
+  summary?: string | null;
+  content?: string | null;
+}): string {
+  const plain =
+    stripHtml(article.content || '') || stripHtml(article.summary || '');
+  return plain.slice(0, MAX_RANKING_EXCERPT_CHARS);
+}
+
+export function areRankingExcerptsEquivalent(
+  left: { summary?: string | null; content?: string | null },
+  right: { summary?: string | null; content?: string | null },
+): boolean {
+  return normalizeRankingExcerpt(left) === normalizeRankingExcerpt(right);
+}
+
+export function normalizeArticleRankingInput(
+  article: RankingEquivalenceInput,
+): NormalizedArticleRankingInput {
+  return {
+    title: stripHtml(article.title || ''),
+    author: stripHtml(article.author || ''),
+    categories: normalizeCategoriesInput(article.categories)
+      .map((value) => stripHtml(value))
+      .filter(Boolean)
+      .join('\u001f'),
+    excerpt: normalizeRankingExcerpt(article),
+  };
+}
+
+export function areArticleRankingInputsEquivalent(
+  left: RankingEquivalenceInput,
+  right: RankingEquivalenceInput,
+): boolean {
+  const normalizedLeft = normalizeArticleRankingInput(left);
+  const normalizedRight = normalizeArticleRankingInput(right);
+  return (
+    normalizedLeft.title === normalizedRight.title &&
+    normalizedLeft.author === normalizedRight.author &&
+    normalizedLeft.categories === normalizedRight.categories &&
+    normalizedLeft.excerpt === normalizedRight.excerpt
+  );
+}
+
+export function hashArticleRankingInput(
+  article: RankingEquivalenceInput,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(normalizeArticleRankingInput(article)))
+    .digest('hex')
+    .slice(0, 24);
+}
+
 export function buildArticleAnalysisPrompt(
   article: ArticleAnalysisInput,
 ): string {
-  const normalized = normalizeArticleAnalysisText(article);
+  const normalized = normalizeArticlePromptInput(article);
   return JSON.stringify({
-    title: clipText(article.title || '', MAX_TITLE_CHARS),
-    author: clipText(article.author || '', MAX_META_CHARS),
+    title: normalized.title,
+    author: normalized.author,
     age: clipText(article.publishedAge || '', 32),
-    categories: joinList(article.categories, 6),
+    categories: normalized.categories,
     summary: normalized.summary || undefined,
     content: normalized.content || undefined,
   });

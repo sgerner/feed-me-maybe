@@ -4,6 +4,10 @@ import { decrypt } from './crypto';
 export const CREDENTIAL_KEY_PATTERN =
   /(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|(?:^|[_-])(?:TOKEN|PAT|KEY|SECRET))$/i;
 
+export function isCredentialKey(name: string): boolean {
+  return name === 'apiKey' || CREDENTIAL_KEY_PATTERN.test(name);
+}
+
 export function isNamedCredentialKey(name: string): boolean {
   return name !== 'apiKey' && CREDENTIAL_KEY_PATTERN.test(name);
 }
@@ -33,59 +37,107 @@ export function decryptProviderCredentials(
   }
 }
 
+export function resolveCanonicalCredential(
+  credentials: Record<string, string>,
+  requiredEnvVars: readonly string[] = [],
+): { key: string; value: string } | null {
+  for (const name of requiredEnvVars) {
+    if (isNamedCredentialKey(name)) {
+      const value = credentials[name]?.trim();
+      if (value) return { key: name, value };
+    }
+  }
+
+  for (const name of Object.keys(credentials)) {
+    if (isNamedCredentialKey(name)) {
+      const value = credentials[name]?.trim();
+      if (value) return { key: name, value };
+    }
+  }
+
+  const generic = credentials.apiKey?.trim();
+  if (generic) {
+    return { key: 'apiKey', value: generic };
+  }
+
+  return null;
+}
+
+export function resolveProviderApiKey(
+  credentials: Record<string, string>,
+  requiredEnvVars: readonly string[] = [],
+): string {
+  return resolveCanonicalCredential(credentials, requiredEnvVars)?.value ?? '';
+}
+
 export function mergeProviderCredentials(
-  existing: Record<string, string>,
-  incoming: Record<string, unknown>,
+  existingCredentials: Record<string, string>,
+  incomingConfig: Record<string, unknown>,
+  requiredEnvVars: readonly string[] = [],
 ): Record<string, string> {
   const sanitizedIncoming = Object.fromEntries(
-    Object.entries(incoming)
+    Object.entries(incomingConfig)
       .filter(
         ([, value]) => typeof value === 'string' && value.trim().length > 0,
       )
       .map(([key, value]) => [key, String(value).trim()]),
   );
 
-  const hasIncomingNamedCredential = Object.keys(sanitizedIncoming).some(
-    (key) => isNamedCredentialKey(key),
+  const nonSecretEntries = Object.fromEntries(
+    Object.entries({ ...existingCredentials, ...sanitizedIncoming })
+      .filter(
+        ([key, value]) => !isCredentialKey(key) && value.trim().length > 0,
+      )
+      .map(([key, value]) => [key, value.trim()]),
   );
-  const merged: Record<string, string> = { ...existing, ...sanitizedIncoming };
 
-  if (hasIncomingNamedCredential) {
-    delete merged.apiKey;
-  } else if (sanitizedIncoming.apiKey) {
-    for (const key of Object.keys(merged)) {
-      if (isNamedCredentialKey(key)) {
-        delete merged[key];
-      }
-    }
+  const preferredEnvKey = requiredEnvVars.find((name) =>
+    isNamedCredentialKey(name),
+  );
+  const incomingCredential = resolveCanonicalCredential(
+    sanitizedIncoming,
+    requiredEnvVars,
+  );
+  if (incomingCredential) {
+    const canonicalKey =
+      incomingCredential.key !== 'apiKey' &&
+      (requiredEnvVars.length === 0 ||
+        requiredEnvVars.includes(incomingCredential.key))
+        ? incomingCredential.key
+        : (preferredEnvKey ?? 'apiKey');
+    return {
+      ...nonSecretEntries,
+      [canonicalKey]: incomingCredential.value,
+    };
   }
 
-  return merged;
-}
-
-export function resolveProviderApiKey(
-  decryptedConfig: Record<string, string>,
-  requiredEnvVars: string[] = [],
-): string {
-  const keyVariable = [
-    ...requiredEnvVars.filter((name) => isNamedCredentialKey(name)),
-    ...Object.keys(decryptedConfig).filter((name) =>
-      isNamedCredentialKey(name),
-    ),
-  ].find((name) => decryptedConfig[name]?.trim());
-
-  return (
-    (keyVariable ? decryptedConfig[keyVariable]?.trim() : '') ||
-    decryptedConfig.apiKey?.trim() ||
-    ''
+  const existingCredential = resolveCanonicalCredential(
+    existingCredentials,
+    requiredEnvVars,
   );
+  if (!existingCredential) {
+    return {};
+  }
+
+  const canonicalKey =
+    existingCredential.key !== 'apiKey' &&
+    (requiredEnvVars.length === 0 ||
+      requiredEnvVars.includes(existingCredential.key))
+      ? existingCredential.key
+      : (preferredEnvKey ?? 'apiKey');
+  return {
+    ...nonSecretEntries,
+    [canonicalKey]: existingCredential.value,
+  };
 }
 
 export function hasProviderCredentials(
   encrypted: string | null | undefined,
   nonce: string | null | undefined,
 ): boolean {
-  return Object.keys(decryptProviderCredentials(encrypted, nonce)).length > 0;
+  return Boolean(
+    resolveCanonicalCredential(decryptProviderCredentials(encrypted, nonce)),
+  );
 }
 
 export function hasUsableProviderAuth(

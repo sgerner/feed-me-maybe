@@ -781,18 +781,128 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
   });
 
-  it('shows optional loopback credential placeholders across API-key and env-var providers without missing-key warnings', async () => {
-    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage(
-      createProvidersFixture(),
-      {
+  it('clears cross-provider customBaseUrl while preserving combobox announcements and provider-scoped credential status, then restores on switch back', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, input, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
         configResponse: {
           aiEnabled: true,
           aiConfigured: true,
           configs: [
             {
-              id: 'cfg-loopback',
+              id: 'cfg-openai-proxy',
               provider_id: 'openai',
-              model_id: 'llama3.2:latest',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://proxy.example/v1',
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-anthropic',
+                provider_id: String(body.providerId),
+                model_id: String(body.modelId),
+                custom_base_url: body.customBaseUrl
+                  ? String(body.customBaseUrl)
+                  : null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+          };
+        },
+      });
+
+    const storedNotice =
+      'Credentials are stored securely. Leave blank to keep them unchanged.';
+    const customBaseUrlInput = () =>
+      target.querySelector('#ai-custom-base-url') as HTMLInputElement | null;
+
+    expect(input.value).toBe('GPT Model 01');
+    expect(customBaseUrlInput()?.value).toBe('https://proxy.example/v1');
+    expect(target.textContent).toContain(storedNotice);
+
+    // Switch to Anthropic via combobox: clears customBaseUrl and stored notice, collapses listbox, announces selection.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    expect(input.value).toBe('Claude 3.5 Haiku');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(customBaseUrlInput()?.value).toBe('');
+    expect(target.textContent).not.toContain(storedNotice);
+    const politeStatus = target.querySelector(
+      'p.sr-only[role="status"][aria-live="polite"]',
+    );
+    expect(politeStatus?.textContent?.trim()).toBe(
+      'Selected Claude 3.5 Haiku (Anthropic).',
+    );
+
+    // Switch back to OpenAI: restores saved customBaseUrl and stored-credential notice.
+    typeQuery('gpt-model-02');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    expect(input.value).toBe('GPT Model 02');
+    expect(customBaseUrlInput()?.value).toBe('https://proxy.example/v1');
+    expect(target.textContent).toContain(storedNotice);
+
+    // Switch to Anthropic again and save without editing customBaseUrl: posts empty customBaseUrl without confirmCustomBaseUrl.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const anthropicCredentialInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    expect(anthropicCredentialInput).not.toBeNull();
+    anthropicCredentialInput!.value = 'sk-ant-fresh';
+    anthropicCredentialInput!.dispatchEvent(
+      new Event('input', { bubbles: true }),
+    );
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Save Configuration'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toBeDefined();
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-5-haiku',
+        config: { ANTHROPIC_API_KEY: 'sk-ant-fresh' },
+        customBaseUrl: '',
+      },
+    ]);
+    expect(postedBodies[0]).not.toHaveProperty('confirmCustomBaseUrl');
+  });
+
+  it('shows optional loopback credential guidance without missing-key warnings and supports custom model IDs without customBaseUrl', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, input, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-loopback-keyless',
+              provider_id: 'openai',
+              model_id: 'llama3.2:3b',
               custom_base_url: 'http://localhost:11434/v1',
               enabled: 1,
               has_api_key: false,
@@ -800,63 +910,148 @@ describe('AI settings model search combobox and listbox accessibility', () => {
             },
           ],
         },
-      },
-    );
+        onPostConfig(body) {
+          postedBodies.push(body);
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-saved-custom-model',
+                provider_id: String(body.providerId),
+                model_id: String(body.modelId),
+                custom_base_url: body.customBaseUrl
+                  ? String(body.customBaseUrl)
+                  : null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+          };
+        },
+      });
 
-    expect(input.value).toBe('llama3.2:latest');
+    // 1. Keyless loopback config renders optional placeholder + loopback help text without missing-credential warning.
+    expect(input.value).toBe('llama3.2:3b');
     expect(target.textContent).not.toContain(
-      'The saved provider configuration needs credentials.',
+      'Add new credentials below and save again',
     );
-    expect(target.textContent).not.toContain(
-      'Credentials are stored securely. Leave blank to keep them unchanged.',
-    );
-
-    const openAiInput = target.querySelector(
+    const openAiCredInput = target.querySelector(
       '#ai-credential-api-key',
     ) as HTMLInputElement | null;
-    const credentialHelp = target.querySelector('#ai-credential-help');
-    expect(openAiInput?.getAttribute('placeholder')).toBe(
+    expect(openAiCredInput?.getAttribute('placeholder')).toBe(
       'Optional for loopback endpoints',
     );
-    expect(openAiInput?.getAttribute('aria-describedby')).toBe(
-      'ai-credential-help',
-    );
-    expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
-    expect(credentialHelp?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
-      'unless using a loopback URL.',
+    expect(
+      target
+        .querySelector('#ai-credential-help')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toContain(
+      'loopback endpoints (localhost, 127.0.0.1, ::1) may omit API keys, while public endpoints require a key.',
     );
 
-    // Switching to an env-var provider while keeping the loopback base URL keeps optional loopback placeholder + aria-describedby.
+    // 2. Switch to Anthropic catalog model (clears cross-provider loopback URL), then enter a custom model ID with blank customBaseUrl.
     typeQuery('claude');
     pressKey('ArrowDown');
+    pressKey('ArrowDown');
     pressKey('Enter');
+    expect(input.value).toBe('Claude 3.5 Sonnet');
 
-    const anthropicInput = target.querySelector(
+    const customBaseUrlInput = target.querySelector(
+      '#ai-custom-base-url',
+    ) as HTMLInputElement | null;
+    expect(customBaseUrlInput?.value).toBe('');
+
+    const customModelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement | null;
+    expect(customModelInput).not.toBeNull();
+    customModelInput!.value = 'claude-3-7-sonnet-preview';
+    customModelInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    // Filtering catalog options while customModelId is active marks none of the catalog options aria-selected="true".
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+    typeQuery('claude');
+    const listbox = target.querySelector('#ai-model-options') as HTMLElement;
+    const optionSelectedStates = Array.from(listbox.children).map((el) =>
+      el.getAttribute('aria-selected'),
+    );
+    expect(optionSelectedStates).toEqual(['false', 'false', 'false']);
+    pressKey('Escape');
+
+    const anthropicCredInput = target.querySelector(
       '#ai-credential-env-0',
     ) as HTMLInputElement | null;
-    expect(anthropicInput?.getAttribute('placeholder')).toBe(
-      'Optional for loopback endpoints',
-    );
-    expect(anthropicInput?.getAttribute('aria-describedby')).toBe(
-      'ai-credential-help',
-    );
-    expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
+    anthropicCredInput!.value = 'sk-ant-custom-model';
+    anthropicCredInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Save Configuration'),
+    ) as HTMLButtonElement | undefined;
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-7-sonnet-preview',
+        config: { ANTHROPIC_API_KEY: 'sk-ant-custom-model' },
+        customBaseUrl: '',
+      },
+    ]);
+    expect(input.value).toBe('claude-3-7-sonnet-preview');
   });
 
-  it('preserves blank-URL custom model overrides in combobox and custom input without reverting when cleared', async () => {
-    const { target, mod, Event, input, typeQuery } = await mountAiSettingsPage(
-      createProvidersFixture(),
+  it('hydrates savedProviders for inactive providers so switching between multiple saved providers restores each provider credential state and custom URL', async () => {
+    const providersWithThird: AiProvider[] = [
+      ...createProvidersFixture(),
+      {
+        id: 'mistral',
+        name: 'Mistral',
+        baseUrl: 'https://api.mistral.ai/v1',
+        requiredEnvVars: ['MISTRAL_API_KEY'],
+        models: [createModel('mistral-large', 'Mistral Large')],
+      },
+    ];
+    const { target, typeQuery, pressKey } = await mountAiSettingsPage(
+      providersWithThird,
       {
         configResponse: {
           aiEnabled: true,
           aiConfigured: true,
           configs: [
             {
-              id: 'cfg-custom-blank-url',
-              provider_id: 'anthropic',
-              model_id: 'claude-4-custom-preview',
-              custom_base_url: null,
+              id: 'cfg-openai-active',
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://openai-gw.example/v1',
               enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+          savedProviders: [
+            {
+              id: 'cfg-openai-active',
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://openai-gw.example/v1',
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+            {
+              id: 'cfg-anthropic-saved',
+              provider_id: 'anthropic',
+              model_id: 'claude-3-5-haiku',
+              custom_base_url: 'https://anthropic-gw.example/v1',
+              enabled: 0,
               has_api_key: true,
               model_available: true,
             },
@@ -865,27 +1060,33 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       },
     );
 
-    expect(input.value).toBe('claude-4-custom-preview');
-    const customModelInput = target.querySelector(
-      '#ai-custom-model-id',
-    ) as HTMLInputElement | null;
-    expect(customModelInput?.value).toBe('claude-4-custom-preview');
-    const heading = target.querySelector('h3.text-xl');
-    expect(heading?.textContent?.trim()).toBe('claude-4-custom-preview');
+    const storedNotice =
+      'Credentials are stored securely. Leave blank to keep them unchanged.';
+    const customBaseUrlInput = () =>
+      target.querySelector('#ai-custom-base-url') as HTMLInputElement | null;
 
-    // Catalog options remain aria-selected="false" because a custom model ID is active.
+    expect(customBaseUrlInput()?.value).toBe('https://openai-gw.example/v1');
+    expect(target.textContent).toContain(storedNotice);
+
+    // Switch to saved inactive Anthropic: restores Anthropic's custom_base_url and stored notice
     typeQuery('claude');
-    const listbox = target.querySelector('#ai-model-options') as HTMLElement;
-    expect(
-      Array.from(listbox.children).map((el) =>
-        el.getAttribute('aria-selected'),
-      ),
-    ).toEqual(['false', 'false', 'false']);
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(customBaseUrlInput()?.value).toBe('https://anthropic-gw.example/v1');
+    expect(target.textContent).toContain(storedNotice);
 
-    // Clearing customModelId does not revert selectedModelId to the saved custom ID.
-    customModelInput!.value = '';
-    customModelInput!.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
-    expect(heading?.textContent?.trim()).toBe('Anthropic');
+    // Switch to unsaved Mistral: clears custom_base_url and stored notice
+    typeQuery('mistral');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(customBaseUrlInput()?.value).toBe('');
+    expect(target.textContent).not.toContain(storedNotice);
+
+    // Switch back to saved OpenAI: restores OpenAI's custom_base_url and stored notice
+    typeQuery('gpt-model-01');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(customBaseUrlInput()?.value).toBe('https://openai-gw.example/v1');
+    expect(target.textContent).toContain(storedNotice);
   });
 });

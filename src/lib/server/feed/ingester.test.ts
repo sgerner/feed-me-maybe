@@ -1834,6 +1834,267 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
+  it('preserves ready AI metadata and Jev scores across cosmetic feed updates, defers AI-disabled prompt edits via processed_at = NULL, and skips background re-queueing only for read unsaved items', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { enqueueAiBackfill } = await import('./job-queue');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { writeAnalyzedPromptSnapshot, readAnalyzedPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { hashArticlePromptInput, hashArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-prompt-equiv',
+        'https://example.com/equiv.xml',
+        'Equiv Feed',
+        now,
+        now,
+      );
+
+      const baseBody = `${'Lead substantive paragraph with concrete engineering details. '.repeat(40)}Tail sentence alpha.`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, guid, url, title, summary, content, read, saved, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 70, 0.85, 82, ?, ?, ?)`,
+      ).run(
+        'art-equiv-unread',
+        'feed-prompt-equiv',
+        'guid-equiv-unread',
+        'https://example.com/equiv/unread',
+        'Prompt Equivalence Story',
+        'Lead substantive paragraph with concrete engineering details.',
+        `<p>${baseBody}</p>`,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-equiv-unread', 'art-equiv-unread', 'Preserved AI summary', 'ready', ?, ?)`,
+      ).run(now, now);
+      writeAnalyzedPromptSnapshot(
+        'art-equiv-unread',
+        {
+          rev: 0,
+          promptHash: hashArticlePromptInput({
+            title: 'Prompt Equivalence Story',
+            summary:
+              'Lead substantive paragraph with concrete engineering details.',
+            content: `<p>${baseBody}</p>`,
+          }),
+          rankingHash: hashArticleRankingInput({
+            title: 'Prompt Equivalence Story',
+            summary:
+              'Lead substantive paragraph with concrete engineering details.',
+            content: `<p>${baseBody}</p>`,
+            categories: '[]',
+          }),
+        },
+        now,
+        db,
+      );
+
+      // 1. Cosmetic HTML wrapper + >2200-char tail change (outside prompt 1600 and ranking 2200 windows):
+      // updates stored HTML, keeps analysis_status='ready', processed_at non-null, jev_score=0.85, and queues zero jobs.
+      const cosmeticTailBody = `${'Lead substantive paragraph with concrete engineering details. '.repeat(40)}Tail sentence beta with extra trailing words.`;
+      commitFetchedFeedResult({
+        feedId: 'feed-prompt-equiv',
+        fetchResult: {
+          success: true,
+          title: 'Equiv Feed',
+          items: [
+            {
+              guid: 'guid-equiv-unread',
+              url: 'https://example.com/equiv/unread',
+              title: 'Prompt   Equivalence&#160;Story',
+              summary:
+                'Lead substantive paragraph with concrete engineering details.',
+              content: `<article><div><p>${cosmeticTailBody}</p></div></article>`,
+              categories: [],
+            },
+          ],
+        },
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, processed_at, summary FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('art-equiv-unread'),
+      ).toEqual({
+        analysis_status: 'ready',
+        processed_at: now,
+        summary: 'Preserved AI summary',
+      });
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-equiv-unread'),
+      ).toBe(0.85);
+      expect(db.prepare('SELECT COUNT(*) FROM jobs').pluck().get()).toBe(0);
+
+      // 2. Substantive lead edit while AI is NOT configured:
+      // preserves analysis_status='ready' + summary for readers, clears processed_at=NULL + prompt snapshot so backfill refreshes later.
+      const editedLeadBody = `Updated opening findings with new benchmark numbers. ${cosmeticTailBody}`;
+      commitFetchedFeedResult({
+        feedId: 'feed-prompt-equiv',
+        fetchResult: {
+          success: true,
+          title: 'Equiv Feed',
+          items: [
+            {
+              guid: 'guid-equiv-unread',
+              url: 'https://example.com/equiv/unread',
+              title: 'Prompt Equivalence Story',
+              summary: 'Updated opening findings with new benchmark numbers.',
+              content: `<p>${editedLeadBody}</p>`,
+              categories: [],
+            },
+          ],
+        },
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, processed_at, summary FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('art-equiv-unread'),
+      ).toEqual({
+        analysis_status: 'ready',
+        processed_at: null,
+        summary: 'Preserved AI summary',
+      });
+      expect(
+        readAnalyzedPromptSnapshots(db)['art-equiv-unread'],
+      ).toBeUndefined();
+
+      // Configure AI (setting ai_enabled='true' and inserting active provider_configs) and run enqueueAiBackfill:
+      // queues the ready+processed_at=NULL article!
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now);
+      const creds = encrypt(JSON.stringify({ apiKey: 'sk-ingester-ai' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'cfg-ingester-ai',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      expect(enqueueAiBackfill({ limit: 10, now })).toBe(1);
+      db.prepare('DELETE FROM jobs').run();
+
+      // 3. Background feed polling skips AI/Jev re-queueing for read unsaved archive items (read=1, saved=0),
+      // while still re-queueing saved read items (read=1, saved=1).
+      for (const [id, guid, saved] of [
+        ['art-read-unsaved', 'guid-read-unsaved', 0],
+        ['art-read-saved', 'guid-read-saved', 1],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, guid, url, title, summary, content, read, saved, jev_score, fetched_at, created_at, updated_at)
+           VALUES (?, 'feed-prompt-equiv', ?, ?, 'Archive Story', 'Short old', '<p>Short old</p>', 1, ?, 0.7, ?, ?, ?)`,
+        ).run(
+          id,
+          guid,
+          `https://example.com/equiv/${id}`,
+          saved,
+          now,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO article_ai_metadata
+             (id, article_id, summary, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'Old archive summary', 'ready', ?, ?)`,
+        ).run(`meta-${id}`, id, now, now);
+      }
+
+      commitFetchedFeedResult({
+        feedId: 'feed-prompt-equiv',
+        fetchResult: {
+          success: true,
+          title: 'Equiv Feed',
+          items: [
+            {
+              guid: 'guid-read-unsaved',
+              url: 'https://example.com/equiv/art-read-unsaved',
+              title: 'Archive Story',
+              summary: 'Substantially expanded archive body text.',
+              content:
+                '<p>Substantially expanded archive body text with brand new details.</p>',
+              categories: [],
+            },
+            {
+              guid: 'guid-read-saved',
+              url: 'https://example.com/equiv/art-read-saved',
+              title: 'Archive Story',
+              summary: 'Substantially expanded archive body text.',
+              content:
+                '<p>Substantially expanded archive body text with brand new details.</p>',
+              categories: [],
+            },
+          ],
+        },
+      });
+
+      const aiJobs = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'ai_process'",
+        )
+        .pluck()
+        .all();
+      expect(aiJobs).toEqual(['art-read-saved']);
+
+      // Read unsaved item keeps readable 'ready' status with processed_at and jev_score intact so backfill does not re-queue it either.
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('art-read-unsaved'),
+      ).toEqual({
+        analysis_status: 'ready',
+        processed_at: now,
+      });
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-read-unsaved'),
+      ).toBe(0.7);
+      expect(enqueueAiBackfill({ limit: 10, now })).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'ai_process' ORDER BY article_id ASC",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['art-equiv-unread', 'art-read-saved']);
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
   it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { commitFetchedFeedResult } = await import('./ingester');

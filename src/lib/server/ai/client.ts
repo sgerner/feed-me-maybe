@@ -8,6 +8,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import {
   fetchSafe,
+  isLoopbackUrl,
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
@@ -567,6 +568,7 @@ export function createAiClient(config: AiClientConfig) {
     supportsTemperature = true,
     allowLoopback = false,
   } = config;
+  const trimmedApiKey = apiKey.trim();
   const isDeepSeek =
     providerId.toLowerCase() === 'deepseek' ||
     model.toLowerCase().startsWith('deepseek-');
@@ -605,8 +607,7 @@ export function createAiClient(config: AiClientConfig) {
       ? AbortSignal.any([timeoutSignal, options.signal])
       : timeoutSignal;
 
-    const trimmedApiKey = apiKey.trim();
-    const headers: Record<string, string> = {
+    const requestHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(trimmedApiKey ? { Authorization: `Bearer ${trimmedApiKey}` } : {}),
       ...defaultHeaders,
@@ -616,14 +617,14 @@ export function createAiClient(config: AiClientConfig) {
       endpoint,
       {
         method: 'POST',
-        headers,
+        headers: requestHeaders,
         body: JSON.stringify(requestBody),
         signal,
       },
       {
         maxRedirects: 0,
         maxBytes: MAX_JSON_RESPONSE_BYTES,
-        allowLoopback,
+        allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
       },
     );
 

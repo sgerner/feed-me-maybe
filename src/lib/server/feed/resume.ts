@@ -4,6 +4,7 @@ import {
   isRankingProviderConfigured,
   wasArticleScoredAtFeedbackState,
 } from '#lib/server/ai/jev.ts';
+import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -81,6 +82,7 @@ type ResumeArticleCandidateRow = {
   fetch_full_text: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
+  ai_processed_at: number | null;
   has_any_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
@@ -220,6 +222,9 @@ export function reconcileResumedFeeds(
   const rankingConfigured = isRankingProviderConfigured(
     rankingProviderSnapshot.provider,
   );
+  if (aiConfigured) {
+    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+  }
 
   // Restore decayed preference_model auto-hides before selection and scoring.
   reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
@@ -292,6 +297,7 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
+               am.processed_at AS ai_processed_at,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
@@ -417,7 +423,11 @@ export function reconcileResumedFeeds(
     }
 
     if (row.allow_enrichment === 1) {
-      if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
+      if (
+        row.read === 0 &&
+        row.fetch_full_text === 1 &&
+        row.has_any_crawl_job === 0
+      ) {
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
         const shouldCrawl = !olderThanJobRetention
@@ -448,10 +458,13 @@ export function reconcileResumedFeeds(
 
       if (
         aiConfigured &&
+        (row.read === 0 || row.saved === 1) &&
         row.has_active_or_failed_ai_job === 0 &&
         (row.ai_article_id === null ||
           row.ai_analysis_status === 'pending' ||
-          row.ai_analysis_status === 'skipped') &&
+          row.ai_analysis_status === 'skipped' ||
+          (row.ai_analysis_status === 'ready' &&
+            row.ai_processed_at === null)) &&
         hasArticleAnalysisText(row.summary, row.content)
       ) {
         if (row.ai_analysis_status === 'skipped') {
@@ -475,7 +488,8 @@ export function reconcileResumedFeeds(
     const effectiveJevScore = staleScoredIds.has(row.id) ? null : row.jev_score;
     const shouldQueueRefresh =
       staleScoredIds.has(row.id) ||
-      (effectiveJevScore == null &&
+      ((row.read === 0 || row.saved === 1) &&
+        effectiveJevScore == null &&
         row.has_active_or_blocked_jev_job === 0 &&
         (row.has_completed_jev_job === 1 ||
           rankingConfigured ||

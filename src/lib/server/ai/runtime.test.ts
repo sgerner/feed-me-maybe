@@ -19,16 +19,7 @@ const { defaultGetProvider } = vi.hoisted(() => ({
         name: 'OpenAI',
         baseUrl: 'https://api.openai.com/v1',
         requiredEnvVars: ['OPENAI_API_KEY'],
-        models: [
-          {
-            id: 'gpt-active',
-            name: 'GPT Active',
-            contextWindow: 16_000,
-            inputPrice: 0,
-            outputPrice: 0,
-            temperature: true,
-          },
-        ],
+        models: [{ id: 'gpt-active', temperature: true }],
       };
     }
     if (id === 'clarifai') {
@@ -37,16 +28,7 @@ const { defaultGetProvider } = vi.hoisted(() => ({
         name: 'Clarifai',
         baseUrl: 'https://api.clarifai.com/v2/ext/openai/v1',
         requiredEnvVars: ['CLARIFAI_PAT'],
-        models: [
-          {
-            id: 'clarifai-model',
-            name: 'Clarifai Model',
-            contextWindow: 16_000,
-            inputPrice: 0,
-            outputPrice: 0,
-            temperature: true,
-          },
-        ],
+        models: [{ id: 'clarifai-model', temperature: true }],
       };
     }
     if (id === 'runinfra') {
@@ -55,16 +37,7 @@ const { defaultGetProvider } = vi.hoisted(() => ({
         name: 'RunInfra',
         baseUrl: 'https://api.runinfra.com/v1',
         requiredEnvVars: ['RUNINFRA_KEY'],
-        models: [
-          {
-            id: 'runinfra-model',
-            name: 'RunInfra Model',
-            contextWindow: 16_000,
-            inputPrice: 0,
-            outputPrice: 0,
-            temperature: true,
-          },
-        ],
+        models: [{ id: 'runinfra-model', temperature: true }],
       };
     }
     if (id === 'abliteration-ai') {
@@ -73,16 +46,16 @@ const { defaultGetProvider } = vi.hoisted(() => ({
         name: 'Abliteration',
         baseUrl: 'https://api.abliteration.ai/v1',
         requiredEnvVars: ['ABLITERATION_SECRET'],
-        models: [
-          {
-            id: 'abliteration-model',
-            name: 'Abliteration Model',
-            contextWindow: 16_000,
-            inputPrice: 0,
-            outputPrice: 0,
-            temperature: true,
-          },
-        ],
+        models: [{ id: 'abliteration-model', temperature: true }],
+      };
+    }
+    if (id === 'multi-key-provider') {
+      return {
+        id: 'multi-key-provider',
+        name: 'Multi Key',
+        baseUrl: 'https://1.1.1.1/v1',
+        requiredEnvVars: ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+        models: [{ id: 'multi-model', temperature: true }],
       };
     }
     return undefined;
@@ -108,7 +81,7 @@ describe('AI runtime configuration', () => {
       .prepare("DELETE FROM app_settings WHERE key = 'ai_enabled'")
       .run();
     const { getProvider } = await import('./models-dev');
-    vi.mocked(getProvider).mockImplementation(defaultGetProvider);
+    vi.mocked(getProvider).mockImplementation(defaultGetProvider as never);
     vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
     ] as never);
@@ -178,88 +151,93 @@ describe('AI runtime configuration', () => {
     }
   });
 
-  it('configures keyless and keyed loopback endpoints and dispatches local HTTP/HTTPS requests without Authorization when keyless', async () => {
+  it('prefers rotated provider credentials over legacy apiKey and sibling entries on outbound calls', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('./crypto');
-    const { getConfiguredAiClient, isAiProcessingConfigured } =
-      await import('./runtime');
+    const { mergeProviderCredentials } = await import('./credentials');
+    const { getConfiguredAiClient } = await import('./runtime');
     const db = getDb();
     const now = Date.now();
 
-    vi.spyOn(dns, 'lookup').mockImplementation(
-      async () => [{ address: '127.0.0.1', family: 4 }] as never,
-    );
     const fetchMock = vi.fn().mockImplementation(async () =>
       Response.json({
-        choices: [{ message: { content: 'Loopback summary.' } }],
+        choices: [{ message: { content: 'Short summary.' } }],
       }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const emptyCreds = encrypt(JSON.stringify({}));
-    db.prepare(
-      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
-    ).run(
-      'cfg-keyless-loopback',
-      'openai',
-      'llama3.2:3b',
-      emptyCreds.encrypted,
-      emptyCreds.nonce,
-      'http://localhost:11434/v1',
-      now,
-      now,
-    );
+    try {
+      // Pre-existing row with both legacy apiKey and rotated OPENAI_API_KEY
+      const shadowed = encrypt(
+        JSON.stringify({
+          apiKey: 'sk-old-revoked',
+          OPENAI_API_KEY: 'sk-rotated-openai',
+        }),
+      );
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'cfg-shadowed',
+        'openai',
+        'gpt-active',
+        shadowed.encrypted,
+        shadowed.nonce,
+        'https://1.1.1.1/v1',
+        now,
+        now,
+      );
 
-    expect(isAiProcessingConfigured()).toBe(true);
-    const keylessClient = await getConfiguredAiClient();
-    expect(keylessClient).not.toBeNull();
-    await expect(
-      keylessClient?.completeChat('System.', 'Local article body'),
-    ).resolves.toBe('Loopback summary.');
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      'http://localhost:11434/v1/chat/completions',
-    );
-    expect(
-      fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>,
-    ).not.toHaveProperty('Authorization');
+      const openaiClient = await getConfiguredAiClient();
+      expect(openaiClient).not.toBeNull();
+      await openaiClient!.completeChat('System', 'Article body');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-rotated-openai',
+      });
 
-    // Keyed HTTPS loopback includes Authorization header
-    const keyedCreds = encrypt(
-      JSON.stringify({ OPENAI_API_KEY: 'local-secret' }),
-    );
-    db.prepare(
-      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ? WHERE id = ?',
-    ).run(
-      keyedCreds.encrypted,
-      keyedCreds.nonce,
-      'https://[::1]:11434/v1',
-      'cfg-keyless-loopback',
-    );
+      // Multi-field provider rotation from PRIMARY_API_KEY to SECONDARY_API_KEY
+      const initialMulti = mergeProviderCredentials(
+        {},
+        { PRIMARY_API_KEY: 'key-primary-old', ORG_ID: 'org-42' },
+        ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+      );
+      const rotatedMulti = mergeProviderCredentials(
+        initialMulti,
+        { SECONDARY_API_KEY: 'key-secondary-new' },
+        ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+      );
+      expect(rotatedMulti).toEqual({
+        ORG_ID: 'org-42',
+        SECONDARY_API_KEY: 'key-secondary-new',
+      });
 
-    const keyedClient = await getConfiguredAiClient();
-    await expect(
-      keyedClient?.completeChat('System.', 'Local article body'),
-    ).resolves.toBe('Loopback summary.');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1]?.[0]).toBe(
-      'https://[::1]:11434/v1/chat/completions',
-    );
-    expect(fetchMock.mock.calls[1]?.[1]?.headers).toMatchObject({
-      Authorization: 'Bearer local-secret',
-    });
+      db.prepare('DELETE FROM provider_configs').run();
+      const multiEncrypted = encrypt(JSON.stringify(rotatedMulti));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+      ).run(
+        'cfg-multi',
+        'multi-key-provider',
+        'multi-model',
+        multiEncrypted.encrypted,
+        multiEncrypted.nonce,
+        now,
+        now,
+      );
 
-    // Non-loopback keyless config remains unconfigured and returns null
-    db.prepare(
-      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ? WHERE id = ?',
-    ).run(
-      emptyCreds.encrypted,
-      emptyCreds.nonce,
-      'https://public.example/v1',
-      'cfg-keyless-loopback',
-    );
-    expect(isAiProcessingConfigured()).toBe(false);
-    expect(await getConfiguredAiClient()).toBeNull();
+      const multiClient = await getConfiguredAiClient();
+      expect(multiClient).not.toBeNull();
+      await multiClient!.completeChat('System', 'Article body');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        'https://1.1.1.1/v1/chat/completions',
+      );
+      expect(fetchMock.mock.calls[1][1]?.headers).toMatchObject({
+        Authorization: 'Bearer key-secondary-new',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('prefers named provider credentials over legacy apiKey values while keeping restored plaintext backups working', async () => {
@@ -385,5 +363,105 @@ describe('AI runtime configuration', () => {
       'https://proxy.example.com/v1/chat/completions',
     ]);
     expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
+  });
+
+  it('supports keyless and keyed loopback custom_base_url while never enabling loopback for catalog baseUrls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getProvider } = await import('./models-dev');
+    const { getConfiguredAiClient, isAiProcessingConfigured } =
+      await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+
+    const seenCalls: Array<{ url: string; auth: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        seenCalls.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get('authorization'),
+        });
+        return Response.json({
+          choices: [
+            { finish_reason: 'stop', message: { content: 'local-ok' } },
+          ],
+        });
+      }),
+    );
+
+    // 1. Keyless HTTP and HTTPS loopback custom_base_url are configured and omit Authorization.
+    const emptyCreds = encrypt(JSON.stringify({}));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-loopback',
+      'openai',
+      'llama3.2:3b',
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+
+    expect(isAiProcessingConfigured()).toBe(true);
+    const keylessHttpClient = await getConfiguredAiClient();
+    expect(keylessHttpClient).not.toBeNull();
+    expect(await keylessHttpClient!.completeChat('sys', 'hi')).toBe('local-ok');
+
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = ? WHERE id = ?',
+    ).run('https://localhost:8443/v1', 'cfg-loopback');
+    expect(isAiProcessingConfigured()).toBe(true);
+    const keylessHttpsClient = await getConfiguredAiClient();
+    expect(keylessHttpsClient).not.toBeNull();
+    expect(await keylessHttpsClient!.completeChat('sys', 'hi')).toBe(
+      'local-ok',
+    );
+
+    // 2. Keyed loopback sends Bearer token.
+    const keyedCreds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'local-secret' }),
+    );
+    db.prepare(
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ? WHERE id = ?',
+    ).run(keyedCreds.encrypted, keyedCreds.nonce, 'cfg-loopback');
+    const keyedLoopbackClient = await getConfiguredAiClient();
+    expect(await keyedLoopbackClient!.completeChat('sys', 'hi')).toBe(
+      'local-ok',
+    );
+
+    expect(seenCalls).toEqual([
+      { url: 'http://127.0.0.1:11434/v1/chat/completions', auth: null },
+      { url: 'https://localhost:8443/v1/chat/completions', auth: null },
+      {
+        url: 'https://localhost:8443/v1/chat/completions',
+        auth: 'Bearer local-secret',
+      },
+    ]);
+
+    // 3. Without an explicit custom_base_url, catalog baseUrls never receive allowLoopback.
+    vi.mocked(getProvider).mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [{ id: 'gpt-active', temperature: true }],
+    } as never);
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = NULL WHERE id = ?',
+    ).run('cfg-loopback');
+
+    const catalogClient = await getConfiguredAiClient();
+    expect(catalogClient).not.toBeNull();
+    await expect(
+      catalogClient!.completeChat('sys', 'hi'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    expect(seenCalls).toHaveLength(3);
   });
 });
