@@ -5,8 +5,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
+  AI_PROCESS_JOB_TYPE,
   enqueueAiBackfill,
   enqueueAiProcess,
+  getProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -248,6 +250,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       analysis_status: string | null;
     }>;
 
+    const retryNow = Date.now();
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     for (const article of candidates) {
       const isHiddenUnsaved = Boolean(article.hidden) && !article.saved;
@@ -255,6 +259,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (
         !enqueueAiProcess(article.article_id, {
           feedId: article.feed_id,
+          now: retryNow,
           ...(isHiddenUnsaved ? { interactive: true } : {}),
         })
       ) {
@@ -663,12 +668,8 @@ export const GET: RequestHandler = async ({ locals }) => {
        WHERE type = 'ai_process' AND status = 'queued'`,
     )
     .get() as { oldest: number | null } | undefined;
-  const cooldownRow = db
-    .prepare(
-      "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    )
-    .get() as { due: number } | undefined;
-  const cooldownUntil = Number(cooldownRow?.due || 0);
+  const now = Date.now();
+  const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const recentFailures = db
     .prepare(
       `SELECT am.article_id, a.title, f.title AS feed_title,
@@ -703,7 +704,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       Number.isFinite(oldestQueuedRow.oldest)
         ? oldestQueuedRow.oldest
         : null,
-    aiCooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
+    aiCooldownUntil: cooldownUntil > now ? cooldownUntil : null,
     recentFailures: recentFailures.map((item) => ({
       ...item,
       title: String(item.title || 'Untitled article').slice(0, 180),
