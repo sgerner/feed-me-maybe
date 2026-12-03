@@ -22,6 +22,16 @@ export function hasSyntheticOfflineFallback(
   return false;
 }
 
+export function shouldIgnoreStaleOfflineFallback(options: {
+  isFallback: boolean;
+  viewChanged?: boolean;
+  hasLiveSnapshot?: boolean;
+  recoveredCount?: number;
+}): boolean {
+  if (!options.isFallback || options.viewChanged) return false;
+  return Boolean(options.hasLiveSnapshot) || (options.recoveredCount ?? 0) > 0;
+}
+
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,

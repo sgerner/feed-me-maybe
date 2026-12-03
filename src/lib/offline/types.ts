@@ -39,6 +39,8 @@ export type OfflineJsonValue =
 export interface OfflineArticle {
   id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
@@ -178,6 +180,7 @@ export interface OfflineSyncStatus {
 
 export interface OfflineReplayResult {
   state: OfflineSyncStatus['state'];
+  needsSignIn?: boolean;
   synced: number;
   retried: number;
   blocked: number;

@@ -4,10 +4,53 @@ import {
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  shouldIgnoreStaleOfflineFallback,
   supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
+  it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 2,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: true,
+        hasLiveSnapshot: true,
+        recoveredCount: 2,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: false,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 3,
+      }),
+    ).toBe(false);
+  });
   it('supersedes conflicting cross-group reaction and visibility mutations', () => {
     expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
     expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);

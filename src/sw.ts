@@ -253,12 +253,14 @@ async function notifyClients(message: Record<string, unknown>): Promise<void> {
 }
 
 async function clearPrivateCaches(): Promise<void> {
-  const cacheNames = await caches.keys();
-  await Promise.all(
-    cacheNames
-      .filter((name) => PRIVATE_CACHE_NAMES.includes(name))
-      .map((name) => caches.delete(name)),
-  );
+  let targets: readonly string[];
+  try {
+    const cacheNames = await caches.keys();
+    targets = cacheNames.filter((name) => PRIVATE_CACHE_NAMES.includes(name));
+  } catch {
+    targets = PRIVATE_CACHE_NAMES;
+  }
+  await Promise.allSettled(targets.map((name) => caches.delete(name)));
 }
 
 async function replayForClients(scope?: string): Promise<void> {

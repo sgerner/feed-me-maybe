@@ -50,6 +50,11 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePrimaryExternalUrl,
+    resolveOverflowMenuDiscussionHeightAllowance,
+  } from '#lib/utils/article-links.ts';
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
@@ -99,6 +104,7 @@
     enqueueOfflineMutation,
     getCachedArticles,
     hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineArticleSort,
@@ -125,6 +131,8 @@
   type Article = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -163,6 +171,8 @@
     queuePagination = undefined,
     streamOrigin = undefined,
     showInfiniteScroll = true,
+    hasLiveSnapshot = false,
+    isOfflineFallback = false,
     liveUpdates = false,
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
@@ -185,6 +195,8 @@
     queuePagination?: ReaderQueuePagination | null;
     streamOrigin?: string | null;
     showInfiniteScroll?: boolean;
+    hasLiveSnapshot?: boolean;
+    isOfflineFallback?: boolean;
     liveUpdates?: boolean;
     onLiveArticlesAdded?: (articleIds: string[]) => void;
     onLiveArticleVisibilityChanged?: (
@@ -210,8 +222,13 @@
   >('layoutFeedSummary');
   const layoutSummary = $derived(getLayoutFeedSummary?.());
   const isSyntheticFallback = $derived(
-    hasSyntheticOfflineFallback(pageStore.data),
+    isOfflineFallback || hasSyntheticOfflineFallback(pageStore.data),
   );
+  const effectiveHasLiveSnapshot = $derived.by(() => {
+    if (hasLiveSnapshot) return true;
+    const snap = Number(loadMoreSearchParams.snapshotAt);
+    return Number.isFinite(snap) && snap > 0;
+  });
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
@@ -449,7 +466,11 @@
     };
 
     if (mode === 'tab') {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(
+        articleExternalHref(article),
+        '_blank',
+        'noopener,noreferrer',
+      );
       openingTimeout = setTimeout(() => {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -593,6 +614,8 @@
   let openingTimeout: ReturnType<typeof setTimeout> | null = null;
   let isRestoringScroll = $state(false);
   let scrollWriteTimeout: ReturnType<typeof setTimeout> | null = null;
+  let suppressStorageWrites = false;
+  let hydratedFromOfflineShelf = false;
 
   function rememberVisibleArticle(articleId: string): void {
     const now = Date.now();
@@ -704,7 +727,9 @@
   }
 
   function writeScrollRestoreState(): void {
-    if (!scrollContainerEl || isRestoringScroll) return;
+    if (suppressStorageWrites || !scrollContainerEl || isRestoringScroll) {
+      return;
+    }
     try {
       const state: ScrollRestoreState = {
         scrollTop: scrollContainerEl.scrollTop,
@@ -1158,6 +1183,13 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'c') {
+      const targetDiscussionHref = resolveArticleDiscussionUrl(focusedArticle);
+      if (!targetDiscussionHref) return false;
+      e.preventDefault();
+      window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
     if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
       void interact(focusedArticle.id, 'hide');
@@ -1187,7 +1219,10 @@
   }
 
   async function shareArticle(article: Article) {
-    await shareArticleLink(article, 'Link copied');
+    await shareArticleLink(
+      { title: article.title, url: articleExternalHref(article) },
+      'Link copied',
+    );
   }
 
   function currentStreamOrigin(): string {
@@ -1221,6 +1256,7 @@
   }
 
   function writeReaderQueue(): void {
+    if (suppressStorageWrites) return;
     try {
       const serialized = serializeReaderQueue({
         ids: articles.map((item: Article) => item.id),
@@ -1243,10 +1279,14 @@
     );
   }
 
+  function articleExternalHref(article: Article): string {
+    return resolveArticlePrimaryExternalUrl(article) || article.url;
+  }
+
   function articleHref(article: Article): string {
     const mode = articleMode(article);
     return mode === 'tab'
-      ? article.url
+      ? articleExternalHref(article)
       : buildReaderArticleHref(article.id, {
           mode,
           from: currentStreamOrigin(),
@@ -1420,6 +1460,7 @@
 
   function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
+    article?: Article,
   ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
@@ -1428,8 +1469,11 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const fallbackMenuHeight =
+    const baseFallbackMenuHeight =
       savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const fallbackMenuHeight =
+      baseFallbackMenuHeight +
+      (article ? resolveOverflowMenuDiscussionHeightAllowance(article) : 0);
     const measuredMenuHeight = menu
       ? Math.max(
           menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
@@ -1472,15 +1516,15 @@
 
   function prepareOverflowPointerDown(
     event: PointerEvent,
-    articleId: string,
+    article: Article,
   ): void {
     lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -1488,12 +1532,12 @@
     armOverflowFocusScrollGuard();
   }
 
-  function handleOverflowToggle(event: Event, articleId: string): void {
+  function handleOverflowToggle(event: Event, article: Article): void {
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details) return;
 
     if (!details.open) {
-      clearClosedOverflowMenuState(articleId);
+      clearClosedOverflowMenuState(article.id);
       return;
     }
 
@@ -1510,10 +1554,10 @@
         }
       });
 
-    openOverflowArticleId = articleId;
+    openOverflowArticleId = article.id;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -1549,7 +1593,7 @@
   let fallbackHydrationSeq = 0;
 
   async function appendCachedFallbackArticles(
-    options: { replace?: boolean } = {},
+    options: { replace?: boolean; allowEmpty?: boolean } = {},
   ): Promise<boolean> {
     const requestSeq = ++fallbackHydrationSeq;
     try {
@@ -1563,10 +1607,16 @@
         feedCategoryById,
         sort: savedOnly ? 'ranked' : sortOrder,
       });
-      if (liveUpdatesDisposed) return false;
+      if (liveUpdatesDisposed || suppressStorageWrites) return false;
       if (options.replace) {
-        if (requestSeq !== fallbackHydrationSeq) return false;
+        if (requestSeq !== fallbackHydrationSeq || effectiveHasLiveSnapshot) {
+          return false;
+        }
+        if (cached.length === 0 && articles.length > 0 && !options.allowEmpty) {
+          return false;
+        }
         articles = cached;
+        hydratedFromOfflineShelf = cached.length > 0;
         return cached.length > 0;
       }
       const seen = new SvelteSet(
@@ -1607,6 +1657,14 @@
   let wasSyntheticFallback = untrack(() => isSyntheticFallback);
 
   $effect(() => {
+    if (effectiveHasLiveSnapshot) {
+      fallbackHydrationSeq += 1;
+      hydratedFromOfflineShelf = false;
+      clearOfflineShelfToast();
+    }
+  });
+
+  $effect(() => {
     const enteredFallback = isSyntheticFallback && !wasSyntheticFallback;
     const exitedFallback = !isSyntheticFallback && wasSyntheticFallback;
     wasSyntheticFallback = isSyntheticFallback;
@@ -1614,14 +1672,18 @@
       clearOfflineShelfToast();
       return;
     }
-    if (enteredFallback && !hasMore) {
-      void appendCachedFallbackArticles({ replace: true }).then(
-        (loadedFromCache) => {
-          if (loadedFromCache && isSyntheticFallback) {
-            showOfflineShelfToast();
-          }
-        },
-      );
+    if (enteredFallback && !effectiveHasLiveSnapshot && !hasMore) {
+      void appendCachedFallbackArticles({
+        replace: articles.length === 0,
+      }).then((loadedFromCache) => {
+        if (
+          loadedFromCache &&
+          isSyntheticFallback &&
+          !effectiveHasLiveSnapshot
+        ) {
+          showOfflineShelfToast();
+        }
+      });
     }
   });
 
@@ -1879,6 +1941,51 @@
       handleOfflineArticleUpdated,
     );
 
+    const handleOfflineArticlesChanged = () => {
+      if (
+        liveUpdatesDisposed ||
+        suppressStorageWrites ||
+        effectiveHasLiveSnapshot ||
+        hasMore ||
+        !(isSyntheticFallback || navigator.onLine === false)
+      ) {
+        return;
+      }
+      void appendCachedFallbackArticles({
+        replace: true,
+        allowEmpty: hydratedFromOfflineShelf,
+      }).then((loadedFromCache) => {
+        if (
+          loadedFromCache &&
+          (isSyntheticFallback || navigator.onLine === false) &&
+          !effectiveHasLiveSnapshot &&
+          !liveUpdatesDisposed
+        ) {
+          showOfflineShelfToast();
+        }
+      });
+    };
+    window.addEventListener(
+      'feed-me-maybe:offline-articles-changed',
+      handleOfflineArticlesChanged,
+    );
+
+    const handlePrivateDataCleared = () => {
+      suppressStorageWrites = true;
+      fallbackHydrationSeq += 1;
+      hydratedFromOfflineShelf = false;
+      if (scrollWriteTimeout) {
+        clearTimeout(scrollWriteTimeout);
+        scrollWriteTimeout = null;
+      }
+      articles = [];
+      clearOfflineShelfToast();
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: handleCloseMenu,
       onShortcut: handleShortcut,
@@ -1919,18 +2026,24 @@
 
     const isOfflineFallback = navigator.onLine === false || isSyntheticFallback;
     const shouldHydrateFallback =
+      !effectiveHasLiveSnapshot &&
       !hasMore &&
       (isSyntheticFallback ||
         (navigator.onLine === false && articles.length === 0));
     const fallbackHydrationPromise = shouldHydrateFallback
-      ? appendCachedFallbackArticles({ replace: isSyntheticFallback }).then(
-          (loadedFromCache) => {
-            if (loadedFromCache && isOfflineFallback && !liveUpdatesDisposed) {
-              showOfflineShelfToast();
-            }
-            return loadedFromCache;
-          },
-        )
+      ? appendCachedFallbackArticles({
+          replace: isSyntheticFallback && articles.length === 0,
+        }).then((loadedFromCache) => {
+          if (
+            loadedFromCache &&
+            isOfflineFallback &&
+            !effectiveHasLiveSnapshot &&
+            !liveUpdatesDisposed
+          ) {
+            showOfflineShelfToast();
+          }
+          return loadedFromCache;
+        })
       : null;
 
     const onPageShow = (event: PageTransitionEvent) => {
@@ -2083,6 +2196,14 @@
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-articles-changed',
+        handleOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
       );
       if (liveArticleFetchTimer) {
         clearTimeout(liveArticleFetchTimer);
@@ -2330,6 +2451,7 @@
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
+      {@const discussionHref = resolveArticleDiscussionUrl(article)}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[35]={isOverflowOpen}
@@ -2670,6 +2792,35 @@
                     >
                   {/snippet}
                 </ToggleButton>
+                {#if discussionHref}
+                  <a
+                    href={discussionHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-card-action
+                    class="card-action-btn card-action-desktop no-underline"
+                    aria-label="Discuss {article.title}"
+                    title="Open discussion (c)"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      /></svg
+                    >
+                    <span class="hidden md:inline">Discuss</span>
+                  </a>
+                {/if}
               </div>
               <div
                 role="presentation"
@@ -2746,10 +2897,9 @@
                 <details
                   class="relative"
                   data-article-overflow
-                  onpointerdown={(e) =>
-                    prepareOverflowPointerDown(e, article.id)}
+                  onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
                   onfocusin={handleOverflowFocusIn}
-                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
+                  ontoggle={(e) => handleOverflowToggle(e, article)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
@@ -2818,6 +2968,35 @@
                         >
                         Hide
                       </button>
+                    {/if}
+                    {#if discussionHref}
+                      <a
+                        href={discussionHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="article-menu-item no-underline"
+                        aria-label="Open discussion for {article.title}"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                          /></svg
+                        >
+                        Open discussion
+                      </a>
                     {/if}
                     <button
                       type="button"

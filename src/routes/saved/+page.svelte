@@ -9,6 +9,8 @@
     cacheSavedArticles,
     getProtectedSavedState,
     hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
@@ -29,14 +31,22 @@
   let protectedSavedDelta = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
+  let liveServerSnapshot = $state<OfflineArticle[] | null>(null);
+  let activePage = $state(1);
+  let activeTotalPages = $state(1);
+  let activeInitialHasMore = $state(false);
+  let privateDataCleared = $state(false);
   let lastReconciledSnapshotKey: string | null = null;
   const hiddenByPendingUnsaveIds = new SvelteSet<string>();
 
   const isFallbackPageData = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackData = $derived(hasSyntheticOfflineFallback(data, page.data));
+  const hasLiveSavedSnapshot = $derived(
+    savedSnapshotAt !== null && savedSnapshotAt > 0,
+  );
 
   const savedCount = $derived(
-    isFallbackPageData
+    isFallbackPageData && !hasLiveSavedSnapshot
       ? articles.length
       : Math.max(
           0,
@@ -48,12 +58,16 @@
         ),
   );
 
+  const effectiveSnapshotAt = $derived(
+    data.snapshotAt > 0 ? data.snapshotAt : (savedSnapshotAt ?? 0),
+  );
+
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       saved: '1',
     };
-    if (data.snapshotAt > 0) {
-      params.snapshotAt = String(data.snapshotAt);
+    if (effectiveSnapshotAt > 0) {
+      params.snapshotAt = String(effectiveSnapshotAt);
     }
     return params;
   });
@@ -61,30 +75,74 @@
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived<OfflineArticle[]>(data.articles);
   let lastLoadedArticles: OfflineArticle[] | null = null;
-  let wasFallbackData = false;
 
   $effect(() => {
-    const enteredFallback = isFallbackPageData && !wasFallbackData;
-    wasFallbackData = isFallbackPageData;
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
     if (!isFallbackPageData) {
+      privateDataCleared = false;
       if (data.snapshotAt !== savedSnapshotAt) {
         savedSnapshotAt = data.snapshotAt;
         snapshotCountDelta = 0;
         protectedSavedDelta = 0;
         hiddenByPendingUnsaveIds.clear();
       }
+      activePage = data.page;
+      activeTotalPages = data.totalPages;
+      activeInitialHasMore = data.initialHasMore;
+      liveServerSnapshot = data.page === 1 ? loadedArticles : null;
       baseSavedCount = data.totalArticles ?? loadedArticles.length;
       articles = loadedArticles;
-    } else if (enteredFallback) {
+      return;
+    }
+    if (
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: hasLiveSavedSnapshot,
+        recoveredCount: articles.length,
+      })
+    ) {
+      return;
+    }
+    savedSnapshotAt = null;
+    liveServerSnapshot = null;
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    snapshotCountDelta = 0;
+    protectedSavedDelta = 0;
+    hiddenByPendingUnsaveIds.clear();
+    baseSavedCount = 0;
+    articles = [];
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePrivateDataCleared = () => {
+      privateDataCleared = true;
       savedSnapshotAt = null;
+      liveServerSnapshot = null;
+      activePage = 1;
+      activeTotalPages = 1;
+      activeInitialHasMore = false;
       snapshotCountDelta = 0;
       protectedSavedDelta = 0;
       hiddenByPendingUnsaveIds.clear();
       baseSavedCount = 0;
+      lastLoadedArticles = null;
       articles = [];
-    }
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
   });
 
   function applySnapshotCountDelta(delta: number): void {
@@ -94,14 +152,16 @@
   $effect(() => {
     if (
       typeof window === 'undefined' ||
+      privateDataCleared ||
       !page.data.sessionId ||
-      isFallbackPageData ||
-      data.page !== 1
+      !hasLiveSavedSnapshot ||
+      !liveServerSnapshot ||
+      activePage !== 1
     ) {
       return;
     }
     const scope = String(page.data.userId || 'admin');
-    const serverSnapshot = loadedArticles;
+    const serverSnapshot = liveServerSnapshot;
     let cancelled = false;
     let requestSeq = 0;
 
@@ -110,7 +170,11 @@
       void getProtectedSavedState(scope)
         .then(
           ({ protectedSavedArticles: protectedArticles, pendingUnsaveIds }) => {
-            if (cancelled || currentSeq !== requestSeq || isFallbackPageData) {
+            if (
+              cancelled ||
+              currentSeq !== requestSeq ||
+              !hasLiveSavedSnapshot
+            ) {
               return;
             }
             const serverIds = new Set(serverSnapshot.map((item) => item.id));
@@ -183,6 +247,7 @@
 
   $effect(() => {
     if (
+      privateDataCleared ||
       !page.data.sessionId ||
       navigator.onLine === false ||
       isFallbackData ||
@@ -235,9 +300,13 @@
   />
   <ArticleList
     bind:articles
-    initialPage={data.page}
-    initialHasMore={data.initialHasMore}
-    totalPages={data.totalPages}
+    initialPage={hasLiveSavedSnapshot ? activePage : data.page}
+    initialHasMore={hasLiveSavedSnapshot
+      ? activeInitialHasMore
+      : data.initialHasMore}
+    totalPages={hasLiveSavedSnapshot ? activeTotalPages : data.totalPages}
+    hasLiveSnapshot={hasLiveSavedSnapshot}
+    isOfflineFallback={isFallbackPageData && !hasLiveSavedSnapshot}
     showInfiniteScroll={true}
     onSnapshotCountDelta={applySnapshotCountDelta}
     {loadMoreSearchParams}

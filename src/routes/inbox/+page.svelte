@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext } from 'svelte';
+  import { getContext, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -10,6 +10,8 @@
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    shouldIgnoreStaleOfflineFallback,
     type CachedLayoutFeedSummary,
   } from '#lib/offline/index.ts';
   import { buildUnreadSearchQuery } from '#lib/search-query.ts';
@@ -58,15 +60,18 @@
   let liveUnreadArticleIds = $state<string[]>([]);
   let snapshotCountDelta = $state(0);
   let baseUnreadCount = $state(0);
+  let unreadSnapshotAt = $state(0);
+  let activeTotalPages = $state(1);
+  let activeCategory = $state(untrack(() => data.category || ''));
+  let activeSort = $state<ArticleSort>(untrack(() => data.sort || 'ranked'));
   let syncing = $state(false);
-  const isFallbackData = $derived(
-    hasSyntheticOfflineFallback(data, pageStore.data),
-  );
+  const isPageFallback = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackLayout = $derived(
     hasSyntheticOfflineFallback(pageStore.data),
   );
+  const hasLiveUnreadSnapshot = $derived(unreadSnapshotAt > 0);
   let unreadCount = $derived(
-    isFallbackData
+    isPageFallback && !hasLiveUnreadSnapshot
       ? articles.filter(
           (article) => !article.read && !article.hidden && !article.thumbs_down,
         ).length
@@ -75,10 +80,8 @@
           baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
         ),
   );
-  let unreadSnapshotAt = $state(0);
   let lastLoadedArticles: Article[] | null = null;
   let lastViewKey = '';
-  let wasFallbackData = false;
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
   const getLayoutFeedSummary = getContext<
     (() => CachedLayoutFeedSummary) | undefined
@@ -106,7 +109,7 @@
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const activeCategoryFeedsCount = $derived.by(() => {
-    if (!data.category) return activeFeedsCount;
+    if (!activeCategory) return activeFeedsCount;
     const pageFeeds = Array.isArray(pageStore.data.feeds)
       ? pageStore.data.feeds
       : [];
@@ -118,34 +121,36 @@
       const categories = Array.isArray(pageStore.data.feedCategories)
         ? pageStore.data.feedCategories
         : (layoutSummary?.feedCategories ?? []);
-      return categories.includes(data.category) ? 1 : 0;
+      return categories.includes(activeCategory) ? 1 : 0;
     }
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
-        (feed.category?.trim() || '') === data.category,
+        (feed.category?.trim() || '') === activeCategory,
     ).length;
   });
   const inboxPausedEmpty = $derived(
     totalFeedsCount > 0 &&
       (activeFeedsCount === 0 ||
-        (Boolean(data.category) &&
+        (Boolean(activeCategory) &&
           activeCategoryFeedsCount === 0 &&
           pausedFeedsCount > 0)),
   );
-  const currentSort = $derived<ArticleSort>(data.sort || 'ranked');
+  const currentSort = $derived<ArticleSort>(activeSort);
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       unread: '1',
-      snapshotAt: String(data.snapshotAt),
+      snapshotAt: String(
+        hasLiveUnreadSnapshot ? unreadSnapshotAt : data.snapshotAt,
+      ),
     };
-    if (data.category) params.category = data.category;
+    if (activeCategory) params.category = activeCategory;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
   });
 
   const unreadSearchHref = $derived.by(() => {
     const params = new SvelteURLSearchParams();
-    params.set('q', buildUnreadSearchQuery(data.category));
+    params.set('q', buildUnreadSearchQuery(activeCategory));
     return `/search?${params.toString()}`;
   });
 
@@ -165,28 +170,77 @@
   const loadedArticles = $derived(data.articles);
 
   $effect(() => {
-    const viewKey = `${data.category}:${currentSort}`;
-    const viewChanged = viewKey !== lastViewKey;
-    const enteredFallback = isFallbackData && !wasFallbackData;
+    const incomingCategory = data.category || '';
+    const incomingSort: ArticleSort = data.sort || 'ranked';
+    const viewKey = `${incomingCategory}:${incomingSort}`;
+    if (isPageFallback && (hasLiveUnreadSnapshot || articles.length > 0)) {
+      const urlCategory =
+        pageStore.url.searchParams.get('category')?.trim() || '';
+      const rawUrlSort = pageStore.url.searchParams.get('sort');
+      const urlSort: ArticleSort =
+        rawUrlSort === 'newest' || rawUrlSort === 'oldest'
+          ? rawUrlSort
+          : 'ranked';
+      if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
+        return;
+      }
+    }
+    const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
     lastViewKey = viewKey;
-    wasFallbackData = isFallbackData;
-    if (loadedArticles === lastLoadedArticles) return;
+    activeCategory = incomingCategory;
+    activeSort = incomingSort;
+    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
-    if (!isFallbackData) {
+    if (!isPageFallback) {
       if (data.snapshotAt !== unreadSnapshotAt) {
         unreadSnapshotAt = data.snapshotAt;
         liveUnreadArticleIds = [];
         snapshotCountDelta = 0;
       }
+      activeTotalPages = data.totalPages;
       baseUnreadCount = data.totalArticles;
       articles = loadedArticles;
-    } else if (viewChanged || enteredFallback) {
+      return;
+    }
+    if (
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged,
+        hasLiveSnapshot: hasLiveUnreadSnapshot,
+        recoveredCount: articles.length,
+      })
+    ) {
+      return;
+    }
+    unreadSnapshotAt = 0;
+    activeTotalPages = 1;
+    liveUnreadArticleIds = [];
+    snapshotCountDelta = 0;
+    baseUnreadCount = 0;
+    articles = [];
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePrivateDataCleared = () => {
       unreadSnapshotAt = 0;
+      activeTotalPages = 1;
       liveUnreadArticleIds = [];
       snapshotCountDelta = 0;
       baseUnreadCount = 0;
+      lastLoadedArticles = null;
       articles = [];
-    }
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
   });
 
   function addLiveUnreadArticles(articleIds: string[]): void {
@@ -227,7 +281,7 @@
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
   <StreamHeader
     eyebrow="Unread"
-    title={data.category ? `${data.category} inbox` : 'Inbox'}
+    title={activeCategory ? `${activeCategory} inbox` : 'Inbox'}
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
   />
   <FeedToolbar>
@@ -249,10 +303,12 @@
     {/snippet}
   </FeedToolbar>
 
-  {#key `${data.category}:${currentSort}`}
+  {#key `${activeCategory}:${currentSort}`}
     <ArticleList
       bind:articles
-      totalPages={data.totalPages}
+      totalPages={hasLiveUnreadSnapshot ? activeTotalPages : data.totalPages}
+      hasLiveSnapshot={hasLiveUnreadSnapshot}
+      isOfflineFallback={isPageFallback && !hasLiveUnreadSnapshot}
       liveUpdates
       onLiveArticlesAdded={addLiveUnreadArticles}
       onLiveArticleVisibilityChanged={updateLiveUnreadVisibility}

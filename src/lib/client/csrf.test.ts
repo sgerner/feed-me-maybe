@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchWithCsrf } from './csrf';
+import {
+  DEFAULT_CSRF_FETCH_TIMEOUT_MS,
+  FEED_DISCOVERY_TIMEOUT_MS,
+  fetchWithCsrf,
+} from './csrf';
 
 describe('fetchWithCsrf', () => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -27,7 +31,7 @@ describe('fetchWithCsrf', () => {
     });
 
     expect(timeoutSpy).toHaveBeenCalledOnce();
-    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(timeoutSpy).toHaveBeenCalledWith(DEFAULT_CSRF_FETCH_TIMEOUT_MS);
     expect(fetchMock).toHaveBeenCalledOnce();
 
     const [input, init] = fetchMock.mock.calls[0]!;
@@ -58,5 +62,84 @@ describe('fetchWithCsrf', () => {
     expect(timeoutSpy).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+  });
+
+  it('combines caller AbortController signal with 30s discovery timeout and aborts when controller aborts', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    let capturedSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((_url, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        capturedSignal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    const controller = new AbortController();
+    const pending = fetchWithCsrf('/api/feeds', {
+      method: 'POST',
+      signal: controller.signal,
+      timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
+    });
+
+    expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('omits AbortSignal.timeout when timeoutMs is null so mutating POST/PATCH requests settle without client-side abort', async () => {
+    vi.stubGlobal('document', {
+      cookie: 'feed-me-maybe-csrf=mutation-token',
+    });
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+    await fetchWithCsrf('/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/rss.xml' }),
+      timeoutMs: null,
+    });
+
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [input, init] = fetchMock.mock.calls[0]!;
+    expect(input).toBe('/api/feeds');
+    expect(init?.signal).toBeUndefined();
+    expect(new Headers(init?.headers).get('x-csrf-token')).toBe(
+      'mutation-token',
+    );
+  });
+
+  it('retries once on HTTP 403 when the CSRF cookie rotated and stops if token did not change', async () => {
+    const cookieDoc = { cookie: 'feed-me-maybe-csrf=stale-token' };
+    vi.stubGlobal('document', cookieDoc);
+
+    fetchMock
+      .mockImplementationOnce(async () => {
+        cookieDoc.cookie = 'feed-me-maybe-csrf=rotated-token';
+        return new Response('Forbidden', { status: 403 });
+      })
+      .mockResolvedValueOnce(new Response('OK', { status: 200 }));
+
+    const retried = await fetchWithCsrf('/api/logout', { method: 'POST' });
+    expect(retried.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('stale-token');
+    expect(
+      new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('rotated-token');
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response('Forbidden', { status: 403 }));
+    const unretried = await fetchWithCsrf('/api/logout', { method: 'POST' });
+    expect(unretried.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

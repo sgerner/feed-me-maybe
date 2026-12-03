@@ -7,26 +7,41 @@ export {
   cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
+  clearPrivateCacheStorage,
+  clearReaderWebStorage,
   getCachedArticles,
   getCachedDigests,
   getCachedLayoutFeedSummary,
   getCachedSavedArticles,
   getProtectedSavedState,
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+  PRIVATE_CACHE_NAMES,
   reconcileCachedFeed,
+  refreshOfflineArticleBodies,
 } from './store';
 export {
   clearSupersededOfflineMutations,
+  dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  getOfflineMutations,
   getOfflineSyncStatus,
+  isAuthBlockedMutation,
   isOfflineQueueDrained,
+  notifyOfflineOutboxChanged,
+  OFFLINE_OUTBOX_CHANGE_EVENT,
+  OFFLINE_OUTBOX_CHANGED_EVENT,
+  replayOfflineMutations,
+  requeueUnauthorizedMutations,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
+  type OfflineOutboxChangeDetail,
 } from './outbox';
 export { installOfflineSync } from './sync';
 export {
   applyMutationToArticle,
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
+  shouldIgnoreStaleOfflineFallback,
   supersedesMutationType,
 } from './state';
 export type {
@@ -38,6 +53,8 @@ export type {
   OfflineArticleSort,
   OfflineJsonValue,
   OfflineLibrarySnapshot,
+  OfflineMutation,
   OfflineMutationType,
+  OfflineReplayResult,
   ProtectedSavedState,
 } from './types';
