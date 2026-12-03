@@ -851,7 +851,13 @@ describe('poller scheduling and startup reclaim', () => {
             <outline text="Imported Live Feed" xmlUrl="https://opml-live.example/feed.xml" />
           </body>
         </opml>`);
-      expect(opmlResult).toEqual({ imported: 1, errors: [] });
+      expect(opmlResult).toEqual({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
       expect(wakeSpy).toHaveBeenCalledTimes(1);
       await vi.waitFor(() =>
         expect(fetchedUrls).toContain('https://opml-live.example/feed.xml'),

@@ -37,6 +37,9 @@ const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MIN_CRAWLED_PLAIN_TEXT_CHARS = 1200;
 const MIN_PER_FEED_RECENT_ARTICLES = 25;
 const MAX_PER_FEED_RECENT_ARTICLES = 100;
+const SQLITE_IN_CHUNK_SIZE = 400;
+const JOB_INSERT_CHUNK_SIZE = 100;
+const REFRESH_UPSERT_CHUNK_SIZE = 150;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
 export const MAX_RESUME_AI_JOBS = DEFAULT_AI_BACKFILL_BATCH_SIZE;
 
@@ -81,7 +84,7 @@ type ResumeArticleCandidateRow = {
   ai_article_id: string | null;
   ai_analysis_status: string | null;
   has_any_crawl_job: number;
-  has_active_ai_job: number;
+  has_blocking_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
 };
@@ -110,20 +113,25 @@ function collectStaleScoredArticleIds(
                a.ranking_refreshed_at,
                a.created_at,
                a.fetched_at,
-               CASE WHEN EXISTS (
-                 SELECT 1 FROM jobs j
-                 WHERE j.type = 'jev_process'
-                   AND j.status = 'completed'
-                   AND CASE WHEN json_valid(j.payload) = 1
-                            THEN json_extract(j.payload, '$.articleId') END = +a.id
-                   AND COALESCE(j.completed_at, 0) >= COALESCE(a.jev_processed_at, a.ranking_refreshed_at, 0)
-                   AND CASE WHEN json_valid(j.result) = 1
-                            THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
-                            ELSE -1 END >= ?
-                   AND CASE WHEN json_valid(j.result) = 1
-                            THEN CAST(COALESCE(json_extract(j.result, '$.feedbackTimestamp'), -1) AS INTEGER)
-                            ELSE -1 END >= ?
-               ) THEN 1 ELSE 0 END AS scored_at_current_state
+               CASE
+                 WHEN COALESCE(a.jev_processed_at, a.ranking_refreshed_at) = ?
+                  AND EXISTS (
+                    SELECT 1 FROM jobs j
+                    WHERE j.type = 'jev_process'
+                      AND j.status = 'completed'
+                      AND CASE WHEN json_valid(j.payload) = 1
+                               THEN json_extract(j.payload, '$.articleId') END = +a.id
+                      AND COALESCE(j.completed_at, 0) >= COALESCE(a.jev_processed_at, a.ranking_refreshed_at, 0)
+                      AND CASE WHEN json_valid(j.result) = 1
+                               THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
+                               ELSE -1 END >= ?
+                      AND CASE WHEN json_valid(j.result) = 1
+                               THEN CAST(COALESCE(json_extract(j.result, '$.feedbackTimestamp'), -1) AS INTEGER)
+                               ELSE -1 END >= ?
+                  )
+                 THEN 1
+                 ELSE 0
+               END AS scored_at_current_state
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.feed_id IN (SELECT value FROM json_each(?))
@@ -137,6 +145,7 @@ function collectStaleScoredArticleIds(
       `,
     )
     .all(
+      latestFeedbackAt,
       feedbackRevision,
       latestFeedbackAt,
       serializedFeedIds,
@@ -206,10 +215,13 @@ export function reconcileResumedFeeds(
   const serializedFeedIds = JSON.stringify(uniqueFeedIds);
 
   const feedbackRevision = getRankingFeedbackRevision(db);
-  const providerRevision = getRankingProviderSnapshot(db).revision;
+  const rankingProviderSnapshot = getRankingProviderSnapshot(db);
+  const providerRevision = rankingProviderSnapshot.revision;
   const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
-  const aiConfigured = isAiProcessingConfigured();
-  const rankingConfigured = isRankingProviderConfigured();
+  const aiConfigured = isAiProcessingConfigured(db);
+  const rankingConfigured = isRankingProviderConfigured(
+    rankingProviderSnapshot.provider,
+  );
 
   // Restore decayed preference_model auto-hides before selection and scoring.
   reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
@@ -282,19 +294,22 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
-               CASE WHEN COALESCE(f.fetch_full_text, 0) = 1 AND EXISTS (
+               CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +a.id
                ) THEN 1 ELSE 0 END AS has_any_crawl_job,
-               CASE WHEN (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1) AND EXISTS (
+               CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
-                   AND ai.status IN ('queued', 'processing')
+                   AND (
+                     ai.status IN ('queued', 'processing')
+                     OR (am.article_id IS NULL AND ai.status = 'failed')
+                   )
                    AND CASE WHEN json_valid(ai.payload) = 1
                             THEN json_extract(ai.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_active_ai_job,
+               ) THEN 1 ELSE 0 END AS has_blocking_ai_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs jev_done
                  WHERE jev_done.type = 'jev_process'
@@ -357,99 +372,44 @@ export function reconcileResumedFeeds(
       const serializedStaleIds = JSON.stringify([...staleScoredIds]);
       db.prepare(
         `
-          UPDATE articles
+          UPDATE articles AS a
           SET jev_score = NULL,
               jev_processed_at = NULL,
-              jev_error = ''
-          WHERE id IN (SELECT value FROM json_each(?))
-        `,
-      ).run(serializedStaleIds);
-      db.prepare(
-        `
-          UPDATE articles AS a
-          SET combined_score = CASE
-            WHEN EXISTS (
-              SELECT 1 FROM article_ai_metadata am
-              WHERE am.article_id = a.id AND am.analysis_status = 'ready'
-            ) THEN ROUND(MAX(0, MIN(100,
-              COALESCE(a.heuristic_score, 50) * 0.6 +
-              (
-                COALESCE((SELECT ai_relevance_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.7 +
-                COALESCE((SELECT quality_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.2 +
-                COALESCE((SELECT novelty_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.1
-              ) * 40
-            )))
-            ELSE NULL
-          END
+              jev_error = '',
+              combined_score = (
+                SELECT ROUND(MAX(0, MIN(100,
+                  COALESCE(a.heuristic_score, 50) * 0.6 +
+                  (
+                    COALESCE(am.ai_relevance_score, 0) * 0.7 +
+                    COALESCE(am.quality_score, 0) * 0.2 +
+                    COALESCE(am.novelty_score, 0) * 0.1
+                  ) * 40
+                )))
+                FROM article_ai_metadata am
+                WHERE am.article_id = a.id AND am.analysis_status = 'ready'
+              )
           WHERE a.id IN (SELECT value FROM json_each(?))
         `,
       ).run(serializedStaleIds);
     }
   }
 
-  const failedAiArticleIds =
-    aiConfigured &&
-    candidates.some(
-      (row) =>
-        row.allow_enrichment === 1 &&
-        (row.read === 0 || row.saved === 1) &&
-        row.ai_article_id === null &&
-        row.has_active_ai_job === 0,
-    )
-      ? new Set(
-          (
-            db
-              .prepare(
-                `
-                  SELECT DISTINCT CASE WHEN json_valid(payload) = 1
-                                       THEN json_extract(payload, '$.articleId') END AS article_id
-                  FROM jobs
-                  WHERE type = 'ai_process'
-                    AND status = 'failed'
-                `,
-              )
-              .all() as Array<{ article_id: string | null }>
-          )
-            .map((entry) => entry.article_id)
-            .filter(
-              (id): id is string => typeof id === 'string' && id.length > 0,
-            ),
-        )
-      : new Set<string>();
-
-  const resetSkippedAiMetadata = db.prepare(
-    `
-      UPDATE article_ai_metadata
-      SET analysis_status = 'pending',
-          analysis_error = '',
-          processed_at = NULL
-      WHERE article_id = ? AND analysis_status = 'skipped'
-    `,
-  );
-  const upsertRefreshQueue = db.prepare(
-    `
-      INSERT INTO ranking_refresh_queue
-        (article_id, requested_revision, heuristic_revision, not_before, created_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(article_id) DO UPDATE SET
-        requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
-        heuristic_revision = CASE
-          WHEN excluded.requested_revision >= ranking_refresh_queue.requested_revision
-          THEN excluded.heuristic_revision
-          ELSE ranking_refresh_queue.heuristic_revision
-        END,
-        not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)
-    `,
-  );
-
-  const insertQueuedJob = db.prepare(
-    `
-      INSERT INTO jobs (
-        id, type, status, payload, result, error_message, attempts,
-        max_attempts, scheduled_at, created_at
-      ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
-    `,
-  );
+  const skippedAiArticleIds: string[] = [];
+  const refreshRowsToUpsert: Array<{
+    articleId: string;
+    requestedRevision: number;
+    heuristicRevision: number;
+    notBefore: number;
+    createdAt: number;
+  }> = [];
+  const queuedJobsToInsert: Array<{
+    id: string;
+    type: string;
+    payload: string;
+    maxAttempts: number;
+    scheduledAt: number;
+    createdAt: number;
+  }> = [];
 
   const articlesHidden = hiddenIds.size;
   let refreshesQueued = 0;
@@ -478,17 +438,17 @@ export function reconcileResumedFeeds(
               );
             })();
         if (shouldCrawl) {
-          insertQueuedJob.run(
-            crypto.randomUUID(),
-            ARTICLE_CRAWL_JOB_TYPE,
-            JSON.stringify({
+          queuedJobsToInsert.push({
+            id: crypto.randomUUID(),
+            type: ARTICLE_CRAWL_JOB_TYPE,
+            payload: JSON.stringify({
               articleId: row.id,
               feedId: row.feed_id,
             } satisfies ArticleCrawlJobPayload),
-            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-            now,
-            now,
-          );
+            maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            scheduledAt: now,
+            createdAt: now,
+          });
           crawlJobsQueued += 1;
         }
       }
@@ -496,29 +456,28 @@ export function reconcileResumedFeeds(
       const isAiEligible =
         aiConfigured &&
         isUnreadOrSaved &&
-        row.has_active_ai_job === 0 &&
-        (row.ai_article_id === null
-          ? !failedAiArticleIds.has(row.id)
-          : row.ai_analysis_status === 'pending' ||
-            row.ai_analysis_status === 'skipped') &&
+        row.has_blocking_ai_job === 0 &&
+        (row.ai_article_id === null ||
+          row.ai_analysis_status === 'pending' ||
+          row.ai_analysis_status === 'skipped') &&
         hasArticleAnalysisText(row.summary, row.content);
 
       if (isAiEligible) {
         if (row.ai_analysis_status === 'skipped') {
-          resetSkippedAiMetadata.run(row.id);
+          skippedAiArticleIds.push(row.id);
         }
         if (aiJobsQueued < MAX_RESUME_AI_JOBS) {
-          insertQueuedJob.run(
-            crypto.randomUUID(),
-            AI_PROCESS_JOB_TYPE,
-            JSON.stringify({
+          queuedJobsToInsert.push({
+            id: crypto.randomUUID(),
+            type: AI_PROCESS_JOB_TYPE,
+            payload: JSON.stringify({
               articleId: row.id,
               feedId: row.feed_id,
             } satisfies AiProcessJobPayload),
-            DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
-            now,
-            now,
-          );
+            maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+            scheduledAt: now,
+            createdAt: now,
+          });
           aiJobsQueued += 1;
         }
       }
@@ -541,15 +500,70 @@ export function reconcileResumedFeeds(
         now,
         lastRefreshedAt + RANKING_REFRESH_RATE_LIMIT_MS,
       );
-      upsertRefreshQueue.run(
-        row.id,
-        feedbackRevision,
-        feedbackRevision,
+      refreshRowsToUpsert.push({
+        articleId: row.id,
+        requestedRevision: feedbackRevision,
+        heuristicRevision: feedbackRevision,
         notBefore,
-        now,
-      );
+        createdAt: now,
+      });
       refreshesQueued += 1;
     }
+  }
+
+  for (
+    let offset = 0;
+    offset < skippedAiArticleIds.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = skippedAiArticleIds.slice(
+      offset,
+      offset + SQLITE_IN_CHUNK_SIZE,
+    );
+    db.prepare(
+      `
+        UPDATE article_ai_metadata
+        SET analysis_status = 'pending',
+            analysis_error = '',
+            processed_at = NULL
+        WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+          AND analysis_status = 'skipped'
+      `,
+    ).run(...chunk);
+  }
+
+  for (
+    let offset = 0;
+    offset < refreshRowsToUpsert.length;
+    offset += REFRESH_UPSERT_CHUNK_SIZE
+  ) {
+    const chunk = refreshRowsToUpsert.slice(
+      offset,
+      offset + REFRESH_UPSERT_CHUNK_SIZE,
+    );
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const params = chunk.flatMap((entry) => [
+      entry.articleId,
+      entry.requestedRevision,
+      entry.heuristicRevision,
+      entry.notBefore,
+      entry.createdAt,
+    ]);
+    db.prepare(
+      `
+        INSERT INTO ranking_refresh_queue
+          (article_id, requested_revision, heuristic_revision, not_before, created_at)
+        VALUES ${valuesSql}
+        ON CONFLICT(article_id) DO UPDATE SET
+          requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+          heuristic_revision = CASE
+            WHEN excluded.requested_revision >= ranking_refresh_queue.requested_revision
+            THEN excluded.heuristic_revision
+            ELSE ranking_refresh_queue.heuristic_revision
+          END,
+          not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)
+      `,
+    ).run(...params);
   }
 
   let fetchJobsQueued = 0;
@@ -594,36 +608,75 @@ export function reconcileResumedFeeds(
       }
     }
 
-    const wakeQueuedFeedFetch = db.prepare(
-      `
-        UPDATE jobs
-        SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
-            error_message = '',
-            payload = json_set(payload, '$.force', json('true'))
-        WHERE id = ? AND status = 'queued'
-      `,
-    );
-
+    const jobIdsToWake: string[] = [];
     for (const feedId of uniqueFeedIds) {
       const existingJobId = queuedJobByFeedId.get(feedId);
       if (existingJobId) {
-        wakeQueuedFeedFetch.run(now, now, existingJobId);
+        jobIdsToWake.push(existingJobId);
         fetchJobsQueued += 1;
       } else if (!processingForcedFeedIds.has(feedId)) {
-        insertQueuedJob.run(
-          crypto.randomUUID(),
-          FEED_FETCH_JOB_TYPE,
-          JSON.stringify({
+        queuedJobsToInsert.push({
+          id: crypto.randomUUID(),
+          type: FEED_FETCH_JOB_TYPE,
+          payload: JSON.stringify({
             feedId,
             force: true,
           } satisfies FeedFetchJobPayload),
-          DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
-          now,
-          now,
-        );
+          maxAttempts: DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
+          scheduledAt: now,
+          createdAt: now,
+        });
         fetchJobsQueued += 1;
       }
     }
+
+    for (
+      let offset = 0;
+      offset < jobIdsToWake.length;
+      offset += SQLITE_IN_CHUNK_SIZE
+    ) {
+      const chunk = jobIdsToWake.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+      db.prepare(
+        `
+          UPDATE jobs
+          SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+              error_message = '',
+              payload = json_set(payload, '$.force', json('true'))
+          WHERE id IN (${chunk.map(() => '?').join(', ')})
+            AND status = 'queued'
+        `,
+      ).run(now, now, ...chunk);
+    }
+  }
+
+  for (
+    let offset = 0;
+    offset < queuedJobsToInsert.length;
+    offset += JOB_INSERT_CHUNK_SIZE
+  ) {
+    const chunk = queuedJobsToInsert.slice(
+      offset,
+      offset + JOB_INSERT_CHUNK_SIZE,
+    );
+    const valuesSql = chunk
+      .map(() => "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)")
+      .join(', ');
+    const params = chunk.flatMap((job) => [
+      job.id,
+      job.type,
+      job.payload,
+      job.maxAttempts,
+      job.scheduledAt,
+      job.createdAt,
+    ]);
+    db.prepare(
+      `
+        INSERT INTO jobs (
+          id, type, status, payload, result, error_message, attempts,
+          max_attempts, scheduled_at, created_at
+        ) VALUES ${valuesSql}
+      `,
+    ).run(...params);
   }
 
   return {

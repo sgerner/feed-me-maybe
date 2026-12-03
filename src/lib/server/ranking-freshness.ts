@@ -695,6 +695,27 @@ export async function flushRankingRefreshQueue(
   ).run();
   const maxQueued = Math.max(1, Math.floor(limit));
   const scanLimit = Math.max(32, maxQueued * 4);
+  const ungatedActiveJevCount = rankingProviderConfigured
+    ? (db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs j
+           WHERE j.type = 'jev_process'
+             AND j.status IN ('queued', 'processing')
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END =
+                     CASE WHEN json_valid(j.payload) = 1
+                          THEN json_extract(j.payload, '$.articleId') END
+             )`,
+        )
+        .pluck()
+        .get() as number)
+    : 0;
+  const jevQueueAtCapacity =
+    rankingProviderConfigured && ungatedActiveJevCount >= 8;
   const rows = db
     .prepare(
       `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
@@ -710,6 +731,23 @@ export async function flushRankingRefreshQueue(
          JOIN articles a ON a.id = q.article_id
          JOIN feeds f ON f.id = a.feed_id
          WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
+           AND (
+             ? = 0
+             OR f.enabled = 0
+             OR a.cleared_at IS NOT NULL
+             OR COALESCE(a.hidden, 0) != 0
+             OR COALESCE(a.rejected, 0) != 0
+             OR COALESCE(a.thumbs_down, 0) != 0
+             OR q.heuristic_revision IS NULL
+             OR q.heuristic_revision != q.requested_revision
+             OR EXISTS (
+               SELECT 1 FROM jobs j_up
+               WHERE j_up.type = 'jev_process'
+                 AND j_up.status = 'queued'
+                 AND CASE WHEN json_valid(j_up.payload) = 1
+                          THEN json_extract(j_up.payload, '$.articleId') END = +q.article_id
+             )
+           )
            AND (
              f.enabled = 0
              OR (
@@ -818,6 +856,7 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      jevQueueAtCapacity ? 1 : 0,
       rankingProviderConfigured ? 1 : 0,
       aiConfigured ? 1 : 0,
       scanLimit,
@@ -833,25 +872,52 @@ export async function flushRankingRefreshQueue(
   const { enqueueJevProcess, isArticleReadyForRanking } =
     await import('#lib/server/feed/job-queue.ts');
 
+  const activeArticleStmt = db.prepare(
+    `SELECT 1 FROM articles a
+     JOIN feeds f ON f.id = a.feed_id
+     WHERE a.id = ?
+       AND f.enabled = 1
+       AND a.cleared_at IS NULL
+       AND COALESCE(a.hidden, 0) = 0
+       AND COALESCE(a.rejected, 0) = 0
+       AND COALESCE(a.thumbs_down, 0) = 0`,
+  );
+  const deleteInactiveQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
+  );
+  const readRequestedRevisionStmt = db.prepare(
+    'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+  const clearJevScoreStmt = db.prepare(
+    `UPDATE articles
+     SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+     WHERE id = ?`,
+  );
+  const updateHeuristicRevisionStmt = db.prepare(
+    'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
+  );
+  const readCurrentQueueStmt = db.prepare(
+    'SELECT requested_revision, heuristic_revision FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+  const deleteCompletedQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
+  );
+  const hasQueuedJevStmt = db.prepare(
+    `SELECT 1 FROM jobs
+     WHERE type = 'jev_process'
+       AND status = 'queued'
+       AND CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END = ?
+     LIMIT 1`,
+  );
+
   let queued = 0;
+  let hitJevCapacity = jevQueueAtCapacity;
   for (const row of rows) {
     const revision = Number(row.requested_revision || 0);
-    const activeArticle = db
-      .prepare(
-        `SELECT 1 FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?
-           AND f.enabled = 1
-           AND a.cleared_at IS NULL
-           AND COALESCE(a.hidden, 0) = 0
-           AND COALESCE(a.rejected, 0) = 0
-           AND COALESCE(a.thumbs_down, 0) = 0`,
-      )
-      .get(row.article_id);
+    const activeArticle = activeArticleStmt.get(row.article_id);
     if (!activeArticle) {
-      db.prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
-      ).run(row.article_id, revision);
+      deleteInactiveQueueStmt.run(row.article_id, revision);
       continue;
     }
 
@@ -860,32 +926,19 @@ export async function flushRankingRefreshQueue(
       Number(row.heuristic_revision) !== revision
     ) {
       const transaction = db.transaction(() => {
-        const current = db
-          .prepare(
-            'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get(row.article_id) as { requested_revision: number } | undefined;
+        const current = readRequestedRevisionStmt.get(row.article_id) as
+          { requested_revision: number } | undefined;
         if (!current || Number(current.requested_revision) !== revision)
           return false;
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(row.article_id);
+        clearJevScoreStmt.run(row.article_id);
         updateHeuristicScore(row.article_id);
-        db.prepare(
-          'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
-        ).run(revision, row.article_id, revision);
+        updateHeuristicRevisionStmt.run(revision, row.article_id, revision);
         return true;
       });
       transaction.immediate();
     }
 
-    const current = db
-      .prepare(
-        'SELECT requested_revision, heuristic_revision FROM ranking_refresh_queue WHERE article_id = ?',
-      )
-      .get(row.article_id) as
+    const current = readCurrentQueueStmt.get(row.article_id) as
       | { requested_revision: number; heuristic_revision: number | null }
       | undefined;
     if (
@@ -897,9 +950,11 @@ export async function flushRankingRefreshQueue(
       continue;
     }
     if (!rankingProviderConfigured) {
-      db.prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
-      ).run(row.article_id, revision, revision);
+      deleteCompletedQueueStmt.run(row.article_id, revision, revision);
+      continue;
+    }
+
+    if (hitJevCapacity && !hasQueuedJevStmt.get(row.article_id)) {
       continue;
     }
 
@@ -912,13 +967,16 @@ export async function flushRankingRefreshQueue(
       now,
       feedback: true,
     });
-    if (!job) continue;
+    if (!job) {
+      hitJevCapacity = true;
+      continue;
+    }
 
-    const deleted = db
-      .prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
-      )
-      .run(row.article_id, revision, revision);
+    const deleted = deleteCompletedQueueStmt.run(
+      row.article_id,
+      revision,
+      revision,
+    );
     if (deleted.changes === 1) {
       queued += 1;
       if (queued >= maxQueued) break;

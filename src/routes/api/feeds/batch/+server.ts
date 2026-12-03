@@ -11,12 +11,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 type BatchAction =
-  | 'enable'
-  | 'disable'
-  | 'retry'
-  | 'refresh'
-  | 'set_category'
-  | 'delete';
+  'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete';
 const VALID_ACTIONS = new Set<BatchAction>([
   'enable',
   'disable',

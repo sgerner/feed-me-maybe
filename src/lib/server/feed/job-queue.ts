@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { AiTruncationError } from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
@@ -198,8 +199,7 @@ function toJobRecord(row: RawJobRow): JobRecord {
 
 function readJob(id: string): JobRecord | null {
   const row = getDb().prepare('SELECT * FROM jobs WHERE id = ?').get(id) as
-    | RawJobRow
-    | undefined;
+    RawJobRow | undefined;
   return row ? toJobRecord(row) : null;
 }
 
@@ -1051,6 +1051,137 @@ export function enqueueArticleCrawl(
   );
 }
 
+const BATCH_ARTICLE_SELECT_CHUNK_SIZE = 400;
+const BATCH_JOB_INSERT_CHUNK_SIZE = 100;
+
+function readActiveArticleJobIds(
+  db: Database.Database,
+  type: string,
+  articleIds: string[],
+): Set<string> {
+  if (!articleIds.length) return new Set();
+  const rows = db
+    .prepare(
+      `SELECT je.value AS article_id
+       FROM json_each(?) je
+       WHERE EXISTS (
+         SELECT 1 FROM jobs j
+         WHERE j.type = ?
+           AND j.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.articleId') END = je.value
+       )`,
+    )
+    .all(JSON.stringify(articleIds), type) as Array<{ article_id: string }>;
+  return new Set(rows.map((row) => row.article_id));
+}
+
+function insertQueuedJobsBatch(
+  db: Database.Database,
+  type: string,
+  payloads: JobPayload[],
+  maxAttempts: number,
+  now: number,
+): number {
+  if (!payloads.length) return 0;
+  for (
+    let offset = 0;
+    offset < payloads.length;
+    offset += BATCH_JOB_INSERT_CHUNK_SIZE
+  ) {
+    const chunk = payloads.slice(offset, offset + BATCH_JOB_INSERT_CHUNK_SIZE);
+    const valuesSql = chunk
+      .map(() => "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)")
+      .join(', ');
+    const params: Array<string | number> = [];
+    for (const payload of chunk) {
+      params.push(
+        crypto.randomUUID(),
+        type,
+        JSON.stringify(payload),
+        maxAttempts,
+        now,
+        now,
+      );
+    }
+    db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message, attempts,
+         max_attempts, scheduled_at, created_at
+       ) VALUES ${valuesSql}`,
+    ).run(...params);
+  }
+  return payloads.length;
+}
+
+export function enqueueArticleCrawlBatch(
+  articleIds: string[],
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
+): number {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return 0;
+
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const runBatch = (): number => {
+    const eligibleFeedById = new Map<string, string>();
+    for (
+      let offset = 0;
+      offset < uniqueIds.length;
+      offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+    ) {
+      const chunk = uniqueIds.slice(
+        offset,
+        offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+      );
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.feed_id
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id IN (${chunk.map(() => '?').join(', ')})
+             AND f.enabled = 1
+             AND f.fetch_full_text = 1
+             AND a.cleared_at IS NULL
+             AND COALESCE(a.hidden, 0) = 0
+             AND COALESCE(a.rejected, 0) = 0
+             AND COALESCE(a.thumbs_down, 0) = 0`,
+        )
+        .all(...chunk) as Array<{ id: string; feed_id: string }>;
+      for (const row of rows) {
+        eligibleFeedById.set(row.id, row.feed_id);
+      }
+    }
+
+    const eligibleIds = uniqueIds.filter((id) => eligibleFeedById.has(id));
+    if (!eligibleIds.length) return 0;
+
+    const activeIds = readActiveArticleJobIds(
+      db,
+      ARTICLE_CRAWL_JOB_TYPE,
+      eligibleIds,
+    );
+    const payloads: ArticleCrawlJobPayload[] = [];
+    for (const articleId of eligibleIds) {
+      if (activeIds.has(articleId)) continue;
+      payloads.push({
+        articleId,
+        feedId: options.feedId ?? eligibleFeedById.get(articleId),
+      });
+    }
+
+    return insertQueuedJobsBatch(
+      db,
+      ARTICLE_CRAWL_JOB_TYPE,
+      payloads,
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      now,
+    );
+  };
+
+  return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
+}
+
 export function settleArticleCrawlJob(
   articleId: string,
   disposition: 'completed' | 'failed',
@@ -1095,13 +1226,13 @@ export function settleArticleCrawlJob(
       .prepare(
         `
           SELECT 1 FROM jobs
-          WHERE type = ?
+          WHERE type = 'article_crawl'
             AND CASE WHEN json_valid(payload) = 1
                      THEN json_extract(payload, '$.articleId') END = ?
           LIMIT 1
         `,
       )
-      .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
+      .get(articleId);
     if (existing) return;
 
     db.prepare(
@@ -1154,6 +1285,189 @@ export function enqueueAiProcess(
       maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
     },
   );
+}
+
+export function enqueueAiProcessBatch(
+  articleIds: string[],
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
+): number {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return 0;
+
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const runBatch = (): number => {
+    if (options.feedId) {
+      const feed = db
+        .prepare('SELECT enabled FROM feeds WHERE id = ?')
+        .get(options.feedId) as { enabled: number } | undefined;
+      if (feed && !feed.enabled) return 0;
+    }
+
+    const feedById = new Map<string, string>();
+    const ineligibleIds = new Set<string>();
+    for (
+      let offset = 0;
+      offset < uniqueIds.length;
+      offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+    ) {
+      const chunk = uniqueIds.slice(
+        offset,
+        offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+      );
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.feed_id, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+                  f.enabled AS feed_enabled
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id IN (${chunk.map(() => '?').join(', ')})`,
+        )
+        .all(...chunk) as Array<{
+        id: string;
+        feed_id: string;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+      }>;
+      for (const row of rows) {
+        feedById.set(row.id, row.feed_id);
+        if (
+          !row.feed_enabled ||
+          row.cleared_at != null ||
+          row.hidden ||
+          row.rejected ||
+          row.thumbs_down
+        ) {
+          ineligibleIds.add(row.id);
+        }
+      }
+    }
+
+    const eligibleIds = uniqueIds.filter((id) => !ineligibleIds.has(id));
+    if (!eligibleIds.length) return 0;
+
+    const activeIds = readActiveArticleJobIds(
+      db,
+      AI_PROCESS_JOB_TYPE,
+      eligibleIds,
+    );
+    const payloads: AiProcessJobPayload[] = [];
+    for (const articleId of eligibleIds) {
+      if (activeIds.has(articleId)) continue;
+      payloads.push({
+        articleId,
+        feedId: options.feedId ?? feedById.get(articleId),
+      });
+    }
+
+    return insertQueuedJobsBatch(
+      db,
+      AI_PROCESS_JOB_TYPE,
+      payloads,
+      DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+      now,
+    );
+  };
+
+  return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
+}
+
+export function enqueueJevProcessBatch(
+  articleIds: string[],
+  options: { feedId?: string; now?: number; db?: Database.Database } = {},
+): number {
+  if (!isRankingProviderConfigured()) return 0;
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return 0;
+
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const runBatch = (): number => {
+    const feedById = new Map<string, string>();
+    for (
+      let offset = 0;
+      offset < uniqueIds.length;
+      offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+    ) {
+      const chunk = uniqueIds.slice(
+        offset,
+        offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+      );
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.feed_id FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id IN (${chunk.map(() => '?').join(', ')})
+             AND f.enabled = 1
+             AND a.cleared_at IS NULL
+             AND COALESCE(a.hidden, 0) = 0
+             AND COALESCE(a.rejected, 0) = 0
+             AND COALESCE(a.thumbs_down, 0) = 0`,
+        )
+        .all(...chunk) as Array<{ id: string; feed_id: string }>;
+      for (const row of rows) {
+        feedById.set(row.id, row.feed_id);
+      }
+    }
+
+    const eligibleIds = uniqueIds.filter((id) => feedById.has(id));
+    if (!eligibleIds.length) return 0;
+
+    const activeJobIds = readActiveArticleJobIds(
+      db,
+      JEV_PROCESS_JOB_TYPE,
+      eligibleIds,
+    );
+    const pendingCandidates = eligibleIds.filter((id) => !activeJobIds.has(id));
+    if (!pendingCandidates.length) return 0;
+
+    const activeCrawlIds = readActiveArticleJobIds(
+      db,
+      ARTICLE_CRAWL_JOB_TYPE,
+      pendingCandidates,
+    );
+
+    let ungatedRemaining: number | null = null;
+    const crawlGatedRemainingByFeed = new Map<string, number>();
+    const payloads: JevProcessJobPayload[] = [];
+
+    for (const articleId of pendingCandidates) {
+      const resolvedFeedId = options.feedId ?? feedById.get(articleId);
+      if (activeCrawlIds.has(articleId) && resolvedFeedId) {
+        let feedRemaining = crawlGatedRemainingByFeed.get(resolvedFeedId);
+        if (feedRemaining === undefined) {
+          feedRemaining = Math.max(
+            0,
+            DEFAULT_JEV_QUEUE_CAPACITY -
+              countCrawlGatedActiveJevJobsForFeed(resolvedFeedId, db),
+          );
+          crawlGatedRemainingByFeed.set(resolvedFeedId, feedRemaining);
+        }
+        if (feedRemaining <= 0) continue;
+        crawlGatedRemainingByFeed.set(resolvedFeedId, feedRemaining - 1);
+      } else {
+        if (ungatedRemaining === null) {
+          ungatedRemaining = getRemainingUngatedJevQueueCapacity(db);
+        }
+        if (ungatedRemaining <= 0) continue;
+        ungatedRemaining -= 1;
+      }
+      payloads.push({ articleId, feedId: resolvedFeedId });
+    }
+
+    return insertQueuedJobsBatch(
+      db,
+      JEV_PROCESS_JOB_TYPE,
+      payloads,
+      DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+      now,
+    );
+  };
+
+  return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
 }
 
 function hasActiveArticleCrawl(articleId: string, db = getDb()): boolean {
@@ -1223,7 +1537,10 @@ function countCrawlGatedActiveJevJobsForFeed(
 }
 
 function getRemainingUngatedJevQueueCapacity(db: DbConnection): number {
-  return Math.max(0, DEFAULT_JEV_QUEUE_CAPACITY - countUngatedActiveJevJobs(db));
+  return Math.max(
+    0,
+    DEFAULT_JEV_QUEUE_CAPACITY - countUngatedActiveJevJobs(db),
+  );
 }
 
 export function enqueueJevProcess(
@@ -1690,21 +2007,20 @@ export function enqueueJevBackfill(
       backfill_recovery: number;
     }>;
 
-    const insertQueuedJob = prepareQueuedJobInsert(db);
-    for (const article of candidates) {
-      insertQueuedJob({
-        type: JEV_PROCESS_JOB_TYPE,
-        payload: {
-          articleId: article.id,
-          feedId: article.feed_id,
-          backfill: true,
-          ...(article.backfill_recovery ? { backfillRecovery: true } : {}),
-        } satisfies JevProcessJobPayload,
-        maxAttempts: DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
-        now,
-      });
-    }
-    return candidates.length;
+    const payloads: JevProcessJobPayload[] = candidates.map((article) => ({
+      articleId: article.id,
+      feedId: article.feed_id,
+      backfill: true,
+      ...(article.backfill_recovery ? { backfillRecovery: true } : {}),
+    }));
+
+    return insertQueuedJobsBatch(
+      db,
+      JEV_PROCESS_JOB_TYPE,
+      payloads,
+      DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+      now,
+    );
   });
 
   return enqueueTx.immediate();
@@ -3224,6 +3540,12 @@ export function wakeActiveWorker(
 }
 
 function refillWorkerAiBackfill(now: number): number {
+  const hasActiveAi = getDb()
+    .prepare(
+      "SELECT 1 FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing') LIMIT 1",
+    )
+    .get();
+  if (hasActiveAi) return 0;
   const refilled = refillAiBackfillWave({ now });
   if (refilled > 0) return refilled;
   return enqueueAiBackfill({

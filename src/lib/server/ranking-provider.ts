@@ -35,8 +35,8 @@ export function getRankingProviderSnapshot(db = getDb()): {
   };
 }
 
-export function getRankingProvider(): RankingProvider {
-  return getRankingProviderSnapshot().provider;
+export function getRankingProvider(db = getDb()): RankingProvider {
+  return getRankingProviderSnapshot(db).provider;
 }
 
 export function advanceRankingProviderRevision(now = Date.now()): number {
