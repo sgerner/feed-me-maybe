@@ -251,7 +251,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     const submitBtn = env.container.querySelector(
       'button[type="submit"]',
     ) as HTMLButtonElement;
-    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.hasAttribute('disabled')).toBe(false);
+    expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
     expect(env.container.textContent).toContain('already subscribed to every');
 
     const buttons = Array.from(
@@ -417,11 +418,12 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       }),
     ]);
 
-    // Submit button is disabled and resubmitting does not retry the POST
+    // Submit button is aria-disabled (focusable) and resubmitting does not retry the POST
     const submitBtn = env.container.querySelector(
       'button[type="submit"]',
     ) as HTMLButtonElement;
-    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.hasAttribute('disabled')).toBe(false);
+    expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
     submitBtn.click();
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
@@ -651,7 +653,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       const submitBtn = env.container.querySelector(
         'button[type="submit"]',
       ) as HTMLButtonElement;
-      expect(submitBtn.disabled).toBe(true);
+      expect(submitBtn.hasAttribute('disabled')).toBe(false);
+      expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
 
       // 3. Unmounting while POST /api/feeds is settling does not abort the mutation
       // and late 201 resolution still delivers onSuccess cleanly without DOM errors
