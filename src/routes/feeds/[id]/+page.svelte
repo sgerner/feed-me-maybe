@@ -4,6 +4,7 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
@@ -444,55 +445,59 @@
       >
         {syncing ? 'Refreshing…' : 'Refresh feed'}
       </button>
-      <button
-        type="button"
+      <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
-        class:preset-filled-primary-500={pageData.showHiddenContent}
-        class:preset-filled-surface-200-800={!pageData.showHiddenContent}
+        pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
+        unpressedClass="preset-filled-surface-200-800"
         onclick={toggleHiddenContent}
-        aria-label="Show hidden articles"
-        aria-pressed={Boolean(pageData.showHiddenContent)}
-        title={pageData.showHiddenContent ? 'Show Feed' : 'Show Hidden'}
+        pressed={Boolean(pageData.showHiddenContent)}
+        label="Show hidden"
+        accessibleLabel="Show hidden articles"
+        labelClass="hidden lg:inline"
+        title={pageData.showHiddenContent
+          ? 'Hide hidden articles'
+          : 'Show hidden articles'}
       >
-        {#if pageData.showHiddenContent}
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          >
-            <path
-              d="M3.98 8.223A10.94 10.94 0 0 1 12 5c5.5 0 9.5 3.5 11 7a10.94 10.94 0 0 1-4.203 5.277"
-            />
-            <path
-              d="M6.228 6.228A11 11 0 0 0 2 12c1.5 3.5 5.5 7 10 7 1.223 0 2.37-.184 3.428-.514"
-            />
-            <path d="M14.12 14.12A3 3 0 0 1 9.88 9.88" />
-            <path d="m1 1 22 22" />
-          </svg>
-        {:else}
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          >
-            <path
-              d="M2.062 12.348a1 1 0 0 1 0-.696 11 11 0 0 1 19.876 0 1 1 0 0 1 0 .696 11 11 0 0 1-19.876 0"
-            />
-            <path d="M10 10a3 3 0 1 0 4 4" />
-          </svg>
-        {/if}
-        <span class="hidden lg:inline">
-          {pageData.showHiddenContent ? 'Show Feed' : 'Show Hidden'}
-        </span>
-      </button>
+        {#snippet icon()}
+          {#if pageData.showHiddenContent}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M3.98 8.223A10.94 10.94 0 0 1 12 5c5.5 0 9.5 3.5 11 7a10.94 10.94 0 0 1-4.203 5.277"
+              />
+              <path
+                d="M6.228 6.228A11 11 0 0 0 2 12c1.5 3.5 5.5 7 10 7 1.223 0 2.37-.184 3.428-.514"
+              />
+              <path d="M14.12 14.12A3 3 0 0 1 9.88 9.88" />
+              <path d="m1 1 22 22" />
+            </svg>
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M2.062 12.348a1 1 0 0 1 0-.696 11 11 0 0 1 19.876 0 1 1 0 0 1 0 .696 11 11 0 0 1-19.876 0"
+              />
+              <path d="M10 10a3 3 0 1 0 4 4" />
+            </svg>
+          {/if}
+        {/snippet}
+      </ToggleButton>
       <button
         type="button"
         class="btn preset-filled-surface-200-800 flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
