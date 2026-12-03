@@ -1,7 +1,16 @@
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
-import { extractArticleHeadings, renderContent, sanitizeHtml } from './format';
+import {
+  extractArticleHeadings,
+  renderContent,
+  resolveReaderAnchorFocusTarget,
+  sanitizeHtml,
+} from './format';
 import { extractReaderSpeechBlocks } from './reader-tts';
+import {
+  createToggleLabelInvariant,
+  resolveToggleButtonContract,
+} from './toggle-button';
 import {
   applyDomSearchHighlights,
   clearDomSearchHighlights,
@@ -150,5 +159,69 @@ describe('reader DOM search highlights', () => {
     expect(bodyEl.textContent).toBe(
       'Full crawled article text discussing quantum error thresholds at Café Paris.',
     );
+  });
+
+  it('preserves reader anchor focus resolution on highlighted headings and constant ToggleButton contracts on /search source chips', () => {
+    const html = renderContent(
+      '<h2><a id="quantum-anchor"></a>Quantum Error Architecture</h2><p>Details on quantum error mitigation.</p>',
+      'https://example.com/post',
+    );
+    const { document } = parseHTML(
+      `<!doctype html><html><body><article id="reader"><div id="body">${html}</div></article></body></html>`,
+    );
+    const readerEl = document.getElementById('reader')!;
+    const bodyEl = document.getElementById('body')!;
+    extractArticleHeadings(bodyEl);
+
+    const cleanup = applyDomSearchHighlights(bodyEl, ['quantum error']);
+    const anchorTarget = document.getElementById(
+      'user-content-quantum-anchor',
+    ) as unknown as HTMLElement;
+    expect(anchorTarget).not.toBeNull();
+
+    const focusTarget = resolveReaderAnchorFocusTarget(anchorTarget, readerEl);
+    expect(focusTarget?.tagName.toLowerCase()).toBe('h2');
+    expect(focusTarget?.getAttribute('tabindex')).toBe('-1');
+    expect(
+      focusTarget?.querySelector(`mark[${READER_HIGHLIGHT_ATTR}]`)?.textContent,
+    ).toBe('Quantum Error');
+
+    cleanup();
+    expect(focusTarget?.getAttribute('tabindex')).toBe('-1');
+    expect(focusTarget?.textContent).toBe('Quantum Error Architecture');
+
+    // Verify /search Sources filter and icon-only exclude ToggleButton contracts
+    const checkFilterInvariant = createToggleLabelInvariant();
+    for (const pressed of [false, true]) {
+      const contract = resolveToggleButtonContract({
+        pressed,
+        label: 'Systems Daily',
+      });
+      checkFilterInvariant({
+        pressed,
+        ariaLabel: contract.ariaLabel,
+        visibleText: contract.visibleText,
+        contextKey: 'feed-1',
+      });
+      expect(contract.ariaLabel).toBe('Systems Daily');
+      expect(contract.visibleText).toBe('Systems Daily');
+    }
+
+    const checkExcludeInvariant = createToggleLabelInvariant();
+    for (const pressed of [false, true]) {
+      const contract = resolveToggleButtonContract({
+        pressed,
+        label: 'Exclude Systems Daily from search',
+        iconOnly: true,
+      });
+      checkExcludeInvariant({
+        pressed,
+        ariaLabel: contract.ariaLabel,
+        visibleText: contract.visibleText,
+        contextKey: 'feed-1',
+      });
+      expect(contract.ariaLabel).toBe('Exclude Systems Daily from search');
+      expect(contract.visibleText).toBeNull();
+    }
   });
 });
