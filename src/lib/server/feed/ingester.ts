@@ -807,7 +807,11 @@ export function commitFetchedFeedResult(options: {
       if (
         hasCandidateContent &&
         !(existing.saved && existing.has_content) &&
-        !(existing.body_origin === 'crawled' && existing.has_content) &&
+        !(
+          (existing.body_origin === 'crawled' ||
+            existing.body_origin === 'extracted') &&
+          existing.has_content
+        ) &&
         existing.has_content
       ) {
         const lowerLength = Number(existing.content_length_lower || 0);
@@ -969,7 +973,11 @@ export function commitFetchedFeedResult(options: {
         hasCandidateContent &&
         (upgradedLegacyRedditGuid ||
           (!(existing.saved && existing.has_content) &&
-            !(existing.body_origin === 'crawled' && existing.has_content)))
+            !(
+              (existing.body_origin === 'crawled' ||
+                existing.body_origin === 'extracted') &&
+              existing.has_content
+            )))
       ) {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;

@@ -93,6 +93,28 @@ describe('article body_origin provenance and crawl eligibility', () => {
     ).toBe('full');
     expect(
       resolveArticleBodyOrigin({
+        bodyOrigin: 'feed_full',
+        summary: 'Teaser',
+        content: '<p>Teaser</p>',
+      }),
+    ).toBe('full');
+    expect(
+      resolveArticleBodyOrigin({
+        bodyOrigin: 'feed_summary',
+        summary: 'Teaser',
+        content: '<p>Longer body text that would otherwise look full.</p>',
+      }),
+    ).toBe('summary');
+    expect(
+      resolveArticleBodyOrigin({
+        bodyOrigin: '',
+        contentSource: 'feed_excerpt',
+        summary: 'Teaser',
+        content: '<p>Longer body text that would otherwise look full.</p>',
+      }),
+    ).toBe('summary');
+    expect(
+      resolveArticleBodyOrigin({
         bodyOrigin: '',
         summary: 'Teaser',
         content: '<p>Teaser</p>',
@@ -111,24 +133,16 @@ describe('article body_origin provenance and crawl eligibility', () => {
     ).toBe('full');
   });
 
-  it('decides crawl eligibility for default Readability, custom CSS selectors, and forced selector refresh', () => {
+  it('decides crawl eligibility for default Readability and custom CSS selectors while always preserving crawled bodies', () => {
     expect(shouldCrawlArticleBody('empty', '')).toBe(true);
     expect(shouldCrawlArticleBody('summary', '')).toBe(true);
     expect(shouldCrawlArticleBody('full', '')).toBe(false);
     expect(shouldCrawlArticleBody('crawled', '')).toBe(false);
 
+    expect(shouldCrawlArticleBody('empty', 'article.post-body')).toBe(true);
+    expect(shouldCrawlArticleBody('summary', 'article.post-body')).toBe(true);
     expect(shouldCrawlArticleBody('full', 'article.post-body')).toBe(true);
     expect(shouldCrawlArticleBody('crawled', 'article.post-body')).toBe(false);
-    expect(
-      shouldCrawlArticleBody('crawled', 'article.post-body', {
-        forceSelectorRefresh: true,
-      }),
-    ).toBe(true);
-    expect(
-      shouldCrawlArticleBody('crawled', '', {
-        forceSelectorRefresh: true,
-      }),
-    ).toBe(false);
   });
 
   it('preserves unedited legacy crawl tombstones while stamping previous settings before feed crawl edits', () => {

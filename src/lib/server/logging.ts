@@ -98,6 +98,21 @@ export function pruneOperationalHistory(now: number): void {
          )`,
     ).run(cutoff);
     db.prepare(
+      `UPDATE articles
+       SET body_origin = 'crawled'
+       WHERE COALESCE(body_origin, '') = ''
+         AND EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'article_crawl'
+             AND j.status = 'completed'
+             AND j.completed_at < ?
+             AND json_valid(j.payload) = 1
+             AND json_extract(j.payload, '$.articleId') = articles.id
+             AND json_valid(j.result) = 1
+             AND json_extract(j.result, '$.upgraded') = 1
+         )`,
+    ).run(cutoff);
+    db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?

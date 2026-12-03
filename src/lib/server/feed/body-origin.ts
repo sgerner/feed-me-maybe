@@ -68,19 +68,35 @@ export function inferBodyOriginFromText(
   return 'full';
 }
 
+function normalizeLegacyBodyOrigin(value: unknown): ArticleBodyOrigin | null {
+  if (isArticleBodyOrigin(value)) {
+    return value;
+  }
+  if (value === 'extracted') {
+    return 'crawled';
+  }
+  if (value === 'feed' || value === 'feed_full') {
+    return 'full';
+  }
+  if (value === 'feed_summary' || value === 'feed_excerpt') {
+    return 'summary';
+  }
+  return null;
+}
+
 export function resolveArticleBodyOrigin(input: {
   bodyOrigin?: unknown;
+  contentSource?: unknown;
   summary?: unknown;
   content?: unknown;
 }): ArticleBodyOrigin {
-  if (isArticleBodyOrigin(input.bodyOrigin)) {
-    return input.bodyOrigin;
+  const fromBodyOrigin = normalizeLegacyBodyOrigin(input.bodyOrigin);
+  if (fromBodyOrigin) {
+    return fromBodyOrigin;
   }
-  if (input.bodyOrigin === 'extracted') {
-    return 'crawled';
-  }
-  if (input.bodyOrigin === 'feed') {
-    return 'full';
+  const fromContentSource = normalizeLegacyBodyOrigin(input.contentSource);
+  if (fromContentSource) {
+    return fromContentSource;
   }
   return inferBodyOriginFromText(input.summary, input.content);
 }
@@ -108,13 +124,9 @@ export function normalizePersistedBodyOrigin(
 export function shouldCrawlArticleBody(
   origin: ArticleBodyOrigin,
   cssSelector?: string | null,
-  options?: { forceSelectorRefresh?: boolean },
 ): boolean {
-  const hasSelector = Boolean(cssSelector?.trim());
+  if (origin === 'crawled') return false;
   if (origin === 'empty' || origin === 'summary') return true;
-  if (origin === 'full') return hasSelector;
-  if (origin === 'crawled') {
-    return Boolean(options?.forceSelectorRefresh && hasSelector);
-  }
+  if (origin === 'full') return Boolean(cssSelector?.trim());
   return false;
 }

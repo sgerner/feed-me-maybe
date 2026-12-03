@@ -1411,8 +1411,10 @@ export function clearNonUpgradedArticleCrawlJobsForFeeds(
   feedIds: string[],
   db = getDb(),
   now = Date.now(),
+  options?: { preserveRetryDeadlines?: boolean },
 ): number {
   if (feedIds.length === 0) return 0;
+  const preserveRetryDeadlines = options?.preserveRetryDeadlines ? 1 : 0;
   const placeholders = feedIds.map(() => '?').join(', ');
   const deleted = db
     .prepare(
@@ -1425,6 +1427,12 @@ export function clearNonUpgradedArticleCrawlJobsForFeeds(
                  THEN json_extract(result, '$.upgraded') END,
             0
           ) != 1
+          AND NOT (
+            ? = 1
+            AND status = 'failed'
+            AND json_valid(result) = 1
+            AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+          )
           AND json_valid(payload) = 1
           AND (
             json_extract(payload, '$.feedId') IN (${placeholders})
@@ -1434,12 +1442,33 @@ export function clearNonUpgradedArticleCrawlJobsForFeeds(
           )
       `,
     )
-    .run(ARTICLE_CRAWL_JOB_TYPE, ...feedIds, ...feedIds);
+    .run(
+      ARTICLE_CRAWL_JOB_TYPE,
+      preserveRetryDeadlines,
+      now,
+      ...feedIds,
+      ...feedIds,
+    );
 
   db.prepare(
     `
       UPDATE jobs
-      SET scheduled_at = ?, attempts = 0, error_message = '', result = '{}'
+      SET scheduled_at = CASE
+            WHEN ? = 1
+              AND json_valid(result) = 1
+              AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+            THEN CAST(json_extract(result, '$.retryAt') AS INTEGER)
+            ELSE ?
+          END,
+          attempts = 0,
+          error_message = '',
+          result = CASE
+            WHEN ? = 1
+              AND json_valid(result) = 1
+              AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+            THEN json_object('retryAt', CAST(json_extract(result, '$.retryAt') AS INTEGER))
+            ELSE '{}'
+          END
       WHERE type = ?
         AND status = 'queued'
         AND json_valid(payload) = 1
@@ -1450,7 +1479,16 @@ export function clearNonUpgradedArticleCrawlJobsForFeeds(
           )
         )
     `,
-  ).run(now, ARTICLE_CRAWL_JOB_TYPE, ...feedIds, ...feedIds);
+  ).run(
+    preserveRetryDeadlines,
+    now,
+    now,
+    preserveRetryDeadlines,
+    now,
+    ARTICLE_CRAWL_JOB_TYPE,
+    ...feedIds,
+    ...feedIds,
+  );
 
   return deleted.changes;
 }
@@ -1460,7 +1498,6 @@ export function enqueueArticleCrawlBackfillForFeed(
   options: {
     now?: number;
     limit?: number;
-    forceSelectorRefresh?: boolean;
     db?: Database.Database;
   } = {},
 ): number {
@@ -1474,7 +1511,6 @@ export function enqueueArticleCrawlBackfillForFeed(
 
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
-  const forceSelectorRefresh = Boolean(options.forceSelectorRefresh);
 
   const outcome = db
     .transaction(() => {
@@ -1505,6 +1541,7 @@ export function enqueueArticleCrawlBackfillForFeed(
           `
             SELECT j.id,
                    j.payload,
+                   j.result,
                    COALESCE(j.attempts, 0) AS attempts,
                    a.id AS article_id,
                    a.summary,
@@ -1532,6 +1569,7 @@ export function enqueueArticleCrawlBackfillForFeed(
         .all(ARTICLE_CRAWL_JOB_TYPE, feedId, feedId) as Array<{
         id: string;
         payload: string | null;
+        result: string | null;
         attempts: number;
         article_id: string | null;
         summary: string | null;
@@ -1550,8 +1588,6 @@ export function enqueueArticleCrawlBackfillForFeed(
       const queuedIdsToUpdateForced: string[] = [];
 
       for (const row of existingQueuedRows) {
-        const parsed = parseJsonObject(row.payload);
-        const existingForce = parsed.force === true || parsed.force === 1;
         if (!row.article_id) {
           queuedIdsToDelete.push(row.id);
           continue;
@@ -1570,20 +1606,14 @@ export function enqueueArticleCrawlBackfillForFeed(
           row.thumbs_down === 0 &&
           row.cleared_at == null &&
           !savedWithBody &&
-          (existingForce ||
-            shouldCrawlArticleBody(origin, settings.cssSelector, {
-              forceSelectorRefresh,
-            }));
+          shouldCrawlArticleBody(origin, settings.cssSelector);
         if (!stillEligible) {
           queuedIdsToDelete.push(row.id);
           cancelledArticleIds.push(row.article_id);
           continue;
         }
 
-        const nextForce =
-          existingForce ||
-          forceSelectorRefresh ||
-          (origin === 'full' && Boolean(settings.cssSelector));
+        const nextForce = origin === 'full' && Boolean(settings.cssSelector);
         const nextPayload = JSON.stringify({
           articleId: row.article_id,
           feedId,
@@ -1606,28 +1636,45 @@ export function enqueueArticleCrawlBackfillForFeed(
           "DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status = 'queued'",
         ).run(JSON.stringify(queuedIdsToDelete));
       }
+      const targetProxyBit = settings.useProxy ? 1 : 0;
       if (queuedIdsToUpdateNormal.length > 0) {
         db.prepare(
           `
             UPDATE jobs
-            SET payload = json_object(
+            SET scheduled_at = CASE
+                  WHEN (CASE WHEN json_extract(payload, '$.useProxy') != 0 THEN 1 ELSE 0 END) = ?
+                    AND json_valid(result) = 1
+                    AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+                  THEN CAST(json_extract(result, '$.retryAt') AS INTEGER)
+                  ELSE ?
+                END,
+                result = CASE
+                  WHEN (CASE WHEN json_extract(payload, '$.useProxy') != 0 THEN 1 ELSE 0 END) = ?
+                    AND json_valid(result) = 1
+                    AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+                  THEN json_object('retryAt', CAST(json_extract(result, '$.retryAt') AS INTEGER))
+                  ELSE '{}'
+                END,
+                payload = json_object(
                   'articleId', json_extract(payload, '$.articleId'),
                   'feedId', ?,
                   'cssSelector', ?,
                   'useProxy', json(?)
                 ),
-                scheduled_at = ?,
                 attempts = 0,
-                error_message = '',
-                result = '{}'
+                error_message = ''
             WHERE id IN (SELECT value FROM json_each(?))
               AND status = 'queued'
           `,
         ).run(
+          targetProxyBit,
+          now,
+          now,
+          targetProxyBit,
+          now,
           feedId,
           settings.cssSelector,
           settings.useProxy ? 'true' : 'false',
-          now,
           JSON.stringify(queuedIdsToUpdateNormal),
         );
       }
@@ -1635,25 +1682,41 @@ export function enqueueArticleCrawlBackfillForFeed(
         db.prepare(
           `
             UPDATE jobs
-            SET payload = json_object(
+            SET scheduled_at = CASE
+                  WHEN (CASE WHEN json_extract(payload, '$.useProxy') != 0 THEN 1 ELSE 0 END) = ?
+                    AND json_valid(result) = 1
+                    AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+                  THEN CAST(json_extract(result, '$.retryAt') AS INTEGER)
+                  ELSE ?
+                END,
+                result = CASE
+                  WHEN (CASE WHEN json_extract(payload, '$.useProxy') != 0 THEN 1 ELSE 0 END) = ?
+                    AND json_valid(result) = 1
+                    AND COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0) > ?
+                  THEN json_object('retryAt', CAST(json_extract(result, '$.retryAt') AS INTEGER))
+                  ELSE '{}'
+                END,
+                payload = json_object(
                   'articleId', json_extract(payload, '$.articleId'),
                   'feedId', ?,
                   'cssSelector', ?,
                   'useProxy', json(?),
                   'force', json('true')
                 ),
-                scheduled_at = ?,
                 attempts = 0,
-                error_message = '',
-                result = '{}'
+                error_message = ''
             WHERE id IN (SELECT value FROM json_each(?))
               AND status = 'queued'
           `,
         ).run(
+          targetProxyBit,
+          now,
+          now,
+          targetProxyBit,
+          now,
           feedId,
           settings.cssSelector,
           settings.useProxy ? 'true' : 'false',
-          now,
           JSON.stringify(queuedIdsToUpdateForced),
         );
       }
@@ -1723,18 +1786,12 @@ export function enqueueArticleCrawlBackfillForFeed(
           summary: candidate.summary,
           content: candidate.content,
         });
-        if (
-          !shouldCrawlArticleBody(origin, settings.cssSelector, {
-            forceSelectorRefresh,
-          })
-        ) {
+        if (!shouldCrawlArticleBody(origin, settings.cssSelector)) {
           continue;
         }
         eligibleCandidates.push({
           id: candidate.id,
-          force:
-            forceSelectorRefresh ||
-            (origin === 'full' && Boolean(settings.cssSelector)),
+          force: origin === 'full' && Boolean(settings.cssSelector),
         });
       }
 
@@ -1783,18 +1840,25 @@ export function enqueueArticleCrawlBackfillForFeed(
         if (activeIds.has(candidate.id)) continue;
         const latestTerminal = latestTerminalById.get(candidate.id);
         if (latestTerminal) {
-          if (latestTerminal.status === 'completed') {
-            const parsedResult = parseJsonObject(latestTerminal.result);
-            if (parsedResult?.upgraded === true && !forceSelectorRefresh) {
+          const parsedResult = parseJsonObject(latestTerminal.result);
+          const parsedPayload = parseJsonObject(latestTerminal.payload);
+          if (
+            latestTerminal.status === 'completed' &&
+            parsedResult?.upgraded === true
+          ) {
+            continue;
+          }
+          if (latestTerminal.status === 'failed') {
+            const retryFloor = parseRetryAt(parsedResult?.retryAt);
+            if (
+              retryFloor !== undefined &&
+              retryFloor > now &&
+              Boolean(parsedPayload?.useProxy) === settings.useProxy
+            ) {
               continue;
             }
           }
-          if (
-            doesCrawlPayloadMatchSettings(
-              parseJsonObject(latestTerminal.payload),
-              settings,
-            )
-          ) {
+          if (doesCrawlPayloadMatchSettings(parsedPayload, settings)) {
             continue;
           }
         }

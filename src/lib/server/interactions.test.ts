@@ -481,7 +481,7 @@ describe('interaction side effects', () => {
     }
   });
 
-  it('extracts legacy >500-char teasers and changed-selector crawled articles in app mode while skipping full and saved bodies', async () => {
+  it('extracts legacy >500-char teasers and selector-targeted full articles in app mode while preserving earlier crawled and saved bodies', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
@@ -522,7 +522,7 @@ describe('interaction side effects', () => {
       'https://example.com/feed-full',
       'Feed Full',
       'Short summary',
-      '<p>Full body delivered directly by RSS content:encoded.</p>',
+      `<p>${'Full body delivered directly by RSS content:encoded with noisy footer links. '.repeat(8)}</p>`,
       'full',
       0,
       now,
@@ -542,11 +542,12 @@ describe('interaction side effects', () => {
       now,
     );
 
+    const initialCrawledBody = `<p>${longTeaser}</p><p>Additional full publisher article paragraphs fetched immediately in app mode.</p>`;
     const spy = vi
       .spyOn(archiveMod, 'fetchPublisherArticle')
       .mockResolvedValue({
         title: 'Long Teaser',
-        content: `<p>${longTeaser}</p><p>Additional full publisher article paragraphs fetched immediately in app mode.</p>`,
+        content: initialCrawledBody,
         imageUrl: undefined,
       });
 
@@ -559,9 +560,7 @@ describe('interaction side effects', () => {
         article: { content: string; body_origin: string };
       };
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(loadedTeaser.article.content).toContain(
-        'Additional full publisher article paragraphs',
-      );
+      expect(loadedTeaser.article.content).toBe(initialCrawledBody);
       expect(loadedTeaser.article.body_origin).toBe('crawled');
 
       spy.mockClear();
@@ -585,29 +584,40 @@ describe('interaction side effects', () => {
         '<p>Protected saved article body that must never be overwritten.</p>',
       );
 
-      // Editing feed css_selector to a non-empty selector causes app open on a previously crawled article to refresh cleanly
+      // Editing feed css_selector preserves earlier crawled bodies on app open while extracting 'full' inline-HTML items
       db.prepare('UPDATE feeds SET css_selector = ? WHERE id = ?').run(
         '.clean-article',
         'feed-app-prov',
       );
-      spy.mockResolvedValueOnce({
-        title: 'Clean Selector Teaser',
-        content: '<p>Concise clean selector-extracted body on app open.</p>',
-        imageUrl: undefined,
-        selectorMatched: true,
-      });
-      const refreshedOnOpen = (await load({
+      const reopenedCrawled = (await load({
         params: { id: 'app-long-teaser' },
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/app-long-teaser?mode=app'),
       } as never)) as {
         article: { content: string; body_origin: string };
       };
+      expect(spy).not.toHaveBeenCalled();
+      expect(reopenedCrawled.article.content).toBe(initialCrawledBody);
+      expect(reopenedCrawled.article.body_origin).toBe('crawled');
+
+      spy.mockResolvedValueOnce({
+        title: 'Clean Selector Full',
+        content: '<p>Concise clean selector-extracted body on app open.</p>',
+        imageUrl: undefined,
+        selectorMatched: true,
+      });
+      const extractedFullOnOpen = (await load({
+        params: { id: 'app-feed-full' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/app-feed-full?mode=app'),
+      } as never)) as {
+        article: { content: string; body_origin: string };
+      };
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(refreshedOnOpen.article.content).toBe(
+      expect(extractedFullOnOpen.article.content).toBe(
         '<p>Concise clean selector-extracted body on app open.</p>',
       );
-      expect(refreshedOnOpen.article.body_origin).toBe('crawled');
+      expect(extractedFullOnOpen.article.body_origin).toBe('crawled');
     } finally {
       spy.mockRestore();
     }

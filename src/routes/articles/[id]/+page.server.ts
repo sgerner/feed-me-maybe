@@ -53,10 +53,19 @@ function parsePayloadObject(raw: string | null): Record<string, unknown> {
   }
 }
 
+function parseRetryDeadline(rawResult: string | null): number | undefined {
+  const parsed = parsePayloadObject(rawResult);
+  const retryAt = parsed.retryAt;
+  return typeof retryAt === 'number' && Number.isFinite(retryAt) && retryAt > 0
+    ? retryAt
+    : undefined;
+}
+
 function getImmediateAppExtractionPlan(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now = Date.now(),
 ): { extract: boolean; force: boolean } {
   if (article.saved && stripHtmlToText(article.content).length > 0) {
     return { extract: false, force: false };
@@ -75,10 +84,14 @@ function getImmediateAppExtractionPlan(
     content: article.content,
   });
 
+  if (origin === 'crawled') {
+    return { extract: false, force: false };
+  }
+
   const existingJobs = db
     .prepare(
       `
-        SELECT status, payload FROM jobs
+        SELECT status, payload, result FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
@@ -88,6 +101,7 @@ function getImmediateAppExtractionPlan(
     .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
     status: string;
     payload: string | null;
+    result: string | null;
   }>;
 
   if (existingJobs.some((job) => job.status === 'processing')) {
@@ -97,11 +111,18 @@ function getImmediateAppExtractionPlan(
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
   if (queuedJob) {
     const queuedPayload = parsePayloadObject(queuedJob.payload);
+    const queuedRetryAt = parseRetryDeadline(queuedJob.result);
+    if (
+      queuedRetryAt !== undefined &&
+      queuedRetryAt > now &&
+      Boolean(queuedPayload.useProxy) === settings.useProxy
+    ) {
+      return { extract: false, force: false };
+    }
     const queuedForce =
       queuedPayload.force === true ||
       queuedPayload.force === 1 ||
-      (Boolean(settings.cssSelector) &&
-        (origin === 'full' || origin === 'crawled'));
+      (origin === 'full' && Boolean(settings.cssSelector));
     return { extract: true, force: queuedForce };
   }
 
@@ -114,27 +135,32 @@ function getImmediateAppExtractionPlan(
   );
   if (latestSettled) {
     const settledPayload = parsePayloadObject(latestSettled.payload);
+    const settledResult = parsePayloadObject(latestSettled.result);
+    if (
+      latestSettled.status === 'completed' &&
+      (settledResult.upgraded === true || settledResult.upgraded === 1)
+    ) {
+      return { extract: false, force: false };
+    }
+    if (latestSettled.status === 'failed') {
+      const settledRetryAt = parseRetryDeadline(latestSettled.result);
+      if (
+        settledRetryAt !== undefined &&
+        settledRetryAt > now &&
+        Boolean(settledPayload.useProxy) === settings.useProxy
+      ) {
+        return { extract: false, force: false };
+      }
+    }
     if (doesCrawlPayloadMatchSettings(settledPayload, settings)) {
       return { extract: false, force: false };
     }
-    const settledSelector =
-      typeof settledPayload.cssSelector === 'string'
-        ? settledPayload.cssSelector.trim()
-        : '';
-    const forceSelectorRefresh =
-      Boolean(settings.cssSelector) && settledSelector !== settings.cssSelector;
-    if (
-      !shouldCrawlArticleBody(origin, settings.cssSelector, {
-        forceSelectorRefresh,
-      })
-    ) {
+    if (!shouldCrawlArticleBody(origin, settings.cssSelector)) {
       return { extract: false, force: false };
     }
     return {
       extract: true,
-      force:
-        forceSelectorRefresh ||
-        (origin === 'full' && Boolean(settings.cssSelector)),
+      force: origin === 'full' && Boolean(settings.cssSelector),
     };
   }
 
@@ -196,6 +222,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           upgraded: outcome.upgraded,
           status: outcome.status,
           source: 'app_open',
+          ...(outcome.status === 'failed' && outcome.retryAt !== undefined
+            ? { retryAt: outcome.retryAt }
+            : {}),
         },
         ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
       },

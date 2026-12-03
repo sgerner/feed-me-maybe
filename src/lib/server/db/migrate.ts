@@ -818,19 +818,37 @@ const migrations: Migration[] = [
         SET body_origin = CASE body_origin
           WHEN 'extracted' THEN 'crawled'
           WHEN 'feed' THEN 'full'
+          WHEN 'feed_full' THEN 'full'
+          WHEN 'feed_summary' THEN 'summary'
+          WHEN 'feed_excerpt' THEN 'summary'
           ELSE body_origin
         END
-        WHERE body_origin IN ('extracted', 'feed');
+        WHERE body_origin IN ('extracted', 'feed', 'feed_full', 'feed_summary', 'feed_excerpt');
       `);
       if (hasColumn(db, 'articles', 'content_source')) {
         db.exec(`
           UPDATE articles
           SET body_origin = CASE content_source
+            WHEN 'crawled' THEN 'crawled'
             WHEN 'extracted' THEN 'crawled'
+            WHEN 'full' THEN 'full'
             WHEN 'feed' THEN 'full'
+            WHEN 'feed_full' THEN 'full'
+            WHEN 'summary' THEN 'summary'
+            WHEN 'feed_summary' THEN 'summary'
+            WHEN 'feed_excerpt' THEN 'summary'
+            WHEN 'empty' THEN 'empty'
             ELSE ''
           END
           WHERE COALESCE(body_origin, '') = '';
+        `);
+      }
+      if (hasColumn(db, 'articles', 'content_extracted')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = 'crawled'
+          WHERE COALESCE(body_origin, '') = ''
+            AND COALESCE(content_extracted, 0) != 0;
         `);
       }
       db.exec(`

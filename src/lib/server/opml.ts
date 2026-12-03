@@ -1330,7 +1330,9 @@ export function importOpml(xml: string): OpmlImportSummary {
             },
             db,
           );
-          clearNonUpgradedArticleCrawlJobsForFeeds([feedId], db, reconcileNow);
+          clearNonUpgradedArticleCrawlJobsForFeeds([feedId], db, reconcileNow, {
+            preserveRetryDeadlines: !netUseProxyChanged,
+          });
         }
         if (
           Boolean(final.fetch_full_text) &&
@@ -1341,8 +1343,6 @@ export function importOpml(xml: string): OpmlImportSummary {
             feedId,
             {
               now: reconcileNow,
-              forceSelectorRefresh:
-                netCssSelectorChanged && Boolean(final.css_selector),
               db,
             },
           );

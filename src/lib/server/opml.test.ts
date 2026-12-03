@@ -1851,4 +1851,158 @@ describe('parseOpml', () => {
       css_selector: '',
     });
   });
+
+  it('preserves earlier crawled bodies on OPML selector changes while backfilling unread summary and full articles', () => {
+    const db = getDb();
+    const now = Date.now();
+    const feedUrl = 'https://opml-selector-preserve.example/rss.xml';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, use_proxy, created_at, updated_at
+      ) VALUES ('opml-sel-feed', ?, 'OPML Selector Feed', 1, 1, '.old-selector', 0, ?, ?)`,
+    ).run(feedUrl, now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+      ) VALUES (?, 'opml-sel-feed', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'opml-crawled-keep',
+      'https://opml-selector-preserve.example/crawled',
+      'Previously Crawled Story',
+      'Short teaser',
+      '<p>Earlier crawled publisher body preserved across OPML selector change.</p>',
+      'crawled',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'opml-summary-backfill',
+      'https://opml-selector-preserve.example/summary',
+      'Unread Teaser Story',
+      'Short teaser',
+      '<p>Short teaser</p>',
+      'summary',
+      0,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArticle.run(
+      'opml-full-backfill',
+      'https://opml-selector-preserve.example/full',
+      'Unread Inline Full Story',
+      'Short teaser',
+      '<p>Inline feed HTML with sidebar chrome to replace when selector matches.</p>',
+      'full',
+      0,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+    insertArticle.run(
+      'opml-saved-skip',
+      'https://opml-selector-preserve.example/saved',
+      'Saved Teaser Story',
+      'Short teaser',
+      '<p>Saved teaser protected from crawl overwrite.</p>',
+      'summary',
+      1,
+      now - 3,
+      now - 3,
+      now - 3,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
+       VALUES
+         ('opml-tomb-upgraded', 'article_crawl', 'completed', ?, '{"upgraded":true}', 1, 2, ?),
+         ('opml-tomb-unchanged', 'article_crawl', 'completed', ?, '{"upgraded":false}', 1, 2, ?),
+         ('opml-stale-queued-crawled', 'article_crawl', 'queued', ?, '{}', 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'opml-crawled-keep',
+        feedId: 'opml-sel-feed',
+        cssSelector: '.old-selector',
+        useProxy: false,
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'opml-summary-backfill',
+        feedId: 'opml-sel-feed',
+        cssSelector: '.old-selector',
+        useProxy: false,
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'opml-crawled-keep',
+        feedId: 'opml-sel-feed',
+        cssSelector: '.old-selector',
+        useProxy: false,
+      }),
+      now,
+    );
+
+    vi.mocked(wakePoller).mockClear();
+    const result = importOpml(
+      `<opml version="2.0"><body><outline text="OPML Selector Feed" xmlUrl="${feedUrl}" crawler="true" scraper_rules=".new-article-body [data-kind=&quot;Main  Text&quot;]"/></body></opml>`,
+    );
+    expect(result).toMatchObject({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+
+    expect(
+      db
+        .prepare('SELECT css_selector FROM feeds WHERE id = ?')
+        .get('opml-sel-feed'),
+    ).toEqual({
+      css_selector: '.new-article-body [data-kind="Main  Text"]',
+    });
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'opml-tomb-upgraded'").get(),
+    ).toEqual({ id: 'opml-tomb-upgraded' });
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'opml-tomb-unchanged'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE id = 'opml-stale-queued-crawled'")
+        .get(),
+    ).toBeUndefined();
+
+    const queued = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id, json_extract(payload, '$.cssSelector') AS css_selector, json_extract(payload, '$.force') AS force FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-sel-feed' ORDER BY article_id ASC",
+      )
+      .all();
+    expect(queued).toEqual([
+      {
+        article_id: 'opml-full-backfill',
+        css_selector: '.new-article-body [data-kind="Main  Text"]',
+        force: 1,
+      },
+      {
+        article_id: 'opml-summary-backfill',
+        css_selector: '.new-article-body [data-kind="Main  Text"]',
+        force: null,
+      },
+    ]);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('opml-crawled-keep'),
+    ).toEqual({
+      content:
+        '<p>Earlier crawled publisher body preserved across OPML selector change.</p>',
+      body_origin: 'crawled',
+    });
+  });
 });

@@ -784,13 +784,28 @@ describe('feed settings, refresh, and batch APIs', () => {
       now,
       now,
     );
+    const preservedCrawledHtml = `<p>${'Earlier crawled publisher body that must be preserved on selector changes. '.repeat(8)}</p>`;
+    const bloatedInlineFullHtml = `<p>${'Noisy inline RSS wrapper with newsletter signup and related links. '.repeat(12)}</p>`;
     insertArt.run(
       'bf-already-extracted',
       'https://backfill-edit.example/2',
-      'Already Extracted With Readability Noise',
+      'Already Extracted Article',
       'Short summary',
-      `<p>${'Bloated Readability boilerplate with nav chrome and related links. '.repeat(12)}</p>`,
+      preservedCrawledHtml,
       'crawled',
+      0,
+      0,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArt.run(
+      'bf-inline-full',
+      'https://backfill-edit.example/2b',
+      'Inline Full Article With Feed Boilerplate',
+      'Short summary',
+      bloatedInlineFullHtml,
+      'full',
       0,
       0,
       now - 1,
@@ -824,7 +839,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       articlesNew: 0,
     });
 
-    // 1) Enabling fetch_full_text queues backfill for unread teaser immediately despite 304 while skipping crawled & saved
+    // 1) Enabling fetch_full_text queues backfill for unread teaser immediately despite 304 while skipping crawled, full (without selector), & saved
     const enableRes = await PATCH(
       requestEvent(
         'PATCH',
@@ -878,7 +893,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       now,
     );
 
-    // 2) Editing css_selector clears tomb-unchanged, preserves tomb-upgraded, and queues forced selector refresh for BOTH unread teaser and prior Readability-crawled article (skipping saved)
+    // 2) Editing css_selector clears tomb-unchanged, preserves tomb-upgraded AND earlier crawled body on bf-already-extracted, and queues bf-inline-full (force: 1) + bf-unread-teaser (skipping saved)
     const selectorEditRes = await PATCH(
       requestEvent(
         'PATCH',
@@ -900,11 +915,11 @@ describe('feed settings, refresh, and batch APIs', () => {
         )
         .all(),
     ).toEqual([
-      { article_id: 'bf-already-extracted', force: 1 },
-      { article_id: 'bf-unread-teaser', force: 1 },
+      { article_id: 'bf-inline-full', force: 1 },
+      { article_id: 'bf-unread-teaser', force: null },
     ]);
 
-    // Execute forced selector refresh on bf-already-extracted: shorter clean selector match replaces bloated Readability HTML!
+    // Execute selector crawl on bf-inline-full: shorter clean selector match replaces bloated inline feed HTML while bf-already-extracted stays untouched!
     db.prepare(
       "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'bf-unread-teaser'",
     ).run();
@@ -921,19 +936,28 @@ describe('feed settings, refresh, and batch APIs', () => {
       expect(
         db
           .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
-          .get('bf-already-extracted'),
+          .get('bf-inline-full'),
       ).toEqual({
         content: '<p>Concise clean selector-matched article body.</p>',
+        body_origin: 'crawled',
+      });
+      expect(
+        db
+          .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+          .get('bf-already-extracted'),
+      ).toEqual({
+        content: preservedCrawledHtml,
         body_origin: 'crawled',
       });
     } finally {
       pubSpy.mockRestore();
     }
 
-    // Simulate crawl failing due to upstream block before enabling proxy
+    // Simulate crawl failing with an active upstream Retry-After before editing css_selector vs toggling use_proxy
+    const retryDeadline = Date.now() + 120_000;
     db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('tomb-failed', 'article_crawl', 'failed', ?, 2, 2, ?)`,
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
+       VALUES ('tomb-failed', 'article_crawl', 'failed', ?, ?, 2, 2, ?)`,
     ).run(
       JSON.stringify({
         articleId: 'bf-unread-teaser',
@@ -941,10 +965,31 @@ describe('feed settings, refresh, and batch APIs', () => {
         cssSelector: '.article-body [data-label="Foo  Bar"]',
         useProxy: false,
       }),
+      JSON.stringify({ retryAt: retryDeadline }),
       now + 200,
     );
 
-    // 3) Toggling use_proxy clears tomb-failed, re-queues bf-unread-teaser, skips already-crawled bf-already-extracted, and keeps conditional polling (force: false) for healthy feed
+    // Editing css_selector alone preserves active Retry-After tombstone on same route AND preserves crawled bodies
+    const secondSelectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: '.article-body .entry-prose' },
+        { id: 'feed-backfill-edit' },
+      ),
+    );
+    expect(secondSelectorRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'tomb-failed'").get(),
+    ).toEqual({ id: 'tomb-failed' });
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all(),
+    ).toEqual([]);
+
+    // 3) Toggling use_proxy clears tomb-failed across route change, re-queues bf-unread-teaser, skips crawled bf-already-extracted & bf-inline-full, and keeps conditional polling (force: false) for healthy feed
     const proxyEditRes = await PATCH(
       requestEvent('PATCH', { use_proxy: true }, { id: 'feed-backfill-edit' }),
     );

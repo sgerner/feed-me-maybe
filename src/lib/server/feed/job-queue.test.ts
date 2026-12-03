@@ -2218,6 +2218,14 @@ describe('feed job queue', () => {
         upgraded: false,
         reason: 'article_read',
       });
+      const crawledRes = await crawlAndSaveArticleFullText('skip-crawled', {
+        force: true,
+      });
+      expect(crawledRes).toEqual({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'already_full_text',
+      });
       expect(fetchSpy).not.toHaveBeenCalled();
 
       // Verify runDueJobs enforces MAX_CONCURRENT_ARTICLE_CRAWLS = 3

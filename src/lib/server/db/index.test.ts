@@ -209,13 +209,14 @@ describe('Database initialization', () => {
     initializeDatabase();
 
     const db = getDb();
-    expect(db.pragma('table_info(articles)')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: 'external_url' }),
-        expect.objectContaining({ name: 'comments_url' }),
-        expect.objectContaining({ name: 'body_origin' }),
-      ]),
+    const articleCols = (
+      db.pragma('table_info(articles)') as Array<{ name: string }>
+    ).map((col) => col.name);
+    expect(articleCols).toEqual(
+      expect.arrayContaining(['external_url', 'comments_url', 'body_origin']),
     );
+    expect(articleCols).not.toContain('content_source');
+    expect(articleCols).not.toContain('content_extracted');
     expect(db.pragma('table_info(feeds)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'fetch_full_text' }),
@@ -609,8 +610,10 @@ describe('Database initialization', () => {
     );
     db.prepare(
       `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
-       VALUES ('mig14-draft-extracted', 'mig14-feed', 'https://example.com/5', 'Draft Extracted', 'Short', '<p>Extracted body</p>', 'extracted', ?, ?, ?)`,
-    ).run(now, now, now);
+       VALUES
+         ('mig14-draft-extracted', 'mig14-feed', 'https://example.com/5', 'Draft Extracted', 'Short', '<p>Extracted body</p>', 'extracted', ?, ?, ?),
+         ('mig14-draft-feed-summary', 'mig14-feed', 'https://example.com/6', 'Draft Summary', 'Short', '<p>Excerpt body</p>', 'feed_summary', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
     db.prepare(
       `INSERT OR REPLACE INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
        VALUES ('mig14-crawl-job', 'article_crawl', 'completed', ?, ?, 1, 2, ?)`,
@@ -637,12 +640,48 @@ describe('Database initialization', () => {
     expect(rows).toEqual([
       { id: 'mig14-crawled', body_origin: 'crawled' },
       { id: 'mig14-draft-extracted', body_origin: 'crawled' },
+      { id: 'mig14-draft-feed-summary', body_origin: 'summary' },
       { id: 'mig14-empty', body_origin: 'empty' },
       { id: 'mig14-feed-full', body_origin: 'full' },
       { id: 'mig14-long-full', body_origin: 'full' },
       { id: 'mig14-long-teaser', body_origin: 'summary' },
       { id: 'mig14-media-only', body_origin: 'full' },
     ]);
+
+    // Verify pruneOperationalHistory promotes any unbackfilled blank body_origin row to 'crawled' before pruning >30-day crawl jobs
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const oldCompletedAt = now - 31 * 24 * 60 * 60 * 1000;
+    insertArticle.run(
+      'mig14-preprune-crawled',
+      'https://example.com/7',
+      'Pre-Prune Crawled Story',
+      'Short summary',
+      '<p>Crawled body whose job is older than thirty days.</p>',
+      oldCompletedAt,
+      oldCompletedAt,
+      oldCompletedAt,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('mig14-old-crawl-job', 'article_crawl', 'completed', ?, '{"upgraded":true}', 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'mig14-preprune-crawled',
+        feedId: 'mig14-feed',
+      }),
+      oldCompletedAt,
+      oldCompletedAt,
+    );
+    pruneOperationalHistory(now);
+    expect(
+      db.prepare('SELECT id FROM jobs WHERE id = ?').get('mig14-old-crawl-job'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT body_origin FROM articles WHERE id = ?')
+        .pluck()
+        .get('mig14-preprune-crawled'),
+    ).toBe('crawled');
   });
 
   it('restores uncheckpointed .db-wal rows in local file copies and enforces /app/data ownership in docs', () => {

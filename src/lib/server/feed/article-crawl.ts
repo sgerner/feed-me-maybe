@@ -126,10 +126,9 @@ function getCrawlSkipOutcome(
       content: row.content,
     });
     if (
-      !shouldCrawlArticleBody(origin, row.feed_css_selector, {
-        forceSelectorRefresh: Boolean(options?.force),
-      }) &&
-      !options?.force
+      origin === 'crawled' ||
+      (!shouldCrawlArticleBody(origin, row.feed_css_selector) &&
+        !options?.force)
     ) {
       return {
         status: 'skipped',

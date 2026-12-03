@@ -99,7 +99,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
-  let nextCssSelector = (existing.css_selector ?? '').trim();
   let useProxyChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
@@ -200,7 +199,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     cssSelectorChanged =
       validation.normalized !== (existing.css_selector ?? '');
-    nextCssSelector = validation.normalized;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
   }
@@ -493,7 +491,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             },
             db,
           );
-          clearNonUpgradedArticleCrawlJobsForFeeds([params.id], db, now);
+          clearNonUpgradedArticleCrawlJobsForFeeds([params.id], db, now, {
+            preserveRetryDeadlines: !useProxyChanged,
+          });
         }
 
         if (urlChanged) {
@@ -530,8 +530,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           });
         }
 
-        const forceSelectorRefresh =
-          cssSelectorChanged && Boolean(nextCssSelector);
         if (
           !disabledNow &&
           !fullTextDisabledNow &&
@@ -541,7 +539,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         ) {
           queuedCrawlBackfill += enqueueArticleCrawlBackfillForFeed(params.id, {
             now,
-            forceSelectorRefresh,
             db,
           });
         }
