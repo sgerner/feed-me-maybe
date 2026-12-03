@@ -342,7 +342,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     : rawCustomBaseUrl;
 
   let validatedBaseUrl: string | null =
-    customBaseUrl === undefined ? (existing?.custom_base_url ?? null) : null;
+    customBaseUrl === undefined || stripUnconfirmedCrossProviderUrl
+      ? (existing?.custom_base_url ?? null)
+      : null;
   if (effectiveCustomBaseUrl) {
     let parsedCustomUrl: URL;
     try {

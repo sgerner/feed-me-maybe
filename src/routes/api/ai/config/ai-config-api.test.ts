@@ -938,6 +938,31 @@ describe('AI configuration API', () => {
       ORG_ID: 'org-acme',
       BACKUP_TOKEN: 'backup-v2',
     });
+
+    // Switching back to OpenRouter while sending Multi Field Provider's unconfirmed customBaseUrl strips the foreign URL and preserves OpenRouter's saved custom_base_url
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: {},
+          customBaseUrl: 'https://multi-proxy.example/v1',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, custom_base_url, enabled FROM provider_configs WHERE enabled = 1',
+        )
+        .all(),
+    ).toEqual([
+      {
+        provider_id: 'openrouter',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 1,
+      },
+    ]);
   });
 
   it('proves stale in-flight Provider A workers (200 OK and 401/429) cannot overwrite new Provider B config, set cooldowns, or persist stale summaries or digests', async () => {

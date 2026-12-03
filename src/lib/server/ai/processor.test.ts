@@ -215,6 +215,16 @@ describe('article enrichment', () => {
       now,
     });
     insertTestArticle(db, {
+      id: 'read-item',
+      feedId: 'feed-guard',
+      url: 'https://example.com/read-exempt',
+      title: 'Read Exempt',
+      content: 'Obituary body text',
+      read: true,
+      stateVersion: 3,
+      now,
+    });
+    insertTestArticle(db, {
       id: 'fresh-item',
       feedId: 'feed-guard',
       url: 'https://example.com/f',
@@ -241,6 +251,7 @@ describe('article enrichment', () => {
 
     await processArticle('restored-item');
     await processArticle('liked-item');
+    await processArticle('read-item');
     await processArticle('fresh-item');
 
     expect(
@@ -253,6 +264,11 @@ describe('article enrichment', () => {
         .prepare('SELECT hidden, state_version FROM articles WHERE id = ?')
         .get('liked-item'),
     ).toEqual({ hidden: 0, state_version: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden, state_version FROM articles WHERE id = ?')
+        .get('read-item'),
+    ).toEqual({ hidden: 0, state_version: 3 });
     expect(
       db
         .prepare('SELECT hidden, state_version FROM articles WHERE id = ?')
@@ -1197,6 +1213,24 @@ describe('article enrichment', () => {
       analysis_status: 'ready',
       summary: 'Summary from provider 2',
     });
+
+    // Advancing ai_config_revision also prevents cross-article reuse from older-revision snapshot rows
+    advanceAiConfigRevision(now + 40, db);
+    insertTestFeed(db, {
+      id: 'feed-rev-mirror',
+      url: 'https://example.com/rev-mirror.xml',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'snapshot-rev-mirror-art',
+      feedId: 'feed-rev-mirror',
+      url: 'https://example.com/snapshot-rev',
+      title: 'Snapshot Revision Story',
+      content: 'Readable body text for snapshot revision check.',
+      now,
+    });
+    await processArticle('snapshot-rev-mirror-art');
+    expect(providerCalls).toEqual(['provider-1', 'provider-2', 'provider-3']);
   });
 
   it('preserves last-good ready metadata when replacement fails or skips', async () => {

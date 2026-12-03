@@ -117,4 +117,57 @@ describe('AI settings provider transitions', () => {
       confirmCustomBaseUrl: true,
     });
   });
+
+  it('restores stored credentials and customBaseUrl for inactive saved providers via savedProviders', () => {
+    const savedProviders = [
+      {
+        provider_id: 'openrouter',
+        custom_base_url: 'https://openrouter-proxy.example/v1',
+        has_api_key: true,
+      },
+      {
+        provider_id: 'deepseek',
+        custom_base_url: 'https://deepseek-proxy.example/v1',
+        has_api_key: true,
+      },
+    ];
+
+    const switchedToSavedDeepseek = resolveProviderSelectionTransition({
+      currentProviderId: 'openrouter',
+      nextProvider: deepseekProvider,
+      currentEnvConfig: { OPENROUTER_API_KEY: '' },
+      currentCustomBaseUrl: 'https://openrouter-proxy.example/v1',
+      currentCustomBaseUrlEdited: false,
+      currentHasSavedCredential: true,
+      savedProviderId: 'openrouter',
+      savedCustomBaseUrl: 'https://openrouter-proxy.example/v1',
+      savedHasCredential: true,
+      savedProviders,
+    });
+
+    expect(switchedToSavedDeepseek).toEqual({
+      selectedProviderId: 'deepseek',
+      envConfig: { DEEPSEEK_API_KEY: '' },
+      customBaseUrl: 'https://deepseek-proxy.example/v1',
+      customBaseUrlEdited: false,
+      hasSavedCredential: true,
+    });
+
+    const payload = buildSaveAiConfigPayload({
+      selectedProviderId: 'deepseek',
+      effectiveModelId: 'deepseek-chat',
+      envConfig: switchedToSavedDeepseek.envConfig,
+      customBaseUrl: switchedToSavedDeepseek.customBaseUrl,
+      customBaseUrlEdited: switchedToSavedDeepseek.customBaseUrlEdited,
+      savedProviderId: 'openrouter',
+      savedProviders,
+    });
+
+    expect(payload).toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      config: {},
+      customBaseUrl: 'https://deepseek-proxy.example/v1',
+    });
+  });
 });

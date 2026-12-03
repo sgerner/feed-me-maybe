@@ -261,7 +261,11 @@ function findReusableAnalysis(
       })
     | undefined;
 
-  if (selfCached) {
+  if (
+    selfCached &&
+    (selfCached.analysis_status === 'ready' ||
+      selfCached.analysis_status === 'pending')
+  ) {
     const verifiedSnapshot = readVerifiedPromptSnapshot(db, articleId, {
       metadataId: selfCached.id,
       createdAt: selfCached.created_at,
@@ -339,15 +343,17 @@ function findReusableAnalysis(
       },
     );
     if (
-      candidateSnapshot &&
-      candidateSnapshot.p !==
-        hashPromptEquivalenceInput({
-          title: cached.article_title,
-          author: cached.article_author,
-          categories: cached.article_categories,
-          summary: cached.article_summary,
-          content: cached.article_content,
-        })
+      (!candidateSnapshot && startedRevision > 0) ||
+      (candidateSnapshot &&
+        (candidateSnapshot.r !== startedRevision ||
+          candidateSnapshot.p !==
+            hashPromptEquivalenceInput({
+              title: cached.article_title,
+              author: cached.article_author,
+              categories: cached.article_categories,
+              summary: cached.article_summary,
+              content: cached.article_content,
+            })))
     ) {
       continue;
     }

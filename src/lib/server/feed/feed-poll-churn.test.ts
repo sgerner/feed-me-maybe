@@ -582,7 +582,16 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       processed_at: null,
     });
 
-    // Non-interactive crawl, backfill, and resume reconciliation also skip ordinary read archives
+    // Non-interactive crawl, backfill (even with stranded pending metadata on an ordinary read archive), and resume reconciliation skip ordinary read archives
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
+       VALUES ('art-ordinary-pending', 'mixed-feed', 'item-ordinary-pending', 'https://mixed.example/ordinary-pending', 'Ordinary Pending Read Archive', 'Summary text.', '<p>Ordinary read archive body text.</p>', 1, 0, 0, 0.75, ?, ?, ?)`,
+    ).run(cursorNow, cursorNow, cursorNow);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('meta-ordinary-pending', 'art-ordinary-pending', 'pending', ?)`,
+    ).run(cursorNow);
+
     await crawlAndSaveArticleFullText(archiveId, {
       now: (cursorNow += 5_000),
     });
@@ -593,6 +602,33 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     // Only savedId ran 1 fresh LLM call; 0 SystemOne calls since savedId is read = 1
     expect(llmCalls).toHaveLength(4);
     expect(systemOneCalls).toHaveLength(3);
+
+    // Unanalyzed full-RSS-body item opened in reader while fetch_full_text = 0 and hide_on_open = 'true' still queues initial interactive AI enrichment
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-fullrss', 'mixed-feed', 'item-hoo-fullrss', 'https://mixed.example/hoo-fullrss', 'Full RSS Hide On Open Item', 'Short summary.', '<article><p>Complete full RSS body text already stored without needing publisher crawl.</p></article>', ?, ?, ?)`,
+    ).run(cursorNow, cursorNow, cursorNow);
+    const fullRssHideOpenPage = (await readerLoad({
+      params: { id: 'art-hoo-fullrss' },
+      locals: { sessionId: 'sess-reader' },
+      url: new URL('http://localhost/articles/art-hoo-fullrss'),
+    } as Parameters<typeof readerLoad>[0])) as {
+      article: { read: number; hidden: number };
+    };
+    expect(fullRssHideOpenPage.article).toMatchObject({ read: 1, hidden: 1 });
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    expect(llmCalls).toHaveLength(5);
+    expect(systemOneCalls).toHaveLength(3);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'art-hoo-fullrss'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'AI summary: Full RSS Hide On Open Item',
+    });
 
     // Enable fetch_full_text and open hideOpenId (already analyzed) + unanalyzedHideOpenId in the reader with hide_on_open = 'true'
     db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
@@ -650,7 +686,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       analysis_status: 'ready',
       hasProcessedAt: 1,
     });
-    expect(llmCalls).toHaveLength(4);
+    expect(llmCalls).toHaveLength(5);
     expect(systemOneCalls).toHaveLength(3);
 
     // 2. Unanalyzed hide_on_open teaser opened in reader runs initial full-text AI enrichment with 0 SystemOne calls
@@ -671,9 +707,9 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(unanalyzedPage.article.ai_summary).toBeNull();
 
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
-    expect(llmCalls).toHaveLength(5);
+    expect(llmCalls).toHaveLength(6);
     expect(systemOneCalls).toHaveLength(3);
-    expect(llmCalls[4]?.prompt).toContain(
+    expect(llmCalls[5]?.prompt).toContain(
       'Complete full-text publisher investigation loaded interactively on reader open',
     );
     expect(
@@ -734,7 +770,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     });
 
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
-    expect(llmCalls).toHaveLength(6);
+    expect(llmCalls).toHaveLength(7);
     expect(systemOneCalls).toHaveLength(3);
     expect(
       db

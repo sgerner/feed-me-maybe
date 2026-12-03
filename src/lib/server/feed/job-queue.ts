@@ -1749,7 +1749,19 @@ export function enqueueAiBackfill(
              AND (
                (COALESCE(a.hidden, 0) = 0 AND COALESCE(a.read, 0) = 0)
                OR COALESCE(a.saved, 0) = 1
-               OR am.analysis_status = 'pending'
+               OR (
+                 COALESCE(a.hidden, 0) = 1
+                 AND (
+                   am.analysis_status = 'pending'
+                   OR (
+                     COALESCE(a.read, 0) = 1
+                     AND (
+                       am.article_id IS NULL
+                       OR am.analysis_status IN ('failed', 'skipped')
+                     )
+                   )
+                 )
+               )
                OR EXISTS (
                  SELECT 1 FROM jobs ic
                  WHERE ic.type = 'article_crawl'
