@@ -520,6 +520,297 @@ describe('offline article cache', () => {
     expect(await getCachedDigests('reader')).toEqual([]);
   });
 
+  it('keys cached digests per window, folds legacy timestamped keys, and retains AI briefings across 8 fallback refreshes', async () => {
+    const legacyKey = 'reader\u0000briefing-7-1700000000';
+    memory.stores.get('digests')!.set(legacyKey, {
+      id: 'briefing-7-1700000000',
+      key: legacyKey,
+      scope: 'reader',
+      cacheVersion: 'v1',
+      generatedAt: 1_700_000_000,
+      cachedAt: 1_700_000_000,
+      updatedAt: 1_700_000_000,
+      payload: {
+        windowDays: 7,
+        aiEnabled: false,
+        aiGenerated: false,
+        headline: 'A calm look at your reading',
+        briefing: { headline: 'A calm look at your reading' },
+      },
+    });
+
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: 1_700_000_500,
+      payload: {
+        windowDays: 7,
+        totalArticles: 4,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'Synthesized AI Briefing',
+        briefing: { headline: 'Synthesized AI Briefing' },
+      },
+    });
+
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      await cacheDigest('reader', {
+        id: `briefing-7-${1_700_000_500 + attempt * 1_000}`,
+        generatedAt: 1_700_000_500 + attempt * 1_000,
+        payload: {
+          windowDays: 7,
+          totalArticles: 4,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          headline: 'A calm look at your reading',
+          briefing: { headline: 'A calm look at your reading' },
+        },
+      });
+    }
+
+    const digests = await getCachedDigests('reader');
+    expect(digests).toHaveLength(1);
+    expect(digests[0]).toMatchObject({
+      id: 'briefing-7',
+      payload: {
+        windowDays: 7,
+        aiGenerated: true,
+        headline: 'Synthesized AI Briefing',
+      },
+    });
+  });
+
+  it('hydrates IndexedDB digests from /api/offline/articles during refreshOfflineArticleBodies', async () => {
+    await expect(
+      refreshOfflineArticleBodies('reader', async () =>
+        Response.json({
+          articles: [],
+          savedArticles: [],
+          digests: [
+            {
+              id: 'briefing-7',
+              generatedAt: 1_710_000_000,
+              payload: {
+                windowDays: 7,
+                aiGenerated: true,
+                headline: 'Restored Briefing Headline',
+              },
+            },
+          ],
+        }),
+      ),
+    ).resolves.toBe(true);
+
+    expect(await getCachedDigests('reader')).toMatchObject([
+      {
+        id: 'briefing-7',
+        generatedAt: 1_710_000_000,
+        payload: {
+          windowDays: 7,
+          aiGenerated: true,
+          headline: 'Restored Briefing Headline',
+        },
+      },
+    ]);
+  });
+
+  it('reconciles cached digests when feeds are cleared, renamed, disabled, or deleted', async () => {
+    const unsavedFeed1 = {
+      id: 'art-f1-unsaved',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f1-unsaved',
+      title: 'Feed 1 Unsaved',
+      read: 1,
+      saved: 0,
+      hidden: 0,
+    };
+    const savedFeed1 = {
+      id: 'art-f1-saved',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f1-saved',
+      title: 'Feed 1 Saved',
+      read: 0,
+      saved: 1,
+      hidden: 0,
+    };
+    const unsavedFeed2 = {
+      id: 'art-f2-unsaved',
+      feed_id: 'feed-2',
+      feed_title: 'Feed Two',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f2-unsaved',
+      title: 'Feed 2 Unsaved',
+      read: 0,
+      saved: 0,
+      hidden: 0,
+    };
+
+    await cacheArticles('reader', [
+      { ...unsavedFeed2, read: false, saved: false, hidden: false },
+    ]);
+    await cacheSavedArticles('reader', [
+      { ...savedFeed1, read: false, saved: true, hidden: false },
+    ]);
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: 1_720_000_000,
+      payload: {
+        windowDays: 7,
+        totalArticles: 3,
+        unreadArticles: 2,
+        savedArticles: 1,
+        totalFeeds: 2,
+        deduplicatedArticles: 3,
+        activeFeeds: [
+          { feedId: 'feed-1', title: 'Feed One', count: 2 },
+          { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+        ],
+        allArticles: [unsavedFeed1, savedFeed1, unsavedFeed2],
+        topStories: [
+          {
+            article: unsavedFeed1,
+            reason: 'Top 1',
+            relatedArticleIds: ['art-f1-unsaved'],
+          },
+          {
+            article: savedFeed1,
+            reason: 'Top saved',
+            relatedArticleIds: ['art-f1-saved'],
+          },
+        ],
+        missedStories: [
+          {
+            article: unsavedFeed2,
+            reason: 'Missed 2',
+            relatedArticleIds: ['art-f2-unsaved'],
+          },
+        ],
+        themes: [
+          {
+            name: 'Mixed Theme',
+            summary: 'Covers both feeds.',
+            articles: [unsavedFeed1, unsavedFeed2],
+          },
+          {
+            name: 'Feed One Only',
+            summary: 'Unsaved only.',
+            articles: [unsavedFeed1],
+          },
+        ],
+        clusters: [
+          {
+            id: 'c1',
+            representativeId: 'art-f1-unsaved',
+            title: 'Cluster 1',
+            articleIds: ['art-f1-unsaved', 'art-f1-saved'],
+            feedIds: ['feed-1'],
+            feedTitles: ['Feed One'],
+          },
+        ],
+        briefing: {
+          headline: 'Weekly Digest',
+          summary: 'Summary',
+          topSignal: [
+            {
+              article: unsavedFeed1,
+              reason: 'Signal 1',
+              relatedArticleIds: ['art-f1-unsaved'],
+            },
+          ],
+          worthYourTime: [
+            {
+              article: savedFeed1,
+              reason: 'Saved worth',
+              relatedArticleIds: ['art-f1-saved'],
+            },
+          ],
+          whatChanged: [
+            {
+              article: unsavedFeed2,
+              reason: 'Changed 2',
+              relatedArticleIds: ['art-f2-unsaved'],
+            },
+          ],
+          uncertainty: [],
+        },
+        inclusionCounts: {
+          windowArticles: 3,
+          eligibleArticles: 3,
+          excludedArticles: 0,
+          excludedThumbsDown: 0,
+          excludedRejected: 0,
+          excludedHiddenUnread: 0,
+          visibleUnread: 2,
+          hiddenRead: 0,
+          read: 1,
+          unread: 2,
+          saved: 1,
+          duplicateArticles: 0,
+          deduplicatedArticles: 3,
+        },
+      },
+    });
+
+    // 1. Clearing feed-1 drops unsaved feed-1 items while keeping saved feed-1 items
+    await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
+    let digestPayload = (await getCachedDigests('reader'))[0]
+      ?.payload as Record<string, unknown>;
+    expect(
+      (digestPayload.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['art-f1-saved', 'art-f2-unsaved']);
+    expect(digestPayload.activeFeeds).toEqual([
+      { feedId: 'feed-1', title: 'Feed One', count: 1 },
+      { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+    ]);
+    expect(
+      (digestPayload.themes as Array<{ name: string }>).map((t) => t.name),
+    ).toEqual(['Mixed Theme']);
+
+    // 2. Renaming feed-1 updates feed_title and activeFeeds
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      enabled: true,
+      title: 'Feed One Renamed',
+    });
+    digestPayload = (await getCachedDigests('reader'))[0]?.payload as Record<
+      string,
+      unknown
+    >;
+    expect(digestPayload.activeFeeds).toContainEqual({
+      feedId: 'feed-1',
+      title: 'Feed One Renamed',
+      count: 1,
+    });
+
+    // 3. Disabling feed-1 removes feed-1 from cached digests
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      enabled: false,
+    });
+    digestPayload = (await getCachedDigests('reader'))[0]?.payload as Record<
+      string,
+      unknown
+    >;
+    expect(
+      (digestPayload.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['art-f2-unsaved']);
+    expect(digestPayload.activeFeeds).toEqual([
+      { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+    ]);
+
+    // 4. Deleting feed-2 removes the remaining article and prunes the empty digest
+    await reconcileCachedFeed('reader', 'feed-2', { type: 'delete' });
+    expect(await getCachedArticles('reader')).toMatchObject([
+      { id: 'art-f1-saved', saved: true },
+    ]);
+    expect(await getCachedDigests('reader')).toEqual([]);
+  });
+
   it('caps IndexedDB digest payload.allArticles to 60 ranked items plus story and theme IDs with clipped summaries without mutating online payload', async () => {
     const longSummary = 'Detailed paragraph content. '.repeat(40);
     const onlineArticles = Array.from({ length: 95 }, (_, index) => ({

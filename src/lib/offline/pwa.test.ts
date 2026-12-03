@@ -111,6 +111,7 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain('item.scope === scope');
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {

@@ -1,6 +1,11 @@
 import type Database from 'better-sqlite3';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
-import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
+import {
+  CALM_BRIEFING_MAX_DAYS,
+  CALM_BRIEFING_MIN_DAYS,
+  getCachedDigestNeighbors,
+  WEEKLY_DIGEST_WINDOW_DAYS,
+} from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
   HIDDEN_FEED_CONTENT_LIMIT,
@@ -397,15 +402,32 @@ export function resolveStreamNeighbors(
 
   if (pathname === '/digest') {
     const rawDays =
-      fromUrl.searchParams.get('days') ||
+      fromUrl.searchParams.get('days') ??
       fromUrl.searchParams.get('windowDays');
-    const parsedDays =
-      rawDays !== null && rawDays !== '' && /^\d+$/.test(rawDays)
-        ? Number(rawDays)
-        : null;
+    if (rawDays !== null && rawDays !== '') {
+      const trimmed = rawDays.trim();
+      const parsedDays = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < CALM_BRIEFING_MIN_DAYS ||
+        parsedDays > CALM_BRIEFING_MAX_DAYS
+      ) {
+        return {
+          returnPath: validFrom,
+          neighbors: { previous: null, next: null },
+        };
+      }
+      return {
+        returnPath: validFrom,
+        neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+      };
+    }
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+      neighbors: getCachedDigestNeighbors(
+        article.id,
+        WEEKLY_DIGEST_WINDOW_DAYS,
+      ),
     };
   }
 

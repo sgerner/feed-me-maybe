@@ -483,6 +483,108 @@ describe('stream-aware reader server neighbors', () => {
     aiSpy.mockRestore();
   });
 
+  it('resolves exact custom-window neighbors for /digest?days=14 without leaking across windows or calling AI', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'window-feed',
+      title: 'Window Feed',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'dig-14-lead',
+      feedId,
+      title: 'Fourteen Day Top Story',
+      heuristicScore: 98,
+      publishedAt: now - 10 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 10 * 24 * 60 * 60 * 1000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'dig-shared',
+      feedId,
+      title: 'Shared Recent Story',
+      heuristicScore: 85,
+      publishedAt: now - 2 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 2 * 24 * 60 * 60 * 1000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'dig-14-tail',
+      feedId,
+      title: 'Fourteen Day Tail Story',
+      heuristicScore: 70,
+      publishedAt: now - 12 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 12 * 24 * 60 * 60 * 1000,
+      now,
+    });
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+    await getWeeklyDigestArticles({ now, windowDays: 14 });
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now);
+    aiSpy.mockClear();
+
+    // 1. Default `/digest` (7-day) must NOT leak neighbors from `weekly_digest_cache:14` when 7-day cache is absent
+    const uncachedSevenDay = (await load({
+      params: { id: 'dig-shared' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/dig-shared?mode=app&from=%2Fdigest',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(uncachedSevenDay.returnPath).toBe('/digest');
+    expect(uncachedSevenDay.neighbors).toEqual({ previous: null, next: null });
+
+    // 2. `/digest?days=14` resolves exact 14-day neighbors and preserves returnPath `/digest?days=14`
+    const fourteenDayLoad = (await load({
+      params: { id: 'dig-shared' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/dig-shared?mode=app&from=%2Fdigest%3Fdays%3D14',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(fourteenDayLoad.returnPath).toBe('/digest?days=14');
+    expect(fourteenDayLoad.neighbors).toEqual({
+      previous: 'dig-14-lead',
+      next: 'dig-14-tail',
+    });
+
+    // 3. Invalid `/digest?days=99` or `/digest?days=abc` resolves null neighbors without calling AI
+    for (const invalidDays of ['99', 'abc']) {
+      const invalidLoad = (await load({
+        params: { id: 'dig-shared' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/dig-shared?mode=app&from=${encodeURIComponent(`/digest?days=${invalidDays}`)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(invalidLoad.neighbors).toEqual({ previous: null, next: null });
+    }
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    aiSpy.mockRestore();
+  });
+
   it('rejects unsafe from values on server load so returnPath never creates open redirects or self-loops', async () => {
     const { load } = await import('../../routes/articles/[id]/+page.server');
     const db = testDb.db;

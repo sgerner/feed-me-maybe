@@ -1,7 +1,10 @@
 import {
   EMPTY_DIGEST_INCLUSION_COUNTS,
   inferDigestSynthesisStatus,
+  type DigestArticle,
+  type DigestHistoryEntry,
   type WeeklyDigestResult as WeeklyDigest,
+  type WeeklyDigestTheme as DigestTheme,
 } from '#lib/digest-types.ts';
 
 /**
@@ -42,22 +45,103 @@ export function formatFeedTitle(
   return value?.trim() || fallback;
 }
 
+function normalizeThemes(themes: DigestTheme[] | undefined): DigestTheme[] {
+  if (!Array.isArray(themes)) return [];
+  const byKey: Record<string, DigestTheme> = Object.create(null);
+  const orderedKeys: string[] = [];
+  for (const theme of themes) {
+    if (!theme?.name) continue;
+    const key = theme.name.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!key) continue;
+    const articles = Array.isArray(theme.articles) ? theme.articles : [];
+    const existing = byKey[key];
+    if (existing) {
+      if (!existing.summary && theme.summary) {
+        existing.summary = theme.summary;
+      }
+      const seenIds: Record<string, true> = Object.create(null);
+      for (const item of existing.articles) {
+        if (item?.id) seenIds[item.id] = true;
+      }
+      for (const item of articles) {
+        if (!item?.id || seenIds[item.id]) continue;
+        seenIds[item.id] = true;
+        existing.articles.push(item);
+      }
+    } else {
+      const deduped: DigestArticle[] = [];
+      const seenIds: Record<string, true> = Object.create(null);
+      for (const item of articles) {
+        if (!item?.id || seenIds[item.id]) continue;
+        seenIds[item.id] = true;
+        deduped.push(item);
+      }
+      byKey[key] = {
+        name: theme.name,
+        summary: theme.summary || '',
+        articles: deduped,
+      };
+      orderedKeys.push(key);
+    }
+  }
+  return orderedKeys.map((key) => byKey[key]);
+}
+
+function normalizeHistory(
+  history: DigestHistoryEntry[] | undefined,
+): DigestHistoryEntry[] {
+  if (!Array.isArray(history)) return [];
+  const seen: Record<string, true> = Object.create(null);
+  const result: DigestHistoryEntry[] = [];
+  for (const entry of history) {
+    if (!entry || !entry.generatedAt) continue;
+    const rawSig =
+      typeof entry.signature === 'string' ? entry.signature.trim() : '';
+    const signature =
+      rawSig ||
+      `legacy-${entry.generatedAt}-${entry.windowDays}-${entry.totalArticles}-${entry.headline}`;
+    if (seen[signature]) continue;
+    seen[signature] = true;
+    result.push({
+      ...entry,
+      signature,
+    });
+  }
+  return result;
+}
+
 export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
-  const activeFeeds = (data.activeFeeds || []).map((feed, index) => ({
-    ...feed,
-    title: formatFeedTitle(feed.title, 'Unknown Feed'),
-    feedId:
+  const themes = normalizeThemes(data.themes);
+  const history = normalizeHistory(data.history);
+  const seenFeedIds: Record<string, true> = Object.create(null);
+  const activeFeeds = (
+    Array.isArray(data.activeFeeds) ? data.activeFeeds : []
+  ).map((feed, index) => {
+    const title = formatFeedTitle(feed.title, 'Unknown Feed');
+    const rawId =
       typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
-        ? feed.feedId
-        : `${feed.title}-${index}`,
-  }));
+        ? feed.feedId.trim()
+        : `legacy-feed:${index}:${title}`;
+    const feedId = seenFeedIds[rawId] ? `${rawId}:${index}` : rawId;
+    seenFeedIds[feedId] = true;
+    return {
+      ...feed,
+      title,
+      feedId,
+    };
+  });
   const synthesisStatus = inferDigestSynthesisStatus(data);
   const inclusionCounts = data.inclusionCounts
-    ? { ...data.inclusionCounts }
+    ? {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        ...data.inclusionCounts,
+      }
     : { ...EMPTY_DIGEST_INCLUSION_COUNTS };
   if (data.briefing) {
     return {
       ...data,
+      themes,
+      history,
       activeFeeds,
       inclusionCounts,
       aiEnabled: Boolean(data.aiEnabled),
@@ -67,6 +151,7 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
   }
   return {
     ...data,
+    themes,
     activeFeeds,
     aiEnabled: Boolean(data.aiEnabled),
     aiGenerated: Boolean(data.aiGenerated),
@@ -81,29 +166,34 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
     },
     inclusionCounts,
     allArticles: data.allArticles || [],
-    history: data.history || [],
+    history,
     deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
   };
 }
 
-export function findMatchingCachedBriefing<T extends { payload: unknown }>(
+export function findMatchingCachedBriefing<
+  T extends { id?: string; payload: unknown },
+>(
   cached: readonly T[],
   selectedDays: number,
+  options?: { allowCrossWindowFallback?: boolean },
 ): T | undefined {
+  const matchesWindow = (item: T): boolean => {
+    if (!item?.payload || typeof item.payload !== 'object') return false;
+    const payload = item.payload as Partial<WeeklyDigest>;
+    return (
+      item.id === `briefing-${selectedDays}` ||
+      payload.windowDays === selectedDays
+    );
+  };
+  const matchingWindow = cached.filter(matchesWindow);
   return (
-    cached.find((item) => {
-      if (!item?.payload || typeof item.payload !== 'object') return false;
+    matchingWindow.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest>;
-      return (
-        payload.windowDays === selectedDays &&
-        (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
-      );
+      return payload.aiGenerated === true || payload.synthesisStatus === 'ai';
     }) ??
-    cached.find((item) => {
-      if (!item?.payload || typeof item.payload !== 'object') return false;
-      const payload = item.payload as Partial<WeeklyDigest>;
-      return payload.windowDays === selectedDays;
-    })
+    matchingWindow[0] ??
+    (options?.allowCrossWindowFallback ? cached[0] : undefined)
   );
 }
 

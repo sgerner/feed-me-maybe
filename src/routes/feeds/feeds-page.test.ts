@@ -46,6 +46,7 @@ type TestFeed = {
 type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
+  reconcileCachedFeed: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -616,8 +617,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       [
         'export const fade = () => ({ duration: 0 });',
         'export const fly = () => ({ duration: 0 });',
+        'export const page = { data: { userId: "admin" } };',
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
+        'export const reconcileCachedFeed = (...args) => globalThis.__feedsPageTestMocks.reconcileCachedFeed(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -672,7 +675,15 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
+        /from\s+['"]\$app\/state['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
         /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/offline\/index\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
@@ -719,6 +730,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         ok: true,
         json: async () => ({ updated: 1 }),
       }),
+      reconcileCachedFeed: vi.fn().mockResolvedValue(undefined),
       importOpmlWithToasts: vi.fn(),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -965,6 +977,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const feedsHeading = document.getElementById('feeds-heading');
     expect(feedsHeading).not.toBeNull();
     expect(document.activeElement).toBe(feedsHeading);
+    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith('admin', 'feed-1', {
+      type: 'delete',
+    });
   });
 
   it('restores focus to Delete when a batch delete request fails and keeps selection intact', async () => {

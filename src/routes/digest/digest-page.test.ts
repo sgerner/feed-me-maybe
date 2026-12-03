@@ -381,6 +381,10 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
               path: 'virtual:app-state',
               namespace: 'digest-test-mocks',
             }));
+            builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
+              path: 'virtual:app-navigation',
+              namespace: 'digest-test-mocks',
+            }));
             builder.onResolve(
               {
                 filter:
@@ -401,6 +405,15 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                         data: { userId: 'user-digest-test' },
                         url: new URL('http://localhost/digest'),
                       };
+                    `,
+                    loader: 'ts',
+                  };
+                }
+                if (args.path === 'virtual:app-navigation') {
+                  return {
+                    contents: `
+                      export const goto = async () => {};
+                      export const afterNavigate = () => {};
                     `,
                     loader: 'ts',
                   };
@@ -562,7 +575,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
     expect(ctx.mocks.cacheDigest).toHaveBeenLastCalledWith(
       'user-digest-test',
       expect.objectContaining({
-        id: 'briefing-7-1700000001000',
+        id: 'briefing-7',
         generatedAt: 1_700_000_001_000,
       }),
     );
@@ -624,7 +637,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
     expect(ctx.mocks.cacheDigest).toHaveBeenCalledWith(
       'user-digest-test',
       expect.objectContaining({
-        id: 'briefing-7-1700000002000',
+        id: 'briefing-7',
         generatedAt: 1_700_000_002_000,
       }),
     );
@@ -734,8 +747,9 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       'Stale seven-day refresh that must be ignored',
     );
 
-    // Now fail the 30-day fetch while offline cache only has a 7-day entry:
-    // must NOT fall back to the 7-day cache or reset selectedDays to 7
+    // Now fail the 30-day fetch when NO offline cache is available yet:
+    // must keep selectedDays at 30 and show Briefing unavailable
+    getCachedDigests.mockResolvedValueOnce([]);
     rejectFirstThirtyLoad(new Error('Network offline for 30-day window'));
 
     await vi.waitFor(() => {

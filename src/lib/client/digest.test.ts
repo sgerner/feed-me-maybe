@@ -168,8 +168,12 @@ describe('client digest helpers', () => {
     const normalized = briefingFromLegacy(legacy);
     expect(normalized.activeFeeds).toEqual([
       { feedId: 'feed-a', title: 'Engineering Blog', count: 2 },
-      { feedId: 'Engineering Blog-1', title: 'Engineering Blog', count: 1 },
-      { feedId: '   -2', title: 'Unknown Feed', count: 1 },
+      {
+        feedId: 'legacy-feed:1:Engineering Blog',
+        title: 'Engineering Blog',
+        count: 1,
+      },
+      { feedId: 'legacy-feed:2:Unknown Feed', title: 'Unknown Feed', count: 1 },
     ]);
   });
 

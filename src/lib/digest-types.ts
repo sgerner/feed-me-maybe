@@ -9,6 +9,8 @@ export type DigestArticle = {
   read: number;
   saved: number;
   hidden: number;
+  author?: string | null;
+  summary?: string | null;
 };
 
 export type DigestCluster = {
@@ -65,6 +67,7 @@ export type DigestHistoryEntry = {
   totalArticles: number;
   deduplicatedArticles: number;
   signature: string;
+  source?: 'ai' | 'empty' | 'fallback';
 };
 
 export const WEEKLY_DIGEST_LIMIT = 60;
@@ -101,13 +104,15 @@ export function inferDigestSynthesisStatus(data: {
   ) {
     return data.synthesisStatus;
   }
+  const hasCount =
+    typeof data.totalArticles === 'number' || Array.isArray(data.allArticles);
   const count =
     typeof data.totalArticles === 'number'
       ? data.totalArticles
       : Array.isArray(data.allArticles)
         ? data.allArticles.length
         : 0;
-  if (count <= 0) return 'empty';
+  if (hasCount && count <= 0) return 'empty';
   if (data.aiGenerated) return 'ai';
   return data.aiEnabled ? 'fallback' : 'heuristic';
 }

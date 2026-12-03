@@ -28,6 +28,11 @@ import {
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 import {
+  DEFAULT_OFFLINE_LIMITS,
+  type OfflineDigest,
+  type OfflineJsonValue,
+} from '#lib/offline/types.ts';
+import {
   WEEKLY_DIGEST_LIMIT,
   type CalmDailyBriefing as SharedCalmDailyBriefing,
   type DigestArticle,
@@ -153,6 +158,8 @@ type DigestCachePayload = {
   generatedAt: number;
   windowDays: number;
   raw: WeeklyDigestRaw;
+  articleIds?: string[];
+  inclusionCounts?: DigestInclusionCounts;
   source?: 'ai' | 'empty' | 'fallback';
   aiAttempted?: boolean;
   configRevision?: string;
@@ -293,6 +300,81 @@ function normalizeDigestArticleRow(
   return {
     ...article,
     summary: resolveArticleSummary(row),
+  };
+}
+
+function normalizeSavedIssueArticleIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ordered.push(trimmed);
+  }
+  return ordered;
+}
+
+function loadSavedIssueArticles(
+  db: ReturnType<typeof getDb>,
+  articleIds: readonly string[],
+): DigestArticleRow[] {
+  const orderedIds = normalizeSavedIssueArticleIds(articleIds) ?? [];
+  if (orderedIds.length === 0) return [];
+  const select = `${buildFeedArticleSelect()} WHERE a.id IN (SELECT value FROM json_each(?))`;
+  const rows = db
+    .prepare(select)
+    .all(JSON.stringify(orderedIds)) as DigestQueryArticleRow[];
+  const byId = new Map<string, DigestArticleRow>();
+  for (const row of rows) {
+    byId.set(row.id, normalizeDigestArticleRow(row));
+  }
+  const ordered: DigestArticleRow[] = [];
+  for (const id of orderedIds) {
+    const article = byId.get(id);
+    if (article) ordered.push(article);
+  }
+  return ordered;
+}
+
+function overlaySavedIssueInclusionCounts(
+  allArticles: DigestArticleRow[],
+  representativeCount: number,
+  stored?: Partial<DigestInclusionCounts> | null,
+): DigestInclusionCounts {
+  const excludedThumbsDown = Math.max(
+    0,
+    Number(stored?.excludedThumbsDown) || 0,
+  );
+  const excludedRejected = Math.max(0, Number(stored?.excludedRejected) || 0);
+  const excludedHiddenUnread = Math.max(
+    0,
+    Number(stored?.excludedHiddenUnread) || 0,
+  );
+  const storedExcluded = Number(stored?.excludedArticles);
+  const excludedArticles = Number.isFinite(storedExcluded)
+    ? Math.max(0, storedExcluded)
+    : excludedThumbsDown + excludedRejected + excludedHiddenUnread;
+  return {
+    windowArticles: allArticles.length + excludedArticles,
+    eligibleArticles: allArticles.length,
+    excludedArticles,
+    excludedThumbsDown,
+    excludedRejected,
+    excludedHiddenUnread,
+    visibleUnread: allArticles.filter(
+      (article) => !article.read && !article.hidden,
+    ).length,
+    hiddenRead: allArticles.filter((article) =>
+      Boolean(article.read && article.hidden),
+    ).length,
+    read: allArticles.filter((article) => Boolean(article.read)).length,
+    unread: allArticles.filter((article) => !article.read).length,
+    saved: allArticles.filter((article) => Boolean(article.saved)).length,
+    duplicateArticles: Math.max(0, allArticles.length - representativeCount),
+    deduplicatedArticles: representativeCount,
   };
 }
 
@@ -605,14 +687,64 @@ function loadCache(
   }
 }
 
+function isPreservedAiCachePayload(cache: DigestCachePayload | null): boolean {
+  if (!cache?.raw) return false;
+  if (cache.source === 'ai') return true;
+  if (cache.source === 'fallback' || cache.source === 'empty') return false;
+  const headline = toText(cache.raw.headline);
+  return (
+    Boolean(headline) &&
+    headline !== 'A calm look at your reading' &&
+    headline !== 'Calm Daily Briefing'
+  );
+}
+
+function isPreservedAiHistoryEntry(entry: DigestHistoryEntry): boolean {
+  if (entry.source === 'ai') return true;
+  if (entry.source === 'fallback' || entry.source === 'empty') return false;
+  const headline = toText(entry.headline);
+  return (
+    Boolean(headline) &&
+    headline !== 'A calm look at your reading' &&
+    headline !== 'Calm Daily Briefing'
+  );
+}
+
+function fallbackHistorySignature(entry: {
+  generatedAt: number;
+  windowDays: number;
+  headline: string;
+  totalArticles: number;
+  deduplicatedArticles: number;
+}): string {
+  return `legacy-${crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        generatedAt: entry.generatedAt,
+        windowDays: entry.windowDays,
+        headline: entry.headline,
+        totalArticles: entry.totalArticles,
+        deduplicatedArticles: entry.deduplicatedArticles,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 24)}`;
+}
+
 function saveCache(
   db: ReturnType<typeof getDb>,
   key: string,
   cache: DigestCachePayload,
+  options?: { preserveExistingAi?: boolean },
 ): void {
   if (cache.source === 'fallback') {
     const existing = loadCache(db, key);
-    if (existing?.signature === cache.signature && existing.source === 'ai') {
+    if (
+      existing &&
+      isPreservedAiCachePayload(existing) &&
+      (existing.signature === cache.signature || options?.preserveExistingAi)
+    ) {
       return;
     }
   }
@@ -630,23 +762,56 @@ function loadHistory(db: ReturnType<typeof getDb>): DigestHistoryEntry[] {
   try {
     const parsed = JSON.parse(row.value);
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is DigestHistoryEntry =>
-        Boolean(item && typeof item === 'object'),
-      )
-      .map((item) => ({
-        generatedAt: Number(item.generatedAt) || 0,
-        windowDays: normalizeWindowDays(Number(item.windowDays)),
-        headline: clipText(item.headline, 100) || 'Calm Daily Briefing',
-        totalArticles: Math.max(0, Number(item.totalArticles) || 0),
-        deduplicatedArticles: Math.max(
-          0,
-          Number(item.deduplicatedArticles) || 0,
-        ),
-        signature: typeof item.signature === 'string' ? item.signature : '',
-      }))
-      .filter((item) => item.generatedAt > 0)
-      .slice(0, CALM_BRIEFING_HISTORY_LIMIT);
+    const bySignature = new Map<string, DigestHistoryEntry>();
+    for (const rawItem of parsed) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Partial<DigestHistoryEntry>;
+      const generatedAt = Number(item.generatedAt) || 0;
+      if (generatedAt <= 0) continue;
+      const windowDays = normalizeWindowDays(Number(item.windowDays));
+      const headline = clipText(item.headline, 100) || 'Calm Daily Briefing';
+      const totalArticles = Math.max(0, Number(item.totalArticles) || 0);
+      const deduplicatedArticles = Math.max(
+        0,
+        Number(item.deduplicatedArticles) || 0,
+      );
+      const source =
+        item.source === 'ai' ||
+        item.source === 'empty' ||
+        item.source === 'fallback'
+          ? item.source
+          : undefined;
+      const rawSignature =
+        typeof item.signature === 'string' ? item.signature.trim() : '';
+      const signature =
+        rawSignature ||
+        fallbackHistorySignature({
+          generatedAt,
+          windowDays,
+          headline,
+          totalArticles,
+          deduplicatedArticles,
+        });
+      const normalized: DigestHistoryEntry = {
+        generatedAt,
+        windowDays,
+        headline,
+        totalArticles,
+        deduplicatedArticles,
+        signature,
+        ...(source ? { source } : {}),
+      };
+      const existing = bySignature.get(signature);
+      if (!existing) {
+        bySignature.set(signature, normalized);
+      } else if (
+        !isPreservedAiHistoryEntry(existing) &&
+        isPreservedAiHistoryEntry(normalized)
+      ) {
+        bySignature.set(signature, normalized);
+      }
+    }
+    return [...bySignature.values()].slice(0, CALM_BRIEFING_HISTORY_LIMIT);
   } catch {
     return [];
   }
@@ -656,9 +821,24 @@ function saveHistory(
   db: ReturnType<typeof getDb>,
   entry: DigestHistoryEntry,
 ): DigestHistoryEntry[] {
+  const existing = loadHistory(db);
+  const normalizedSignature =
+    entry.signature.trim() || fallbackHistorySignature(entry);
+  if (entry.source === 'fallback' || entry.source === 'empty') {
+    const matching = existing.find(
+      (item) => item.signature === normalizedSignature,
+    );
+    if (matching && isPreservedAiHistoryEntry(matching)) {
+      return existing;
+    }
+  }
+  const normalizedEntry: DigestHistoryEntry = {
+    ...entry,
+    signature: normalizedSignature,
+  };
   const history = [
-    entry,
-    ...loadHistory(db).filter((item) => item.signature !== entry.signature),
+    normalizedEntry,
+    ...existing.filter((item) => item.signature !== normalizedSignature),
   ].slice(0, CALM_BRIEFING_HISTORY_LIMIT);
   db.prepare(
     'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
@@ -714,6 +894,10 @@ function normalizeStoryList(
     .slice(0, 5);
 }
 
+function normalizeThemeNameKey(name: string): string {
+  return name.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export function normalizeCalmBriefingResponse(
   raw: unknown,
   allowedArticleIds?: ReadonlySet<string>,
@@ -736,39 +920,54 @@ export function normalizeCalmBriefingResponse(
   ) {
     return null;
   }
-  const themes = Array.isArray(data.themes)
-    ? data.themes
-        .map((theme) => {
-          if (!theme || typeof theme !== 'object' || Array.isArray(theme)) {
-            return null;
+  const mergedThemes = new Map<string, WeeklyDigestRawTheme>();
+  if (Array.isArray(data.themes)) {
+    for (const theme of data.themes) {
+      if (!theme || typeof theme !== 'object' || Array.isArray(theme)) {
+        continue;
+      }
+      const item = theme as Record<string, unknown>;
+      if (
+        typeof item.name !== 'string' ||
+        typeof item.summary !== 'string' ||
+        !Array.isArray(item.articleIds) ||
+        item.articleIds.some((id) => typeof id !== 'string')
+      ) {
+        continue;
+      }
+      const name = clipText(item.name, 80);
+      if (!isValidThemeText(name)) continue;
+      const summary = clipText(item.summary, 220);
+      const validIds = item.articleIds
+        .map((id) => id.trim())
+        .filter((id) => id && (!allowedArticleIds || allowedArticleIds.has(id)))
+        .filter((id, index, ids) => ids.indexOf(id) === index);
+      if (validIds.length === 0) continue;
+
+      const key = normalizeThemeNameKey(name);
+      const existing = mergedThemes.get(key);
+      if (existing) {
+        if (!existing.summary && summary) {
+          existing.summary = summary;
+        }
+        for (const id of validIds) {
+          if (existing.articleIds.length >= 4) break;
+          if (!existing.articleIds.includes(id)) {
+            existing.articleIds.push(id);
           }
-          const item = theme as Record<string, unknown>;
-          if (
-            typeof item.name !== 'string' ||
-            typeof item.summary !== 'string' ||
-            !Array.isArray(item.articleIds) ||
-            item.articleIds.some((id) => typeof id !== 'string')
-          ) {
-            return null;
-          }
-          const name = clipText(item.name, 80);
-          if (!isValidThemeText(name)) return null;
-          const articleIds = item.articleIds
-            .map((id) => id.trim())
-            .filter(
-              (id) => id && (!allowedArticleIds || allowedArticleIds.has(id)),
-            )
-            .filter((id, index, ids) => ids.indexOf(id) === index)
-            .slice(0, 4);
-          if (articleIds.length < 2) return null;
-          return {
-            name,
-            summary: clipText(item.summary, 220),
-            articleIds,
-          };
-        })
-        .filter(Boolean)
-    : [];
+        }
+      } else {
+        mergedThemes.set(key, {
+          name,
+          summary,
+          articleIds: validIds.slice(0, 4),
+        });
+      }
+    }
+  }
+  const themes = [...mergedThemes.values()].filter(
+    (theme) => theme.articleIds.length >= 2,
+  );
 
   const topSignal = normalizeStoryList(data.topSignal, allowedArticleIds);
   const worthYourTime = normalizeStoryList(
@@ -1229,10 +1428,12 @@ function resolveThemes(
   themes: WeeklyDigestRawTheme[],
   articleMap: Map<string, FeedArticleRow>,
 ): WeeklyDigestTheme[] {
-  const resolved: WeeklyDigestTheme[] = [];
+  const resolvedByKey = new Map<string, WeeklyDigestTheme>();
 
   for (const theme of themes) {
-    const articles = theme.articleIds
+    if (!theme || typeof theme !== 'object') continue;
+    const rawIds = Array.isArray(theme.articleIds) ? theme.articleIds : [];
+    const articles = rawIds
       .map((id) => articleMap.get(toText(id)))
       .filter((article): article is FeedArticleRow => Boolean(article));
 
@@ -1241,14 +1442,38 @@ function resolveThemes(
     const name = clipText(theme.name, 80);
     if (!isValidThemeText(name)) continue;
 
-    resolved.push({
+    const summary = clipText(theme.summary, 220);
+    const key = normalizeThemeNameKey(name);
+    const existing = resolvedByKey.get(key);
+    if (existing) {
+      if (!existing.summary && summary) {
+        existing.summary = summary;
+      }
+      const seenIds = new Set(existing.articles.map((item) => item.id));
+      for (const article of articles) {
+        if (seenIds.has(article.id)) continue;
+        seenIds.add(article.id);
+        existing.articles.push(article);
+      }
+      continue;
+    }
+
+    const dedupedArticles: FeedArticleRow[] = [];
+    const seenIds = new Set<string>();
+    for (const article of articles) {
+      if (seenIds.has(article.id)) continue;
+      seenIds.add(article.id);
+      dedupedArticles.push(article);
+    }
+
+    resolvedByKey.set(key, {
       name,
-      summary: clipText(theme.summary, 220),
-      articles,
+      summary,
+      articles: dedupedArticles,
     });
   }
 
-  return resolved;
+  return [...resolvedByKey.values()];
 }
 
 function deriveActiveFeeds(
@@ -1942,7 +2167,7 @@ export async function getWeeklyDigestArticles(
     ? isEmptyWindow || matchingCache.source === 'empty'
       ? matchingCache
       : aiState.enabled
-        ? matchingCache.source === 'ai' || cachedFallbackIsFresh
+        ? isPreservedAiCachePayload(matchingCache) || cachedFallbackIsFresh
           ? matchingCache
           : null
         : matchingCache.source === 'fallback'
@@ -1962,7 +2187,7 @@ export async function getWeeklyDigestArticles(
       true,
       cached.generatedAt,
       aiState.enabled,
-      !isEmptyWindow && cached.source === 'ai',
+      !isEmptyWindow && isPreservedAiCachePayload(cached),
       inclusionCounts,
       clusters,
       history,
@@ -2021,26 +2246,35 @@ export async function getWeeklyDigestArticles(
     const isStaleFallbackRevision =
       source === 'fallback' &&
       currentAiState.configRevision !== aiState.configRevision;
+    if (!isStaleFallbackRevision) {
+      saveCache(
+        db,
+        cacheKey(windowDays),
+        {
+          signature,
+          generatedAt: now,
+          windowDays,
+          raw,
+          articleIds: allArticles.map((article) => article.id),
+          inclusionCounts,
+          source,
+          aiAttempted: aiState.enabled,
+          configRevision: aiState.configRevision,
+        },
+        { preserveExistingAi: forceRefresh },
+      );
+    }
     const existingCache = loadCache(db, cacheKey(windowDays));
+    const latestHistory = loadHistory(db);
     const preservesExistingAiBriefing = Boolean(
       isStaleFallbackRevision ||
       (source === 'fallback' &&
-        existingCache?.signature === signature &&
-        existingCache.source === 'ai'),
+        ((existingCache?.signature === signature &&
+          isPreservedAiCachePayload(existingCache)) ||
+          (aiState.enabled && latestHistory.some(isPreservedAiHistoryEntry)))),
     );
-    if (!isStaleFallbackRevision) {
-      saveCache(db, cacheKey(windowDays), {
-        signature,
-        generatedAt: now,
-        windowDays,
-        raw,
-        source,
-        aiAttempted: aiState.enabled,
-        configRevision: aiState.configRevision,
-      });
-    }
     const nextHistory = preservesExistingAiBriefing
-      ? loadHistory(db)
+      ? latestHistory
       : saveHistory(db, {
           generatedAt: now,
           windowDays,
@@ -2048,6 +2282,7 @@ export async function getWeeklyDigestArticles(
           totalArticles: allArticles.length,
           deduplicatedArticles: representatives.length,
           signature,
+          source,
         });
 
     return buildDigestResult(
@@ -2155,6 +2390,177 @@ function findNeighborsInIds(
   };
 }
 
+function hydrateCachedDigestResult(
+  db: ReturnType<typeof getDb>,
+  cached: DigestCachePayload,
+  windowDays: number,
+  aiEnabled: boolean,
+  history: DigestHistoryEntry[],
+): WeeklyDigestResult {
+  const windowEnd =
+    Number.isFinite(cached.generatedAt) && cached.generatedAt > 0
+      ? cached.generatedAt
+      : Date.now();
+  const windowStart = windowEnd - windowDays * DAY_MS;
+  const savedArticleIds = normalizeSavedIssueArticleIds(cached.articleIds);
+  let allArticles: DigestArticleRow[];
+  let inclusionCounts: DigestInclusionCounts;
+  let representatives: FeedArticleRow[];
+  let clusters: DigestCluster[];
+
+  if (savedArticleIds !== undefined) {
+    allArticles = loadSavedIssueArticles(db, savedArticleIds);
+    ({ representatives, clusters } = deduplicateDigestArticles(allArticles));
+    inclusionCounts = overlaySavedIssueInclusionCounts(
+      allArticles,
+      representatives.length,
+      cached.inclusionCounts,
+    );
+  } else {
+    const windowArticles = queryWindowDigestArticles(
+      db,
+      windowStart,
+      windowEnd,
+    );
+    const explicitlyHiddenIds = getExplicitlyHiddenArticleIds(
+      db,
+      windowArticles,
+    );
+    allArticles = windowArticles.filter(
+      (article) =>
+        !article.cleared_at &&
+        !article.thumbs_down &&
+        !article.rejected &&
+        (!article.hidden ||
+          (Boolean(article.read) && !explicitlyHiddenIds.has(article.id))),
+    );
+    ({ representatives, clusters } = deduplicateDigestArticles(allArticles));
+    inclusionCounts = getInclusionCounts(
+      windowArticles,
+      allArticles,
+      representatives.length,
+      explicitlyHiddenIds,
+    );
+  }
+
+  return buildDigestResult(
+    cached.raw,
+    allArticles,
+    windowStart,
+    windowEnd,
+    windowEnd,
+    windowDays,
+    true,
+    windowEnd,
+    aiEnabled,
+    isPreservedAiCachePayload(cached),
+    inclusionCounts,
+    clusters,
+    history,
+  );
+}
+
+/**
+ * Hydrates cached briefings from SQLite `app_settings` for offline snapshot sync
+ * without ever invoking AI synthesis or network calls.
+ */
+export function getCachedOfflineDigests(
+  limit = DEFAULT_OFFLINE_LIMITS.digests,
+): OfflineDigest[] {
+  const maxDigests = Math.max(0, Math.floor(limit));
+  if (maxDigests === 0) return [];
+  const db = getDb();
+  const rows = db
+    .prepare(
+      "SELECT key, value, updated_at FROM app_settings WHERE key = ? OR key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC",
+    )
+    .all(WEEKLY_DIGEST_CACHE_KEY) as Array<{
+    key: string;
+    value: string;
+    updated_at: number;
+  }>;
+  if (rows.length === 0) return [];
+
+  const byWindow = new Map<
+    number,
+    { cached: DigestCachePayload; updatedAt: number }
+  >();
+  for (const row of rows) {
+    let windowDays: number;
+    if (row.key === WEEKLY_DIGEST_CACHE_KEY) {
+      windowDays = WEEKLY_DIGEST_WINDOW_DAYS;
+    } else if (row.key.startsWith('weekly_digest_cache:')) {
+      const suffix = row.key.slice('weekly_digest_cache:'.length);
+      if (!/^\d+$/.test(suffix)) continue;
+      const parsedDays = Number(suffix);
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < CALM_BRIEFING_MIN_DAYS ||
+        parsedDays > CALM_BRIEFING_MAX_DAYS
+      ) {
+        continue;
+      }
+      windowDays = parsedDays;
+    } else {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(row.value) as DigestCachePayload;
+      if (!parsed?.raw || typeof parsed.raw !== 'object') continue;
+      if (parsed.source === 'empty') continue;
+      const existing = byWindow.get(windowDays);
+      if (!existing) {
+        byWindow.set(windowDays, { cached: parsed, updatedAt: row.updated_at });
+      } else if (
+        !isPreservedAiCachePayload(existing.cached) &&
+        isPreservedAiCachePayload(parsed)
+      ) {
+        byWindow.set(windowDays, { cached: parsed, updatedAt: row.updated_at });
+      }
+    } catch {
+      // Ignore malformed cache entries.
+    }
+  }
+
+  if (byWindow.size === 0) return [];
+  const orderedWindows = [...byWindow.entries()].sort(([, left], [, right]) => {
+    const aiDiff =
+      Number(isPreservedAiCachePayload(right.cached)) -
+      Number(isPreservedAiCachePayload(left.cached));
+    if (aiDiff !== 0) return aiDiff;
+    const genDiff =
+      (Number(right.cached.generatedAt) || 0) -
+      (Number(left.cached.generatedAt) || 0);
+    if (genDiff !== 0) return genDiff;
+    return right.updatedAt - left.updatedAt;
+  });
+  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
+  const history = loadHistory(db);
+  const digests: OfflineDigest[] = [];
+
+  for (const [windowDays, { cached }] of orderedWindows) {
+    if (digests.length >= maxDigests) break;
+    const hydrated = hydrateCachedDigestResult(
+      db,
+      cached,
+      windowDays,
+      aiState.enabled,
+      history,
+    );
+    if (hydrated.totalArticles === 0 || hydrated.synthesisStatus === 'empty') {
+      continue;
+    }
+    digests.push({
+      id: `briefing-${windowDays}`,
+      generatedAt: hydrated.generatedAt,
+      payload: JSON.parse(JSON.stringify(hydrated)) as OfflineJsonValue,
+    });
+  }
+
+  return digests;
+}
+
 /**
  * Resolves section neighbors from an already-cached digest in SQLite without
  * ever triggering AI synthesis or network calls.
@@ -2164,19 +2570,26 @@ export function getCachedDigestNeighbors(
   requestedWindowDays?: number | null,
 ): { previous: string | null; next: string | null } {
   const db = getDb();
-  const caches: DigestCachePayload[] = [];
+  const caches: Array<{ cached: DigestCachePayload; windowDays: number }> = [];
 
-  if (
-    typeof requestedWindowDays === 'number' &&
-    Number.isInteger(requestedWindowDays) &&
-    requestedWindowDays >= CALM_BRIEFING_MIN_DAYS &&
-    requestedWindowDays <= CALM_BRIEFING_MAX_DAYS
-  ) {
+  if (requestedWindowDays !== undefined && requestedWindowDays !== null) {
+    if (
+      typeof requestedWindowDays !== 'number' ||
+      !Number.isInteger(requestedWindowDays) ||
+      requestedWindowDays < CALM_BRIEFING_MIN_DAYS ||
+      requestedWindowDays > CALM_BRIEFING_MAX_DAYS
+    ) {
+      return { previous: null, next: null };
+    }
     const exact = loadCache(db, cacheKey(requestedWindowDays));
-    if (exact) caches.push(exact);
+    if (exact?.raw) {
+      caches.push({ cached: exact, windowDays: requestedWindowDays });
+    }
   } else {
     const primary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
-    if (primary) caches.push(primary);
+    if (primary?.raw) {
+      caches.push({ cached: primary, windowDays: WEEKLY_DIGEST_WINDOW_DAYS });
+    }
     const otherRows = db
       .prepare(
         "SELECT value FROM app_settings WHERE key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC LIMIT 5",
@@ -2185,53 +2598,24 @@ export function getCachedDigestNeighbors(
     for (const row of otherRows) {
       try {
         const parsed = JSON.parse(row.value) as DigestCachePayload;
-        if (parsed?.raw) caches.push(parsed);
+        if (parsed?.raw) {
+          caches.push({
+            cached: parsed,
+            windowDays: normalizeWindowDays(parsed.windowDays),
+          });
+        }
       } catch {
         // Ignore malformed cache entries.
       }
     }
   }
 
-  for (const cached of caches) {
-    if (!cached?.raw) continue;
-    const windowDays = normalizeWindowDays(cached.windowDays);
-    const windowEnd = Number.isFinite(cached.generatedAt)
-      ? cached.generatedAt
-      : Date.now();
-    const windowStart = windowEnd - windowDays * DAY_MS;
-    const windowArticles = queryWindowDigestArticles(
+  for (const { cached, windowDays } of caches) {
+    const digestResult = hydrateCachedDigestResult(
       db,
-      windowStart,
-      windowEnd,
-    );
-    const allArticles = windowArticles.filter(
-      (article) =>
-        !article.cleared_at &&
-        !article.thumbs_down &&
-        !article.rejected &&
-        (!article.hidden ||
-          (Boolean(article.read) && !hasExplicitHide(article.id))),
-    );
-    const { representatives, clusters } =
-      deduplicateDigestArticles(allArticles);
-    const inclusionCounts = getInclusionCounts(
-      windowArticles,
-      allArticles,
-      representatives.length,
-    );
-    const digestResult = buildDigestResult(
-      cached.raw,
-      allArticles,
-      windowStart,
-      windowEnd,
-      windowEnd,
+      cached,
       windowDays,
-      true,
-      windowEnd,
       false,
-      cached.source === 'ai',
-      inclusionCounts,
-      clusters,
       [],
     );
 
