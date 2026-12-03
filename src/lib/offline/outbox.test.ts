@@ -921,4 +921,122 @@ describe('offline mutation outbox', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('syncs crawled bodies into IndexedDB after an offline interval even when reconnecting while hidden', async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const addListener = (type: string, cb: EventListener) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(cb);
+    };
+    const removeListener = (type: string, cb: EventListener) => {
+      listeners.get(type)?.delete(cb);
+    };
+
+    const docState = { visibilityState: 'visible' as 'visible' | 'hidden' };
+    const navState = { onLine: true };
+
+    vi.stubGlobal('window', {
+      addEventListener: addListener,
+      removeEventListener: removeListener,
+      dispatchEvent: (event: Event) => {
+        for (const cb of listeners.get(event.type) ?? []) cb(event);
+        return true;
+      },
+    });
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return docState.visibilityState;
+      },
+      addEventListener: addListener,
+      removeEventListener: removeListener,
+    });
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return navState.onLine;
+      },
+    });
+
+    try {
+      let crawledOnServer = false;
+      const cleanup = installOfflineSync('offline-interval-scope', {
+        fetchImpl: async (input) => {
+          expect(String(input)).toBe('/api/offline/articles');
+          return Response.json({
+            articles: [
+              {
+                id: 'interval-crawl-1',
+                url: 'https://example.com/posts/interval-crawl-1',
+                title: 'Interval Crawl Story',
+                summary: 'Short RSS teaser.',
+                content: crawledOnServer
+                  ? '<article><h2 id="user-content-overview">Overview</h2><pre><code>&lt;T extends Record&lt;string, number&gt;&gt;</code></pre><p>Full crawled publisher body synced after reconnect.</p></article>'
+                  : '<p>Short RSS teaser. Verbose boilerplate tail before selector cleanup.</p>',
+                body_origin: crawledOnServer ? 'crawled' : 'summary',
+                feed_site_url: 'https://example.com/',
+                read: false,
+                saved: false,
+              },
+            ],
+            savedArticles: [],
+          });
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(await getCachedArticles('offline-interval-scope')).toMatchObject([
+        {
+          id: 'interval-crawl-1',
+          body_origin: 'summary',
+          content:
+            '<p>Short RSS teaser. Verbose boilerplate tail before selector cleanup.</p>',
+        },
+      ]);
+
+      // Go offline and hide tab while the server completes the background crawl
+      navState.onLine = false;
+      docState.visibilityState = 'hidden';
+      for (const cb of listeners.get('offline') ?? []) {
+        cb(new Event('offline'));
+      }
+      for (const cb of listeners.get('visibilitychange') ?? []) {
+        cb(new Event('visibilitychange'));
+      }
+
+      crawledOnServer = true;
+
+      // Reconnect while still hidden (within 5-minute snapshot throttle window), then return to foreground
+      navState.onLine = true;
+      for (const cb of listeners.get('online') ?? []) {
+        cb(new Event('online'));
+      }
+      docState.visibilityState = 'visible';
+      for (const cb of listeners.get('visibilitychange') ?? []) {
+        cb(new Event('visibilitychange'));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const synced = await getCachedArticles('offline-interval-scope');
+      expect(synced).toMatchObject([
+        {
+          id: 'interval-crawl-1',
+          body_origin: 'crawled',
+          feed_site_url: 'https://example.com/',
+          content:
+            '<article><h2 id="user-content-overview">Overview</h2><pre><code>&lt;T extends Record&lt;string, number&gt;&gt;</code></pre><p>Full crawled publisher body synced after reconnect.</p></article>',
+        },
+      ]);
+
+      const { renderContent } = await import('#lib/utils/format.ts');
+      expect(renderContent(synced[0]!.content, synced[0]!.url)).toBe(
+        renderContent(
+          '<article><h2 id="user-content-overview">Overview</h2><pre><code>&lt;T extends Record&lt;string, number&gt;&gt;</code></pre><p>Full crawled publisher body synced after reconnect.</p></article>',
+          'https://example.com/posts/interval-crawl-1',
+        ),
+      );
+
+      cleanup();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
