@@ -24,6 +24,8 @@ export interface DiscoveredFeedLinkResult {
   linkTitle?: string;
   mimeType: string;
   format: FeedFormat;
+  useProxy?: boolean;
+  autoEnabledProxy?: boolean;
   fetchResult: FetchResult;
 }
 
@@ -1266,6 +1268,7 @@ export async function fetchFeed(
     etag?: string;
     lastModified?: string;
     proxyBaseUrl?: string;
+    fallbackProxyBaseUrl?: string;
     discover?: boolean;
     deadline?: AbortSignal;
   } = {},
@@ -1301,7 +1304,7 @@ export async function fetchFeed(
     const headers: Record<string, string> = {
       'User-Agent': 'FeedMeMaybe/1.0 RSS Reader',
       Accept:
-        'application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml' +
+        'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml' +
         (options.discover
           ? ', text/html;q=0.8, application/xhtml+xml;q=0.8'
           : ''),
@@ -1378,7 +1381,6 @@ export async function fetchFeed(
           finalUrl,
         ) || finalUrl;
       const seenNormalizedUrls = new Set<string>();
-      const normalizedFinalUrl = normalizeFeedSourceUrl(finalUrl);
       const candidates: Array<{
         url: string;
         linkTitle?: string;
@@ -1397,10 +1399,11 @@ export async function fetchFeed(
         const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
         if (!rel.includes('alternate') || !DISCOVERY_LINK_MIME_TYPES.has(type))
           continue;
-        const candidate = safeHttpUrl(attrs.href, base);
+        const rawHref = attrs.href?.trim() || '';
+        if (!rawHref) continue;
+        const candidate = safeHttpUrl(rawHref, base);
         if (!candidate) continue;
         const normalizedCandidate = normalizeFeedSourceUrl(candidate);
-        if (normalizedCandidate === normalizedFinalUrl) continue;
         sawAdvertisedLink = true;
         try {
           validatePublicUrl(candidate);
@@ -1437,10 +1440,34 @@ export async function fetchFeed(
             overallDeadline,
             AbortSignal.timeout(15000),
           ]);
-          const candidateResult = await fetchFeed(candidate.url, {
+          let candidateUseProxy = Boolean(options.proxyBaseUrl);
+          let candidateAutoEnabledProxy = false;
+          let candidateResult = await fetchFeed(candidate.url, {
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
           });
+          if (
+            (!candidateResult.success || !candidateResult.subscriptionUrl) &&
+            !options.proxyBaseUrl &&
+            options.fallbackProxyBaseUrl &&
+            !overallDeadline.aborted &&
+            candidateResult.errorCode !== 'invalid_url' &&
+            candidateResult.errorCode !== 'private_network'
+          ) {
+            const proxyDeadline = AbortSignal.any([
+              overallDeadline,
+              AbortSignal.timeout(15000),
+            ]);
+            const proxiedResult = await fetchFeed(candidate.url, {
+              deadline: proxyDeadline,
+              proxyBaseUrl: options.fallbackProxyBaseUrl,
+            });
+            if (proxiedResult.success && proxiedResult.subscriptionUrl) {
+              candidateResult = proxiedResult;
+              candidateUseProxy = true;
+              candidateAutoEnabledProxy = true;
+            }
+          }
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
             return null;
           }
@@ -1451,6 +1478,8 @@ export async function fetchFeed(
             format:
               candidateResult.format ??
               inferFeedFormatFromMimeType(candidate.mimeType),
+            useProxy: candidateUseProxy,
+            autoEnabledProxy: candidateAutoEnabledProxy,
             fetchResult: candidateResult,
           };
         },
