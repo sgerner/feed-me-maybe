@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
@@ -121,6 +122,17 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   if (savedOnly) {
     let savedWhere = 'a.saved = 1';
     const savedParams: unknown[] = [];
+    const hideReasonExpr = buildOptionalHideReasonExpression('a');
+    const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
+    const savedSelectColumns = `
+      a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url, a.categories,
+      a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.rejected,
+      a.thumbs_up, a.thumbs_down, a.cleared_at,
+      (${hideReasonExpr}) as hide_reason,
+      (${stateChangedExpr}) as state_changed_at,
+      f.title as feed_title, f.category as feed_category,
+      f.open_mode as feed_open_mode, f.enabled as feed_enabled
+    `;
 
     if (feedId) {
       savedWhere += ' AND a.feed_id = ?';
@@ -138,10 +150,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       const articles = db
         .prepare(
           `
-          SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-                 a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-                 a.thumbs_up, a.thumbs_down,
-                 f.title as feed_title, f.open_mode as feed_open_mode
+          SELECT ${savedSelectColumns}
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
@@ -173,11 +182,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const rows = db
       .prepare(
         `
-        SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-               a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-               a.thumbs_up, a.thumbs_down,
-               ${savedTsExpr} AS _cursor_ts,
-               f.title as feed_title, f.open_mode as feed_open_mode
+        SELECT ${savedSelectColumns},
+               ${savedTsExpr} AS _cursor_ts
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}

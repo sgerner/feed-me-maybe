@@ -33,8 +33,12 @@ import {
   type ArticleSort,
 } from '#lib/server/ranking.ts';
 import {
+  appendSearchFilterClauses,
+  EMPTY_SEARCH_QUERY_MESSAGE,
   findSearchNeighbors,
-  normalizeFtsSearchQuery,
+  parseSearchQuery,
+  SearchQueryError,
+  type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 
 export type { ArticleNeighbors };
@@ -489,45 +493,45 @@ function queryRecoveryNeighbors(
     q?: string;
   },
 ): ArticleNeighbors {
-  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
-  if (options.q !== undefined) {
+  let parsedSearch: ParsedSearchQuery | null = null;
+  if (options.q !== undefined && options.q.trim() !== '') {
     try {
-      normalizedSearch = normalizeFtsSearchQuery(options.q);
-    } catch {
+      parsedSearch = parseSearchQuery(options.q);
+    } catch (error: unknown) {
+      if (
+        error instanceof SearchQueryError &&
+        error.message === EMPTY_SEARCH_QUERY_MESSAGE
+      ) {
+        return { previous: null, next: null };
+      }
       return { previous: null, next: null };
     }
-  }
-  if (normalizedSearch?.emptyMatch) {
-    return { previous: null, next: null };
   }
 
   const effectiveReason: RecoveryReasonFilter | null =
     options.reason ?? (options.kind ? null : 'actionable');
   const feedId = options.feedId?.trim() || undefined;
-  const hasPositiveFts = Boolean(
-    normalizedSearch &&
-    normalizedSearch.ftsQuery &&
-    !normalizedSearch.standaloneNegation,
-  );
-  const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
-    : '';
-  const fromClause = `articles a JOIN feeds f ON f.id = a.feed_id${searchJoin ? ` ${searchJoin}` : ''}`;
+  const targetSearchClauses = parsedSearch
+    ? appendSearchFilterClauses(parsedSearch, {
+        anchorArticleId: articleId,
+        constrainToVisibleStream: false,
+      })
+    : { searchJoin: '', whereParts: [], params: [], hasPositiveFts: false };
+  const neighborSearchClauses = parsedSearch
+    ? appendSearchFilterClauses(parsedSearch, {
+        constrainToVisibleStream: false,
+      })
+    : { searchJoin: '', whereParts: [], params: [], hasPositiveFts: false };
+  const fromClause = `articles a JOIN feeds f ON f.id = a.feed_id${neighborSearchClauses.searchJoin ? ` ${neighborSearchClauses.searchJoin}` : ''}`;
 
-  const structuralWhereParts = ['a.id = ?'];
-  const structuralParams: Array<string | number> = [articleId];
+  const structuralWhereParts = ['a.id = ?', ...targetSearchClauses.whereParts];
+  const structuralParams: Array<string | number> = [
+    articleId,
+    ...targetSearchClauses.params,
+  ];
   if (feedId) {
     structuralWhereParts.push('a.feed_id = ?');
     structuralParams.push(feedId);
-  }
-  if (hasPositiveFts && normalizedSearch) {
-    structuralWhereParts.push('article_search MATCH ?');
-    structuralParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    structuralWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    structuralParams.push(normalizedSearch.standaloneNegation);
   }
 
   const hideReasonExpr = buildRecoveryHideReasonExpression('a');
@@ -616,21 +620,18 @@ function queryRecoveryNeighbors(
 
   const baseRecoveryPredicate =
     '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
-  const neighborWhereParts = ['a.cleared_at IS NULL', baseRecoveryPredicate];
-  const neighborParams: Array<string | number> = [];
+  const neighborWhereParts = [
+    'a.cleared_at IS NULL',
+    baseRecoveryPredicate,
+    ...neighborSearchClauses.whereParts,
+  ];
+  const neighborParams: Array<string | number> = [
+    ...neighborSearchClauses.params,
+  ];
 
   if (feedId) {
     neighborWhereParts.push('a.feed_id = ?');
     neighborParams.push(feedId);
-  }
-  if (hasPositiveFts && normalizedSearch) {
-    neighborWhereParts.push('article_search MATCH ?');
-    neighborParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    neighborWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    neighborParams.push(normalizedSearch.standaloneNegation);
   }
 
   if (effectiveReason === 'actionable') {

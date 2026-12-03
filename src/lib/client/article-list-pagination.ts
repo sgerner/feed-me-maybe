@@ -48,6 +48,7 @@ export type FetchNextArticlesPageOptions<T extends PaginatableArticle> = {
   articles: readonly T[];
   page: number;
   nextCursor: string | null;
+  allowPageFallback?: boolean;
   origin: string;
   feedId?: string | null;
   searchParams?: Record<string, string>;
@@ -75,7 +76,7 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   options: FetchNextArticlesPageOptions<T>,
 ): Promise<FetchNextArticlesPageResult<T>> {
   const requestCursor = options.nextCursor;
-  if (!requestCursor) {
+  if (!requestCursor && !options.allowPageFallback) {
     return {
       ok: true,
       articles: [...options.articles],
@@ -88,13 +89,33 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   }
 
   const fetcher = options.fetcher ?? fetch;
-  const url = buildArticlesStreamUrl({
-    origin: options.origin,
-    cursor: requestCursor,
-    limit: options.limit,
-    feedId: options.feedId,
-    searchParams: options.searchParams,
-  });
+  const url = requestCursor
+    ? buildArticlesStreamUrl({
+        origin: options.origin,
+        cursor: requestCursor,
+        limit: options.limit,
+        feedId: options.feedId,
+        searchParams: options.searchParams,
+      })
+    : (() => {
+        const fallbackUrl = new URL('/api/articles', options.origin);
+        fallbackUrl.searchParams.set('page', String(options.page + 1));
+        if (options.limit !== undefined) {
+          fallbackUrl.searchParams.set('limit', String(options.limit));
+        }
+        if (options.feedId) {
+          fallbackUrl.searchParams.set('feedId', options.feedId);
+        }
+        if (options.searchParams) {
+          for (const [key, value] of Object.entries(options.searchParams)) {
+            if (key === 'page' || key === 'feedId' || key === 'cursor') {
+              continue;
+            }
+            fallbackUrl.searchParams.set(key, String(value));
+          }
+        }
+        return fallbackUrl;
+      })();
 
   const response = await fetcher(
     url.toString(),
@@ -137,7 +158,9 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
 
   const nextCursor =
     rawNextCursor && rawNextCursor !== requestCursor ? rawNextCursor : null;
-  const hasMore = Boolean(nextCursor);
+  const hasMore = requestCursor
+    ? Boolean(nextCursor)
+    : Boolean(nextCursor) || incoming.length >= (options.limit ?? 25);
   const mergedArticles =
     appendedArticles.length > 0
       ? [...options.articles, ...appendedArticles]
