@@ -317,11 +317,10 @@ export async function crawlAndSaveArticleFullText(
 
   const retriesRemaining = (options.attempt ?? 1) < (options.maxAttempts ?? 1);
 
-  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>> =
-    null;
+  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>>;
   let capturedFailure: Awaited<
     ReturnType<typeof capturePublisherFetchFailure>
-  >['failure'] = null;
+  >['failure'];
   try {
     const captured = await capturePublisherFetchFailure(() =>
       fetchArticlePublisherContent(initial, { force: options.force }),

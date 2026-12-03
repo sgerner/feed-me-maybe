@@ -1405,134 +1405,131 @@ describe('feed settings, refresh, and batch APIs', () => {
   });
 
   it('reconciles crawl jobs on PATCH /api/feeds/[id] when toggling fetch_full_text or updating css_selector', async () => {
-    const originalAiKey = process.env.OPENAI_API_KEY;
-    process.env.OPENAI_API_KEY = 'test-ai-patch-crawl';
-    try {
-      const { getDb } = await import('#lib/server/db/index.ts');
-      const { PATCH } = await import('./[id]/+server');
-      const db = getDb();
-      const now = Date.now();
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-test-patch-crawl' }),
+    );
 
-      db.prepare(
-        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
-         VALUES ('prov-patch-crawl', 'openai', 'gpt-4o-mini', 'enc-key', 'nonce-1', 1, ?, ?)`,
-      ).run(now, now);
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('prov-patch-crawl', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
 
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
          VALUES ('feed-patch-crawl', 'https://example.com/patch.xml', 'Patch Crawl Feed', 1, 0, '', ?, ?)`,
-      ).run(now, now);
+    ).run(now, now);
 
-      db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
          VALUES
            ('art-stub-unread', 'feed-patch-crawl', 'https://example.com/s1', 'Unread Stub', 'Short teaser', '<p>Short teaser</p>', 'summary', 0, 0, ?, ?, ?),
            ('art-saved-full', 'feed-patch-crawl', 'https://example.com/s2', 'Saved Full', 'Short', '<p>Saved full inline body preserved untouched.</p>', 'full', 0, 1, ?, ?, ?)`,
-      ).run(now, now, now, now, now, now);
-      db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
          VALUES ('ai-meta-saved', 'art-saved-full', 'Ready summary', 'ready', ?, ?)`,
-      ).run(now, now);
+    ).run(now, now);
 
-      // 1) Enabling fetch_full_text backfills unread summary stub but skips saved full body
-      const enableRes = await PATCH(
-        requestEvent(
-          'PATCH',
-          { fetch_full_text: true },
-          { id: 'feed-patch-crawl' },
-        ),
-      );
-      expect(enableRes.status).toBe(200);
-      expect(pollerMocks.wakePoller).toHaveBeenCalled();
+    // 1) Enabling fetch_full_text backfills unread summary stub but skips saved full body
+    const enableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'feed-patch-crawl' },
+      ),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalled();
 
-      const queuedAfterEnable = (
-        db
-          .prepare(
-            "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-          )
-          .all() as Array<{ payload: string }>
-      ).map((r) => JSON.parse(r.payload) as { articleId: string });
-      expect(queuedAfterEnable).toEqual([
-        expect.objectContaining({ articleId: 'art-stub-unread' }),
-      ]);
+    const queuedAfterEnable = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>
+    ).map((r) => JSON.parse(r.payload) as { articleId: string });
+    expect(queuedAfterEnable).toEqual([
+      expect.objectContaining({ articleId: 'art-stub-unread' }),
+    ]);
 
-      // Mark art-stub-unread as crawled with old selector '', then set css_selector -> forces re-crawl with force: true
-      db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
-      db.prepare(
-        "UPDATE articles SET body_origin = 'crawled', content = ? WHERE id = 'art-stub-unread'",
-      ).run(
-        '<p>' +
-          'Initial crawled paragraph with substantive text ready for fallback AI scoring when full-text crawling is disabled. '.repeat(
-            2,
-          ) +
-          '</p>',
-      );
-      pollerMocks.wakePoller.mockClear();
+    // Mark art-stub-unread as crawled with old selector '', then set css_selector -> forces re-crawl with force: true
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    db.prepare(
+      "UPDATE articles SET body_origin = 'crawled', content = ? WHERE id = 'art-stub-unread'",
+    ).run(
+      '<p>' +
+        'Initial crawled paragraph with substantive text ready for fallback AI scoring when full-text crawling is disabled. '.repeat(
+          2,
+        ) +
+        '</p>',
+    );
+    pollerMocks.wakePoller.mockClear();
 
-      const selectorRes = await PATCH(
-        requestEvent(
-          'PATCH',
-          { css_selector: 'article.refined' },
-          { id: 'feed-patch-crawl' },
-        ),
-      );
-      expect(selectorRes.status).toBe(200);
-      const forcedPayloads = (
-        db
-          .prepare(
-            "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-          )
-          .all() as Array<{ payload: string }>
-      ).map(
-        (r) =>
-          JSON.parse(r.payload) as {
-            articleId: string;
-            force?: boolean;
-            cssSelector?: string;
-          },
-      );
-      expect(forcedPayloads).toEqual([
-        expect.objectContaining({
-          articleId: 'art-stub-unread',
-          force: true,
-          cssSelector: 'article.refined',
-        }),
-        expect.objectContaining({
-          articleId: 'art-saved-full',
-          force: true,
-          cssSelector: 'article.refined',
-        }),
-      ]);
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article.refined' },
+        { id: 'feed-patch-crawl' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+    const forcedPayloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>
+    ).map(
+      (r) =>
+        JSON.parse(r.payload) as {
+          articleId: string;
+          force?: boolean;
+          cssSelector?: string;
+        },
+    );
+    expect(forcedPayloads).toEqual([
+      expect.objectContaining({
+        articleId: 'art-stub-unread',
+        force: true,
+        cssSelector: 'article.refined',
+      }),
+      expect.objectContaining({
+        articleId: 'art-saved-full',
+        force: true,
+        cssSelector: 'article.refined',
+      }),
+    ]);
 
-      // 3) Disabling fetch_full_text cancels queued crawl jobs and queues fallback AI processing for pending articles
-      const disableRes = await PATCH(
-        requestEvent(
-          'PATCH',
-          { fetch_full_text: false },
-          { id: 'feed-patch-crawl' },
-        ),
-      );
-      expect(disableRes.status).toBe(200);
-      expect(
-        db
-          .prepare(
-            "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-          )
-          .pluck()
-          .get(),
-      ).toBe(0);
-      expect(
-        db
-          .prepare(
-            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
-          )
-          .pluck()
-          .get(),
-      ).toBe(1);
-    } finally {
-      if (originalAiKey === undefined) delete process.env.OPENAI_API_KEY;
-      else process.env.OPENAI_API_KEY = originalAiKey;
-    }
+    // 3) Disabling fetch_full_text cancels queued crawl jobs and queues fallback AI processing for pending articles
+    const disableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: false },
+        { id: 'feed-patch-crawl' },
+      ),
+    );
+    expect(disableRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
   });
 
   it('supports manual crawl retries via POST /api/feeds/[id]/refresh (retryCrawls) and POST /api/feeds/crawl-retry with batch cap and staggering', async () => {

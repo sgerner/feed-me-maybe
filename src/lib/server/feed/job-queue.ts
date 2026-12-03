@@ -1099,7 +1099,7 @@ export function queueFallbackScoringAfterTerminalCrawl(
 
   const targetFeedId = options.feedId ?? row.feed_id;
   if (
-    isAiProcessingConfigured() &&
+    isAiProcessingConfigured(db) &&
     (row.ai_article_id === null ||
       row.ai_analysis_status === 'pending' ||
       row.ai_analysis_status === 'skipped') &&
