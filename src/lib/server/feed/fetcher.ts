@@ -13,7 +13,11 @@ import {
   normalizeTextArray,
   stripHtml,
 } from '#lib/server/normalization.ts';
-import type { ArticleContentSource } from '#lib/server/db/schema.ts';
+import {
+  hasRichMediaHtml,
+  inferBodyOriginFromText,
+  type ArticleBodyOrigin,
+} from '#lib/server/feed/body-origin.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
@@ -55,7 +59,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
-  contentSource?: ArticleContentSource;
+  bodyOrigin?: ArticleBodyOrigin;
   imageUrl?: string;
   externalUrl?: string;
   categories: string[];
@@ -89,7 +93,17 @@ export function attachLazySanitizedBodies(
   let sanitizedContent: string | undefined;
   let contentComputed = false;
 
-  const target = { ...item } as FetchedItem & {
+  const target = {
+    ...item,
+    ...(item.bodyOrigin !== undefined
+      ? {}
+      : {
+          bodyOrigin: inferBodyOriginFromText(
+            bodies.rawSummary,
+            bodies.rawContent,
+          ),
+        }),
+  } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
   Object.defineProperty(target, RAW_FETCHED_BODIES, {
@@ -418,10 +432,11 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
 }
 
 export function readRetryAt(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
   return Number.isSafeInteger(time) ? time : undefined;
 }
 
@@ -719,6 +734,141 @@ function hasClosedRootElement(
   }
 
   return false;
+}
+
+function toAsciiLowerCase(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower.length === value.length) {
+    return lower;
+  }
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
+function decodeImgSrcEntities(url: string): string {
+  if (!url.includes('&')) return url;
+  return url.replace(/&(?:amp|#038);/gi, '&');
+}
+
+export function extractFirstImgSrc(html: string): string {
+  const len = html.length;
+  if (len < 10 || html.indexOf('<') === -1) return '';
+
+  const lower = toAsciiLowerCase(html);
+  let cursor = 0;
+
+  while (cursor < len) {
+    const tagStart = lower.indexOf('<img', cursor);
+    if (tagStart === -1) return '';
+
+    const afterTag = tagStart + 4;
+    if (afterTag >= len) return '';
+
+    const boundaryCode = lower.charCodeAt(afterTag);
+    if (boundaryCode !== 0x2f /* / */ && !isXmlWhitespace(html, afterTag)) {
+      cursor = boundaryCode === 0x3e /* > */ ? afterTag + 1 : afterTag;
+      continue;
+    }
+
+    let i = afterTag;
+    let candidateSrc: string | undefined;
+    let closed = false;
+
+    while (i < len) {
+      const code = lower.charCodeAt(i);
+      if (code === 0x2f /* / */ || isXmlWhitespace(html, i)) {
+        i += 1;
+        continue;
+      }
+      if (code === 0x3e /* > */) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      if (code === 0x3c /* < */) {
+        break;
+      }
+      if (code === 0x3d /* = */) {
+        i += 1;
+        continue;
+      }
+
+      const nameStart = i;
+      while (i < len) {
+        const nameCode = lower.charCodeAt(i);
+        if (
+          nameCode === 0x3d /* = */ ||
+          nameCode === 0x3e /* > */ ||
+          nameCode === 0x3c /* < */ ||
+          nameCode === 0x2f /* / */ ||
+          isXmlWhitespace(html, i)
+        ) {
+          break;
+        }
+        i += 1;
+      }
+
+      const isSrcAttr =
+        i - nameStart === 3 &&
+        lower.charCodeAt(nameStart) === 0x73 /* s */ &&
+        lower.charCodeAt(nameStart + 1) === 0x72 /* r */ &&
+        lower.charCodeAt(nameStart + 2) === 0x63; /* c */
+
+      while (i < len && isXmlWhitespace(html, i)) {
+        i += 1;
+      }
+      if (i >= len) return '';
+      if (lower.charCodeAt(i) !== 0x3d /* = */) {
+        continue;
+      }
+      i += 1;
+
+      while (i < len && isXmlWhitespace(html, i)) {
+        i += 1;
+      }
+      if (i >= len) return '';
+
+      const valCode = lower.charCodeAt(i);
+      if (valCode === 0x22 /* " */ || valCode === 0x27 /* ' */) {
+        const closeQuote = html.indexOf(valCode === 0x22 ? '"' : "'", i + 1);
+        if (closeQuote === -1) return '';
+        if (isSrcAttr && candidateSrc === undefined) {
+          const rawValue = html.slice(i + 1, closeQuote);
+          if (rawValue.trim().length > 0) {
+            candidateSrc = rawValue;
+          }
+        }
+        i = closeQuote + 1;
+      } else {
+        while (i < len) {
+          const unquotedCode = lower.charCodeAt(i);
+          if (
+            unquotedCode === 0x3e /* > */ ||
+            unquotedCode === 0x3c /* < */ ||
+            isXmlWhitespace(html, i)
+          ) {
+            break;
+          }
+          i += 1;
+        }
+      }
+    }
+
+    if (!closed) {
+      if (i >= len) return '';
+      cursor = i;
+      continue;
+    }
+
+    if (candidateSrc !== undefined) {
+      return decodeImgSrcEntities(candidateSrc);
+    }
+
+    cursor = i;
+  }
+
+  return '';
 }
 
 function parseAtom(
@@ -1390,12 +1540,6 @@ export async function fetchFeed(
             : format === 'atom'
               ? coerceText(item.content)
               : coerceText(item['content:encoded']);
-        const contentSource: ArticleContentSource =
-          Boolean(explicitContent.trim()) &&
-          stripHtml(explicitContent).length > stripHtml(explicitSummary).length
-            ? 'feed'
-            : 'summary';
-
         const summary =
           coerceText(item.summary) ||
           coerceText(item.content) ||
@@ -1404,20 +1548,32 @@ export async function fetchFeed(
           coerceText(item['content:encoded']) ||
           coerceText(item.content) ||
           summary;
+        const explicitSummaryPlain = stripHtml(explicitSummary).trim();
+        const explicitContentPlain = stripHtml(explicitContent).trim();
+        const explicitSummaryPlainLen = explicitSummaryPlain.length;
+        const explicitContentPlainLen = explicitContentPlain.length;
+        const anyPlainLen =
+          explicitContentPlainLen ||
+          explicitSummaryPlainLen ||
+          stripHtml(content).trim().length ||
+          stripHtml(summary).trim().length;
+        const hasDistinctExplicitContent =
+          Boolean(explicitContent.trim()) &&
+          ((explicitContentPlainLen > 0 &&
+            (explicitContentPlainLen > explicitSummaryPlainLen ||
+              !explicitSummaryPlain.startsWith(explicitContentPlain))) ||
+            hasRichMediaHtml(explicitContent));
+        const bodyOrigin: ArticleBodyOrigin =
+          !anyPlainLen && !hasRichMediaHtml(content)
+            ? 'empty'
+            : hasDistinctExplicitContent ||
+                (!anyPlainLen && hasRichMediaHtml(content))
+              ? 'full'
+              : 'summary';
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
-          const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/i);
-          if (imgMatch) {
-            imageUrl = imgMatch[1];
-            // Handle potential HTML entities in URL
-            if (imageUrl.includes('&amp;')) {
-              imageUrl = imageUrl.replace(/&amp;/g, '&');
-            }
-            if (imageUrl.includes('&#038;')) {
-              imageUrl = imageUrl.replace(/&#038;/g, '&');
-            }
-          }
+          imageUrl = extractFirstImgSrc(content);
         }
 
         const identifier = coerceText(item.guid) || coerceText(item.id);
@@ -1455,7 +1611,7 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
-            contentSource,
+            bodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,

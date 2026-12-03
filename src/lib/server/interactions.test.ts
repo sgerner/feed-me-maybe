@@ -462,13 +462,13 @@ describe('interaction side effects', () => {
       expect(
         db
           .prepare(
-            'SELECT content, content_source, image_url FROM articles WHERE id = ?',
+            'SELECT content, body_origin, image_url FROM articles WHERE id = ?',
           )
           .get('article-pending-app'),
       ).toEqual({
         content:
           '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
-        content_source: 'extracted',
+        body_origin: 'crawled',
         image_url: 'https://example.com/story-cover.jpg',
       });
       expect(
@@ -481,7 +481,7 @@ describe('interaction side effects', () => {
     }
   });
 
-  it('extracts >500-char teasers immediately in app mode while skipping feed, extracted, and saved bodies', async () => {
+  it('extracts legacy >500-char teasers and changed-selector crawled articles in app mode while skipping full and saved bodies', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
@@ -502,7 +502,7 @@ describe('interaction side effects', () => {
     );
 
     const insertArt = db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, content_source, saved, state_version, fetched_at, created_at, updated_at)
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, body_origin, saved, state_version, fetched_at, created_at, updated_at)
        VALUES (?, 'feed-app-prov', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
     );
     insertArt.run(
@@ -511,7 +511,7 @@ describe('interaction side effects', () => {
       'Long Teaser',
       longTeaser.slice(0, 500).trim(),
       `<p>${longTeaser}</p>`,
-      'summary',
+      '',
       0,
       now,
       now,
@@ -523,7 +523,7 @@ describe('interaction side effects', () => {
       'Feed Full',
       'Short summary',
       '<p>Full body delivered directly by RSS content:encoded.</p>',
-      'feed',
+      'full',
       0,
       now,
       now,
@@ -556,13 +556,13 @@ describe('interaction side effects', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/app-long-teaser?mode=app'),
       } as never)) as {
-        article: { content: string; content_source: string };
+        article: { content: string; body_origin: string };
       };
       expect(spy).toHaveBeenCalledTimes(1);
       expect(loadedTeaser.article.content).toContain(
         'Additional full publisher article paragraphs',
       );
-      expect(loadedTeaser.article.content_source).toBe('extracted');
+      expect(loadedTeaser.article.body_origin).toBe('crawled');
 
       spy.mockClear();
       await load({
@@ -584,6 +584,30 @@ describe('interaction side effects', () => {
       ).toBe(
         '<p>Protected saved article body that must never be overwritten.</p>',
       );
+
+      // Editing feed css_selector to a non-empty selector causes app open on a previously crawled article to refresh cleanly
+      db.prepare('UPDATE feeds SET css_selector = ? WHERE id = ?').run(
+        '.clean-article',
+        'feed-app-prov',
+      );
+      spy.mockResolvedValueOnce({
+        title: 'Clean Selector Teaser',
+        content: '<p>Concise clean selector-extracted body on app open.</p>',
+        imageUrl: undefined,
+        selectorMatched: true,
+      });
+      const refreshedOnOpen = (await load({
+        params: { id: 'app-long-teaser' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/app-long-teaser?mode=app'),
+      } as never)) as {
+        article: { content: string; body_origin: string };
+      };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(refreshedOnOpen.article.content).toBe(
+        '<p>Concise clean selector-extracted body on app open.</p>',
+      );
+      expect(refreshedOnOpen.article.body_origin).toBe('crawled');
     } finally {
       spy.mockRestore();
     }

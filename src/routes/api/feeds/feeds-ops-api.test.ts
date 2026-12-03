@@ -732,6 +732,8 @@ describe('feed settings, refresh, and batch APIs', () => {
 
   it('clears non-upgraded crawl tombstones and queues crawls for unread teasers on fetch_full_text, css_selector, or use_proxy edits despite 304 polls', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
     const { PATCH } = await import('./[id]/+server');
@@ -744,8 +746,8 @@ describe('feed settings, refresh, and batch APIs', () => {
 
     db.prepare(
       `INSERT INTO feeds (
-         id, url, title, enabled, fetch_full_text, css_selector, use_proxy, etag, created_at, updated_at
-       ) VALUES (?, ?, ?, 1, 0, '', 0, '"etag-v1"', ?, ?)`,
+         id, url, title, enabled, fetch_full_text, css_selector, use_proxy, etag, error_count, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, 0, '', 0, '"etag-v1"', 0, ?, ?)`,
     ).run(
       'feed-backfill-edit',
       'https://backfill-edit.example/rss',
@@ -756,16 +758,16 @@ describe('feed settings, refresh, and batch APIs', () => {
 
     const insertArt = db.prepare(
       `INSERT INTO articles (
-         id, feed_id, url, title, summary, content, content_source, read, saved, fetched_at, created_at, updated_at
+         id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
        ) VALUES (?, 'feed-backfill-edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     insertArt.run(
       'bf-unread-teaser',
       'https://backfill-edit.example/1',
-      'Unread Long Teaser',
+      'Unread Legacy Long Teaser',
       longTeaser.slice(0, 500).trim(),
       `<p>${longTeaser}</p>`,
-      'summary',
+      '',
       0,
       0,
       now,
@@ -775,10 +777,10 @@ describe('feed settings, refresh, and batch APIs', () => {
     insertArt.run(
       'bf-already-extracted',
       'https://backfill-edit.example/2',
-      'Already Extracted',
+      'Already Extracted With Readability Noise',
       'Short summary',
-      '<p>Already extracted publisher full text.</p>',
-      'extracted',
+      `<p>${'Bloated Readability boilerplate with nav chrome and related links. '.repeat(12)}</p>`,
+      'crawled',
       0,
       0,
       now - 1,
@@ -812,7 +814,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       articlesNew: 0,
     });
 
-    // 1) Enabling fetch_full_text queues backfill for unread teaser immediately despite 304
+    // 1) Enabling fetch_full_text queues backfill for unread teaser immediately despite 304 while skipping crawled & saved
     const enableRes = await PATCH(
       requestEvent(
         'PATCH',
@@ -823,13 +825,19 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(enableRes.status).toBe(200);
     expect(
       db
+        .prepare("SELECT etag FROM feeds WHERE id = 'feed-backfill-edit'")
+        .pluck()
+        .get(),
+    ).toBe('"etag-v1"');
+    expect(
+      db
         .prepare(
           "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
         )
         .all(),
     ).toEqual([{ article_id: 'bf-unread-teaser' }]);
 
-    // Simulate that crawl completed with upgraded:false (selector missed) alongside an upgraded:true tombstone
+    // Simulate that crawl completed with upgraded:false (selector missed) alongside an upgraded:true Readability tombstone
     db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
@@ -839,6 +847,8 @@ describe('feed settings, refresh, and batch APIs', () => {
       JSON.stringify({
         articleId: 'bf-unread-teaser',
         feedId: 'feed-backfill-edit',
+        cssSelector: '',
+        useProxy: false,
       }),
       JSON.stringify({
         upgraded: false,
@@ -848,6 +858,8 @@ describe('feed settings, refresh, and batch APIs', () => {
       JSON.stringify({
         articleId: 'bf-already-extracted',
         feedId: 'feed-backfill-edit',
+        cssSelector: '',
+        useProxy: false,
       }),
       JSON.stringify({
         upgraded: true,
@@ -856,7 +868,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       now,
     );
 
-    // 2) Editing css_selector clears tomb-unchanged (preserving tomb-upgraded) and re-queues bf-unread-teaser
+    // 2) Editing css_selector clears tomb-unchanged, preserves tomb-upgraded, and queues forced selector refresh for BOTH unread teaser and prior Readability-crawled article (skipping saved)
     const selectorEditRes = await PATCH(
       requestEvent(
         'PATCH',
@@ -874,15 +886,41 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(
       db
         .prepare(
-          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+          "SELECT json_extract(payload, '$.articleId') AS article_id, json_extract(payload, '$.force') AS force FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY article_id ASC",
         )
         .all(),
-    ).toEqual([{ article_id: 'bf-unread-teaser' }]);
+    ).toEqual([
+      { article_id: 'bf-already-extracted', force: 1 },
+      { article_id: 'bf-unread-teaser', force: 1 },
+    ]);
+
+    // Execute forced selector refresh on bf-already-extracted: shorter clean selector match replaces bloated Readability HTML!
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'bf-unread-teaser'",
+    ).run();
+    const pubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Clean Selector Title',
+        content: '<p>Concise clean selector-matched article body.</p>',
+        imageUrl: undefined,
+        selectorMatched: true,
+      });
+    try {
+      await runDueJobs({ now: now + 100, maxJobs: 4 });
+      expect(
+        db
+          .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+          .get('bf-already-extracted'),
+      ).toEqual({
+        content: '<p>Concise clean selector-matched article body.</p>',
+        body_origin: 'crawled',
+      });
+    } finally {
+      pubSpy.mockRestore();
+    }
 
     // Simulate crawl failing due to upstream block before enabling proxy
-    db.prepare(
-      "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-    ).run();
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
        VALUES ('tomb-failed', 'article_crawl', 'failed', ?, 2, 2, ?)`,
@@ -890,11 +928,13 @@ describe('feed settings, refresh, and batch APIs', () => {
       JSON.stringify({
         articleId: 'bf-unread-teaser',
         feedId: 'feed-backfill-edit',
+        cssSelector: '.article-body [data-label="Foo  Bar"]',
+        useProxy: false,
       }),
-      now,
+      now + 200,
     );
 
-    // 3) Toggling use_proxy clears tomb-failed and re-queues bf-unread-teaser
+    // 3) Toggling use_proxy clears tomb-failed, re-queues bf-unread-teaser, skips already-crawled bf-already-extracted, and keeps conditional polling (force: false) for healthy feed
     const proxyEditRes = await PATCH(
       requestEvent('PATCH', { use_proxy: true }, { id: 'feed-backfill-edit' }),
     );
@@ -909,6 +949,12 @@ describe('feed settings, refresh, and batch APIs', () => {
         )
         .all(),
     ).toEqual([{ article_id: 'bf-unread-teaser' }]);
+    const proxyFeedFetch = db
+      .prepare(
+        "SELECT json_extract(payload, '$.force') AS force FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-backfill-edit'",
+      )
+      .get() as { force: unknown } | undefined;
+    expect(Boolean(proxyFeedFetch?.force)).toBe(false);
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {

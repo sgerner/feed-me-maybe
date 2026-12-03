@@ -522,6 +522,60 @@ describe('POST /api/feeds discovery timeout budgets', () => {
 
     vi.mocked(fetchFeed).mockResolvedValue({
       success: true,
+      subscriptionUrl: 'https://example.com/sub-no-selector.xml',
+      title: 'Full Text Subscribed Feed Without Selector',
+      format: 'rss',
+      items: [
+        {
+          guid: 'sub-no-sel-teaser',
+          url: 'https://example.com/sub/no-sel-teaser',
+          title: 'Initial Teaser Story',
+          summary: longTeaser.slice(0, 500).trim(),
+          content: `<p>${longTeaser}</p>`,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'sub-no-sel-full',
+          url: 'https://example.com/sub/no-sel-full',
+          title: 'Initial Full Feed Story',
+          summary: 'Short summary',
+          content:
+            '<p>Short summary</p><p>Complete HTML body already included in feed item.</p>',
+          bodyOrigin: 'full',
+          categories: [],
+        },
+      ],
+    });
+
+    const noSelRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/sub-no-selector.xml',
+          fetch_full_text: true,
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(noSelRes.status).toBe(201);
+    const noSelTeaserId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'sub-no-sel-teaser'")
+      .pluck()
+      .get() as string;
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+        )
+        .all(),
+    ).toEqual([{ article_id: noSelTeaserId }]);
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+
+    // With a custom css_selector, both summary teasers AND full-feed items queue selector extraction
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
       subscriptionUrl: 'https://example.com/sub-crawl.xml',
       title: 'Full Text Subscribed Feed',
       format: 'rss',
@@ -532,7 +586,7 @@ describe('POST /api/feeds discovery timeout budgets', () => {
           title: 'Initial Teaser Story',
           summary: longTeaser.slice(0, 500).trim(),
           content: `<p>${longTeaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -542,7 +596,7 @@ describe('POST /api/feeds discovery timeout budgets', () => {
           summary: 'Short summary',
           content:
             '<p>Short summary</p><p>Complete HTML body already included in feed item.</p>',
-          contentSource: 'feed',
+          bodyOrigin: 'full',
           categories: [],
         },
       ],
@@ -578,12 +632,19 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       .prepare("SELECT id FROM articles WHERE guid = 'sub-teaser-1'")
       .pluck()
       .get() as string;
+    const fullId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'sub-full-1'")
+      .pluck()
+      .get() as string;
     const crawlJobs = db
       .prepare(
-        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+        "SELECT json_extract(payload, '$.articleId') AS article_id, json_extract(payload, '$.force') AS force FROM jobs WHERE type = 'article_crawl' ORDER BY COALESCE(json_extract(payload, '$.force'), 0) ASC, article_id ASC",
       )
       .all();
-    expect(crawlJobs).toEqual([{ article_id: teaserId }]);
+    expect(crawlJobs).toEqual([
+      { article_id: teaserId, force: null },
+      { article_id: fullId, force: 1 },
+    ]);
   });
 
   it('creates subscriptions for RSS feeds with attributed or nested channel metadata without HTTP 500', async () => {

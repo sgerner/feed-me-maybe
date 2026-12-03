@@ -754,37 +754,116 @@ const migrations: Migration[] = [
   },
   {
     version: 14,
-    name: 'article_content_source_provenance',
+    name: 'article_body_origin_provenance',
     apply: (db) => {
-      ensureColumn(
-        db,
-        'articles',
-        'content_source',
-        "TEXT NOT NULL DEFAULT 'summary'",
-      );
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
       db.exec(`
         UPDATE articles
-        SET content_source = 'extracted'
-        WHERE EXISTS (
-          SELECT 1 FROM jobs j
-          WHERE j.type = 'article_crawl'
-            AND j.status = 'completed'
-            AND json_valid(j.result) = 1
-            AND json_extract(j.result, '$.upgraded') = 1
-            AND CASE WHEN json_valid(j.payload) = 1
-                     THEN json_extract(j.payload, '$.articleId') END = articles.id
-        );
-
+        SET body_origin = CASE body_origin
+          WHEN 'extracted' THEN 'crawled'
+          WHEN 'feed' THEN 'full'
+          ELSE body_origin
+        END
+        WHERE body_origin IN ('extracted', 'feed');
+      `);
+      if (hasColumn(db, 'articles', 'content_source')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = CASE content_source
+            WHEN 'extracted' THEN 'crawled'
+            WHEN 'feed' THEN 'full'
+            ELSE ''
+          END
+          WHERE COALESCE(body_origin, '') = '';
+        `);
+      }
+      db.exec(`
         UPDATE articles
-        SET content_source = 'feed'
-        WHERE content_source = 'summary'
-          AND length(strip_html(COALESCE(content, ''))) > 0
+        SET body_origin = CASE
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND json_valid(j.payload) = 1
+              AND json_extract(j.payload, '$.articleId') = articles.id
+              AND json_valid(j.result) = 1
+              AND json_extract(j.result, '$.upgraded') = 1
+          )
+          THEN 'crawled'
+          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          THEN 'empty'
+          WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
+               length(TRIM(strip_html(COALESCE(summary, ''))))
+           AND (
+             length(TRIM(strip_html(COALESCE(content, '')))) > 0
+             OR length(TRIM(strip_html(COALESCE(summary, '')))) > 0
+           )
+          THEN 'summary'
+          WHEN (
+            length(TRIM(COALESCE(summary, ''))) >= 480
+            OR length(TRIM(strip_html(COALESCE(summary, '')))) >= 450
+          )
+           AND length(TRIM(strip_html(COALESCE(summary, '')))) >= 400
+           AND length(TRIM(strip_html(COALESCE(content, '')))) < 1600
+           AND substr(TRIM(strip_html(COALESCE(content, ''))), 1, 400) =
+               substr(TRIM(strip_html(COALESCE(summary, ''))), 1, 400)
+          THEN 'summary'
+          ELSE 'full'
+        END
+        WHERE COALESCE(body_origin, '') = '';
+
+        UPDATE jobs
+        SET payload = json_set(
+          payload,
+          '$.cssSelector',
+          COALESCE(
+            (
+              SELECT TRIM(COALESCE(f.css_selector, ''))
+              FROM articles a
+              JOIN feeds f ON f.id = a.feed_id
+              WHERE a.id = json_extract(jobs.payload, '$.articleId')
+            ),
+            (
+              SELECT TRIM(COALESCE(f.css_selector, ''))
+              FROM feeds f
+              WHERE f.id = json_extract(jobs.payload, '$.feedId')
+            ),
+            ''
+          ),
+          '$.useProxy',
+          json(
+            CASE
+              WHEN COALESCE(
+                (
+                  SELECT f.use_proxy
+                  FROM articles a
+                  JOIN feeds f ON f.id = a.feed_id
+                  WHERE a.id = json_extract(jobs.payload, '$.articleId')
+                ),
+                (
+                  SELECT f.use_proxy
+                  FROM feeds f
+                  WHERE f.id = json_extract(jobs.payload, '$.feedId')
+                ),
+                0
+              ) != 0
+              THEN 'true'
+              ELSE 'false'
+            END
+          )
+        )
+        WHERE type = 'article_crawl'
+          AND json_valid(payload) = 1
           AND (
-            length(strip_html(COALESCE(summary, ''))) = 0
-            OR (
-              length(strip_html(COALESCE(content, ''))) > length(strip_html(COALESCE(summary, '')))
-              AND length(COALESCE(summary, '')) < 480
-            )
+            json_type(payload, '$.cssSelector') IS NULL
+            OR json_type(payload, '$.useProxy') IS NULL
           );
       `);
     },
@@ -850,12 +929,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
-  ensureColumn(
-    db,
-    'articles',
-    'content_source',
-    "TEXT NOT NULL DEFAULT 'summary'",
-  );
+  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",

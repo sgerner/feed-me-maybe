@@ -953,7 +953,7 @@ describe('synchronous feed resume reconciliation', () => {
     ).toBe(0);
   });
 
-  it('gates resume crawl queueing on content_source provenance and skips read or saved bodies', async () => {
+  it('gates resume crawl queueing on body_origin provenance and skips read or saved bodies', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
     const db = getDb();
@@ -968,7 +968,7 @@ describe('synchronous feed resume reconciliation', () => {
     const longTeaser = 'Long summary teaser text over 500 chars. '.repeat(20);
     const ins = db.prepare(
       `INSERT INTO articles
-        (id, feed_id, url, title, summary, content, content_source, read, saved, fetched_at, created_at, updated_at)
+        (id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
        VALUES (?, 'prov-resume-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     ins.run(
@@ -977,7 +977,7 @@ describe('synchronous feed resume reconciliation', () => {
       'Long Summary Teaser',
       longTeaser.slice(0, 500),
       `<p>${longTeaser}</p>`,
-      'summary',
+      '',
       0,
       0,
       now - 40 * 24 * 60 * 60 * 1000,
@@ -990,7 +990,7 @@ describe('synchronous feed resume reconciliation', () => {
       'Full Feed Body',
       'Short summary',
       '<p>Distinct full feed HTML body already present.</p>',
-      'feed',
+      'full',
       0,
       0,
       now,
@@ -998,12 +998,12 @@ describe('synchronous feed resume reconciliation', () => {
       now,
     );
     ins.run(
-      'art-extracted-pruned',
+      'art-crawled-pruned',
       'https://prov-resume.example/3',
-      'Extracted Pruned Job',
+      'Crawled Pruned Job',
       'Short summary',
       '<p>Concise extracted note.</p>',
-      'extracted',
+      'crawled',
       0,
       0,
       now - 40 * 24 * 60 * 60 * 1000,

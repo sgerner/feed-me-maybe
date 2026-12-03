@@ -8,6 +8,7 @@ import {
   clearNonUpgradedArticleCrawlJobsForFeeds,
   enqueueArticleCrawlBackfillForFeed,
   enqueueFeedFetch,
+  stampLegacyCrawlJobSettingsForFeed,
 } from './feed/job-queue';
 import {
   findExistingRedditFeedId,
@@ -555,6 +556,14 @@ export function importOpml(xml: string): {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             } else {
               if (crawlSettingsEdited) {
+                stampLegacyCrawlJobSettingsForFeed(
+                  existing.id,
+                  {
+                    cssSelector: existingCssSelector,
+                    useProxy: existingUseProxy,
+                  },
+                  db,
+                );
                 clearNonUpgradedArticleCrawlJobsForFeeds(
                   [existing.id],
                   db,
@@ -568,7 +577,12 @@ export function importOpml(xml: string): {
               ) {
                 queuedCrawlBackfill = enqueueArticleCrawlBackfillForFeed(
                   existing.id,
-                  { now },
+                  {
+                    now,
+                    forceSelectorRefresh:
+                      cssSelectorChanged && Boolean(nextCssSelector),
+                    db,
+                  },
                 );
               }
             }

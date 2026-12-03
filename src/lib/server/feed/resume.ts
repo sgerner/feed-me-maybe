@@ -8,6 +8,11 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
+import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
@@ -16,6 +21,8 @@ import {
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
   MAX_RETRY_DELAY_MS,
+  hasBlockingArticleCrawlJob,
+  normalizeCrawlSettings,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
@@ -69,14 +76,15 @@ type ResumeArticleCandidateRow = {
   saved: number;
   summary: string | null;
   content: string | null;
-  content_source: string;
+  body_origin: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
   fetch_full_text: number;
+  css_selector: string | null;
+  use_proxy: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
-  has_any_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
@@ -292,19 +300,15 @@ export function reconcileResumedFeeds(
                COALESCE(a.saved, 0) AS saved,
                a.summary,
                a.content,
-               COALESCE(NULLIF(a.content_source, ''), 'summary') AS content_source,
+               a.body_origin,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
+               f.css_selector,
+               COALESCE(f.use_proxy, 0) AS use_proxy,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
-               CASE WHEN EXISTS (
-                 SELECT 1 FROM jobs crawl
-                 WHERE crawl.type = 'article_crawl'
-                   AND CASE WHEN json_valid(crawl.payload) = 1
-                            THEN json_extract(crawl.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_any_crawl_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
@@ -428,13 +432,22 @@ export function reconcileResumedFeeds(
     }
 
     const feedCrawlsQueued = crawlQueuedByFeed.get(row.feed_id) ?? 0;
+    const crawlSettings = normalizeCrawlSettings({
+      cssSelector: row.css_selector,
+      useProxy: row.use_proxy,
+    });
+    const origin = resolveArticleBodyOrigin({
+      bodyOrigin: row.body_origin,
+      summary: row.summary,
+      content: row.content,
+    });
     const shouldCrawl =
       row.fetch_full_text === 1 &&
-      row.has_any_crawl_job === 0 &&
       row.read === 0 &&
-      !(row.saved === 1 && Boolean(row.content?.trim())) &&
-      row.content_source === 'summary' &&
-      feedCrawlsQueued < DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT;
+      !(row.saved === 1 && stripHtml(row.content || '').length > 0) &&
+      feedCrawlsQueued < DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT &&
+      shouldCrawlArticleBody(origin, crawlSettings.cssSelector) &&
+      !hasBlockingArticleCrawlJob(row.id, crawlSettings, db);
     if (shouldCrawl) {
       insertQueuedJob.run(
         crypto.randomUUID(),
@@ -442,6 +455,11 @@ export function reconcileResumedFeeds(
         JSON.stringify({
           articleId: row.id,
           feedId: row.feed_id,
+          cssSelector: crawlSettings.cssSelector,
+          useProxy: crawlSettings.useProxy,
+          ...(origin === 'full' && Boolean(crawlSettings.cssSelector)
+            ? { force: true }
+            : {}),
         } satisfies ArticleCrawlJobPayload),
         DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
         now,

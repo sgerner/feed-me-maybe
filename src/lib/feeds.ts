@@ -1,6 +1,13 @@
+import { tick } from 'svelte';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  createFocusGuard,
+  isBodyOrMissingFocus,
+  type FocusableElement,
+  type FocusTargetResolver,
+} from '#lib/utils/focus.ts';
 
 let syncRequest: Promise<boolean> | null = null;
 let lastSilentSyncAt = 0;
@@ -33,16 +40,42 @@ export type OpmlImportOptions = {
   onSuccess?: (result: OpmlImportResult) => void | Promise<void>;
   onHttpError?: (message?: string) => void | Promise<void>;
   onNetworkError?: (error: unknown) => void | Promise<void>;
+  trigger?: FocusTargetResolver;
+  fallbackFocus?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>;
 };
 
 export type OpmlToastImportOptions = {
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
   onImported?: (result: OpmlImportResult) => void | Promise<void>;
+  trigger?: FocusTargetResolver;
+  fallbackFocus?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>;
 };
+
+function resolveOpmlFocusOrigin(
+  trigger?: FocusTargetResolver,
+): FocusableElement | undefined {
+  const candidate = typeof trigger === 'function' ? trigger() : trigger;
+  if (candidate && typeof candidate === 'object') {
+    return candidate;
+  }
+  const active: unknown = document.activeElement;
+  if (
+    !isBodyOrMissingFocus(active, document) &&
+    active &&
+    typeof active === 'object' &&
+    typeof (active as FocusableElement).focus === 'function'
+  ) {
+    return active as FocusableElement;
+  }
+  return undefined;
+}
 
 export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
   if (typeof document === 'undefined' || options.isBusy?.()) return;
+
+  const capturedOrigin = resolveOpmlFocusOrigin(options.trigger);
+  const focusGuard = createFocusGuard(capturedOrigin);
 
   const input = document.createElement('input');
   input.type = 'file';
@@ -54,6 +87,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
     if (!file || inFlight || options.isBusy?.()) return;
 
     inFlight = true;
+    let redirectedUnauthorized = false;
     options.setBusy?.(true);
     options.onStart?.();
 
@@ -66,6 +100,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
       });
 
       if (response.status === 401) {
+        redirectedUnauthorized = true;
         await redirectToLoginOnUnauthorized();
         return;
       }
@@ -118,6 +153,16 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
     } finally {
       inFlight = false;
       options.setBusy?.(false);
+      if (!redirectedUnauthorized && focusGuard.shouldRestore()) {
+        await tick();
+        const fallbackTargets = Array.isArray(options.fallbackFocus)
+          ? options.fallbackFocus
+          : [options.fallbackFocus];
+        focusGuard.restore([
+          options.trigger ?? capturedOrigin,
+          ...fallbackTargets,
+        ]);
+      }
     }
   };
 
@@ -130,6 +175,8 @@ export function importOpmlWithToasts(
   openOpmlImportPicker({
     isBusy: options.isBusy,
     setBusy: options.setBusy,
+    trigger: options.trigger,
+    fallbackFocus: options.fallbackFocus,
     onHttpError: (message) => {
       addToast(message || 'Could not import OPML.', 'error');
     },

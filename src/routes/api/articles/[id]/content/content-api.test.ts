@@ -76,24 +76,30 @@ describe('POST /api/articles/[id]/content', () => {
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-upgrade' },
+      request: new Request(
+        'http://localhost/api/articles/art-upgrade/content',
+        {
+          method: 'POST',
+        },
+      ),
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(200);
 
     const art = db
       .prepare(
-        'SELECT content, content_source, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
+        'SELECT content, body_origin, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
       )
       .get('art-upgrade') as {
       content: string;
-      content_source: string;
+      body_origin: string;
       image_url: string;
       heuristic_score: number;
       jev_score: number | null;
       combined_score: number | null;
     };
     expect(art.content).toContain('Full extracted article body');
-    expect(art.content_source).toBe('extracted');
+    expect(art.body_origin).toBe('crawled');
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();
@@ -158,6 +164,10 @@ describe('POST /api/articles/[id]/content', () => {
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-summary-longer' },
+      request: new Request(
+        'http://localhost/api/articles/art-summary-longer/content',
+        { method: 'POST' },
+      ),
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(422);
@@ -225,6 +235,10 @@ describe('POST /api/articles/[id]/content', () => {
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-css-manual' },
+      request: new Request(
+        'http://localhost/api/articles/art-css-manual/content',
+        { method: 'POST' },
+      ),
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(200);
@@ -272,6 +286,10 @@ describe('POST /api/articles/[id]/content', () => {
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-footnotes' },
+      request: new Request(
+        'http://localhost/api/articles/art-footnotes/content',
+        { method: 'POST' },
+      ),
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(200);
@@ -324,6 +342,10 @@ describe('POST /api/articles/[id]/content', () => {
     const response = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-equal-length' },
+      request: new Request(
+        'http://localhost/api/articles/art-equal-length/content',
+        { method: 'POST' },
+      ),
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(422);
@@ -334,5 +356,67 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('replaces bloated stored HTML when a forced CSS selector refresh matches a shorter clean body', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, css_selector, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-force-refresh',
+      'https://example.com/rss',
+      'Selector Refresh Feed',
+      '.clean-post-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+    ).run(
+      'art-bloated',
+      'feed-force-refresh',
+      'https://example.com/bloated',
+      'Bloated Story',
+      'Short summary',
+      `<p>${'Noisy Readability wrapper and sidebar navigation links. '.repeat(10)}</p>`,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Bloated Story',
+      content: '<p>Focused clean article body matched by CSS selector.</p>',
+      imageUrl: undefined,
+      selectorMatched: true,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-bloated'),
+    ).toEqual({
+      content: '<p>Focused clean article body matched by CSS selector.</p>',
+      body_origin: 'crawled',
+    });
   });
 });

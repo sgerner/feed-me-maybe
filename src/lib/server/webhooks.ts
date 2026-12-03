@@ -11,6 +11,8 @@ import {
 } from '#lib/server/network.ts';
 
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
+const UNREADABLE_SECRET_ERROR =
+  'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.';
 const REBIND_WILDCARD_REGEX =
   /(?:^|\.)(\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3})\.(?:nip\.io|sslip\.io|xip\.io)$/i;
 
@@ -44,6 +46,10 @@ function revealSecret(stored: string | null | undefined): string {
     stored.slice(separator + 1),
     stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
   );
+}
+
+function isSecretUnreadable(stored: string | null | undefined): boolean {
+  return Boolean(stored && !revealSecret(stored));
 }
 
 export async function validatePublicUrlWithDns(
@@ -114,15 +120,64 @@ export type WebhookTestResult = {
   error: string | null;
 };
 
-function clearWebhookErrors(webhookId: string): void {
+type WebhookUrlRow = { id: string; url: string };
+
+function getUnambiguousLegacyWebhookTargets(
+  webhookId: string,
+  webhookUrls: Array<string | null | undefined>,
+): string[] {
   try {
     const db = getDb();
-    db.prepare(
-      `DELETE FROM app_error_logs
-       WHERE source IN ('webhooks', 'webhook.dispatch')
-         AND json_valid(details) = 1
-         AND json_extract(details, '$.webhookId') = ?`,
-    ).run(webhookId);
+    const hooks = db
+      .prepare('SELECT id, url FROM webhooks')
+      .all() as WebhookUrlRow[];
+    const targets = new Set<string>();
+
+    for (const url of webhookUrls) {
+      if (typeof url !== 'string' || !url.trim()) continue;
+      const target = logSafeWebhookTarget(url);
+      if (target === 'invalid-webhook-url') continue;
+
+      const owners = hooks.filter(
+        (hook) => logSafeWebhookTarget(hook.url) === target,
+      );
+      if (owners.length === 1 && owners[0].id === webhookId) {
+        targets.add(target);
+      }
+    }
+
+    return [...targets];
+  } catch {
+    // A failed ownership check must preserve unattributed diagnostics.
+    return [];
+  }
+}
+
+function clearWebhookErrors(
+  webhookId: string,
+  legacyTargets: string[] = [],
+): void {
+  try {
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(
+        `DELETE FROM app_error_logs
+         WHERE source IN ('webhooks', 'webhook.dispatch')
+           AND json_valid(details) = 1
+           AND json_extract(details, '$.webhookId') = ?`,
+      ).run(webhookId);
+
+      const deleteLegacyTarget = db.prepare(
+        `DELETE FROM app_error_logs
+         WHERE source IN ('webhooks', 'webhook.dispatch')
+           AND json_valid(details) = 1
+           AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
+           AND json_extract(details, '$.target') = ?`,
+      );
+      for (const target of new Set(legacyTargets)) {
+        deleteLegacyTarget.run(target);
+      }
+    }).immediate();
   } catch {
     // Best-effort cleanup
   }
@@ -140,7 +195,10 @@ export async function dispatchWebhookEvent(event: WebhookEvent) {
       deliveries.push(
         sendWebhook(hook, event)
           .then(() => {
-            clearWebhookErrors(hook.id);
+            clearWebhookErrors(
+              hook.id,
+              getUnambiguousLegacyWebhookTargets(hook.id, [hook.url]),
+            );
           })
           .catch((err) => {
             const target = logSafeWebhookTarget(hook.url);
@@ -175,9 +233,7 @@ async function sendWebhook(hook: any, event: WebhookEvent): Promise<number> {
 
   const secret = revealSecret(hook.secret);
   if (hook.secret && !secret) {
-    throw new Error(
-      'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
-    );
+    throw new Error(UNREADABLE_SECRET_ERROR);
   }
   if (secret) {
     const signature = crypto
@@ -231,7 +287,10 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
 
   try {
     const status = await sendWebhook(hook, event);
-    clearWebhookErrors(hook.id);
+    clearWebhookErrors(
+      hook.id,
+      getUnambiguousLegacyWebhookTargets(hook.id, [hook.url]),
+    );
     return {
       ok: true,
       status,
@@ -258,11 +317,19 @@ export function getWebhooks() {
   const db = getDb();
   const hooks = db
     .prepare(
-      `SELECT id, name, url, events, enabled, created_at, updated_at,
-        CASE WHEN secret IS NOT NULL AND secret != '' THEN 1 ELSE 0 END AS has_secret
+      `SELECT id, name, url, events, secret, enabled, created_at, updated_at
        FROM webhooks ORDER BY created_at DESC`,
     )
-    .all() as any[];
+    .all() as Array<{
+    id: string;
+    name: string;
+    url: string;
+    events: string;
+    secret: string | null;
+    enabled: number;
+    created_at: number;
+    updated_at: number;
+  }>;
 
   const errorRows = db
     .prepare(
@@ -281,6 +348,14 @@ export function getWebhooks() {
     string,
     { message: string; failedAt: number; event?: string }
   >();
+  const webhookIdsByTarget = new Map<string, string[]>();
+
+  for (const hook of hooks) {
+    const target = logSafeWebhookTarget(hook.url);
+    const owners = webhookIdsByTarget.get(target) ?? [];
+    owners.push(hook.id);
+    webhookIdsByTarget.set(target, owners);
+  }
 
   for (const row of errorRows) {
     try {
@@ -294,14 +369,13 @@ export function getWebhooks() {
         failedAt: row.created_at,
         ...(typeof parsed.event === 'string' ? { event: parsed.event } : {}),
       };
-      if (
-        typeof parsed.webhookId === 'string' &&
-        parsed.webhookId &&
-        !latestByHookId.has(parsed.webhookId)
-      ) {
-        latestByHookId.set(parsed.webhookId, entry);
-      }
-      if (
+      const hasWebhookId =
+        typeof parsed.webhookId === 'string' && parsed.webhookId.length > 0;
+      if (hasWebhookId) {
+        if (!latestByHookId.has(parsed.webhookId!)) {
+          latestByHookId.set(parsed.webhookId!, entry);
+        }
+      } else if (
         typeof parsed.target === 'string' &&
         parsed.target &&
         !latestByTarget.has(parsed.target)
@@ -313,15 +387,32 @@ export function getWebhooks() {
     }
   }
 
-  return hooks.map((hook) => {
-    const failure =
-      latestByHookId.get(hook.id) ||
-      latestByTarget.get(logSafeWebhookTarget(hook.url)) ||
-      null;
+  return hooks.map(({ secret: rawSecret, ...hook }) => {
+    const hasStoredSecret =
+      typeof rawSecret === 'string' && rawSecret.length > 0;
+    const revealedSecret = hasStoredSecret ? revealSecret(rawSecret) : '';
+    const secretUnreadable = hasStoredSecret && !revealedSecret;
+    const target = logSafeWebhookTarget(hook.url);
+    const legacyFailure =
+      webhookIdsByTarget.get(target)?.length === 1
+        ? latestByTarget.get(target)
+        : undefined;
+    const loggedFailure = latestByHookId.get(hook.id) || legacyFailure || null;
+    const failure = secretUnreadable
+      ? {
+          message: UNREADABLE_SECRET_ERROR,
+          failedAt: loggedFailure?.failedAt ?? hook.updated_at,
+          ...(loggedFailure?.event ? { event: loggedFailure.event } : {}),
+        }
+      : loggedFailure;
     return {
       ...hook,
-      last_error: failure?.message ?? null,
-      last_error_at: failure?.failedAt ?? null,
+      has_secret: hasStoredSecret && Boolean(revealedSecret) ? 1 : 0,
+      secret_unreadable: secretUnreadable,
+      last_error: secretUnreadable
+        ? UNREADABLE_SECRET_ERROR
+        : (loggedFailure?.message ?? null),
+      last_error_at: loggedFailure?.failedAt ?? null,
       last_failure: failure,
     };
   });
@@ -363,35 +454,45 @@ export async function updateWebhook(
 ) {
   const db = getDb();
   const existing = db
-    .prepare('SELECT id FROM webhooks WHERE id = ?')
-    .get(id) as { id: string } | undefined;
+    .prepare('SELECT id, url, secret FROM webhooks WHERE id = ?')
+    .get(id) as { id: string; url: string; secret: string | null } | undefined;
   if (!existing) {
     throw new WebhookNotFoundError(id);
   }
 
   const sets: string[] = [];
   const params: any[] = [];
+  let nextSecret = existing.secret;
+  let hasConfigUpdate = false;
 
   if (updates.name !== undefined) {
     sets.push('name = ?');
     params.push(updates.name);
+    hasConfigUpdate = true;
   }
   if (updates.url !== undefined) {
+    const safeUrl = (await validatePublicUrlWithDns(updates.url)).href;
     sets.push('url = ?');
-    params.push((await validatePublicUrlWithDns(updates.url)).href);
+    params.push(safeUrl);
+    hasConfigUpdate = true;
   }
   if (updates.events !== undefined) {
     sets.push('events = ?');
     params.push(JSON.stringify(updates.events));
+    hasConfigUpdate = true;
   }
   if (updates.secret === null) {
+    nextSecret = null;
     sets.push('secret = NULL');
+    hasConfigUpdate = true;
   } else if (
     typeof updates.secret === 'string' &&
     updates.secret.trim().length > 0
   ) {
+    nextSecret = protectSecret(updates.secret.trim());
     sets.push('secret = ?');
-    params.push(protectSecret(updates.secret.trim()));
+    params.push(nextSecret);
+    hasConfigUpdate = true;
   }
   if (updates.enabled !== undefined) {
     sets.push('enabled = ?');
@@ -404,14 +505,26 @@ export async function updateWebhook(
   params.push(Date.now());
 
   params.push(id);
+  const legacyTargetsToClear =
+    hasConfigUpdate && !isSecretUnreadable(nextSecret)
+      ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
+      : [];
   db.prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(
     ...params,
   );
-  clearWebhookErrors(id);
+  if (hasConfigUpdate && !isSecretUnreadable(nextSecret)) {
+    clearWebhookErrors(id, legacyTargetsToClear);
+  }
 }
 
 export function deleteWebhook(id: string) {
   const db = getDb();
+  const existing = db
+    .prepare('SELECT url FROM webhooks WHERE id = ?')
+    .get(id) as { url: string } | undefined;
+  const legacyTargetsToClear = existing
+    ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
+    : [];
   db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
-  clearWebhookErrors(id);
+  clearWebhookErrors(id, legacyTargetsToClear);
 }

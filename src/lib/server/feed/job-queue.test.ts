@@ -296,7 +296,7 @@ describe('feed job queue', () => {
   );
 
   it('recovers abandoned processing jobs and fetch logs', async () => {
-    const { FEED_FETCH_LEASE_MS, recoverAbandonedJobs } =
+    const { FEED_FETCH_LEASE_MS, getRetryDelayMs, recoverAbandonedJobs } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -356,7 +356,7 @@ describe('feed job queue', () => {
     expect(result.jobsFailed).toBe(0);
     expect(result.fetchLogsRecovered).toBe(1);
     expect(job.status).toBe('queued');
-    expect(job.scheduled_at).toBe(now);
+    expect(job.scheduled_at).toBe(now + getRetryDelayMs(1));
     expect(job.started_at).toBeNull();
     expect(job.error_message).toContain('lease expired');
     expect(log.status).toBe('error');
@@ -774,7 +774,7 @@ describe('feed job queue', () => {
   });
 
   it('recovers expired Jev leases and fails jobs that exhausted their attempts', async () => {
-    const { JEV_PROCESS_LEASE_MS, recoverAbandonedJobs } =
+    const { getRetryDelayMs, JEV_PROCESS_LEASE_MS, recoverAbandonedJobs } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -845,7 +845,7 @@ describe('feed job queue', () => {
       {
         id: 'jev-recoverable',
         status: 'queued',
-        scheduled_at: now,
+        scheduled_at: now + getRetryDelayMs(1),
         started_at: null,
         completed_at: null,
       },
@@ -1512,29 +1512,32 @@ describe('feed job queue', () => {
 
     const recovered = reclaimInterruptedProcessingJobs(now);
     expect(recovered).toEqual({
-      jobsRequeued: 2,
-      jobsFailed: 1,
+      jobsRequeued: 3,
+      jobsFailed: 0,
       fetchLogsRecovered: 1,
     });
     expect(getJob('startup-feed')).toMatchObject({
       status: 'queued',
+      attempts: 0,
       scheduledAt: now,
       startedAt: null,
     });
     expect(getJob('startup-ai')).toMatchObject({
       status: 'queued',
+      attempts: 0,
       scheduledAt: now,
       startedAt: null,
     });
     expect(getJob('startup-exhausted')).toMatchObject({
-      status: 'failed',
-      completedAt: now,
+      status: 'queued',
+      attempts: 3,
+      scheduledAt: now,
       startedAt: null,
     });
     const log = db
       .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
-      .get('startup-log') as { status: string };
-    expect(log.status).toBe('error');
+      .get('startup-log');
+    expect(log).toBeUndefined();
     const feed = db
       .prepare('SELECT error_count, last_fetch_status FROM feeds WHERE id = ?')
       .get('feed-startup') as {
@@ -1951,7 +1954,7 @@ describe('feed job queue', () => {
     }
   });
 
-  it('bounds crawl backfill, skips ineligible/saved/feed/extracted articles, and enforces MAX_CONCURRENT_ARTICLE_CRAWLS = 3', async () => {
+  it('bounds crawl backfill, skips ineligible/saved/full/crawled articles, covers legacy blank body_origin rows, and enforces MAX_CONCURRENT_ARTICLE_CRAWLS = 3', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const {
       ARTICLE_CRAWL_JOB_TYPE,
@@ -1979,10 +1982,10 @@ describe('feed job queue', () => {
 
     const insertArt = db.prepare(
       `INSERT INTO articles (
-         id, feed_id, url, title, summary, content, content_source,
+         id, feed_id, url, title, summary, content, body_origin,
          read, saved, hidden, rejected, thumbs_down, cleared_at,
          fetched_at, created_at, updated_at
-       ) VALUES (?, 'feed-backfill-bounds', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, 'feed-backfill-bounds', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     // Insert ineligible articles that must all be skipped
@@ -1990,6 +1993,8 @@ describe('feed job queue', () => {
       'skip-read',
       'https://backfill.example/r',
       'Read',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       1,
       0,
@@ -2005,6 +2010,8 @@ describe('feed job queue', () => {
       'skip-hidden',
       'https://backfill.example/h',
       'Hidden',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       0,
       0,
@@ -2020,6 +2027,8 @@ describe('feed job queue', () => {
       'skip-rejected',
       'https://backfill.example/rej',
       'Rejected',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       0,
       0,
@@ -2035,6 +2044,8 @@ describe('feed job queue', () => {
       'skip-down',
       'https://backfill.example/d',
       'Down',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       0,
       0,
@@ -2050,6 +2061,8 @@ describe('feed job queue', () => {
       'skip-cleared',
       'https://backfill.example/c',
       'Cleared',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       0,
       0,
@@ -2065,6 +2078,8 @@ describe('feed job queue', () => {
       'skip-saved',
       'https://backfill.example/s',
       'Saved',
+      'Teaser',
+      '<p>Teaser</p>',
       'summary',
       0,
       1,
@@ -2077,10 +2092,12 @@ describe('feed job queue', () => {
       now,
     );
     insertArt.run(
-      'skip-feed',
+      'skip-full',
       'https://backfill.example/f',
       'FeedFull',
-      'feed',
+      'Teaser',
+      '<p>Complete inline feed body text.</p>',
+      'full',
       0,
       0,
       0,
@@ -2092,10 +2109,12 @@ describe('feed job queue', () => {
       now,
     );
     insertArt.run(
-      'skip-extracted',
+      'skip-crawled',
       'https://backfill.example/e',
-      'Extracted',
-      'extracted',
+      'Crawled',
+      'Teaser',
+      '<p>Already crawled publisher body.</p>',
+      'crawled',
       0,
       0,
       0,
@@ -2106,13 +2125,33 @@ describe('feed job queue', () => {
       now,
       now,
     );
+    const legacyLongFull = 'Full legacy article text. '.repeat(80);
+    insertArt.run(
+      'skip-legacy-full',
+      'https://backfill.example/lf',
+      'LegacyFull',
+      legacyLongFull.slice(0, 500),
+      `<p>${legacyLongFull}</p>`,
+      '',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now + 100,
+      now + 100,
+      now + 100,
+    );
 
-    // Insert 30 eligible unread teasers -> bounded to DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT (25)
-    for (let i = 1; i <= 30; i++) {
+    // Insert 30 eligible unread teasers (including a legacy blank body_origin >500-char teaser at the top) -> bounded to DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT (25)
+    for (let i = 1; i <= 29; i++) {
       insertArt.run(
         `elig-${i}`,
         `https://backfill.example/elig/${i}`,
         `Eligible ${i}`,
+        'Teaser',
+        '<p>Teaser</p>',
         'summary',
         0,
         0,
@@ -2125,6 +2164,25 @@ describe('feed job queue', () => {
         now + i,
       );
     }
+    const legacyTeaser =
+      'Legacy truncated summary teaser over 500 chars. '.repeat(14);
+    insertArt.run(
+      'elig-30',
+      'https://backfill.example/elig/30',
+      'Eligible Legacy Teaser 30',
+      legacyTeaser.slice(0, 500),
+      `<p>${legacyTeaser}</p>`,
+      '',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now + 30,
+      now + 30,
+      now + 30,
+    );
 
     const queuedCount = enqueueArticleCrawlBackfillForFeed(
       'feed-backfill-bounds',
@@ -2140,9 +2198,10 @@ describe('feed job queue', () => {
       .all(ARTICLE_CRAWL_JOB_TYPE) as string[];
     expect(queuedIds).toHaveLength(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
     expect(queuedIds.every((id) => id.startsWith('elig-'))).toBe(true);
-    // Most recent 25 eligible teasers (elig-6..elig-30) were selected
+    // Most recent 25 eligible teasers (elig-6..elig-30) were selected; legacy >=1600 full row was skipped
     expect(queuedIds).toContain('elig-30');
     expect(queuedIds).not.toContain('elig-1');
+    expect(queuedIds).not.toContain('skip-legacy-full');
 
     // Verify crawlAndSaveArticleFullText never overwrites saved articles or crawls read articles even if called directly
     const fetchSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
@@ -2171,8 +2230,7 @@ describe('feed job queue', () => {
         activeCrawls -= 1;
         return {
           title: url,
-          content:
-            '<p>Upgraded full publisher text body exceeding teaser length with rich paragraphs.</p>',
+          content: `<p>${legacyTeaser}</p><p>Upgraded full publisher text body exceeding teaser length with rich paragraphs.</p>`,
           imageUrl: undefined,
         };
       });
@@ -2185,12 +2243,354 @@ describe('feed job queue', () => {
       expect(peakConcurrentCrawls).toBe(MAX_CONCURRENT_ARTICLE_CRAWLS);
       expect(
         db
-          .prepare('SELECT content_source FROM articles WHERE id = ?')
+          .prepare('SELECT body_origin FROM articles WHERE id = ?')
           .pluck()
           .get('elig-30'),
-      ).toBe('extracted');
+      ).toBe('crawled');
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('sets provider_cooldown_ai_process on HTTP 200 { error: { code: 429 } } and blocks due ai_process claims until expiry', async () => {
+    const {
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const actualProcessor = await vi.importActual<
+      typeof import('#lib/server/ai/processor.ts')
+    >('#lib/server/ai/processor.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      await actualProcessor.processArticle(articleId ?? '');
+    }) as () => Promise<void>);
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'or-secret-key-429' }));
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'or-cfg',
+      'openrouter',
+      'qwen/qwen3-32b',
+      'https://1.1.1.1/v1',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-or', 'https://example.com/or.xml', 'OR Feed', now, now);
+    for (const id of ['or-art-1', 'or-art-2']) {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-or',
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        'Full readable article content for AI enrichment.',
+        now,
+        now,
+        now,
+      );
+    }
+
+    let completionCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('models.dev')) {
+          return Response.json({
+            openrouter: {
+              name: 'OpenRouter',
+              npm: '@openrouter/ai-sdk-provider',
+              api: 'https://openrouter.ai/api/v1',
+              env: ['OPENROUTER_API_KEY'],
+              models: {
+                'qwen/qwen3-32b': {
+                  name: 'Qwen3 32B',
+                  reasoning: true,
+                  limit: { context: 32768 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        completionCalls += 1;
+        if (completionCalls === 1) {
+          return Response.json({ error: { code: 429 } });
+        }
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content:
+                  '<think>Analyze {draft}</think>\n```json\n{"summary":"Clean enriched summary.","topics":["ai"],"entities":[],"contentType":"news","relevanceScore":0.8,"noveltyScore":0.6,"qualityScore":0.85,"likelyUserInterest":"high","signals":["specific_details"],"explanation":"Useful context."}\n```',
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    try {
+      const first = enqueueAiProcess('or-art-1', { feedId: 'feed-or', now })!;
+      const second = enqueueAiProcess('or-art-2', { feedId: 'feed-or', now })!;
+
+      await runDueJobs({ now, maxJobs: 4 });
+
+      expect(completionCalls).toBe(1);
+      const cooldown = getProviderCooldown(AI_PROCESS_JOB_TYPE, db);
+      expect(cooldown).toBeGreaterThanOrEqual(now + 60_000);
+      expect(getJob(first.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      expect(getJob(second.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+      });
+
+      const duringCooldown = await runDueJobs({
+        now: now + 30_000,
+        maxJobs: 4,
+      });
+      expect(duringCooldown.processed).toBe(0);
+      expect(completionCalls).toBe(1);
+
+      const afterCooldown = await runDueJobs({
+        now: cooldown + 1_000,
+        maxJobs: 4,
+      });
+      expect(afterCooldown.completed).toBe(2);
+      expect(getJob(first.id)?.status).toBe('completed');
+      expect(getJob(second.id)?.status).toBe('completed');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('fails HTTP 200 401/402/403, message.refusal, content_filter, and unclosed <think> truncations on attempt 1 while keeping non-cooldown lane open for refusals', async () => {
+    const {
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const actualProcessor = await vi.importActual<
+      typeof import('#lib/server/ai/processor.ts')
+    >('#lib/server/ai/processor.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      await actualProcessor.processArticle(articleId ?? '');
+    }) as () => Promise<void>);
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'perm-secret-key' }));
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'perm-cfg',
+      'openrouter',
+      'qwen/qwen3-32b',
+      'https://1.1.1.1/v1',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-perm', 'https://example.com/perm.xml', 'Perm Feed', now, now);
+
+    const seedArticle = (id: string) => {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-perm',
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        `Distinct readable article content for ${id} to avoid URL/body cache reuse across test cases when running AI enrichment.`,
+        now,
+        now,
+        now,
+      );
+    };
+
+    const responses: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('models.dev')) {
+          return Response.json({
+            openrouter: {
+              name: 'OpenRouter',
+              npm: '@openrouter/ai-sdk-provider',
+              api: 'https://openrouter.ai/api/v1',
+              env: ['OPENROUTER_API_KEY'],
+              models: {
+                'qwen/qwen3-32b': {
+                  name: 'Qwen3 32B',
+                  reasoning: true,
+                  limit: { context: 32768 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        return Response.json(responses.shift() ?? {});
+      }),
+    );
+
+    try {
+      // Single-article safety refusals, content_filter, and unclosed <think> length truncations
+      // fail in 1 attempt WITHOUT setting global provider_cooldown_ai_process so subsequent articles succeed.
+      for (const id of [
+        'art-refusal',
+        'art-filter',
+        'art-think-len',
+        'art-healthy',
+      ]) {
+        seedArticle(id);
+      }
+      responses.push(
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: null,
+                refusal: 'Safety refusal mentioning perm-secret-key',
+              },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'content_filter',
+              message: { content: 'partial' },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '<think>Unclosed reasoning trace' },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Healthy article enriched right after refusals.',
+                  topics: ['tech'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.75,
+                  noveltyScore: 0.5,
+                  qualityScore: 0.8,
+                  likelyUserInterest: 'medium',
+                  signals: ['specific_details'],
+                  explanation: 'Succeeded without global cooldown.',
+                }),
+              },
+            },
+          ],
+        },
+      );
+
+      const jRefusal = enqueueAiProcess('art-refusal', {
+        feedId: 'feed-perm',
+        now,
+      })!;
+      const jFilter = enqueueAiProcess('art-filter', {
+        feedId: 'feed-perm',
+        now: now + 1,
+      })!;
+      const jThinkLen = enqueueAiProcess('art-think-len', {
+        feedId: 'feed-perm',
+        now: now + 2,
+      })!;
+      const jHealthy = enqueueAiProcess('art-healthy', {
+        feedId: 'feed-perm',
+        now: now + 3,
+      })!;
+
+      await runDueJobs({ now: now + 10, maxJobs: 6 });
+
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db)).toBe(0);
+      expect(getJob(jRefusal.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jRefusal.id)?.errorMessage).not.toContain(
+        'perm-secret-key',
+      );
+      expect(getJob(jRefusal.id)?.errorMessage).toContain('[REDACTED]');
+      expect(getJob(jFilter.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jThinkLen.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jHealthy.id)).toMatchObject({
+        status: 'completed',
+        attempts: 1,
+      });
+
+      // HTTP 200 401, 402, 403 inline errors fail on attempt 1 instead of retrying 3 times.
+      for (const status of [401, 402, 403] as const) {
+        db.prepare(
+          "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        ).run();
+        const artId = `art-http200-${status}`;
+        seedArticle(artId);
+        responses.push({
+          error: {
+            code: status,
+            message: `Inline ${status} error with perm-secret-key`,
+          },
+        });
+        const job = enqueueAiProcess(artId, { feedId: 'feed-perm', now })!;
+        await runDueJobs({ now: now + 20, maxJobs: 3 });
+        expect(getJob(job.id)).toMatchObject({
+          status: 'failed',
+          attempts: 1,
+        });
+        expect(getJob(job.id)?.errorMessage).not.toContain('perm-secret-key');
+        expect(getJob(job.id)?.errorMessage).toContain('[REDACTED]');
+      }
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
@@ -2469,6 +2869,7 @@ describe('feed job queue', () => {
     const {
       FEED_FETCH_LEASE_MS,
       getJob,
+      getRetryDelayMs,
       reclaimInterruptedProcessingJobs,
       recoverAbandonedJobs,
     } = await import('./job-queue');
@@ -2502,7 +2903,7 @@ describe('feed job queue', () => {
     expect(getJob('reclaim-proc')?.status).toBe('completed');
     expect(getJob('reclaim-queued')).toMatchObject({
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       scheduledAt: now,
       payload: { feedId: 'feed-reclaim-coal', force: true },
     });
@@ -2543,7 +2944,7 @@ describe('feed job queue', () => {
     expect(getJob('lease-queued')).toMatchObject({
       status: 'queued',
       attempts: 2,
-      scheduledAt: now,
+      scheduledAt: now + getRetryDelayMs(2),
       payload: { feedId: 'feed-lease-coal', force: true },
     });
   });
@@ -2578,5 +2979,855 @@ describe('feed job queue', () => {
     expect(getLatestFeedFetchJob('feed-order')?.id).toBe(
       'job-completed-newest',
     );
+  });
+
+  it('refunds startup claim attempts for final-attempt jobs, preserves attempts === 1 failure counting, and keeps full-text crawls working after restarts', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const fetcher = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const {
+      cancelQueuedCrawlWorkForFeeds,
+      getJob,
+      reclaimInterruptedProcessingJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, fetch_full_text, error_count, last_fetch_status, created_at, updated_at) VALUES (?, ?, 1, 1, 0, 'success', ?, ?), (?, ?, 1, 0, 0, 'success', ?, ?)",
+    ).run(
+      'feed-final-reclaim',
+      'https://final-reclaim.example/rss',
+      now,
+      now,
+      'feed-first-attempt',
+      'https://first-attempt.example/rss',
+      now,
+      now,
+    );
+
+    const teaser = 'Short RSS summary before publisher crawl.';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-final-crawl',
+      'feed-final-reclaim',
+      'guid-final-1',
+      'https://final-reclaim.example/post-1',
+      'Interrupted Final Crawl',
+      teaser,
+      `<p>${teaser}</p>`,
+      now,
+      now,
+      now,
+      'art-repoll-crawl',
+      'feed-final-reclaim',
+      'guid-final-2',
+      'https://final-reclaim.example/post-2',
+      'Interrupted Then Repolled Crawl',
+      teaser,
+      `<p>${teaser}</p>`,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+
+    // Interrupted 2/2 article_crawl, 4/4 feed_fetch, and 1/4 first-attempt feed_fetch
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('crawl-2of2', 'article_crawl', 'processing', ?, 2, 2, ?, ?),
+              ('crawl-repoll-2of2', 'article_crawl', 'processing', ?, 2, 2, ?, ?),
+              ('feed-4of4', 'feed_fetch', 'processing', ?, 4, 4, ?, ?),
+              ('feed-1of4', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-final-crawl',
+        feedId: 'feed-final-reclaim',
+      }),
+      now - 100,
+      now - 100,
+      JSON.stringify({
+        articleId: 'art-repoll-crawl',
+        feedId: 'feed-final-reclaim',
+      }),
+      now - 100,
+      now - 100,
+      JSON.stringify({ feedId: 'feed-final-reclaim' }),
+      now - 100,
+      now - 100,
+      JSON.stringify({ feedId: 'feed-first-attempt' }),
+      now - 100,
+      now - 100,
+    );
+
+    const reclaimed = reclaimInterruptedProcessingJobs(now);
+    expect(reclaimed).toEqual({
+      jobsRequeued: 4,
+      jobsFailed: 0,
+      fetchLogsRecovered: 0,
+    });
+    expect(getJob('crawl-2of2')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      maxAttempts: 2,
+      scheduledAt: now,
+      startedAt: null,
+    });
+    expect(getJob('crawl-repoll-2of2')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      maxAttempts: 2,
+      scheduledAt: now,
+    });
+    expect(getJob('feed-4of4')).toMatchObject({
+      status: 'queued',
+      attempts: 3,
+      maxAttempts: 4,
+      scheduledAt: now,
+    });
+    expect(getJob('feed-1of4')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      maxAttempts: 4,
+      scheduledAt: now,
+    });
+
+    // If queued crawl work for crawl-repoll-2of2 is cancelled (no failed tombstone!),
+    // subsequent polls in ingester.ts still enqueue full-text crawls.
+    db.prepare("DELETE FROM jobs WHERE id = 'crawl-repoll-2of2'").run();
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Full Publisher Body',
+        content: `<p>${teaser} Complete full-text body recovered after container restart.</p>`,
+        imageUrl: undefined,
+      });
+    const fetchFeedSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        if (url.includes('first-attempt')) {
+          return {
+            success: false,
+            items: [],
+            httpStatus: 503,
+            error: 'HTTP 503 Service Unavailable',
+          };
+        }
+        return {
+          success: true,
+          items: [
+            {
+              guid: 'guid-final-2',
+              url: 'https://final-reclaim.example/post-2',
+              title: 'Interrupted Then Repolled Crawl',
+              summary: teaser,
+              content: `<p>${teaser}</p>`,
+              categories: [],
+            },
+          ],
+        };
+      });
+
+    try {
+      await runDueJobs({ now: Date.now() + 1_000, maxJobs: 8 });
+
+      // Reclaimed 2/2 crawl completed and upgraded article text
+      expect(getJob('crawl-2of2')).toMatchObject({
+        status: 'completed',
+        attempts: 2,
+      });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-final-crawl'),
+      ).toContain('Complete full-text body recovered');
+
+      // Reclaimed 4/4 feed_fetch ran and re-enqueued crawl for art-repoll-crawl via ingester.ts:L850-L869
+      expect(getJob('feed-4of4')).toMatchObject({
+        status: 'completed',
+        attempts: 4,
+      });
+      const repollCrawl = db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-repoll-crawl'",
+        )
+        .get() as { status: string } | undefined;
+      expect(repollCrawl?.status).toBe('completed');
+
+      // Reclaimed 1/4 feed_fetch ran with attempts === 1 and incremented error_count once
+      expect(getJob('feed-1of4')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      const firstAttemptFeed = db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .get('feed-first-attempt') as { error_count: number };
+      expect(firstAttemptFeed.error_count).toBe(1);
+
+      // Verify cancelQueuedCrawlWorkForFeeds + subsequent ingestFeed also enqueues crawl when interrupted crawl was reclaimed
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('art-toggle-crawl', 'feed-final-reclaim', 'guid-final-3', 'https://final-reclaim.example/post-3', 'Toggle Crawl', ?, ?, ?, ?, ?)`,
+      ).run(teaser, `<p>${teaser}</p>`, now, now, now);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('crawl-toggle-2of2', 'article_crawl', 'processing', ?, 2, 2, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-toggle-crawl',
+          feedId: 'feed-final-reclaim',
+        }),
+        now,
+        now,
+      );
+      reclaimInterruptedProcessingJobs(now + 20);
+      expect(cancelQueuedCrawlWorkForFeeds(['feed-final-reclaim'])).toBe(1);
+      fetchFeedSpy.mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-final-3',
+            url: 'https://final-reclaim.example/post-3',
+            title: 'Toggle Crawl',
+            summary: teaser,
+            content: `<p>${teaser}</p>`,
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-final-reclaim', force: true });
+      const reEnqueued = db
+        .prepare(
+          "SELECT status, attempts FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-toggle-crawl'",
+        )
+        .get() as { status: string; attempts: number } | undefined;
+      expect(reEnqueued).toEqual({ status: 'queued', attempts: 0 });
+    } finally {
+      fetchPubSpy.mockRestore();
+      fetchFeedSpy.mockRestore();
+    }
+  });
+
+  it('deletes active fetch logs on startup reclaim, restores prior last_fetch_status, honors retryAt, and records zero restart 24h errors', async () => {
+    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
+    const { getJob, reclaimInterruptedProcessingJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 140_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at)
+       VALUES ('feed-healthy-restart', 'https://healthy.example/rss', 1, 0, 'fetching', ?, '', ?, ?),
+              ('feed-err-restart', 'https://err.example/rss', 1, 1, 'fetching', ?, 'HTTP 502', ?, ?),
+              ('feed-never-restart', 'https://never.example/rss', 1, 0, 'fetching', ?, '', ?, ?),
+              ('feed-supersede-restart', 'https://new-url.example/rss', 1, 0, 'never', NULL, '', ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 10_000,
+      now - 100,
+      now - 1_000,
+      now - 10_000,
+      now - 100,
+      now - 100,
+      now - 10_000,
+      now - 100,
+      now - 10_000,
+      now - 50,
+    );
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, error_message, started_at, completed_at, created_at)
+       VALUES ('log-healthy-prev', 'feed-healthy-restart', 'success', '', ?, ?, ?),
+              ('log-healthy-inflight', 'feed-healthy-restart', 'fetching', '', ?, NULL, ?),
+              ('log-err-prev', 'feed-err-restart', 'error', 'HTTP 502', ?, ?, ?),
+              ('log-err-inflight', 'feed-err-restart', 'fetching', '', ?, NULL, ?),
+              ('log-never-pending', 'feed-never-restart', 'pending', '', NULL, NULL, ?),
+              ('log-supersede-old-err', 'feed-supersede-restart', 'error', 'Old host error', ?, ?, ?),
+              ('log-supersede-inflight', 'feed-supersede-restart', 'fetching', '', ?, NULL, ?)`,
+    ).run(
+      now - 5_000,
+      now - 4_900,
+      now - 5_000,
+      now - 100,
+      now - 100,
+      now - 5_000,
+      now - 4_900,
+      now - 5_000,
+      now - 100,
+      now - 100,
+      now - 100,
+      now - 5_000,
+      now - 4_900,
+      now - 5_000,
+      now - 100,
+      now - 100,
+    );
+
+    const retryDeadline = now + 180_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('job-healthy-restart', 'feed_fetch', 'processing', ?, '{}', 1, 4, ?, ?, ?),
+              ('job-err-restart', 'feed_fetch', 'processing', ?, ?, 2, 4, ?, ?, ?),
+              ('job-supersede-old', 'feed_fetch', 'processing', ?, '{}', 1, 4, ?, ?, ?),
+              ('job-supersede-new', 'feed_fetch', 'queued', ?, '{}', 0, 4, ?, NULL, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-healthy-restart' }),
+      now - 100,
+      now - 100,
+      now - 100,
+      JSON.stringify({ feedId: 'feed-err-restart' }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      now - 100,
+      now - 100,
+      now - 100,
+      JSON.stringify({ feedId: 'feed-supersede-restart' }),
+      now - 100,
+      now - 100,
+      now - 100,
+      JSON.stringify({
+        feedId: 'feed-supersede-restart',
+        force: true,
+        supersedeProcessing: true,
+      }),
+      now - 50,
+      now - 50,
+    );
+
+    const recovered = reclaimInterruptedProcessingJobs(now);
+    expect(recovered).toEqual({
+      jobsRequeued: 3,
+      jobsFailed: 0,
+      fetchLogsRecovered: 4,
+    });
+
+    // All pending/fetching logs deleted; completed logs preserved
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM feed_fetch_logs WHERE status IN ('pending', 'fetching')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    const statuses = db
+      .prepare(
+        'SELECT id, last_fetch_status, error_count FROM feeds WHERE id IN (?, ?, ?, ?) ORDER BY id',
+      )
+      .all(
+        'feed-err-restart',
+        'feed-healthy-restart',
+        'feed-never-restart',
+        'feed-supersede-restart',
+      );
+    expect(statuses).toEqual([
+      { id: 'feed-err-restart', last_fetch_status: 'error', error_count: 1 },
+      {
+        id: 'feed-healthy-restart',
+        last_fetch_status: 'success',
+        error_count: 0,
+      },
+      { id: 'feed-never-restart', last_fetch_status: 'never', error_count: 0 },
+      {
+        id: 'feed-supersede-restart',
+        last_fetch_status: 'never',
+        error_count: 0,
+      },
+    ]);
+
+    // Zero restart-induced 24h errors in feed-management health checks
+    const healthyHealth = getFeedHealth('feed-healthy-restart', now);
+    expect(healthyHealth).toMatchObject({
+      lastFetchStatus: 'success',
+      errorCount: 0,
+      recentErrorCount: 0,
+    });
+    const errHealth = getFeedHealth('feed-err-restart', now);
+    expect(errHealth).toMatchObject({
+      lastFetchStatus: 'error',
+      errorCount: 1,
+      recentErrorCount: 1,
+    });
+    const neverHealth = getFeedHealth('feed-never-restart', now);
+    expect(neverHealth).toMatchObject({
+      lastFetchStatus: 'never',
+      errorCount: 0,
+      recentErrorCount: 0,
+    });
+
+    // Honors stored retryAt on startup while keeping immediate now scheduling otherwise
+    expect(getJob('job-healthy-restart')?.scheduledAt).toBe(now);
+    expect(getJob('job-err-restart')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: retryDeadline,
+      result: { retryAt: retryDeadline },
+    });
+    expect(getJob('job-supersede-old')?.status).toBe('completed');
+    expect(getJob('job-supersede-new')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now - 50,
+    });
+  });
+
+  it('applies exponential backoff and preserves retryAt on expired leases and recovers null started_at rows across all job types', async () => {
+    const {
+      AI_PROCESS_LEASE_MS,
+      ARTICLE_CRAWL_LEASE_MS,
+      FEED_FETCH_LEASE_MS,
+      JEV_PROCESS_LEASE_MS,
+      getJob,
+      getNextQueuedJobAt,
+      getRetryDelayMs,
+      isClaimableFeedFetchJob,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const ingester = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseAt = 150_000_000;
+
+    // Schema includes migration 14 (article_body_origin_provenance)
+    expect(
+      db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
+    ).toBe(14);
+
+    // Startup reclaim also recovers null started_at processing rows immediately
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('startup-null-crawl', 'article_crawl', 'processing', ?, 2, 2, NULL, ?)`,
+    ).run(JSON.stringify({ articleId: 'art-startup-null' }), baseAt);
+    expect(reclaimInterruptedProcessingJobs(baseAt + 50)).toEqual({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+      fetchLogsRecovered: 0,
+    });
+    expect(getJob('startup-null-crawl')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: baseAt + 50,
+    });
+    db.prepare("DELETE FROM jobs WHERE id = 'startup-null-crawl'").run();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?), (?, ?, 1, 0, ?, ?), (?, ?, 1, 0, ?, ?), (?, ?, 1, 0, ?, ?)',
+    ).run(
+      'feed-null-lease',
+      'https://null-lease.example/rss',
+      baseAt,
+      baseAt,
+      'feed-coal-retryat',
+      'https://coal-retryat.example/rss',
+      baseAt,
+      baseAt,
+      'feed-direct-long-retryat',
+      'https://direct-long.example/rss',
+      baseAt,
+      baseAt,
+      'feed-direct-short-retryat',
+      'https://direct-short.example/rss',
+      baseAt,
+      baseAt,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'art-null-lease',
+      'feed-null-lease',
+      'https://null-lease.example/post',
+      'Null Lease Post',
+      'Summary text.',
+      '<p>Summary text.</p>',
+      baseAt,
+      baseAt,
+      baseAt,
+    );
+
+    const directRetryAt = baseAt + FEED_FETCH_LEASE_MS + 600_000;
+    const coalescedRetryAt = baseAt + FEED_FETCH_LEASE_MS + 900_000;
+
+    // Insert null started_at processing rows across all 4 job types + crawl-gated AI job
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('null-feed', 'feed_fetch', 'processing', ?, ?, 2, 4, NULL, NULL, ?),
+              ('null-crawl', 'article_crawl', 'processing', ?, '{}', 1, 2, NULL, NULL, ?),
+              ('blocked-ai-q', 'ai_process', 'queued', ?, '{}', 0, 3, ?, NULL, ?),
+              ('null-ai', 'ai_process', 'processing', ?, '{}', 2, 3, NULL, NULL, ?),
+              ('null-jev', 'jev_process', 'processing', ?, '{}', 3, 4, NULL, NULL, ?),
+              ('coal-proc-retryat', 'feed_fetch', 'processing', ?, ?, 1, 4, NULL, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-null-lease' }),
+      JSON.stringify({ retryAt: directRetryAt }),
+      baseAt,
+      JSON.stringify({
+        articleId: 'art-null-lease',
+        feedId: 'feed-null-lease',
+      }),
+      baseAt,
+      JSON.stringify({
+        articleId: 'art-null-lease',
+        feedId: 'feed-null-lease',
+      }),
+      baseAt,
+      baseAt + 10,
+      JSON.stringify({ articleId: 'art-other-ai' }),
+      baseAt,
+      JSON.stringify({ articleId: 'art-other-jev' }),
+      baseAt,
+      JSON.stringify({ feedId: 'feed-coal-retryat' }),
+      JSON.stringify({ retryAt: coalescedRetryAt }),
+      baseAt,
+      baseAt,
+    );
+
+    // getNextQueuedJobAt evaluates COALESCE(started_at, created_at) and wakes at earliest lease (2m crawl)
+    expect(getNextQueuedJobAt(baseAt + 1_000)).toBe(
+      baseAt + ARTICLE_CRAWL_LEASE_MS,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('blocked-feed-q', 'feed_fetch', 'queued', ?, '{}', 0, 4, ?, NULL, ?),
+              ('coal-q-retryat', 'feed_fetch', 'queued', ?, '{}', 0, 4, ?, NULL, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-null-lease' }),
+      baseAt,
+      baseAt + 10,
+      JSON.stringify({ feedId: 'feed-coal-retryat', force: true }),
+      baseAt + 100,
+      baseAt + 100,
+    );
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('null-fetch-log', 'feed-null-lease', 'fetching', NULL, ?)`,
+    ).run(baseAt);
+
+    // While null-feed is processing, blocked-feed-q is not claimable
+    expect(isClaimableFeedFetchJob('blocked-feed-q', baseAt + 1_000)).toBe(
+      false,
+    );
+
+    // At 2m: null-crawl expires with 30s backoff; 5m and 10m leases remain active
+    const atCrawlExpiry = baseAt + ARTICLE_CRAWL_LEASE_MS;
+    expect(recoverAbandonedJobs(atCrawlExpiry)).toEqual({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+      fetchLogsRecovered: 0,
+    });
+    expect(getJob('null-crawl')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: atCrawlExpiry + getRetryDelayMs(1),
+    });
+    expect(getJob('null-ai')?.status).toBe('processing');
+    expect(getJob('null-jev')?.status).toBe('processing');
+    expect(getJob('null-feed')?.status).toBe('processing');
+
+    // At 5m: null-ai (attempts=2 -> 60s) and null-jev (attempts=3 -> 120s) expire
+    const atScoringExpiry =
+      baseAt + Math.max(AI_PROCESS_LEASE_MS, JEV_PROCESS_LEASE_MS);
+    expect(recoverAbandonedJobs(atScoringExpiry)).toEqual({
+      jobsRequeued: 2,
+      jobsFailed: 0,
+      fetchLogsRecovered: 0,
+    });
+    expect(getJob('null-ai')).toMatchObject({
+      status: 'queued',
+      attempts: 2,
+      scheduledAt: atScoringExpiry + getRetryDelayMs(2),
+    });
+    expect(getJob('null-jev')).toMatchObject({
+      status: 'queued',
+      attempts: 3,
+      scheduledAt: atScoringExpiry + getRetryDelayMs(3),
+    });
+
+    // At 10m: null-feed (coalesced into blocked-feed-q), coal-proc-retryat, direct retryAt jobs, and null-fetch-log expire
+    const atFeedExpiry = baseAt + FEED_FETCH_LEASE_MS;
+    const shortRetryAt = atFeedExpiry + 5_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+       VALUES ('direct-long-retryat', 'feed_fetch', 'processing', ?, ?, 2, 4, NULL, ?),
+              ('direct-short-retryat', 'feed_fetch', 'processing', ?, ?, 2, 4, NULL, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-direct-long-retryat' }),
+      JSON.stringify({ retryAt: directRetryAt }),
+      baseAt,
+      JSON.stringify({ feedId: 'feed-direct-short-retryat' }),
+      JSON.stringify({ retryAt: shortRetryAt }),
+      baseAt,
+    );
+
+    expect(recoverAbandonedJobs(atFeedExpiry)).toEqual({
+      jobsRequeued: 4,
+      jobsFailed: 0,
+      fetchLogsRecovered: 1,
+    });
+    expect(getJob('direct-long-retryat')).toMatchObject({
+      status: 'queued',
+      attempts: 2,
+      scheduledAt: directRetryAt,
+      result: { retryAt: directRetryAt },
+    });
+    expect(getJob('direct-short-retryat')).toMatchObject({
+      status: 'queued',
+      attempts: 2,
+      scheduledAt: atFeedExpiry + getRetryDelayMs(2),
+      result: { retryAt: shortRetryAt },
+    });
+    expect(getJob('null-feed')?.status).toBe('completed');
+    expect(getJob('blocked-feed-q')).toMatchObject({
+      status: 'queued',
+      attempts: 2,
+      scheduledAt: Math.max(atFeedExpiry + getRetryDelayMs(2), directRetryAt),
+      result: { retryAt: directRetryAt },
+    });
+    expect(getJob('coal-q-retryat')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: coalescedRetryAt,
+      payload: { feedId: 'feed-coal-retryat', force: true },
+      result: { retryAt: coalescedRetryAt },
+    });
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('null-fetch-log'),
+    ).toBe('error');
+
+    // Lease expiry also leaves supersedeProcessing URL updates untouched without incrementing error_count
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, error_count, last_fetch_status, created_at, updated_at) VALUES ('feed-supersede-lease', 'https://updated-url.example/rss', 1, 0, 'never', ?, ?)",
+    ).run(baseAt, baseAt + 100);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('supersede-lease-log', 'feed-supersede-lease', 'fetching', NULL, ?)`,
+    ).run(baseAt);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('supersede-lease-old', 'feed_fetch', 'processing', ?, 1, 4, NULL, NULL, ?),
+              ('supersede-lease-new', 'feed_fetch', 'queued', ?, 0, 4, ?, NULL, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-supersede-lease' }),
+      baseAt,
+      JSON.stringify({
+        feedId: 'feed-supersede-lease',
+        force: true,
+        supersedeProcessing: true,
+      }),
+      baseAt + 100,
+      baseAt + 100,
+    );
+    expect(recoverAbandonedJobs(atFeedExpiry)).toEqual({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+      fetchLogsRecovered: 1,
+    });
+    expect(getJob('supersede-lease-old')?.status).toBe('completed');
+    expect(getJob('supersede-lease-new')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: baseAt + 100,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('feed-supersede-lease'),
+    ).toEqual({ last_fetch_status: 'never', error_count: 0 });
+
+    // Once retryAt has elapsed, blocked-feed-q is claimable and runs cleanly
+    expect(isClaimableFeedFetchJob('blocked-feed-q', directRetryAt)).toBe(true);
+    const ingestSpy = vi.spyOn(ingester, 'ingestFeed').mockResolvedValue({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    try {
+      await runDueJobs({
+        now: directRetryAt,
+        maxJobs: 1,
+        jobId: 'blocked-feed-q',
+      });
+      expect(getJob('blocked-feed-q')?.status).toBe('completed');
+    } finally {
+      ingestSpy.mockRestore();
+    }
+  });
+
+  it('retries transient publisher crawl errors honoring Retry-After without touching feed health, fails permanent errors immediately, and preserves crawl->ai->jev fallback ordering', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { enqueueArticleCrawl, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 180_000_000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_error, last_fetch_status, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 0, '', 'success', ?, ?)",
+    ).run(
+      'feed-crawl-retry',
+      'https://crawl-retry.example/rss',
+      'Retry Crawl Feed',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-crawl-retry', ?, ?, ?, ?, 'summary', ?, ?, ?)`,
+    );
+    insertArt.run(
+      'art-retry-429',
+      'https://crawl-retry.example/429',
+      '429 Story',
+      'Stub teaser text.',
+      '<p>Stub teaser text.</p>',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-perm-404',
+      'https://crawl-retry.example/404',
+      '404 Story',
+      'Permanent 404 teaser text.',
+      '<p>Permanent 404 teaser text.</p>',
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+
+    const eventsByArticle = new Map<string, string[]>();
+    const recordEvent = (articleId: string, step: string) => {
+      const list = eventsByArticle.get(articleId) ?? [];
+      list.push(step);
+      eventsByArticle.set(articleId, list);
+    };
+
+    const retryDeadline = now + 90_000;
+    let calls429 = 0;
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        if (url.endsWith('/429')) {
+          calls429 += 1;
+          recordEvent('art-retry-429', `crawl-${calls429}`);
+          if (calls429 === 1) {
+            return {
+              title: '',
+              content: '',
+              retryable: true,
+              httpStatus: 429,
+              retryAt: retryDeadline,
+              error: 'HTTP error 429',
+            };
+          }
+          return {
+            title: '429 Story',
+            content:
+              '<p>Recovered full article body after transient 429 Retry-After backoff.</p>',
+          };
+        }
+        recordEvent('art-perm-404', 'crawl');
+        return null;
+      });
+
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      if (!articleId) return;
+      recordEvent(articleId, 'ai');
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'completed', ?, ?)
+         ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'completed', processed_at = excluded.processed_at`,
+      ).run(`ai-${articleId}`, articleId, now, now);
+    });
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        if (!articleId) return;
+        recordEvent(articleId, 'jev');
+        db.prepare(
+          'UPDATE articles SET jev_score = 4.5, jev_processed_at = ? WHERE id = ?',
+        ).run(now, articleId);
+      },
+    );
+
+    try {
+      const job429 = enqueueArticleCrawl('art-retry-429', {
+        feedId: 'feed-crawl-retry',
+        now,
+      })!;
+      const job404 = enqueueArticleCrawl('art-perm-404', {
+        feedId: 'feed-crawl-retry',
+        now,
+      })!;
+
+      await runDueJobs({ now: now + 10, maxJobs: 8 });
+
+      // Permanent 404 failed on attempt 1 and ran fallback AI -> Jev strictly in order
+      expect(getJob(job404.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(eventsByArticle.get('art-perm-404')).toEqual([
+        'crawl',
+        'ai',
+        'jev',
+      ]);
+
+      // Transient 429 rescheduled to Retry-After deadline without running AI/Jev prematurely
+      const afterFirst = getJob(job429.id)!;
+      expect(afterFirst.status).toBe('queued');
+      expect(afterFirst.attempts).toBe(1);
+      expect(afterFirst.scheduledAt).toBe(retryDeadline);
+      expect(eventsByArticle.get('art-retry-429')).toEqual(['crawl-1']);
+
+      // At Retry-After deadline, crawl succeeds -> AI -> Jev
+      await runDueJobs({ now: retryDeadline, maxJobs: 8 });
+      expect(getJob(job429.id)?.status).toBe('completed');
+      expect(eventsByArticle.get('art-retry-429')).toEqual([
+        'crawl-1',
+        'crawl-2',
+        'ai',
+        'jev',
+      ]);
+      expect(
+        db
+          .prepare('SELECT body_origin, content FROM articles WHERE id = ?')
+          .get('art-retry-429'),
+      ).toEqual({
+        body_origin: 'crawled',
+        content:
+          '<p>Recovered full article body after transient 429 Retry-After backoff.</p>',
+      });
+
+      // Feed health counters never changed
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-crawl-retry'),
+      ).toEqual({
+        error_count: 0,
+        last_error: '',
+        last_fetch_status: 'success',
+      });
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
   });
 });

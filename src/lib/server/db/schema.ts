@@ -62,7 +62,7 @@ export const feeds = sqliteTable('feeds', {
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
 });
 
-export type ArticleContentSource = 'summary' | 'feed' | 'extracted';
+export type ArticleBodyOrigin = 'empty' | 'summary' | 'full' | 'crawled';
 
 // ── Articles ──
 export const articles = sqliteTable(
@@ -78,7 +78,7 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
-    contentSource: text('content_source').notNull().default('summary'),
+    bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings

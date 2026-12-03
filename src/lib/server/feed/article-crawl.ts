@@ -1,7 +1,14 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import {
+  fetchPublisherArticle,
+  type PublisherArticleResult,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
@@ -40,6 +47,9 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      retryAt?: number;
+      httpStatus?: number;
     };
 
 export type ArticleCrawlRow = {
@@ -49,7 +59,7 @@ export type ArticleCrawlRow = {
   external_url: string | null;
   summary: string | null;
   content: string | null;
-  content_source: string | null;
+  body_origin: string | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -65,7 +75,7 @@ export type ArticleCrawlRow = {
 
 const ARTICLE_CRAWL_SELECT_SQL = `
   SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
-         a.content_source,
+         a.body_origin,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
          a.cleared_at,
          f.enabled AS feed_enabled,
@@ -87,15 +97,15 @@ export function getArticleCrawlRow(
 
 function getCrawlSkipOutcome(
   row: ArticleCrawlRow | undefined,
-  interactive?: boolean,
+  options?: { interactive?: boolean; force?: boolean },
 ): Extract<ArticleCrawlOutcome, { status: 'skipped' }> | null {
   if (!row) {
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
-  if (row.saved && row.content?.trim()) {
+  if (row.saved && stripHtml(row.content || '').length > 0) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
-  if (!interactive) {
+  if (!options?.interactive) {
     if (!row.feed_enabled || !row.feed_fetch_full_text) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
@@ -110,7 +120,17 @@ function getCrawlSkipOutcome(
     ) {
       return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
     }
-    if (row.content_source === 'feed' || row.content_source === 'extracted') {
+    const origin = resolveArticleBodyOrigin({
+      bodyOrigin: row.body_origin,
+      summary: row.summary,
+      content: row.content,
+    });
+    if (
+      !shouldCrawlArticleBody(origin, row.feed_css_selector, {
+        forceSelectorRefresh: Boolean(options?.force),
+      }) &&
+      !options?.force
+    ) {
       return {
         status: 'skipped',
         upgraded: false,
@@ -127,23 +147,28 @@ export function getArticlePublisherTargetUrl(
   return (row.external_url || '').trim() || row.url;
 }
 
-export async function fetchArticlePublisherContent(
+async function fetchArticlePublisherResult(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
   >,
-): Promise<{ title: string; content: string; imageUrl?: string } | null> {
+): Promise<PublisherArticleResult | null> {
   const targetUrl = getArticlePublisherTargetUrl(row);
   if (!targetUrl) return null;
   const proxyBaseUrl = row.feed_use_proxy
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  return fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
+}
+
+export async function fetchArticlePublisherContent(
+  row: Pick<
+    ArticleCrawlRow,
+    'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
+  >,
+): Promise<PublisherArticleResult | null> {
+  const extracted = await fetchArticlePublisherResult(row);
   return extracted?.content?.trim() ? extracted : null;
 }
 
@@ -180,7 +205,7 @@ export function updateArticleExtractedContent(
         ? `
             UPDATE articles
             SET content = ?,
-                content_source = 'extracted',
+                body_origin = 'crawled',
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
@@ -191,7 +216,7 @@ export function updateArticleExtractedContent(
         : `
             UPDATE articles
             SET content = ?,
-                content_source = 'extracted',
+                body_origin = 'crawled',
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}
@@ -206,7 +231,7 @@ export function updateArticleExtractedContent(
       `
         DELETE FROM jobs
         WHERE type = 'jev_process'
-          AND status IN ('completed', 'failed')
+          AND status NOT IN ('queued', 'processing')
           AND json_valid(payload) = 1
           AND json_extract(payload, '$.articleId') = ?
       `,
@@ -243,12 +268,14 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
+    /** Allow replacing longer stored bodies when a configured CSS selector matches non-empty prose. */
+    force?: boolean;
     now?: number;
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
   const initial = getArticleCrawlRow(articleId, db);
-  const initialSkip = getCrawlSkipOutcome(initial, options.interactive);
+  const initialSkip = getCrawlSkipOutcome(initial, options);
   if (initialSkip || !initial) {
     return (
       initialSkip ?? {
@@ -264,15 +291,23 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
-  const extracted = await fetchArticlePublisherContent(initial);
-  if (!extracted) {
+  const extracted = await fetchArticlePublisherResult(initial);
+  if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: extracted?.error || 'Failed to extract full text from publisher',
+      retryable: Boolean(extracted?.retryable),
+      ...(extracted?.retryAt !== undefined
+        ? { retryAt: extracted.retryAt }
+        : {}),
+      ...(extracted?.httpStatus !== undefined
+        ? { httpStatus: extracted.httpStatus }
+        : {}),
     };
   }
 
@@ -283,7 +318,7 @@ export async function crawlAndSaveArticleFullText(
   const txResult = db
     .transaction(() => {
       const fresh = getArticleCrawlRow(articleId, db);
-      const freshSkip = getCrawlSkipOutcome(fresh, options.interactive);
+      const freshSkip = getCrawlSkipOutcome(fresh, options);
       if (freshSkip || !fresh) {
         return {
           outcome: (freshSkip ?? {
@@ -297,11 +332,28 @@ export async function crawlAndSaveArticleFullText(
         };
       }
 
+      const freshCssSelector = fresh.feed_css_selector?.trim() || '';
+      const freshOrigin = resolveArticleBodyOrigin({
+        bodyOrigin: fresh.body_origin,
+        summary: fresh.summary,
+        content: fresh.content,
+      });
+      const selectorMatched =
+        extracted.selectorMatched ?? Boolean(freshCssSelector);
+      const allowShorterSelectorReplacement = Boolean(
+        selectorMatched &&
+        extractedPlainLength > 0 &&
+        (options.force || freshOrigin === 'full'),
+      );
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
       );
-      if (extractedPlainLength <= previousLength) {
+      if (
+        (extractedPlainLength <= previousLength &&
+          !allowShorterSelectorReplacement) ||
+        extracted.content === (fresh.content || '')
+      ) {
         return {
           outcome: {
             status: 'unchanged',

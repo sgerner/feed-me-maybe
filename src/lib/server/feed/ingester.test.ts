@@ -907,7 +907,7 @@ describe('feed ingester identity and duplicate handling', () => {
           title: 'Over 500 Char Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -917,7 +917,7 @@ describe('feed ingester identity and duplicate handling', () => {
           summary: 'Short feed summary.',
           content:
             '<p>Short feed summary.</p><p>Complete multi-paragraph article shipped directly inside content:encoded.</p>',
-          contentSource: 'feed',
+          bodyOrigin: 'full',
           categories: [],
         },
       ],
@@ -929,14 +929,12 @@ describe('feed ingester identity and duplicate handling', () => {
 
     const rows = db
       .prepare(
-        "SELECT id, guid, content_source FROM articles WHERE feed_id = 'feed-provenance-crawl' ORDER BY guid",
+        "SELECT id, guid, body_origin FROM articles WHERE feed_id = 'feed-provenance-crawl' ORDER BY guid",
       )
-      .all() as Array<{ id: string; guid: string; content_source: string }>;
-    expect(
-      rows.map((r) => ({ guid: r.guid, source: r.content_source })),
-    ).toEqual([
-      { guid: 'prov-full-feed', source: 'feed' },
-      { guid: 'prov-long-teaser', source: 'summary' },
+      .all() as Array<{ id: string; guid: string; body_origin: string }>;
+    expect(rows.map((r) => ({ guid: r.guid, origin: r.body_origin }))).toEqual([
+      { guid: 'prov-full-feed', origin: 'full' },
+      { guid: 'prov-long-teaser', origin: 'summary' },
     ]);
 
     const teaserRow = rows.find((r) => r.guid === 'prov-long-teaser')!;
@@ -950,17 +948,17 @@ describe('feed ingester identity and duplicate handling', () => {
 
     // Simulate extraction completing and job history pruning after 30 days
     db.prepare(
-      "UPDATE articles SET content = ?, content_source = 'extracted' WHERE id = ?",
+      "UPDATE articles SET content = ?, body_origin = 'crawled' WHERE id = ?",
     ).run(
       `<p>${over500Teaser}</p><p>Extracted full text from publisher website.</p>`,
       teaserRow.id,
     );
     db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
 
-    // Also insert unread/read/cleared/saved >500-char teaser rows with no prior crawl job
+    // Also insert unread legacy blank-origin / read / cleared / saved >500-char teaser rows with no prior crawl job
     db.prepare(
-      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, content_source, read, saved, cleared_at, fetched_at, created_at, updated_at)
-       VALUES ('prov-reconcile-unread', 'feed-provenance-crawl', 'prov-unread', 'https://example.com/posts/u', 'Unread Teaser', ?, ?, 'summary', 0, 0, NULL, ?, ?, ?),
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, cleared_at, fetched_at, created_at, updated_at)
+       VALUES ('prov-reconcile-unread', 'feed-provenance-crawl', 'prov-unread', 'https://example.com/posts/u', 'Unread Legacy Teaser', ?, ?, '', 0, 0, NULL, ?, ?, ?),
               ('prov-reconcile-read', 'feed-provenance-crawl', 'prov-read', 'https://example.com/posts/r', 'Read Teaser', ?, ?, 'summary', 1, 0, NULL, ?, ?, ?),
               ('prov-reconcile-cleared', 'feed-provenance-crawl', 'prov-cleared', 'https://example.com/posts/c', 'Cleared Teaser', ?, ?, 'summary', 0, 0, ?, ?, ?, ?),
               ('prov-reconcile-saved', 'feed-provenance-crawl', 'prov-saved', 'https://example.com/posts/s', 'Saved Teaser', ?, ?, 'summary', 0, 1, NULL, ?, ?, ?)`,
@@ -998,7 +996,7 @@ describe('feed ingester identity and duplicate handling', () => {
           title: 'Over 500 Char Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -1008,16 +1006,16 @@ describe('feed ingester identity and duplicate handling', () => {
           summary: 'Short feed summary.',
           content:
             '<p>Short feed summary.</p><p>Complete multi-paragraph article shipped directly inside content:encoded.</p>',
-          contentSource: 'feed',
+          bodyOrigin: 'full',
           categories: [],
         },
         {
           guid: 'prov-unread',
           url: 'https://example.com/posts/u',
-          title: 'Unread Teaser',
+          title: 'Unread Legacy Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -1026,7 +1024,7 @@ describe('feed ingester identity and duplicate handling', () => {
           title: 'Read Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -1035,7 +1033,7 @@ describe('feed ingester identity and duplicate handling', () => {
           title: 'Cleared Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
         {
@@ -1044,7 +1042,7 @@ describe('feed ingester identity and duplicate handling', () => {
           title: 'Saved Teaser',
           summary: over500Teaser.slice(0, 500).trim(),
           content: `<p>${over500Teaser}</p>`,
-          contentSource: 'summary',
+          bodyOrigin: 'summary',
           categories: [],
         },
       ],
@@ -1057,8 +1055,18 @@ describe('feed ingester identity and duplicate handling', () => {
         "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
       )
       .all();
-    // Only the unread summary teaser is queued; extracted, feed, read, cleared, and saved are skipped
+    // Only the unread legacy summary teaser is queued; crawled, full, read, cleared, and saved are skipped
     expect(secondPollCrawls).toEqual([{ article_id: 'prov-reconcile-unread' }]);
+    expect(
+      db
+        .prepare('SELECT body_origin, content FROM articles WHERE id = ?')
+        .get(teaserRow.id),
+    ).toMatchObject({
+      body_origin: 'crawled',
+      content: expect.stringContaining(
+        'Extracted full text from publisher website.',
+      ),
+    });
   });
 
   it('caps articles.author to 512 characters on insert and author reconciliation', async () => {
@@ -1334,5 +1342,59 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.unstubAllGlobals();
       dnsSpy.mockRestore();
     }
+  });
+
+  it('recovers stale pending and fetching logs with null started_at via created_at fallback instead of wedging on already_running', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleCreatedAt = now - 10 * 60 * 1000 - 1;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('feed-null-log-lease', 'https://example.com/null-log.xml', now, now);
+
+    // Fresh null-started_at pending row within the 10-minute lease still protects the lock
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('fresh-null-log', 'feed-null-log-lease', 'pending', NULL, ?)`,
+    ).run(now - 5_000);
+
+    const active = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(active).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'already_running',
+    });
+
+    // Once created_at exceeds the 10-minute lease window, COALESCE(started_at, created_at) expires both pending and fetching null-started_at rows
+    db.prepare(
+      `UPDATE feed_fetch_logs SET created_at = ? WHERE id = 'fresh-null-log'`,
+    ).run(staleCreatedAt);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('stale-fetching-null-log', 'feed-null-log-lease', 'fetching', NULL, ?)`,
+    ).run(staleCreatedAt);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({ success: true, items: [] });
+    const recovered = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(recovered).toMatchObject({
+      success: true,
+      status: 'completed',
+    });
+
+    const expiredStatuses = db
+      .prepare(
+        `SELECT id, status FROM feed_fetch_logs
+         WHERE id IN ('fresh-null-log', 'stale-fetching-null-log')
+         ORDER BY id`,
+      )
+      .all();
+    expect(expiredStatuses).toEqual([
+      { id: 'fresh-null-log', status: 'error' },
+      { id: 'stale-fetching-null-log', status: 'error' },
+    ]);
   });
 });
