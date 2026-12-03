@@ -1834,6 +1834,437 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
+  it('does not let a canceled fetch settling after a newer fetch starts clear active fetching status or commit stale items/errors', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { cancelActiveFetchLogsForFeeds, getFeedHealth } =
+      await import('#lib/server/feed-management.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Scenario A: Pause -> resume on the same URL; canceled run 1 settles with 200 OK items while run 2 is actively fetching
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-race-active', 'https://example.com/race-active.xml', now, now);
+
+    let resolveRun1!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    let resolveRun2!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun2 = resolve;
+          }),
+      );
+
+    const run1Promise = ingestFeed({ feedId: 'feed-race-active' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(1));
+
+    const run1Log = db
+      .prepare(
+        'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY rowid ASC',
+      )
+      .get('feed-race-active') as { id: string; status: string };
+    expect(run1Log.status).toBe('fetching');
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-active'),
+    ).toEqual({ last_fetch_status: 'fetching', last_fetch_at: null });
+
+    // Pause mid-fetch and cancel active logs -> reconciles back to 'never'
+    db.prepare('UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?').run(
+      now + 10,
+      'feed-race-active',
+    );
+    expect(
+      cancelActiveFetchLogsForFeeds(['feed-race-active'], now + 10, db),
+    ).toBe(1);
+    expect(
+      db
+        .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-race-active'),
+    ).toBe('never');
+
+    // Re-enable on the exact same URL and start newer fetch run 2
+    db.prepare('UPDATE feeds SET enabled = 1, updated_at = ? WHERE id = ?').run(
+      now + 20,
+      'feed-race-active',
+    );
+    const run2Promise = ingestFeed({ feedId: 'feed-race-active' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(2));
+    expect(getFeedHealth('feed-race-active')?.status).toBe('fetching');
+
+    // Settle canceled run 1 with items AFTER run 2 has started
+    resolveRun1({
+      success: true,
+      title: 'Stale Run 1 Feed Title',
+      items: [
+        {
+          title: 'Stale Run 1 Article',
+          url: 'https://example.com/stale-1',
+          guid: 'stale-1',
+          content: '<p>Stale</p>',
+          categories: [],
+        },
+      ],
+    });
+    const run1Outcome = await run1Promise;
+    expect(run1Outcome).toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+      articlesNew: 0,
+    });
+
+    // Run 2's active 'fetching' status must remain intact and zero stale articles may be committed
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-active'),
+    ).toEqual({ last_fetch_status: 'fetching', last_fetch_at: null });
+    expect(getFeedHealth('feed-race-active')?.status).toBe('fetching');
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-race-active'),
+    ).toBe(0);
+
+    // Finish run 2 cleanly
+    resolveRun2({
+      success: true,
+      title: 'Fresh Run 2 Feed Title',
+      items: [
+        {
+          title: 'Fresh Run 2 Article',
+          url: 'https://example.com/fresh-2',
+          guid: 'fresh-2',
+          content: '<p>Fresh</p>',
+          categories: [],
+        },
+      ],
+    });
+    const run2Outcome = await run2Promise;
+    expect(run2Outcome).toMatchObject({
+      success: true,
+      articlesNew: 1,
+      status: 'completed',
+    });
+    expect(
+      db
+        .prepare('SELECT title FROM articles WHERE feed_id = ?')
+        .all('feed-race-active'),
+    ).toEqual([{ title: 'Fresh Run 2 Article' }]);
+    expect(
+      db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY rowid ASC',
+        )
+        .all('feed-race-active'),
+    ).toEqual([{ status: 'canceled' }, { status: 'success' }]);
+
+    // Scenario B: URL edit mid-fetch on a previously healthy feed; canceled run 1 rejects while run 2 is actively fetching
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, last_fetch_status, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 'success', ?, ?, ?)",
+    ).run(
+      'feed-race-url',
+      'https://old.example.com/rss.xml',
+      now - 60_000,
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at) VALUES ('url-prior-ok', 'feed-race-url', 'success', ?, ?, ?)",
+    ).run(now - 60_000, now - 60_000, now - 60_000);
+
+    let rejectUrlRun1!: (error: Error) => void;
+    let resolveUrlRun2!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectUrlRun1 = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUrlRun2 = resolve;
+          }),
+      );
+
+    const urlRun1Promise = ingestFeed({ feedId: 'feed-race-url' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(3));
+
+    db.prepare(
+      "UPDATE feeds SET url = ?, last_fetch_status = 'never', last_fetch_at = NULL, error_count = 0, last_error = NULL, updated_at = ? WHERE id = ?",
+    ).run('https://new.example.com/rss.xml', now + 30, 'feed-race-url');
+    cancelActiveFetchLogsForFeeds(['feed-race-url'], now + 30, db);
+
+    const urlRun2Promise = ingestFeed({ feedId: 'feed-race-url' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(4));
+
+    rejectUrlRun1(new Error('Old upstream socket reset'));
+    const urlRun1Outcome = await urlRun1Promise;
+    expect(urlRun1Outcome).toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-url'),
+    ).toEqual({
+      last_fetch_status: 'fetching',
+      error_count: 0,
+      last_error: null,
+    });
+
+    resolveUrlRun2({ success: true, items: [] });
+    await expect(urlRun2Promise).resolves.toMatchObject({
+      success: true,
+      status: 'completed',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-url'),
+    ).toEqual({ last_fetch_status: 'success', error_count: 0 });
+  });
+
+  it('does not let a canceled fetch settling after a newer fetch completes overwrite the newer success or error status', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { cancelActiveFetchLogsForFeeds } =
+      await import('#lib/server/feed-management.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Case 1: Newer run completes 'success' before canceled run 1 settles with HTTP 503 failure
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-race-settled-ok',
+      'https://example.com/settled-ok.xml',
+      now,
+      now,
+    );
+
+    let resolveLateFailRun1!: (
+      value: Awaited<ReturnType<typeof fetchFeed>>,
+    ) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLateFailRun1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            title: 'Settled Run 2 Story',
+            url: 'https://example.com/settled-2',
+            guid: 'settled-2',
+            content: '<p>Body</p>',
+            categories: [],
+          },
+        ],
+      });
+
+    const lateFailRun1 = ingestFeed({ feedId: 'feed-race-settled-ok' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(1));
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-race-settled-ok',
+    );
+    cancelActiveFetchLogsForFeeds(['feed-race-settled-ok'], now + 5, db);
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'feed-race-settled-ok',
+    );
+
+    const completedRun2 = await ingestFeed({ feedId: 'feed-race-settled-ok' });
+    expect(completedRun2).toMatchObject({ success: true, articlesNew: 1 });
+    const snapshotAfterRun2 = db
+      .prepare(
+        'SELECT last_fetch_status, last_fetch_at, error_count, last_error FROM feeds WHERE id = ?',
+      )
+      .get('feed-race-settled-ok') as {
+      last_fetch_status: string;
+      last_fetch_at: number | null;
+      error_count: number;
+      last_error: string;
+    };
+    expect(snapshotAfterRun2.last_fetch_status).toBe('success');
+    expect(snapshotAfterRun2.last_fetch_at).not.toBeNull();
+
+    resolveLateFailRun1({
+      success: false,
+      httpStatus: 503,
+      error: 'Stale 503 from canceled run 1',
+      items: [],
+    });
+    await expect(lateFailRun1).resolves.toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-settled-ok'),
+    ).toEqual(snapshotAfterRun2);
+
+    // Case 2: Newer run completes 'error' before canceled run 1 settles with 304 Not Modified
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-race-settled-err',
+      'https://example.com/settled-err.xml',
+      now,
+      now,
+    );
+
+    let resolveLate304Run1!: (
+      value: Awaited<ReturnType<typeof fetchFeed>>,
+    ) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLate304Run1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 502,
+        error: 'Newer run 502 Bad Gateway',
+        items: [],
+      });
+
+    const late304Run1 = ingestFeed({ feedId: 'feed-race-settled-err' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(3));
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-race-settled-err',
+    );
+    cancelActiveFetchLogsForFeeds(['feed-race-settled-err'], now + 5, db);
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'feed-race-settled-err',
+    );
+
+    const erroredRun2 = await ingestFeed({ feedId: 'feed-race-settled-err' });
+    expect(erroredRun2.success).toBe(false);
+
+    resolveLate304Run1({
+      success: true,
+      notModified: true,
+      items: [],
+    });
+    await expect(late304Run1).resolves.toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-settled-err'),
+    ).toEqual({
+      last_fetch_status: 'error',
+      error_count: 1,
+      last_error: 'Newer run 502 Bad Gateway',
+    });
+  });
+
+  it('reconciles prior status on cancellation, preserves latest success log across pruning, and tie-breaks same-millisecond logs by rowid', async () => {
+    const {
+      cancelActiveFetchLogsForFeeds,
+      getFeedHealth,
+      getLatestFeedFetchLog,
+    } = await import('#lib/server/feed-management.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-prior-ok', 'https://ok.example/rss', 1, 0, 'fetching', ?, ?, ?),
+              ('feed-prior-err', 'https://err.example/rss', 1, 2, 'fetching', ?, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, now, fortyDaysAgo, fortyDaysAgo, now);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('zzz-old-success', 'feed-prior-ok', 'success', ?, ?, ?),
+              ('aaa-same-ms-canceled', 'feed-prior-ok', 'fetching', ?, NULL, ?),
+              ('err-active-log', 'feed-prior-err', 'fetching', ?, NULL, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    expect(
+      cancelActiveFetchLogsForFeeds(
+        ['feed-prior-ok', 'feed-prior-err'],
+        fortyDaysAgo + 50,
+        db,
+      ),
+    ).toBe(2);
+
+    expect(
+      db
+        .prepare(
+          'SELECT id, last_fetch_status FROM feeds WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('feed-prior-err', 'feed-prior-ok'),
+    ).toEqual([
+      { id: 'feed-prior-err', last_fetch_status: 'error' },
+      { id: 'feed-prior-ok', last_fetch_status: 'success' },
+    ]);
+
+    // Same created_at tie-breaks by rowid DESC rather than lexical UUID order
+    expect(getLatestFeedFetchLog('feed-prior-ok')?.id).toBe(
+      'aaa-same-ms-canceled',
+    );
+
+    // Pruning >30d logs retains BOTH newest log ('aaa-same-ms-canceled') and newest success ('zzz-old-success')
+    pruneOperationalHistory(now);
+    expect(getFeedHealth('feed-prior-ok', now)?.lastSuccessAt).toBe(
+      fortyDaysAgo,
+    );
+  });
+
   it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { commitFetchedFeedResult } = await import('./ingester');
