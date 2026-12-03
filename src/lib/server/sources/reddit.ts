@@ -1,18 +1,36 @@
+import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
 import {
+  areEquivalentRedditTargetUrls,
+  buildCaughtFetchErrorResult,
+  buildHttpErrorFetchResult,
   fetchFeed,
+  populateRedditAtomLinks,
   readRetryAt,
   type FetchResult,
   type FetchedItem,
 } from '#lib/server/feed/fetcher.ts';
 import {
   MAX_JSON_RESPONSE_BYTES,
-  SafeFetchError,
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
+import {
+  decodeHtmlEntities,
+  formatContent,
+  sanitizeHtml,
+} from '#lib/utils/format.ts';
+
+export { isRedditUrl };
+
+const DEFAULT_REDDIT_USER_AGENT = 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+
+export function getRedditUserAgent(): string {
+  return (
+    readPrivateEnv('REDDIT_USER_AGENT')?.trim() || DEFAULT_REDDIT_USER_AGENT
+  );
+}
 
 export type RedditKind =
   | 'subreddit'
@@ -33,16 +51,6 @@ export interface RedditNormalizedSource {
   query?: string;
 }
 
-const REDDIT_HOSTS = new Set([
-  'reddit.com',
-  'www.reddit.com',
-  'old.reddit.com',
-  'new.reddit.com',
-  'm.reddit.com',
-  'sh.reddit.com',
-  'np.reddit.com',
-]);
-
 const SUBREDDIT_LISTINGS = new Set([
   'new',
   'hot',
@@ -51,24 +59,6 @@ const SUBREDDIT_LISTINGS = new Set([
   'controversial',
   'best',
 ]);
-
-export function isRedditUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return REDDIT_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function ensureHttpsWww(input: string): URL {
-  const url = new URL(input);
-  url.protocol = 'https:';
-  url.hostname = 'www.reddit.com';
-  url.port = '';
-  url.hash = '';
-  return url;
-}
 
 function stripRedditSuffix(path: string): string {
   return path
@@ -263,7 +253,7 @@ export function extractBestRedditImage(post: any): string | undefined {
     typeof post.thumbnail === 'string' &&
     post.thumbnail.startsWith('http')
   ) {
-    return post.thumbnail;
+    return decodeHtmlEntities(post.thumbnail);
   }
 
   // media metadata (galleries)
@@ -280,17 +270,15 @@ export function extractBestRedditImage(post: any): string | undefined {
   return undefined;
 }
 
-function stripHtmlOrDecode(html: string | null | undefined): string | null {
-  if (!html) return null;
-  // Reddit HTML entities are often escaped inside the JSON string.
-  return stripHtml(html) || null;
-}
-
 function absolutizeRedditUrl(value: unknown): string | undefined {
   if (typeof value !== 'string' || !value.trim()) return undefined;
   try {
-    const resolved = new URL(value.trim(), 'https://www.reddit.com');
+    const decoded = decodeHtmlEntities(value.trim());
+    const resolved = new URL(decoded, 'https://www.reddit.com');
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return undefined;
+    }
+    if (resolved.username || resolved.password) {
       return undefined;
     }
     return resolved.href;
@@ -304,63 +292,297 @@ function capSummary(text: string): string {
   return stripHtml(text).slice(0, 500).trim();
 }
 
+const NON_GENERIC_DANGEROUS_TAGS = new Set<string>([
+  'script',
+  'style',
+  'textarea',
+  'noscript',
+  'template',
+  'iframe',
+  'embed',
+  'svg',
+  'math',
+]);
+
+const LOWERCASE_VOID_HTML_TAGS = new Set<string>([
+  'br',
+  'col',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'source',
+  'wbr',
+]);
+
+const RAW_STRUCTURAL_HTML_RE =
+  /<(?:!--|\/?(?:p|div|span|a|b|i|u|s|em|strong|del|ins|sub|sup|ul|ol|li|blockquote|h[1-6]|img|figure|figcaption|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|details|summary|pre|code|br|hr|picture|source|section|article|header|footer|main|aside|script)\b)/i;
+
+function escapeTextForHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isLikelyRawHtml(text: string): boolean {
+  const withoutCodeSpans = text
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]+`/g, '')
+    .trim();
+  if (!withoutCodeSpans) return false;
+  return RAW_STRUCTURAL_HTML_RE.test(withoutCodeSpans);
+}
+
+function escapeProseGenericsSlice(slice: string): string {
+  let current = slice;
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    current = current.replace(
+      /([A-Za-z0-9_:])<([A-Za-z_][A-Za-z0-9_,\s[\]&;:'*?=.-]*)>/g,
+      (full, prefix: string, inner: string) => {
+        const tagMatch = /^([A-Za-z_][A-Za-z0-9:-]*)/.exec(inner);
+        if (!tagMatch) return full;
+        const rawTag = tagMatch[1];
+        const lowerTag = rawTag.toLowerCase();
+        if (NON_GENERIC_DANGEROUS_TAGS.has(lowerTag)) return full;
+        if (lowerTag === 'object' && rawTag === lowerTag) return full;
+        if (LOWERCASE_VOID_HTML_TAGS.has(lowerTag) && rawTag === lowerTag) {
+          return full;
+        }
+        const closingRe = new RegExp(
+          `<\\/\\s*${rawTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`,
+          'i',
+        );
+        if (closingRe.test(slice)) return full;
+        changed = true;
+        return `${prefix}&lt;${inner}&gt;`;
+      },
+    );
+    if (!changed) break;
+  }
+  return current.replace(
+    /<(?=[A-Za-z_])([A-Za-z_][A-Za-z0-9_:-]*)/g,
+    (match, rawName: string, offset: number, source: string) => {
+      const rest = source.slice(offset);
+      if (/^<(?:https?:\/\/|mailto:|tel:)[^\s<>]+>/i.test(rest)) {
+        return match;
+      }
+      const lowerName = rawName.toLowerCase();
+      if (
+        NON_GENERIC_DANGEROUS_TAGS.has(lowerName) ||
+        LOWERCASE_VOID_HTML_TAGS.has(lowerName) ||
+        RAW_STRUCTURAL_HTML_RE.test(`<${lowerName}>`)
+      ) {
+        return match;
+      }
+      const closingRe = new RegExp(
+        `<\\/\\s*${rawName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`,
+        'i',
+      );
+      if (closingRe.test(rest)) return match;
+      return `&lt;${rawName}`;
+    },
+  );
+}
+
+function escapeProseGenericTypes(markdown: string): string {
+  const codeBlockOrSpanRe =
+    /(?:^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(?:^|\n)(?:(?: {4}|\t)[^\n]*(?:\n|$))+|(`+)(?:(?!\2)[\s\S])+?\2/g;
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = codeBlockOrSpanRe.exec(markdown)) !== null) {
+    if (match.index > lastIndex) {
+      out += escapeProseGenericsSlice(markdown.slice(lastIndex, match.index));
+    }
+    out += match[0];
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < markdown.length) {
+    out += escapeProseGenericsSlice(markdown.slice(lastIndex));
+  }
+  return out;
+}
+
+function renderRedditMarkdown(markdown: string, baseUrl: string): string {
+  if (isLikelyRawHtml(markdown)) {
+    return sanitizeHtml(markdown, baseUrl).trim();
+  }
+  const prepared = escapeProseGenericTypes(decodeHtmlEntities(markdown));
+  return formatContent(prepared, baseUrl).trim();
+}
+
+function renderRedditBody(post: any, baseUrl: string): string | undefined {
+  const rawHtmlCandidate =
+    (typeof post?.selftext_html === 'string' && post.selftext_html.trim()) ||
+    (typeof post?.body_html === 'string' && post.body_html.trim()) ||
+    '';
+  if (rawHtmlCandidate) {
+    const unescapedHtml = /<(?:!--|[/?]?[a-zA-Z])/.test(rawHtmlCandidate)
+      ? rawHtmlCandidate
+      : decodeHtmlEntities(rawHtmlCandidate);
+    const cleaned = sanitizeHtml(unescapedHtml, baseUrl).trim();
+    if (cleaned) return cleaned;
+  }
+
+  const rawMarkdown =
+    (typeof post?.selftext === 'string' && post.selftext.trim()
+      ? post.selftext
+      : '') ||
+    (typeof post?.body === 'string' && post.body.trim() ? post.body : '');
+  if (!rawMarkdown) return undefined;
+
+  return renderRedditMarkdown(rawMarkdown, baseUrl) || undefined;
+}
+
+function resolveRedditFullname(
+  post: any,
+  normalizedKind: string,
+  isComment: boolean,
+): string | undefined {
+  const rawName = typeof post?.name === 'string' ? post.name.trim() : '';
+  if (/^t[13]_[a-z0-9_-]+$/i.test(rawName)) {
+    return `${rawName.slice(0, 2).toLowerCase()}_${rawName.slice(3)}`;
+  }
+
+  if (typeof post?.id === 'string' || typeof post?.id === 'number') {
+    const trimmedId = String(post.id).trim();
+    if (/^t[13]_[a-z0-9_-]+$/i.test(trimmedId)) {
+      return `${trimmedId.slice(0, 2).toLowerCase()}_${trimmedId.slice(3)}`;
+    }
+    const bareId = trimmedId.replace(/^reddit_/i, '');
+    if (bareId) {
+      const resolvedKind =
+        normalizedKind === 't1' || (normalizedKind !== 't3' && isComment)
+          ? 't1'
+          : 't3';
+      return `${resolvedKind}_${bareId}`;
+    }
+  }
+  return undefined;
+}
+
+export function buildRedditJsonFallbackUrl(fetchUrl: string): string {
+  const replaced = fetchUrl.replace(/\.rss(?=\?|$)/i, '.json');
+  try {
+    const parsed = new URL(replaced);
+    if (!parsed.searchParams.has('raw_json')) {
+      parsed.searchParams.set('raw_json', '1');
+    }
+    return parsed.href;
+  } catch {
+    return replaced.includes('?')
+      ? `${replaced}&raw_json=1`
+      : `${replaced}?raw_json=1`;
+  }
+}
+
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
+  const normalizedKind =
+    typeof kind === 'string' ? kind.trim().toLowerCase() : '';
+  const rawName = typeof post?.name === 'string' ? post.name.trim() : '';
   const isComment =
-    kind === 't1' ||
-    (!post.title &&
+    normalizedKind === 't1' ||
+    /^t1_/i.test(rawName) ||
+    (normalizedKind !== 't3' &&
+      !/^t3_/i.test(rawName) &&
+      !post.title &&
       (typeof post.body === 'string' ||
         typeof post.body_html === 'string' ||
         Boolean(post.link_title)));
 
-  const externalUrl = post.is_self ? undefined : absolutizeRedditUrl(post.url);
+  const candidateExternalUrl =
+    isComment || post.is_self ? undefined : absolutizeRedditUrl(post.url);
 
   const permalink =
     absolutizeRedditUrl(post.permalink) ||
     absolutizeRedditUrl(post.link_permalink) ||
-    externalUrl ||
+    candidateExternalUrl ||
     '';
 
-  const rawBody =
-    (typeof post.selftext === 'string' && post.selftext) ||
-    (typeof post.body === 'string' && post.body) ||
-    stripHtmlOrDecode(post.selftext_html) ||
-    stripHtmlOrDecode(post.body_html) ||
-    null;
+  const baseUrl = permalink || 'https://www.reddit.com';
+  const cleanContent = renderRedditBody(post, baseUrl);
 
-  const cleanContent = rawBody
-    ? sanitizeHtml(rawBody, permalink || 'https://www.reddit.com') || undefined
-    : undefined;
+  const rawAuthor =
+    typeof post.author === 'string'
+      ? decodeHtmlEntities(post.author)
+          .trim()
+          .replace(/^\/?u\//i, '')
+      : '';
+  const hasValidAuthor = Boolean(
+    rawAuthor &&
+    rawAuthor.toLowerCase() !== '[deleted]' &&
+    rawAuthor.toLowerCase() !== '[removed]',
+  );
+
+  const decodedTitle =
+    typeof post.title === 'string' ? decodeHtmlEntities(post.title).trim() : '';
+  const decodedLinkTitle =
+    typeof post.link_title === 'string'
+      ? decodeHtmlEntities(post.link_title).trim()
+      : '';
+  const decodedSubreddit =
+    typeof post.subreddit === 'string'
+      ? decodeHtmlEntities(post.subreddit)
+          .trim()
+          .replace(/^\/?r\//i, '')
+      : '';
 
   const title =
-    post.title ||
+    decodedTitle ||
     (isComment
-      ? post.link_title
-        ? `Comment on: ${post.link_title}`
-        : post.subreddit
-          ? `Comment in r/${post.subreddit}`
-          : 'Reddit comment'
+      ? decodedLinkTitle
+        ? hasValidAuthor
+          ? `/u/${rawAuthor} on ${decodedLinkTitle}`
+          : `Comment on: ${decodedLinkTitle}`
+        : decodedSubreddit
+          ? hasValidAuthor
+            ? `/u/${rawAuthor} in r/${decodedSubreddit}`
+            : `Comment in r/${decodedSubreddit}`
+          : hasValidAuthor
+            ? `Comment by u/${rawAuthor}`
+            : 'Reddit comment'
       : '(untitled Reddit post)');
 
-  const rawSummary = cleanContent || title || '';
-  const cleanSummary = rawSummary
-    ? sanitizeHtml(rawSummary, permalink || 'https://www.reddit.com')
-    : '';
+  const cleanSummary = cleanContent
+    ? cleanContent
+    : title
+      ? sanitizeHtml(escapeTextForHtml(title), baseUrl)
+      : '';
   const summary = cleanSummary ? capSummary(cleanSummary) : undefined;
 
   const categories: string[] = [];
-  if (post.subreddit) categories.push(`r/${post.subreddit}`);
-  if (post.link_flair_text) categories.push(post.link_flair_text);
+  if (decodedSubreddit) categories.push(`r/${decodedSubreddit}`);
+  if (typeof post.link_flair_text === 'string' && post.link_flair_text.trim()) {
+    const decodedFlair = decodeHtmlEntities(post.link_flair_text).trim();
+    if (decodedFlair) categories.push(decodedFlair);
+  }
+
+  const linkPermalink = absolutizeRedditUrl(post.link_permalink);
+  const commentsUrl = isComment
+    ? linkPermalink ||
+      (permalink.toLowerCase().includes('/comments/') ? permalink : undefined)
+    : permalink.toLowerCase().includes('/comments/')
+      ? permalink
+      : undefined;
 
   return {
-    guid: `reddit_${post.id}`,
+    guid: resolveRedditFullname(post, normalizedKind, isComment),
     url: permalink,
     title,
-    author: post.author ? `u/${post.author}` : undefined,
+    author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
     summary,
     content: cleanContent,
     imageUrl: extractBestRedditImage(post),
     externalUrl:
-      externalUrl && externalUrl !== permalink ? externalUrl : undefined,
+      candidateExternalUrl &&
+      !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
+        ? candidateExternalUrl
+        : undefined,
+    commentsUrl,
     categories,
     publishedAt: post.created_utc
       ? new Date(post.created_utc * 1000)
@@ -395,22 +617,34 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
   if (Array.isArray(json)) {
     const postListing = json[0];
     const commentsListing = json[1];
-    const post = postListing?.data?.children?.[0]?.data;
+    const postChild = postListing?.data?.children?.[0];
+    const post = postChild?.data;
     if (post) {
-      const item = parseRedditPost(post);
+      const item = parseRedditPost(post, postChild?.kind);
       const comments = extractCommentsPreview(commentsListing);
       if (comments) {
-        // Store comments preview in a way that won't collide with existing fields
-        // We can encode it into content or summary, but better to keep it minimal.
-        // For now, append to summary as a lightweight preview.
         const commentsText = comments
-          .map((c: any) => `u/${c.author}: ${c.body}`)
+          .map((c: any) => {
+            const author =
+              typeof c.author === 'string'
+                ? decodeHtmlEntities(c.author).trim()
+                : '';
+            const body =
+              typeof c.body === 'string' ? decodeHtmlEntities(c.body) : '';
+            const prefix =
+              author && author !== '[deleted]' ? `u/${author}: ` : '';
+            return `${prefix}${body}`;
+          })
+          .filter(Boolean)
           .join('\n---\n');
         if (commentsText) {
           const combined = [
             item.summary,
             'Top comments:',
-            sanitizeHtml(commentsText, item.url || 'https://www.reddit.com'),
+            renderRedditMarkdown(
+              commentsText,
+              item.url || 'https://www.reddit.com',
+            ),
           ]
             .filter(Boolean)
             .join('\n\n');
@@ -419,7 +653,16 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
       }
       items.push(item);
     }
-    return { items, title: post ? `r/${post.subreddit}` : undefined };
+    const decodedSubreddit =
+      typeof post?.subreddit === 'string'
+        ? decodeHtmlEntities(post.subreddit)
+            .trim()
+            .replace(/^\/?r\//i, '')
+        : '';
+    return {
+      items,
+      title: decodedSubreddit ? `r/${decodedSubreddit}` : undefined,
+    };
   }
 
   // Listing endpoint
@@ -459,6 +702,9 @@ export async function fetchRedditSource(
     ...options,
     deadline,
   });
+  if (rssResult.success && rssResult.items.length > 0) {
+    populateRedditAtomLinks(rssResult.items);
+  }
   if (
     rssResult.notModified ||
     (rssResult.success && rssResult.items.length > 0) ||
@@ -484,14 +730,17 @@ export async function fetchRedditSource(
   }
 
   // If RSS failed or returned nothing, try the JSON API as a fallback
-  const jsonUrl = source.fetchUrl.replace(/\.rss(\?|$)/, '.json$1');
-  const userAgent =
-    readPrivateEnv('REDDIT_USER_AGENT')?.trim() ||
-    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+  const jsonUrl = buildRedditJsonFallbackUrl(source.fetchUrl);
   const headers: Record<string, string> = {
-    'User-Agent': userAgent,
+    'User-Agent': getRedditUserAgent(),
     Accept: 'application/json',
   };
+  if (options.etag) {
+    headers['If-None-Match'] = options.etag;
+  }
+  if (options.lastModified) {
+    headers['If-Modified-Since'] = options.lastModified;
+  }
 
   try {
     const { response } = await fetchSafe(
@@ -514,6 +763,22 @@ export async function fetchRedditSource(
         ],
       },
     );
+
+    const resolvedEtag = response.headers.get('etag')?.trim() || options.etag;
+    const resolvedLastModified =
+      response.headers.get('last-modified')?.trim() || options.lastModified;
+
+    if (response.status === 304) {
+      await response.body?.cancel();
+      return {
+        success: true,
+        items: [],
+        notModified: true,
+        httpStatus: 304,
+        ...(resolvedEtag ? { etag: resolvedEtag } : {}),
+        ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
+      };
+    }
 
     if (response.status === 429) {
       await response.body?.cancel();
@@ -548,15 +813,7 @@ export async function fetchRedditSource(
     }
 
     if (!response.ok) {
-      await response.body?.cancel();
-      return {
-        success: false,
-        items: [],
-        error: `HTTP error ${response.status}`,
-        httpStatus: response.status,
-        retryAt: readRetryAt(response.headers.get('retry-after')),
-        ...(response.status === 410 ? { permanentFailure: true } : {}),
-      };
+      return buildHttpErrorFetchResult(response);
     }
 
     const contentType = response.headers.get('content-type') || '';
@@ -598,30 +855,14 @@ export async function fetchRedditSource(
 
     const { items, title } = parseRedditJson(json);
 
-    if (items.length === 0) {
-      return {
-        success: true,
-        items: [],
-        title: title || source.subreddit || source.username || 'Reddit',
-      };
-    }
-
     return {
       success: true,
       items,
       title: title || source.subreddit || source.username || 'Reddit',
+      ...(resolvedEtag ? { etag: resolvedEtag } : {}),
+      ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
     };
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unknown Reddit fetch error';
-    const isPermanentSafeFetch =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
-    return {
-      success: false,
-      items: [],
-      error: errorMessage,
-      ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
-      ...(isPermanentSafeFetch ? { permanentFailure: true } : {}),
-    };
+    return buildCaughtFetchErrorResult(err, 'Unknown Reddit fetch error');
   }
 }
