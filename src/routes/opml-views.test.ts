@@ -528,6 +528,23 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dom.document.activeElement).toBe(
       errorDetails?.querySelector('summary'),
     );
+
+    // Refresh failure does not reject or clear the OPML summary card on /settings
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+    await expect(opts.onImported?.(summaryResult)).resolves.toBeUndefined();
+    await flushUi(mod);
+    expect(dom.target.textContent).toContain('3 added');
+
+    // Dismissing the OPML summary card restores focus to Import OPML on /settings
+    const dismissBtn = Array.from(opmlSection!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Dismiss',
+    ) as HTMLButtonElement | undefined;
+    expect(dismissBtn).toBeDefined();
+    dismissBtn!.focus();
+    dismissBtn!.click();
+    await flushUi(mod);
+    expect(opmlSection?.querySelector('details')).toBeNull();
+    expect(dom.document.activeElement).toBe(importBtn);
   });
 
   it('shows validation errors, partial import structured counts, untruncated error disclosure, and offline cache sync on /onboarding', async () => {
@@ -788,5 +805,68 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dom.target.querySelector('details')?.textContent).toContain(
       'URLs with embedded credentials are not supported',
     );
+
+    // Navigating Back and running a no-op (unchanged > 0) OPML import refreshes server feeds on Step 1 without auto-advancing
+    const backBtnAgain = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Back',
+    );
+    backBtnAgain!.click();
+    await flushUi(mod);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feeds: [
+          {
+            id: 'feed-alpha',
+            title: 'Alpha Restored Top-Level',
+            url: 'https://alpha.example/rss',
+            category: '',
+          },
+          {
+            id: 'feed-beta',
+            title: 'Beta Daily',
+            url: 'https://beta.example/atom.xml',
+            category: 'News',
+          },
+          {
+            id: 'feed-gamma',
+            title: 'Gamma Ops',
+            url: 'https://gamma.example/feed.xml',
+            category: 'Ops',
+          },
+          {
+            id: 'feed-delta',
+            title: 'Delta Synced',
+            url: 'https://delta.example/rss',
+            category: 'Infra',
+          },
+        ],
+      }),
+    });
+
+    const importBtnThird = Array.from(
+      dom.target.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    );
+    importBtnThird!.click();
+    await flushUi(mod);
+    const thirdPickerOpts = mocks.openOpmlImportPicker.mock.calls[2]?.[0] as {
+      onStart?: () => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    thirdPickerOpts.onStart?.();
+    await thirdPickerOpts.onSuccess?.({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 4,
+      errors: [],
+    });
+    await flushUi(mod);
+    expect(dom.target.textContent).toContain('Step 1 of 2');
+    expect(dom.target.textContent).toContain('Added feeds (4)');
+    expect(dom.target.textContent).toContain('Continue (4)');
   });
 });

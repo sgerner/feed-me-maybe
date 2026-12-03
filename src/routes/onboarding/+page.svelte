@@ -207,6 +207,8 @@
           );
           await refreshAddedFeedsFromServer();
           finishFeeds(true);
+        } else if (result.unchanged > 0) {
+          await refreshAddedFeedsFromServer();
         }
       },
     });

@@ -8,6 +8,7 @@
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -75,11 +76,15 @@
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
   let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
+  let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
 
-  function dismissOpmlSummary() {
+  async function dismissOpmlSummary(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
     opmlImportResult = null;
     opmlImportError = '';
     opmlErrorsOpen = false;
+    await tick();
+    focusGuard.restore([() => importOpmlButtonEl]);
   }
 
   function importOpml() {
@@ -116,7 +121,14 @@
           opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
         )?.focus();
       },
-      onImported: refreshAll,
+      onImported: async () => {
+        try {
+          await refreshAll();
+        } catch {
+          // Keep post-import summary and error disclosure if background refresh fails.
+        }
+      },
+      trigger: () => importOpmlButtonEl,
     });
   }
 </script>
@@ -509,6 +521,7 @@
             Manage feeds
           </a>
           <button
+            bind:this={importOpmlButtonEl}
             type="button"
             class="action-btn min-h-11 px-3 py-2"
             onclick={importOpml}

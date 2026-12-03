@@ -6,7 +6,7 @@
     errorMessage?: string;
     errorsOpen?: boolean;
     detailsEl?: HTMLDetailsElement | null;
-    onDismiss?: () => void;
+    onDismiss?: (trigger?: HTMLElement | null) => void;
     class?: string;
   };
 
@@ -35,7 +35,7 @@
         <button
           type="button"
           class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2 py-1 text-xs"
-          onclick={onDismiss}
+          onclick={(event) => onDismiss(event.currentTarget)}
         >
           Dismiss
         </button>
@@ -68,7 +68,7 @@
         <button
           type="button"
           class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2 py-1 text-xs"
-          onclick={onDismiss}
+          onclick={(event) => onDismiss(event.currentTarget)}
         >
           Dismiss
         </button>

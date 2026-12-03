@@ -1317,5 +1317,29 @@ describe('parseOpml', () => {
     expect(serializedPayload).not.toContain('leak-me-not');
     expect(serializedPayload).not.toContain('top-secret-pass');
     expect(serializedPayload).not.toContain('super-secret-cookie');
+
+    // Verify defense-in-depth redaction on exportOpml() if a legacy row contains embedded URL credentials
+    const db = getDb();
+    const now = Date.now();
+    const legacySecret = ['legacy-user', 'do-not-export'].join(':');
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, site_url, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Private', 'rss', '{}', ?, ?)`,
+    ).run(
+      'legacy-cred-feed',
+      `https://${legacySecret}@legacy-export.example/rss.xml`,
+      '',
+      `https://${legacySecret}@legacy-export.example/home`,
+      now,
+      now,
+    );
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://legacy-export.example/rss.xml"',
+    );
+    expect(exported).toContain('htmlUrl="https://legacy-export.example/home"');
+    expect(exported).not.toContain('do-not-export');
+    expect(exported).not.toContain('legacy-user');
   });
 });
