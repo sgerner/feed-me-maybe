@@ -125,6 +125,18 @@ export function isSavedStreamOrigin(value: string | null | undefined): boolean {
   }
 }
 
+export function isHistoryStreamOrigin(
+  value: string | null | undefined,
+): boolean {
+  const valid = validateStreamOrigin(value);
+  if (!valid) return false;
+  try {
+    return new URL(valid, INTERNAL_ORIGIN).pathname === '/history';
+  } catch {
+    return false;
+  }
+}
+
 export function extractSameOriginReferrer(
   referrer: string | null | undefined,
   currentOrigin: string | null | undefined,
@@ -512,6 +524,8 @@ export function buildQueueNextPageRequest(
     }
     if (isSavedStreamOrigin(queue.source)) {
       params.set('saved', '1');
+    } else if (isHistoryStreamOrigin(queue.source)) {
+      params.set('history', '1');
     }
     params.set('page', String(nextPage));
     params.set('offset', String(computedOffset));

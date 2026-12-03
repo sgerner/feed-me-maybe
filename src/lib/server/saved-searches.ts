@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   countSearchMatches,
+  countSearchMatchesBatch,
   parseSearchQuery,
   resolveSearchSort,
   SearchQueryError,
+  type BatchCountOptions,
   type ParsedSearchQuery,
   type SearchMatchCounts,
   type SearchSort,
@@ -57,6 +59,15 @@ type SavedSearchRow = {
   updated_at: number;
 };
 
+function safeParseSearchQuery(query: string): ParsedSearchQuery | null {
+  if (!query.trim()) return null;
+  try {
+    return parseSearchQuery(query);
+  } catch {
+    return null;
+  }
+}
+
 function safeCountMatches(query: string): SearchMatchCounts {
   if (!query.trim()) {
     return { unreadCount: 0, totalCount: 0 };
@@ -68,31 +79,57 @@ function safeCountMatches(query: string): SearchMatchCounts {
   }
 }
 
-function coerceStoredSort(query: string, rawSort: string | null): SearchSort {
+function coerceStoredSort(
+  parsed: ParsedSearchQuery | null,
+  rawSort: string | null,
+): SearchSort {
   const candidate: SearchSort | undefined =
     rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined;
-  if (!query.trim()) return 'recent';
+  if (!parsed) return 'recent';
   try {
-    return resolveSearchSort(parseSearchQuery(query), candidate);
+    return resolveSearchSort(parsed, candidate);
   } catch {
-    return candidate ?? 'recent';
+    return 'recent';
   }
 }
 
-function mapSavedSearch(row: SavedSearchRow): SavedSearch {
-  const counts = safeCountMatches(row.query);
+function mapSavedSearchWithCounts(
+  row: SavedSearchRow,
+  parsed: ParsedSearchQuery | null,
+  counts: SearchMatchCounts,
+): SavedSearch {
   return {
     id: row.id,
     name: row.name,
     query: row.query,
     description: row.description || '',
-    sort: coerceStoredSort(row.query, row.sort),
+    sort: coerceStoredSort(parsed, row.sort),
     pinned: Boolean(row.pinned),
     unreadCount: counts.unreadCount,
     totalCount: counts.totalCount,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function mapSavedSearch(row: SavedSearchRow): SavedSearch {
+  return mapSavedSearchWithCounts(
+    row,
+    safeParseSearchQuery(row.query),
+    safeCountMatches(row.query),
+  );
+}
+
+function mapSavedSearchesBatch(
+  rows: SavedSearchRow[],
+  options: BatchCountOptions = {},
+): SavedSearch[] {
+  if (rows.length === 0) return [];
+  const parsedList = rows.map((row) => safeParseSearchQuery(row.query));
+  const countsList = countSearchMatchesBatch(parsedList, options);
+  return rows.map((row, idx) =>
+    mapSavedSearchWithCounts(row, parsedList[idx], countsList[idx]),
+  );
 }
 
 function normalizeName(name: string): string {
@@ -150,13 +187,14 @@ function normalizeDescription(description: string | undefined): string {
 }
 
 function normalizeSort(
-  parsed: ParsedSearchQuery,
+  parsed: ParsedSearchQuery | null,
   sort: unknown,
   fallback?: SearchSort,
 ): SearchSort {
   if (sort !== undefined && sort !== 'recent' && sort !== 'relevance') {
     throw new SavedSearchError('sort must be recent or relevance', 400, 'sort');
   }
+  if (!parsed) return 'recent';
   const requested = (sort as SearchSort | undefined) ?? fallback;
   try {
     return resolveSearchSort(parsed, requested);
@@ -180,7 +218,7 @@ export function listSavedSearches(): SavedSearch[] {
        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return rows.map(mapSavedSearch);
+  return mapSavedSearchesBatch(rows, { includeTotal: true });
 }
 
 export function listPinnedSavedSearches(): SavedSearch[] {
@@ -193,7 +231,10 @@ export function listPinnedSavedSearches(): SavedSearch[] {
        ORDER BY lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return rows.map(mapSavedSearch);
+  return mapSavedSearchesBatch(rows, {
+    includeTotal: (parsed) =>
+      Boolean(parsed.filters.read && !parsed.filters.unread),
+  });
 }
 
 export function createSavedSearch(input: SavedSearchInput): SavedSearch {
@@ -239,15 +280,10 @@ export function updateSavedSearch(
     input.name === undefined ? existing.name : normalizeName(input.name);
   const { query, parsed } =
     input.query === undefined
-      ? (() => {
-          if (!existing.query.trim()) {
-            return {
-              query: existing.query,
-              parsed: parseSearchQuery(''),
-            };
-          }
-          return normalizeQuery(existing.query);
-        })()
+      ? {
+          query: existing.query,
+          parsed: safeParseSearchQuery(existing.query),
+        }
       : normalizeQuery(input.query);
   const description =
     input.description === undefined

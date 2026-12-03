@@ -1,33 +1,42 @@
 import type Database from 'better-sqlite3';
+import {
+  extractStandaloneNegation,
+  MAX_SEARCH_LENGTH,
+  normalizeFtsSearchQuery,
+  parseDate,
+  parseSearchQuery,
+  resolveSearchSort,
+  SearchQueryError,
+  type NormalizedFtsSearchQuery,
+  type ParsedSearchQuery,
+  type SearchFilters,
+  type SearchSort,
+} from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  buildPureHideOnOpenWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
 import {
   effectiveScoreExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 
+export {
+  MAX_SEARCH_LENGTH,
+  normalizeFtsSearchQuery,
+  parseDate,
+  parseSearchQuery,
+  resolveSearchSort,
+  SearchQueryError,
+  type NormalizedFtsSearchQuery,
+  type ParsedSearchQuery,
+  type SearchFilters,
+  type SearchSort,
+};
+
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
-export const MAX_SEARCH_LENGTH = 500;
-
-export type SearchSort = 'relevance' | 'recent';
-
-export type SearchFilters = {
-  feed?: string;
-  category?: string;
-  before?: number;
-  after?: number;
-  unread?: boolean;
-  read?: boolean;
-  saved?: boolean;
-  hidden?: boolean;
-  rejected?: boolean;
-};
-
-export type ParsedSearchQuery = {
-  text: string;
-  filters: SearchFilters;
-  tokens: string[];
-};
 
 export type SearchArticle = {
   id: string;
@@ -57,6 +66,7 @@ export type SearchArticle = {
   feedUrl: string | null;
   feedCategory: string | null;
   feedOpenMode: string | null;
+  hideOnOpen: number;
   relevance: number | null;
   titleHighlight: string | null;
   authorHighlight: string | null;
@@ -75,207 +85,6 @@ export type SearchResponse = {
   articles: SearchArticle[];
   nextCursor: string | null;
 };
-
-export class SearchQueryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SearchQueryError';
-  }
-}
-
-function unquote(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/""/g, '"');
-  }
-  return trimmed;
-}
-
-function parseDate(value: string, operator: 'before' | 'after'): number {
-  const normalized = unquote(value);
-  const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(normalized)
-    ? `${normalized}T00:00:00.000Z`
-    : normalized;
-  const timestamp = Date.parse(isoDate);
-  if (!normalized || !Number.isFinite(timestamp)) {
-    throw new SearchQueryError(`${operator} must be an ISO date or YYYY-MM-DD`);
-  }
-  return timestamp;
-}
-
-function tokenize(value: string): string[] {
-  return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-}
-
-function normalizeFtsPhrase(raw: string): string {
-  const words = unquote(raw)
-    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((word) => /[\p{L}\p{N}]/u.test(word));
-  return words.length ? `"${words.join(' ').replace(/"/g, '""')}"` : '';
-}
-
-function makeFtsQuery(terms: string[]): string {
-  const positiveParts: string[] = [];
-  const negatedPhrases: string[] = [];
-  let pendingOr = false;
-
-  for (let i = 0; i < terms.length; i += 1) {
-    const token = terms[i];
-    if (token === 'NOT' && i + 1 < terms.length) {
-      const next = terms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-        const phrase = normalizeFtsPhrase(next);
-        if (phrase) negatedPhrases.push(phrase);
-      }
-      pendingOr = false;
-      continue;
-    }
-
-    if (token.startsWith('-') && token.length > 1) {
-      const phrase = normalizeFtsPhrase(token.slice(1));
-      if (phrase) negatedPhrases.push(phrase);
-      pendingOr = false;
-      continue;
-    }
-
-    if (token === 'OR') {
-      if (positiveParts.length > 0) {
-        pendingOr = true;
-      }
-      continue;
-    }
-
-    const phrase = normalizeFtsPhrase(token);
-    if (!phrase) continue;
-    if (pendingOr && positiveParts.length > 0) {
-      positiveParts.push('OR', phrase);
-    } else {
-      positiveParts.push(phrase);
-    }
-    pendingOr = false;
-  }
-
-  const positiveExpr = positiveParts.join(' ');
-  const negationExpr = negatedPhrases
-    .map((phrase) => `NOT ${phrase}`)
-    .join(' ');
-  if (!positiveExpr) return negationExpr;
-  if (!negationExpr) return positiveExpr;
-  const wrappedPositive = positiveParts.includes('OR')
-    ? `(${positiveExpr})`
-    : positiveExpr;
-  return `${wrappedPositive} ${negationExpr}`;
-}
-
-function extractStandaloneNegation(ftsText: string): string | null {
-  if (!ftsText.startsWith('NOT ')) return null;
-  const phrases = ftsText
-    .split(/\bNOT\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return phrases.length ? phrases.join(' OR ') : null;
-}
-
-export type NormalizedFtsSearchQuery = {
-  ftsQuery: string;
-  standaloneNegation: string | null;
-  emptyMatch: boolean;
-};
-
-export function normalizeFtsSearchQuery(
-  rawQuery: string,
-): NormalizedFtsSearchQuery | null {
-  const query = rawQuery.trim();
-  if (!query) return null;
-  if (query.length > MAX_SEARCH_LENGTH) {
-    throw new SearchQueryError(
-      `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
-    );
-  }
-  const ftsQuery = makeFtsQuery(tokenize(query));
-  if (!ftsQuery) {
-    return { ftsQuery: '', standaloneNegation: null, emptyMatch: true };
-  }
-  return {
-    ftsQuery,
-    standaloneNegation: extractStandaloneNegation(ftsQuery),
-    emptyMatch: false,
-  };
-}
-
-export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
-  const query = rawQuery.trim();
-  if (query.length > MAX_SEARCH_LENGTH) {
-    throw new SearchQueryError(
-      `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
-    );
-  }
-
-  const filters: SearchFilters = {};
-  const textTerms: string[] = [];
-  const tokens = tokenize(query);
-
-  for (const token of tokens) {
-    const operator = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (!operator) {
-      textTerms.push(token);
-      continue;
-    }
-
-    const name = operator[1].toLowerCase();
-    const value = unquote(operator[2]);
-    if (!value) throw new SearchQueryError(`${name} requires a value`);
-
-    switch (name) {
-      case 'feed':
-      case 'from':
-        filters.feed = value;
-        break;
-      case 'category':
-        filters.category = value;
-        break;
-      case 'before':
-        filters.before = parseDate(value, 'before');
-        break;
-      case 'after':
-        filters.after = parseDate(value, 'after');
-        break;
-      case 'is': {
-        const states = value
-          .toLowerCase()
-          .split(',')
-          .map((item) => item.trim())
-          .filter(Boolean);
-        for (const state of states) {
-          if (state === 'unread') filters.unread = true;
-          else if (state === 'read') filters.read = true;
-          else if (state === 'saved') filters.saved = true;
-          else if (state === 'hidden') filters.hidden = true;
-          else if (state === 'rejected') filters.rejected = true;
-          else throw new SearchQueryError(`Unsupported is:${state} filter`);
-        }
-        break;
-      }
-      default:
-        // Unknown field syntax is searched as ordinary text rather than
-        // interpolated into SQL or FTS syntax.
-        textTerms.push(token);
-    }
-  }
-
-  const text = makeFtsQuery(textTerms);
-  const hasFilters = Object.values(filters).some(
-    (value) => value !== undefined,
-  );
-  if (query && !text && !hasFilters) {
-    throw new SearchQueryError('Enter a search word or supported filter.');
-  }
-
-  return { text, filters, tokens };
-}
 
 type SearchCursor = {
   sort: SearchSort;
@@ -316,6 +125,12 @@ function dateExpression(): string {
   return 'COALESCE(a.published_at, a.fetched_at)';
 }
 
+function sortDateExpression(parsed: ParsedSearchQuery): string {
+  return parsed.filters.read && !parsed.filters.unread
+    ? readOrderExpression('a')
+    : dateExpression();
+}
+
 // Column 0 is UNINDEXED article_id; columns 1..6 are title, author, summary,
 // content, feed_title, and category.
 const WEIGHTED_BM25_EXPRESSION =
@@ -328,11 +143,73 @@ function hybridRelevanceExpression(alias = 'a'): string {
   return `(60.0 * ${normalizedLexical} + 0.4 * ${boundedEffective})`;
 }
 
-function hasSearchCriteria(parsed: ParsedSearchQuery): boolean {
-  return (
-    Boolean(parsed.text) ||
-    Object.values(parsed.filters).some((value) => value !== undefined)
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function feedPredicateSql(
+  idCol = 'f.id',
+  titleCol = 'f.title',
+  urlCol = 'f.url',
+  siteUrlCol = 'f.site_url',
+): string {
+  return `(LOWER(TRIM(${idCol})) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(${titleCol}, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(${urlCol})) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(${siteUrlCol}, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(${titleCol}, '')) LIKE ? ESCAPE '\\')`;
+}
+
+function pushFeedPredicateParams(
+  params: Array<string | number>,
+  feedValue: string,
+): void {
+  const trimmedLower = feedValue.trim().toLowerCase();
+  params.push(
+    feedValue,
+    feedValue,
+    feedValue,
+    feedValue,
+    `%${escapeLikePattern(trimmedLower)}%`,
   );
+}
+
+function categoryPredicateSql(
+  feedCategoryCol = 'f.category',
+  articleCategoriesCol = 'a.categories',
+): string {
+  return `(LOWER(TRIM(COALESCE(${feedCategoryCol}, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(${articleCategoriesCol}, '')) LIKE ? ESCAPE '\\')`;
+}
+
+function pushCategoryPredicateParams(
+  params: Array<string | number>,
+  categoryValue: string,
+): void {
+  const trimmedLower = categoryValue.trim().toLowerCase();
+  params.push(categoryValue, `%${escapeLikePattern(trimmedLower)}%`);
+}
+
+function articleUrlHostSql(urlExpr = 'a.url'): string {
+  const lowered = `LOWER(${urlExpr})`;
+  const afterScheme = `CASE WHEN INSTR(${lowered}, '://') > 0 THEN SUBSTR(${lowered}, INSTR(${lowered}, '://') + 3) ELSE ${lowered} END`;
+  const beforeSlash = `CASE WHEN INSTR(${afterScheme}, '/') > 0 THEN SUBSTR(${afterScheme}, 1, INSTR(${afterScheme}, '/') - 1) ELSE ${afterScheme} END`;
+  const beforeQuery = `CASE WHEN INSTR(${beforeSlash}, '?') > 0 THEN SUBSTR(${beforeSlash}, 1, INSTR(${beforeSlash}, '?') - 1) ELSE ${beforeSlash} END`;
+  const beforeHash = `CASE WHEN INSTR(${beforeQuery}, '#') > 0 THEN SUBSTR(${beforeQuery}, 1, INSTR(${beforeQuery}, '#') - 1) ELSE ${beforeQuery} END`;
+  const withoutUser = `CASE WHEN INSTR(${beforeHash}, '@') > 0 THEN SUBSTR(${beforeHash}, INSTR(${beforeHash}, '@') + 1) ELSE ${beforeHash} END`;
+  return `CASE WHEN INSTR(${withoutUser}, ':') > 0 THEN SUBSTR(${withoutUser}, 1, INSTR(${withoutUser}, ':') - 1) ELSE ${withoutUser} END`;
+}
+
+const ARTICLE_URL_HOST_SQL = articleUrlHostSql('a.url');
+
+function positiveFeedsOf(filters: SearchFilters): string[] {
+  return filters.feed ? [filters.feed] : [];
+}
+
+function positiveCategoriesOf(filters: SearchFilters): string[] {
+  return filters.category ? [filters.category] : [];
+}
+
+function resolveStandaloneNegation(parsed: ParsedSearchQuery): string | null {
+  if (parsed.standaloneNegation !== undefined) {
+    return parsed.standaloneNegation;
+  }
+  return parsed.text ? extractStandaloneNegation(parsed.text) : null;
 }
 
 type QueryParts = {
@@ -349,12 +226,10 @@ function buildQueryParts(
   const { filters } = parsed;
   const params: Array<string | number> = [];
   const where: string[] = ['1 = 1'];
-  const standaloneNegation = parsed.text
-    ? extractStandaloneNegation(parsed.text)
-    : null;
+  const standaloneNegation = resolveStandaloneNegation(parsed);
   const hasPositiveFts = Boolean(parsed.text && !standaloneNegation);
   const from = hasPositiveFts
-    ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid'
+    ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.article_id = a.id'
     : 'FROM articles a JOIN feeds f ON f.id = a.feed_id';
 
   if (hasPositiveFts) {
@@ -362,28 +237,73 @@ function buildQueryParts(
     params.push(parsed.text);
   } else if (standaloneNegation) {
     where.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.article_id = a.id AND article_search MATCH ?)',
     );
     params.push(standaloneNegation);
   }
-  if (filters.feed) {
-    where.push(
-      "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-    );
+
+  const positiveFeeds = positiveFeedsOf(filters);
+  if (positiveFeeds.length > 0) {
+    const clauses = positiveFeeds.map(() => feedPredicateSql());
+    where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`);
+    for (const feedVal of positiveFeeds) {
+      pushFeedPredicateParams(params, feedVal);
+    }
   }
-  if (filters.category) {
-    where.push(
-      "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(filters.category, filters.category);
+  if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
+    for (const feedVal of filters.excludeFeeds) {
+      where.push(`NOT ${feedPredicateSql()}`);
+      pushFeedPredicateParams(params, feedVal);
+    }
   }
+
+  const positiveCategories = positiveCategoriesOf(filters);
+  if (positiveCategories.length > 0) {
+    const clauses = positiveCategories.map(() => categoryPredicateSql());
+    where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`);
+    for (const catVal of positiveCategories) {
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+  if (filters.excludeCategories && filters.excludeCategories.length > 0) {
+    for (const catVal of filters.excludeCategories) {
+      where.push(`NOT ${categoryPredicateSql()}`);
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+
+  if (filters.url && filters.url.length > 0) {
+    for (const urlVal of filters.url) {
+      where.push("LOWER(a.url) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+  if (filters.excludeUrl && filters.excludeUrl.length > 0) {
+    for (const urlVal of filters.excludeUrl) {
+      where.push("LOWER(a.url) NOT LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+
+  if (filters.domain && filters.domain.length > 0) {
+    for (const domVal of filters.domain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      where.push(
+        `((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+  if (filters.excludeDomain && filters.excludeDomain.length > 0) {
+    for (const domVal of filters.excludeDomain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      where.push(
+        `NOT ((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+
   if (filters.before !== undefined) {
     where.push(`${dateExpression()} < ?`);
     params.push(filters.before);
@@ -402,14 +322,23 @@ function buildQueryParts(
   }
   if (filters.read) where.push('a.read = 1');
   if (filters.saved) where.push('a.saved = 1');
-  if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
+  if (
+    positiveFeeds.length === 0 &&
+    !filters.saved &&
+    !filters.hidden &&
+    !filters.rejected
+  ) {
     where.push('f.enabled = 1');
   }
-  // Hidden articles are discoverable through an explicit state filter, and
-  // saved bookmarks remain findable under is:saved even if previously hidden.
+  // Hidden articles are discoverable through an explicit state filter, saved
+  // bookmarks remain findable under is:saved even if previously hidden, and
+  // read items hidden solely by automatic hide_on_open remain searchable.
   if (!filters.hidden && !filters.rejected && !filters.saved) {
-    where.push('a.hidden = 0');
+    where.push(
+      `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+    );
   }
+  if (filters.excludeHidden) where.push('a.hidden = 0');
   if (filters.hidden) where.push('a.hidden = 1');
   if (filters.rejected) where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
 
@@ -433,7 +362,8 @@ const BASE_ARTICLE_COLUMNS = `
   a.read_at, a.saved_at, a.hidden_at, a.rejected_at, a.state_version,
   a.heuristic_score, a.combined_score,
   f.title AS feed_title, f.url AS feed_url, f.category AS feed_category,
-  f.open_mode AS feed_open_mode
+  f.open_mode AS feed_open_mode,
+  CASE WHEN a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open
 `;
 
 const HIGHLIGHT_START = '\uFDD0';
@@ -493,6 +423,7 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     feedUrl: (row.feed_url as string | null) ?? null,
     feedCategory: (row.feed_category as string | null) ?? null,
     feedOpenMode: (row.feed_open_mode as string | null) ?? null,
+    hideOnOpen: Number(row.hide_on_open || 0),
     relevance: (row.relevance as number | null) ?? null,
     titleHighlight: formatHighlight(row.title_highlight),
     authorHighlight: formatHighlight(row.author_highlight),
@@ -508,29 +439,419 @@ export type SearchMatchCounts = {
   totalCount: number;
 };
 
-export function resolveSearchSort(
-  parsed: ParsedSearchQuery,
-  requestedSort?: SearchSort,
-): SearchSort {
-  if (
-    requestedSort !== undefined &&
-    requestedSort !== 'recent' &&
-    requestedSort !== 'relevance'
+export type BatchCountOptions = {
+  includeTotal?:
+    boolean | ((parsed: ParsedSearchQuery, index: number) => boolean);
+};
+
+const MAX_BATCH_COUNT_QUERIES = 40;
+
+export function buildBatchCountQuery(
+  queries: ParsedSearchQuery[],
+  options: BatchCountOptions = {},
+): {
+  sql: string;
+  params: Array<string | number>;
+  queryIncludesTotal: boolean[];
+} {
+  const queryIncludesTotal = queries.map((q, idx) =>
+    typeof options.includeTotal === 'function'
+      ? options.includeTotal(q, idx)
+      : options.includeTotal !== false,
+  );
+  const anyTotal = queryIncludesTotal.some(Boolean);
+  const ctes: string[] = [];
+  const cteParams: Array<string | number> = [];
+
+  const positiveFtsCtes = new Map<string, string>();
+  const negatedFtsCtes = new Map<string, string>();
+
+  for (const parsed of queries) {
+    const standaloneNegation = resolveStandaloneNegation(parsed);
+    const hasPositive = Boolean(parsed.text && !standaloneNegation);
+    if (hasPositive && !positiveFtsCtes.has(parsed.text)) {
+      const cteName = `fts_pos_${positiveFtsCtes.size}`;
+      positiveFtsCtes.set(parsed.text, cteName);
+      ctes.push(
+        `${cteName}(article_id) AS MATERIALIZED (SELECT article_id FROM article_search WHERE article_search MATCH ?)`,
+      );
+      cteParams.push(parsed.text);
+    } else if (standaloneNegation && !negatedFtsCtes.has(standaloneNegation)) {
+      const cteName = `fts_neg_${negatedFtsCtes.size}`;
+      negatedFtsCtes.set(standaloneNegation, cteName);
+      ctes.push(
+        `${cteName}(article_id) AS MATERIALIZED (SELECT article_id FROM article_search WHERE article_search MATCH ?)`,
+      );
+      cteParams.push(standaloneNegation);
+    }
+  }
+
+  const alwaysUnread = queries.every(
+    (q, idx) => !queryIncludesTotal[idx] || Boolean(q.filters.unread),
+  );
+  const alwaysNotRejected =
+    !anyTotal && queries.every((q) => !q.filters.rejected);
+  const alwaysVisible = queries.every(
+    (q) => !q.filters.hidden && !q.filters.rejected && !q.filters.saved,
+  );
+  const alwaysEnabledFeed = queries.every(
+    (q) =>
+      positiveFeedsOf(q.filters).length === 0 &&
+      !q.filters.saved &&
+      !q.filters.hidden &&
+      !q.filters.rejected,
+  );
+  const needsPureHideOnOpen = queries.some(
+    (q, idx) =>
+      queryIncludesTotal[idx] &&
+      !q.filters.unread &&
+      !q.filters.hidden &&
+      !q.filters.rejected &&
+      !q.filters.saved,
+  );
+  const needsUrlColumn = queries.some((q) =>
+    Boolean(
+      q.filters.url?.length ||
+      q.filters.excludeUrl?.length ||
+      q.filters.domain?.length ||
+      q.filters.excludeDomain?.length,
+    ),
+  );
+
+  const outerWhere: string[] = [];
+  const scanParams: Array<string | number> = [];
+  if (alwaysVisible && alwaysUnread) {
+    outerWhere.push('a.hidden = 0');
+  }
+  if (alwaysUnread) outerWhere.push('a.read = 0');
+  if (alwaysNotRejected) {
+    outerWhere.push('COALESCE(a.rejected, 0) = 0');
+    outerWhere.push('COALESCE(a.thumbs_down, 0) = 0');
+  }
+  if (alwaysEnabledFeed) outerWhere.push('f.enabled = 1');
+
+  const ftsFilterClauses: string[] = [];
+  let allQueriesRequireFtsFilter = queries.length > 0;
+  for (const q of queries) {
+    const standaloneNegation = resolveStandaloneNegation(q);
+    const hasPositive = Boolean(q.text && !standaloneNegation);
+    if (hasPositive) {
+      const cteName = positiveFtsCtes.get(q.text)!;
+      ftsFilterClauses.push(`a.id IN (SELECT article_id FROM ${cteName})`);
+    } else if (standaloneNegation) {
+      const cteName = negatedFtsCtes.get(standaloneNegation)!;
+      ftsFilterClauses.push(`a.id NOT IN (SELECT article_id FROM ${cteName})`);
+    } else {
+      allQueriesRequireFtsFilter = false;
+      break;
+    }
+  }
+  if (allQueriesRequireFtsFilter && ftsFilterClauses.length > 0) {
+    const uniqueClauses = [...new Set(ftsFilterClauses)];
+    outerWhere.push(
+      uniqueClauses.length === 1
+        ? uniqueClauses[0]
+        : `(${uniqueClauses.join(' OR ')})`,
+    );
+  }
+
+  const scanSelectCols = [
+    'a.id AS article_id',
+    'a.read AS read_flag',
+    'a.saved AS saved_flag',
+    'a.hidden AS hidden_flag',
+    'COALESCE(a.rejected, 0) AS rejected_flag',
+    'COALESCE(a.thumbs_down, 0) AS thumbs_down_flag',
+    `${dateExpression()} AS effective_date`,
+    'a.categories AS article_categories',
+    'f.id AS feed_id',
+    'f.title AS feed_title',
+    'f.url AS feed_url',
+    'f.site_url AS feed_site_url',
+    'f.category AS feed_category',
+    'f.enabled AS feed_enabled',
+  ];
+  if (needsPureHideOnOpen) {
+    scanSelectCols.push(
+      `CASE WHEN a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS pure_hide_on_open`,
+    );
+  }
+  if (needsUrlColumn) {
+    scanSelectCols.push('LOWER(a.url) AS article_url_lower');
+    scanSelectCols.push(`(${ARTICLE_URL_HOST_SQL}) AS article_url_host`);
+  }
+
+  const outerWhereSql =
+    outerWhere.length > 0 ? `WHERE ${outerWhere.join(' AND ')}` : '';
+  ctes.push(
+    `article_scan AS (
+       SELECT ${scanSelectCols.join(', ')}
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       ${outerWhereSql}
+     )`,
+  );
+
+  const selectColumns: string[] = [];
+  const selectParams: Array<string | number> = [];
+
+  queries.forEach((q, idx) => {
+    const includeThisTotal = queryIncludesTotal[idx];
+    const conds: string[] = [];
+    const condParams: Array<string | number> = [];
+    const { filters } = q;
+    const standaloneNegation = resolveStandaloneNegation(q);
+    const hasPositive = Boolean(q.text && !standaloneNegation);
+    const positiveFeeds = positiveFeedsOf(filters);
+    const hasExplicitFeed = positiveFeeds.length > 0;
+
+    if (hasPositive) {
+      const cteName = positiveFtsCtes.get(q.text)!;
+      conds.push(`article_id IN (SELECT article_id FROM ${cteName})`);
+    } else if (standaloneNegation) {
+      const cteName = negatedFtsCtes.get(standaloneNegation)!;
+      conds.push(`article_id NOT IN (SELECT article_id FROM ${cteName})`);
+    }
+
+    if (positiveFeeds.length > 0) {
+      const clauses = positiveFeeds.map(() =>
+        feedPredicateSql('feed_id', 'feed_title', 'feed_url', 'feed_site_url'),
+      );
+      conds.push(
+        clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`,
+      );
+      for (const feedVal of positiveFeeds) {
+        pushFeedPredicateParams(condParams, feedVal);
+      }
+    }
+    if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
+      for (const feedVal of filters.excludeFeeds) {
+        conds.push(
+          `NOT ${feedPredicateSql('feed_id', 'feed_title', 'feed_url', 'feed_site_url')}`,
+        );
+        pushFeedPredicateParams(condParams, feedVal);
+      }
+    }
+
+    const positiveCategories = positiveCategoriesOf(filters);
+    if (positiveCategories.length > 0) {
+      const clauses = positiveCategories.map(() =>
+        categoryPredicateSql('feed_category', 'article_categories'),
+      );
+      conds.push(
+        clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`,
+      );
+      for (const catVal of positiveCategories) {
+        pushCategoryPredicateParams(condParams, catVal);
+      }
+    }
+    if (filters.excludeCategories && filters.excludeCategories.length > 0) {
+      for (const catVal of filters.excludeCategories) {
+        conds.push(
+          `NOT ${categoryPredicateSql('feed_category', 'article_categories')}`,
+        );
+        pushCategoryPredicateParams(condParams, catVal);
+      }
+    }
+
+    if (filters.url && filters.url.length > 0) {
+      for (const urlVal of filters.url) {
+        conds.push("article_url_lower LIKE ? ESCAPE '\\'");
+        condParams.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+      }
+    }
+    if (filters.excludeUrl && filters.excludeUrl.length > 0) {
+      for (const urlVal of filters.excludeUrl) {
+        conds.push("article_url_lower NOT LIKE ? ESCAPE '\\'");
+        condParams.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+      }
+    }
+
+    if (filters.domain && filters.domain.length > 0) {
+      for (const domVal of filters.domain) {
+        const normalizedDom = domVal.trim().toLowerCase();
+        conds.push(
+          "(article_url_host = ? OR article_url_host LIKE ? ESCAPE '\\')",
+        );
+        condParams.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+      }
+    }
+    if (filters.excludeDomain && filters.excludeDomain.length > 0) {
+      for (const domVal of filters.excludeDomain) {
+        const normalizedDom = domVal.trim().toLowerCase();
+        conds.push(
+          "NOT (article_url_host = ? OR article_url_host LIKE ? ESCAPE '\\')",
+        );
+        condParams.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+      }
+    }
+
+    if (filters.before !== undefined) {
+      conds.push('effective_date < ?');
+      condParams.push(filters.before);
+    }
+    if (filters.after !== undefined) {
+      conds.push('effective_date >= ?');
+      condParams.push(filters.after);
+    }
+
+    if (includeThisTotal) {
+      if (filters.unread && !alwaysUnread) conds.push('read_flag = 0');
+      if (filters.read) conds.push('read_flag = 1');
+      if (filters.saved) conds.push('saved_flag = 1');
+      if (
+        !alwaysEnabledFeed &&
+        !hasExplicitFeed &&
+        !filters.saved &&
+        !filters.hidden &&
+        !filters.rejected
+      ) {
+        conds.push('feed_enabled = 1');
+      }
+      if (!filters.hidden && !filters.rejected && !filters.saved) {
+        if (alwaysUnread || filters.unread) {
+          if (!(alwaysVisible && alwaysUnread)) {
+            conds.push('hidden_flag = 0');
+          }
+        } else {
+          conds.push(
+            '(hidden_flag = 0 OR (read_flag = 1 AND pure_hide_on_open = 1))',
+          );
+        }
+      }
+      if (filters.excludeHidden && !(alwaysVisible && alwaysUnread)) {
+        conds.push('hidden_flag = 0');
+      }
+      if (filters.hidden) conds.push('hidden_flag = 1');
+      if (filters.rejected) {
+        conds.push('(rejected_flag = 1 OR thumbs_down_flag = 1)');
+      }
+
+      const baseCondSql = conds.length > 0 ? conds.join(' AND ') : '1 = 1';
+      selectColumns.push(
+        `COUNT(CASE WHEN ${baseCondSql} THEN 1 END) AS t_${idx}`,
+      );
+      selectParams.push(...condParams);
+
+      const unreadExtra: string[] = [];
+      if (!filters.unread && !alwaysUnread) unreadExtra.push('read_flag = 0');
+      if (
+        !hasExplicitFeed &&
+        !filters.saved &&
+        (filters.hidden || filters.rejected)
+      ) {
+        unreadExtra.push('feed_enabled = 1');
+      }
+      if (!filters.rejected) {
+        unreadExtra.push('rejected_flag = 0 AND thumbs_down_flag = 0');
+      }
+      const unreadCondParts = [...conds, ...unreadExtra];
+      const unreadCondSql =
+        unreadCondParts.length > 0 ? unreadCondParts.join(' AND ') : '1 = 1';
+      selectColumns.push(
+        `COUNT(CASE WHEN ${unreadCondSql} THEN 1 END) AS u_${idx}`,
+      );
+      selectParams.push(...condParams);
+    } else {
+      if (!alwaysUnread) conds.push('read_flag = 0');
+      if (filters.read) conds.push('1 = 0');
+      if (filters.saved) conds.push('saved_flag = 1');
+      if (!alwaysEnabledFeed && !hasExplicitFeed && !filters.saved) {
+        conds.push('feed_enabled = 1');
+      }
+      if (
+        !(alwaysVisible && alwaysUnread) &&
+        !filters.hidden &&
+        !filters.rejected &&
+        !filters.saved
+      ) {
+        conds.push('hidden_flag = 0');
+      }
+      if (filters.excludeHidden && !(alwaysVisible && alwaysUnread)) {
+        conds.push('hidden_flag = 0');
+      }
+      if (filters.hidden) conds.push('hidden_flag = 1');
+      if (filters.rejected) {
+        conds.push('(rejected_flag = 1 OR thumbs_down_flag = 1)');
+      } else if (!alwaysNotRejected) {
+        conds.push('rejected_flag = 0 AND thumbs_down_flag = 0');
+      }
+      const unreadCondSql = conds.length > 0 ? conds.join(' AND ') : '1 = 1';
+      selectColumns.push(
+        `COUNT(CASE WHEN ${unreadCondSql} THEN 1 END) AS u_${idx}`,
+      );
+      selectParams.push(...condParams);
+    }
+  });
+
+  const sql = `WITH ${ctes.join(',\n')}
+SELECT ${selectColumns.join(',\n       ')}
+FROM article_scan`;
+
+  return {
+    sql,
+    params: [...cteParams, ...scanParams, ...selectParams],
+    queryIncludesTotal,
+  };
+}
+
+export function countSearchMatchesBatch(
+  parsedQueries: Array<ParsedSearchQuery | null>,
+  options: BatchCountOptions = {},
+): SearchMatchCounts[] {
+  const results: SearchMatchCounts[] = parsedQueries.map(() => ({
+    unreadCount: 0,
+    totalCount: 0,
+  }));
+  const validEntries: Array<{ index: number; parsed: ParsedSearchQuery }> = [];
+  parsedQueries.forEach((parsed, index) => {
+    if (parsed) validEntries.push({ index, parsed });
+  });
+  if (validEntries.length === 0) return results;
+
+  const db = getDb();
+  for (
+    let offset = 0;
+    offset < validEntries.length;
+    offset += MAX_BATCH_COUNT_QUERIES
   ) {
-    throw new SearchQueryError('sort must be recent or relevance');
+    const chunk = validEntries.slice(offset, offset + MAX_BATCH_COUNT_QUERIES);
+    const chunkIncludeTotal =
+      typeof options.includeTotal === 'function'
+        ? (parsed: ParsedSearchQuery, chunkIdx: number) =>
+            (
+              options.includeTotal as (
+                parsed: ParsedSearchQuery,
+                index: number,
+              ) => boolean
+            )(parsed, chunk[chunkIdx].index)
+        : options.includeTotal;
+    const { sql, params, queryIncludesTotal } = buildBatchCountQuery(
+      chunk.map((entry) => entry.parsed),
+      { includeTotal: chunkIncludeTotal },
+    );
+    const row = db.prepare(sql).get(...params) as
+      Record<string, number> | undefined;
+    chunk.forEach((entry, idx) => {
+      results[entry.index] = {
+        unreadCount: Number(row?.[`u_${idx}`] ?? 0),
+        totalCount: queryIncludesTotal[idx]
+          ? Number(row?.[`t_${idx}`] ?? 0)
+          : 0,
+      };
+    });
   }
-  if (!hasSearchCriteria(parsed)) {
-    return 'recent';
-  }
-  return requestedSort ?? 'relevance';
+
+  return results;
 }
 
 export function countSearchMatches(rawQuery: string): SearchMatchCounts {
   const parsed = parseSearchQuery(rawQuery);
   const parts = buildQueryParts(parsed);
   const unreadConditions: string[] = ['a.read = 0'];
+  const hasExplicitFeed = positiveFeedsOf(parsed.filters).length > 0;
 
-  if (!parsed.filters.feed && !parsed.filters.saved) {
+  if (!hasExplicitFeed && !parsed.filters.saved) {
     unreadConditions.push('f.enabled = 1');
   }
   if (
@@ -575,7 +896,7 @@ export function searchArticles(
   const parts = buildQueryParts(parsed);
   const sort = resolveSearchSort(parsed, options.sort);
   const limit = limitValue(options.limit);
-  const expression = dateExpression();
+  const expression = sortDateExpression(parsed);
   const decodedCursor = options.cursor
     ? decodeCursor(options.cursor, sort)
     : null;
@@ -610,7 +931,9 @@ export function searchArticles(
         .get(...parts.params) as { total: number });
 
   // Defer highlight() and snippet() evaluation until after LIMIT so FTS5 only
-  // formats the paginated page rather than every matched row entering ORDER BY.
+  // formats the paginated page rather than every matched row entering ORDER BY,
+  // and join by decoupled search_rowid + a.id so highlights stay accurate across
+  // rowid-changing table operations or VACUUM.
   let rows: Record<string, unknown>[];
   if (parts.hasPositiveFts) {
     if (sort === 'relevance') {
@@ -618,7 +941,7 @@ export function searchArticles(
       rows = db
         .prepare(
           `WITH scored AS MATERIALIZED (
-             SELECT a.rowid AS article_rowid,
+             SELECT article_search.rowid AS search_rowid,
                     a.id,
                     ${scoreExpr} AS relevance,
                     ${expression} AS effective_date
@@ -626,7 +949,7 @@ export function searchArticles(
              WHERE ${parts.where}
            ),
            matched AS (
-             SELECT article_rowid, id, relevance, effective_date
+             SELECT search_rowid, id, relevance, effective_date
              FROM scored
              ${relevanceCursorWhere}
              ORDER BY relevance DESC, effective_date DESC, id DESC
@@ -639,11 +962,12 @@ export function searchArticles(
                   snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
                   highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
                   highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
-                  m.relevance AS relevance
+                  m.relevance AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
-           JOIN article_search ON article_search.rowid = m.article_rowid
+           JOIN article_search ON article_search.rowid = m.search_rowid
            WHERE article_search MATCH ?
            ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
         )
@@ -657,7 +981,7 @@ export function searchArticles(
       rows = db
         .prepare(
           `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
+             SELECT article_search.rowid AS search_rowid,
                     a.id,
                     ${expression} AS effective_date
              ${parts.from}
@@ -672,11 +996,12 @@ export function searchArticles(
                   snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
                   highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
                   highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
-                  NULL AS relevance
+                  NULL AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
-           JOIN article_search ON article_search.rowid = m.article_rowid
+           JOIN article_search ON article_search.rowid = m.search_rowid
            WHERE article_search MATCH ?
            ORDER BY m.effective_date DESC, a.id DESC`,
         )
@@ -692,15 +1017,14 @@ export function searchArticles(
     rows = db
       .prepare(
         `WITH scored AS MATERIALIZED (
-           SELECT a.rowid AS article_rowid,
-                  a.id,
+           SELECT a.id,
                   ${scoreExpr} AS relevance,
                   ${expression} AS effective_date
            ${parts.from}
            WHERE ${parts.where}
          ),
          matched AS (
-           SELECT article_rowid, id, relevance, effective_date
+           SELECT id, relevance, effective_date
            FROM scored
            ${relevanceCursorWhere}
            ORDER BY relevance DESC, effective_date DESC, id DESC
@@ -713,9 +1037,10 @@ export function searchArticles(
                 NULL AS content_highlight,
                 NULL AS feed_title_highlight,
                 NULL AS category_highlight,
-                m.relevance AS relevance
+                m.relevance AS relevance,
+                m.effective_date AS effective_date
          FROM matched m
-         JOIN articles a ON a.rowid = m.article_rowid
+         JOIN articles a ON a.id = m.id
          JOIN feeds f ON f.id = a.feed_id
          ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
       )
@@ -727,8 +1052,7 @@ export function searchArticles(
     rows = db
       .prepare(
         `WITH matched AS (
-           SELECT a.rowid AS article_rowid,
-                  a.id,
+           SELECT a.id,
                   ${expression} AS effective_date
            ${parts.from}
            WHERE ${parts.where}${recentCursorWhere}
@@ -742,9 +1066,10 @@ export function searchArticles(
                 NULL AS content_highlight,
                 NULL AS feed_title_highlight,
                 NULL AS category_highlight,
-                NULL AS relevance
+                NULL AS relevance,
+                m.effective_date AS effective_date
          FROM matched m
-         JOIN articles a ON a.rowid = m.article_rowid
+         JOIN articles a ON a.id = m.id
          JOIN feeds f ON f.id = a.feed_id
          ORDER BY m.effective_date DESC, a.id DESC`,
       )
@@ -764,7 +1089,9 @@ export function searchArticles(
       ? encodeCursor({
           sort,
           rank: sort === 'relevance' ? Number(last.relevance ?? 0) : undefined,
-          timestamp: Number(last.published_at ?? last.fetched_at ?? 0),
+          timestamp: Number(
+            last.effective_date ?? last.published_at ?? last.fetched_at ?? 0,
+          ),
           id: String(last.id),
           snapshotAt: sort === 'relevance' ? snapshotAt : undefined,
         })
@@ -799,7 +1126,7 @@ export function findSearchNeighbors(
       rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined,
     );
 
-    const expression = dateExpression();
+    const expression = sortDateExpression(parsed);
     const db = options.db ?? getDb();
     const scoreExpr =
       sort === 'relevance'

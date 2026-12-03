@@ -102,7 +102,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
+      expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -111,7 +114,34 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+
+      // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+          (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'backup-article',
+        'backup-feed',
+        'https://example.com/story',
+        'Replaced backup story keyword',
+        now,
+        now,
+        now,
+      );
+      db.exec('VACUUM');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Replaced'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['backup-article']);
+
       initializeDatabase();
       expect(
         db

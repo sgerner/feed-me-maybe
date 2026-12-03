@@ -752,6 +752,131 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'decouple_fts_keys_and_triggers',
+    apply: (db) => {
+      db.exec(`
+        DROP TRIGGER IF EXISTS articles_search_after_insert;
+        DROP TRIGGER IF EXISTS articles_search_after_update;
+        DROP TRIGGER IF EXISTS articles_search_after_delete;
+        DROP TRIGGER IF EXISTS feeds_search_after_update;
+
+        CREATE TABLE IF NOT EXISTS article_search_map (
+          fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL UNIQUE
+        );
+
+        DELETE FROM article_search;
+        DELETE FROM article_search_map;
+
+        INSERT INTO article_search_map(article_id)
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id;
+
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        JOIN article_search_map m ON m.article_id = a.id;
+
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
+          DELETE FROM article_search_map WHERE article_id = NEW.id;
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.feed_id IS NOT NEW.feed_id
+          OR OLD.title IS NOT NEW.title
+          OR OLD.author IS NOT NEW.author
+          OR OLD.summary IS NOT NEW.summary
+          OR OLD.content IS NOT NEW.content
+          OR OLD.categories IS NOT NEW.categories
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id));
+          DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+          DELETE FROM article_search_map WHERE article_id = OLD.id;
+        END;
+
+        CREATE TRIGGER feeds_search_after_update
+        AFTER UPDATE OF title, category ON feeds
+        WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (
+            SELECT m.fts_rowid
+            FROM article_search_map m
+            JOIN articles a ON a.id = m.article_id
+            WHERE a.feed_id = OLD.id
+          );
+          DELETE FROM article_search_map
+          WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(NEW.title, ''),
+                 TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN article_search_map m ON m.article_id = a.id
+          WHERE a.feed_id = NEW.id;
+        END;
+      `);
+    },
+  },
+  {
+    version: 15,
+    name: 'articles_read_order_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_read_order
+          ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE read = 1;
+        CREATE INDEX IF NOT EXISTS idx_articles_search_counts
+          ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id);
+        CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order
+          ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -902,13 +1027,22 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1',
   ).run();
   db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_read_order ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC) WHERE read = 1',
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id)',
   ).run();
   db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_id ON feed_fetch_logs(feed_id)',
