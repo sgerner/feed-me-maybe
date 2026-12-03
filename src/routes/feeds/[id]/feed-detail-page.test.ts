@@ -1,0 +1,994 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseHTML } from 'linkedom';
+import { compile, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { ARTICLE_SORT_OPTIONS } from '#lib/constants/article-sort.ts';
+import {
+  buildFeedFirstPageHref,
+  formatClearFeedResultToast,
+  formatSavedBookmarkDeleteWarning,
+  getFeedSyncAnnouncement,
+} from '#lib/feeds.ts';
+import {
+  hasShortcutModifiers,
+  isEditableTarget,
+  isModalTargetOrOpen,
+} from '#lib/utils/keyboard-shortcuts.ts';
+import {
+  createToggleLabelInvariant,
+  resolveToggleButtonContract,
+} from '#lib/utils/toggle-button.ts';
+
+type FeedDetailMocks = {
+  goto: ReturnType<typeof vi.fn>;
+  refreshAll: ReturnType<typeof vi.fn>;
+  fetchWithCsrf: ReturnType<typeof vi.fn>;
+  syncFeed: ReturnType<typeof vi.fn>;
+  cancelFeedSync: ReturnType<typeof vi.fn>;
+  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
+  addToast: ReturnType<typeof vi.fn>;
+  pageStore: {
+    url: URL;
+    data: Record<string, unknown>;
+  };
+  buildFeedFirstPageHref: typeof buildFeedFirstPageHref;
+  formatClearFeedResultToast: typeof formatClearFeedResultToast;
+  formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
+  getFeedSyncAnnouncement: typeof getFeedSyncAnnouncement;
+  hasShortcutModifiers: typeof hasShortcutModifiers;
+  isEditableTarget: typeof isEditableTarget;
+  isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  createToggleLabelInvariant: typeof createToggleLabelInvariant;
+  resolveToggleButtonContract: typeof resolveToggleButtonContract;
+};
+
+declare global {
+  var __feedDetailTestMocks: FeedDetailMocks | undefined;
+}
+
+const repoRoot = process.cwd();
+let tempDir = '';
+let svelteClient: typeof import('svelte');
+let FeedDetailComponent: Parameters<typeof import('svelte').mount>[0];
+let resetActiveElement: () => void = () => {};
+
+function createDomEnvironment() {
+  const dom = parseHTML(
+    '<!doctype html><html><head></head><body><main><div id="app"></div></main></body></html>',
+  );
+  let activeEl: Element | null = dom.document.body;
+
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+
+  resetActiveElement = () => {
+    setActiveElement(dom.document.body);
+  };
+
+  const nodeProto = dom.Node.prototype;
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const getterCache = new Map<object, (() => Node | null) | null>();
+    const resolveSubclassGetter = (
+      proto: object | null,
+    ): (() => Node | null) | null => {
+      let current = proto;
+      while (current && current !== nodeProto) {
+        const desc = Object.getOwnPropertyDescriptor(current, prop);
+        if (desc?.get) return desc.get;
+        current = Object.getPrototypeOf(current);
+      }
+      return null;
+    };
+
+    Object.defineProperty(nodeProto, prop, {
+      get(this: Node) {
+        const proto = Object.getPrototypeOf(this) as object | null;
+        if (!proto) return null;
+        let getter = getterCache.get(proto);
+        if (getter === undefined) {
+          getter = resolveSubclassGetter(proto);
+          getterCache.set(proto, getter);
+        }
+        return getter ? getter.call(this) : null;
+      },
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(dom.document, 'activeElement', {
+    get() {
+      return activeEl;
+    },
+    configurable: true,
+  });
+
+  dom.HTMLElement.prototype.focus = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+    setActiveElement(this);
+  };
+
+  dom.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (activeEl === this) {
+      setActiveElement(dom.document.body);
+    }
+  };
+
+  const eventTargetProto = Object.getPrototypeOf(dom.Node.prototype) as {
+    addEventListener: typeof EventTarget.prototype.addEventListener;
+    removeEventListener: typeof EventTarget.prototype.removeEventListener;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const boundListeners = new WeakMap<
+    object,
+    Map<string, WeakMap<EventListener, EventListener>>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byType = boundListeners.get(this);
+    if (!byType) {
+      byType = new Map();
+      boundListeners.set(this, byType);
+    }
+    let byFn = byType.get(type);
+    if (!byFn) {
+      byFn = new WeakMap();
+      byType.set(type, byFn);
+    }
+    let bound = byFn.get(listener);
+    if (!bound) {
+      bound = listener.bind(this);
+      byFn.set(listener, bound);
+    }
+    return origAdd.call(this, type, bound, options);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origRemove.call(this, type, listener, options);
+    }
+    const bound =
+      boundListeners.get(this)?.get(type)?.get(listener) ?? listener;
+    return origRemove.call(this, type, bound, options);
+  };
+
+  if (
+    typeof (dom.Element.prototype as unknown as { animate?: unknown })
+      .animate !== 'function'
+  ) {
+    (dom.Element.prototype as unknown as { animate: unknown }).animate = () => {
+      const anim = {
+        onfinish: null as null | (() => void),
+        cancel() {},
+        finish() {
+          anim.onfinish?.();
+        },
+      };
+      queueMicrotask(() => anim.onfinish?.());
+      return anim;
+    };
+  }
+
+  return dom;
+}
+
+function stubDomGlobals(dom: ReturnType<typeof parseHTML>) {
+  class StubMediaElement {}
+  const globalsToStub: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.document,
+    navigator: dom.window.navigator ?? { userAgent: 'node' },
+    HTMLElement: dom.HTMLElement,
+    HTMLButtonElement: dom.HTMLButtonElement ?? dom.HTMLElement,
+    HTMLHeadingElement: dom.HTMLHeadingElement ?? dom.HTMLElement,
+    HTMLInputElement: dom.HTMLInputElement ?? dom.HTMLElement,
+    HTMLMediaElement:
+      (dom as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      StubMediaElement,
+    Element: dom.Element,
+    Node: dom.Node,
+    Text: dom.Text,
+    Comment: dom.Comment,
+    DocumentFragment: dom.DocumentFragment,
+    Event: dom.Event,
+    CustomEvent: dom.CustomEvent,
+    KeyboardEvent: dom.KeyboardEvent ?? dom.Event,
+    MouseEvent: dom.MouseEvent ?? dom.Event,
+    MutationObserver: dom.MutationObserver,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  };
+
+  for (const [key, value] of Object.entries(globalsToStub)) {
+    vi.stubGlobal(key, value);
+  }
+}
+
+function findButtonByText(root: ParentNode, label: string): HTMLButtonElement {
+  const buttons = Array.from(root.querySelectorAll('button'));
+  const match = buttons.find(
+    (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === label,
+  );
+  if (!match) {
+    throw new Error(`Button with text "${label}" not found`);
+  }
+  return match as HTMLButtonElement;
+}
+
+function dispatchEscape(
+  target: EventTarget = document.activeElement ?? document.body,
+) {
+  const event = new Event('keydown', {
+    bubbles: true,
+    cancelable: true,
+  }) as KeyboardEvent;
+  Object.assign(event, {
+    key: 'Escape',
+    shiftKey: false,
+    ctrlKey: false,
+    altKey: false,
+    metaKey: false,
+    isComposing: false,
+    repeat: false,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () => {
+  let dom: ReturnType<typeof parseHTML>;
+  let mountedInstance: Record<string, unknown> | null = null;
+  let mocks: FeedDetailMocks;
+
+  beforeAll(async () => {
+    dom = createDomEnvironment();
+    stubDomGlobals(dom);
+
+    const svelteClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
+    ).href;
+    const svelteInternalClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
+    ).href;
+    const svelteInitOpsUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/init-operations.js',
+      ),
+    ).href;
+    const svelteDiscloseUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/disclose-version.js',
+      ),
+    ).href;
+    const svelteReactivityUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
+    ).href;
+    const focusModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
+
+    svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
+
+    const stubsPath = path.join(tempDir, 'stubs.mjs');
+    fs.writeFileSync(
+      stubsPath,
+      [
+        'export const fade = () => ({ duration: 0 });',
+        'export const fly = () => ({ duration: 0 });',
+        'export const ARTICLE_OPEN_MODES = [{ value: "reader", label: "Reader" }, { value: "tab", label: "Original Tab" }];',
+        `export const ARTICLE_SORT_OPTIONS = ${JSON.stringify(ARTICLE_SORT_OPTIONS)};`,
+        'export const goto = (...args) => globalThis.__feedDetailTestMocks.goto(...args);',
+        'export const refreshAll = (...args) => globalThis.__feedDetailTestMocks.refreshAll(...args);',
+        'export const page = { get url() { return globalThis.__feedDetailTestMocks.pageStore.url; }, get data() { return globalThis.__feedDetailTestMocks.pageStore.data; } };',
+        'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
+        'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
+        'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
+        'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
+        'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
+        'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
+        'export const formatClearFeedResultToast = (...args) => globalThis.__feedDetailTestMocks.formatClearFeedResultToast(...args);',
+        'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedDetailTestMocks.formatSavedBookmarkDeleteWarning(...args);',
+        'export const getFeedSyncAnnouncement = (...args) => globalThis.__feedDetailTestMocks.getFeedSyncAnnouncement(...args);',
+        'export const hasShortcutModifiers = (...args) => globalThis.__feedDetailTestMocks.hasShortcutModifiers(...args);',
+        'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
+        'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
+        'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
+        'export const resolveToggleButtonContract = (...args) => globalThis.__feedDetailTestMocks.resolveToggleButtonContract(...args);',
+      ].join('\n'),
+      'utf8',
+    );
+    const stubsUrl = pathToFileURL(stubsPath).href;
+
+    const compileSourceToMjs = async (
+      rawSource: string,
+      filename: string,
+      outFile: string,
+      extraRewrites: Record<string, string> = {},
+    ) => {
+      const preprocessed = await preprocess(rawSource, vitePreprocess(), {
+        filename,
+      });
+      const compiled = compile(preprocessed.code, {
+        filename,
+        generate: 'client',
+      });
+
+      let rewrittenCode = compiled.js.code
+        .replace(
+          /from\s+['"]svelte\/internal\/init-operations['"]/g,
+          `from ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/init-operations['"]/g,
+          `import ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
+          `import ${JSON.stringify(svelteDiscloseUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/internal\/client['"]/g,
+          `from ${JSON.stringify(svelteInternalClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/reactivity['"]/g,
+          `from ${JSON.stringify(svelteReactivityUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/transition['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/navigation['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/state['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/constants\/article-open-modes\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/constants\/article-sort\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/feeds\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/offline\/index\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+          `from ${JSON.stringify(focusModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/toggle-button\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        );
+
+      for (const [specifier, targetUrl] of Object.entries(extraRewrites)) {
+        const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        rewrittenCode = rewrittenCode.replace(
+          new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
+          `from ${JSON.stringify(targetUrl)}`,
+        );
+      }
+
+      const compiledPath = path.join(tempDir, outFile);
+      fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
+      return pathToFileURL(compiledPath).href;
+    };
+
+    const compileFile = (
+      relPath: string,
+      outFile: string,
+      extraRewrites: Record<string, string> = {},
+    ) => {
+      const fullPath = path.join(repoRoot, relPath);
+      return compileSourceToMjs(
+        fs.readFileSync(fullPath, 'utf8'),
+        fullPath,
+        outFile,
+        extraRewrites,
+      );
+    };
+
+    const pullToRefreshUrl = await compileFile(
+      'src/lib/components/PullToRefresh.svelte',
+      'PullToRefresh.mjs',
+    );
+    const articleSortPillsUrl = await compileFile(
+      'src/lib/components/ArticleSortPills.svelte',
+      'ArticleSortPills.mjs',
+    );
+    const feedConfirmDialogUrl = await compileFile(
+      'src/lib/components/FeedConfirmDialog.svelte',
+      'FeedConfirmDialog.mjs',
+    );
+    const spinnerButtonUrl = await compileFile(
+      'src/lib/components/SpinnerButton.svelte',
+      'SpinnerButton.mjs',
+    );
+    const streamHeaderUrl = await compileFile(
+      'src/lib/components/StreamHeader.svelte',
+      'StreamHeader.mjs',
+    );
+    const feedToolbarUrl = await compileFile(
+      'src/lib/components/FeedToolbar.svelte',
+      'FeedToolbar.mjs',
+    );
+    const toggleButtonUrl = await compileFile(
+      'src/lib/components/ToggleButton.svelte',
+      'ToggleButton.mjs',
+    );
+    const stubArticleListUrl = await compileSourceToMjs(
+      `<script lang="ts">let { articles = $bindable([]) } = $props();</script><div data-testid="article-list-stub">{articles.length}</div>`,
+      path.join(tempDir, 'ArticleListStub.svelte'),
+      'ArticleListStub.mjs',
+    );
+
+    const feedDetailUrl = await compileFile(
+      'src/routes/feeds/[id]/+page.svelte',
+      'FeedDetailPage.mjs',
+      {
+        '#lib/components/PullToRefresh.svelte': pullToRefreshUrl,
+        '#lib/components/ArticleList.svelte': stubArticleListUrl,
+        '#lib/components/ArticleSortPills.svelte': articleSortPillsUrl,
+        '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
+        '#lib/components/SpinnerButton.svelte': spinnerButtonUrl,
+        '#lib/components/StreamHeader.svelte': streamHeaderUrl,
+        '#lib/components/FeedToolbar.svelte': feedToolbarUrl,
+        '#lib/components/ToggleButton.svelte': toggleButtonUrl,
+      },
+    );
+
+    const mod = (await import(feedDetailUrl)) as {
+      default: Parameters<typeof import('svelte').mount>[0];
+    };
+    FeedDetailComponent = mod.default;
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    globalThis.__feedDetailTestMocks = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(() => {
+    stubDomGlobals(dom);
+    dom.document.head.innerHTML = '';
+    dom.document.body.innerHTML = '<main><div id="app"></div></main>';
+    resetActiveElement();
+    mocks = {
+      goto: vi.fn().mockResolvedValue(undefined),
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      fetchWithCsrf: vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({}),
+      }),
+      syncFeed: vi.fn().mockResolvedValue('completed'),
+      cancelFeedSync: vi.fn(),
+      syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
+      addToast: vi.fn(),
+      pageStore: {
+        url: new URL('http://localhost/feeds/feed-1'),
+        data: {
+          feedCategories: ['Engineering', 'Security'],
+          userId: 'reader',
+        },
+      },
+      buildFeedFirstPageHref,
+      formatClearFeedResultToast,
+      formatSavedBookmarkDeleteWarning,
+      getFeedSyncAnnouncement,
+      hasShortcutModifiers,
+      isEditableTarget,
+      isModalTargetOrOpen,
+      createToggleLabelInvariant,
+      resolveToggleButtonContract,
+    };
+    globalThis.__feedDetailTestMocks = mocks;
+  });
+
+  afterEach(async () => {
+    if (mountedInstance) {
+      await svelteClient.unmount(mountedInstance);
+      mountedInstance = null;
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function mountFeedDetail(overrides: Record<string, unknown> = {}) {
+    const target = document.getElementById('app') as HTMLElement;
+    const defaultFeed = {
+      id: 'feed-1',
+      url: 'https://alpha.example.com/rss.xml',
+      title: 'Alpha Feed',
+      category: 'Engineering',
+      enabled: 1,
+      error_count: 0,
+      saved_count: 2,
+    };
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feedId: 'feed-1',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: false,
+          sort: 'ranked',
+          showHiddenContent: false,
+          proxyAvailable: true,
+          feedCategories: ['Engineering', 'Security'],
+          userId: 'reader',
+          ...overrides,
+          feed: {
+            ...defaultFeed,
+            ...((overrides.feed as Record<string, unknown> | undefined) ?? {}),
+          },
+        },
+      },
+    });
+    svelteClient.flushSync();
+    return target;
+  }
+
+  async function flushUi() {
+    svelteClient.flushSync();
+    for (let i = 0; i < 6; i++) {
+      await svelteClient.tick();
+      await Promise.resolve();
+    }
+    svelteClient.flushSync();
+  }
+
+  it('disables Refresh feed and PullToRefresh when paused, refreshes UI on failed sync, and preserves filters when resetting page > 1', async () => {
+    // 1. Paused feed disables manual sync button and blocks pull-to-refresh gesture
+    const target = mountFeedDetail({
+      feed: { enabled: 0 },
+    });
+
+    const refreshBtn = findButtonByText(target, 'Refresh feed');
+    expect(refreshBtn.hasAttribute('disabled')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('title')).toBe(
+      'Feed is paused. Enable it in Settings to refresh.',
+    );
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).not.toHaveBeenCalled();
+
+    const presentation = target.querySelector(
+      '[role="presentation"]',
+    ) as HTMLElement;
+    const touchStart = new Event('touchstart', { bubbles: true }) as TouchEvent;
+    Object.assign(touchStart, { changedTouches: [{ screenY: 10 }] });
+    presentation.dispatchEvent(touchStart);
+
+    const touchMove = new Event('touchmove', {
+      bubbles: true,
+      cancelable: true,
+    }) as TouchEvent;
+    Object.assign(touchMove, { changedTouches: [{ screenY: 220 }] });
+    presentation.dispatchEvent(touchMove);
+    presentation.dispatchEvent(new Event('touchend', { bubbles: true }));
+    await flushUi();
+
+    expect(mocks.syncFeed).not.toHaveBeenCalled();
+
+    // 2. Enabled feed: failed sync calls refreshAll() and announces failure
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mocks.syncFeed.mockResolvedValueOnce('failed');
+    mocks.pageStore.url = new URL(
+      'http://localhost/feeds/feed-1?page=3&unread=1&sort=newest&showHidden=1',
+    );
+    mountFeedDetail({
+      page: 3,
+      totalPages: 4,
+      unreadOnly: true,
+      sort: 'newest',
+      showHiddenContent: true,
+      feed: { enabled: 1 },
+    });
+
+    const enabledRefreshBtn = findButtonByText(target, 'Refresh feed');
+    expect(enabledRefreshBtn.getAttribute('aria-disabled')).toBe('false');
+    enabledRefreshBtn.click();
+    await flushUi();
+
+    expect(mocks.syncFeed).toHaveBeenCalledWith('feed-1');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).not.toHaveBeenCalled();
+    const liveStatus = target.querySelector('[role="status"]');
+    expect(liveStatus?.textContent?.trim()).toBe('Feed sync failed.');
+
+    // 3. Completed sync on page > 1 navigates to page 1 while keeping ?unread=1, ?sort=newest, and ?showHidden=1
+    mocks.syncFeed.mockResolvedValueOnce('completed');
+    enabledRefreshBtn.click();
+    await flushUi();
+
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/feeds/feed-1?unread=1&sort=newest&showHidden=1',
+      { replace: false },
+    );
+    expect(liveStatus?.textContent?.trim()).toBe('Feed sync finished.');
+  });
+
+  it('opens accessible alertdialogs for Delete Feed and Clear Items, warns on saved bookmarks, formats clear counts, and isolates refreshAll errors', async () => {
+    const target = mountFeedDetail({
+      feed: { saved_count: 2, enabled: 1 },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    // Delete Feed opens FeedConfirmDialog focusing Cancel, showing saved_count warning, and dismissing on Escape
+    const deleteBtn = findButtonByText(target, 'Delete Feed');
+    deleteBtn.click();
+    await flushUi();
+
+    const deleteDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(deleteDialog).not.toBeNull();
+    expect(deleteDialog.getAttribute('aria-labelledby')).toBe(
+      'confirm-feed-delete-heading',
+    );
+    expect(deleteDialog.getAttribute('aria-describedby')).toBe(
+      'confirm-feed-delete-description confirm-feed-delete-warning',
+    );
+    expect(
+      document.getElementById('confirm-feed-delete-warning')?.textContent,
+    ).toContain(
+      'Warning: This will permanently delete 2 saved bookmarks stored in this feed.',
+    );
+
+    const cancelDeleteBtn = findButtonByText(deleteDialog, 'Cancel');
+    expect(document.activeElement).toBe(cancelDeleteBtn);
+
+    const esc = dispatchEscape();
+    await flushUi();
+    expect(esc.defaultPrevented).toBe(true);
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(deleteBtn);
+
+    // Clear Items opens FeedConfirmDialog and formats { cleared: 0, preservedSaved: 2 } with an info toast
+    const clearBtn = findButtonByText(target, 'Clear Items');
+    clearBtn.click();
+    await flushUi();
+
+    const clearDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(clearDialog).not.toBeNull();
+    expect(document.activeElement).toBe(
+      findButtonByText(clearDialog, 'Cancel'),
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ cleared: 0, preservedSaved: 2 }),
+    });
+    mocks.refreshAll.mockRejectedValueOnce(new Error('refresh glitch'));
+
+    findButtonByText(clearDialog, 'Confirm clear').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/clear',
+      {
+        method: 'POST',
+      },
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader',
+      ['feed-1'],
+      { type: 'clear' },
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'No unsaved stories to clear · 2 saved bookmarks preserved',
+      'info',
+    );
+    expect(mocks.addToast).not.toHaveBeenCalledWith(
+      'Failed to clear feed items',
+      'error',
+    );
+    expect(document.activeElement).toBe(clearBtn);
+
+    // Preserves user focus navigation if user moves focus to Title input during in-flight Clear Items
+    clearBtn.click();
+    await flushUi();
+    const secondClearDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    let resolveClear!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveClear = resolve;
+        }),
+    );
+    findButtonByText(secondClearDialog, 'Confirm clear').click();
+    await flushUi();
+
+    const titleInput = target.querySelector(
+      'input[type="text"]',
+    ) as HTMLInputElement;
+    titleInput.focus();
+    expect(document.activeElement).toBe(titleInput);
+
+    resolveClear({
+      ok: true,
+      json: async () => ({ cleared: 3, preservedSaved: 2 }),
+    });
+    await flushUi();
+    expect(document.activeElement).toBe(titleInput);
+  });
+
+  it('mounts role="alert" only when saveError is non-empty, populates Category datalist, and triggers resumed offline sync when re-enabling a paused feed', async () => {
+    const target = mountFeedDetail({
+      feed: { enabled: 0, category: 'Engineering' },
+      feedCategories: ['Engineering', 'Security', 'Design'],
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    // No empty role="alert" before an error occurs
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+
+    // Category input connects to datalist populated with feedCategories
+    const categoryInput = target.querySelector(
+      'input[list="feed-detail-categories"]',
+    ) as HTMLInputElement;
+    expect(categoryInput).not.toBeNull();
+    const datalistOptions = Array.from(
+      target.querySelectorAll('#feed-detail-categories option'),
+    ).map((opt) => opt.getAttribute('value'));
+    expect(datalistOptions).toEqual(['Design', 'Engineering', 'Security']);
+
+    // Validation failure mounts role="alert" with error text
+    const pollInput = target.querySelector(
+      'input[type="number"]',
+    ) as HTMLInputElement;
+    pollInput.value = '0';
+    pollInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    const alertEl = target.querySelector('[role="alert"]');
+    expect(alertEl).not.toBeNull();
+    expect(alertEl?.textContent?.trim()).toBe(
+      'Poll interval must be a whole number from 1 to 1440 minutes.',
+    );
+
+    // Fix interval, enable paused feed, and save -> clears role="alert", reconciles offline with resumed: true, and isolates refreshAll error
+    pollInput.value = '30';
+    pollInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const checkboxes = Array.from(
+      target.querySelectorAll('input[type="checkbox"]'),
+    ) as HTMLInputElement[];
+    const enabledCheckbox = checkboxes[0];
+    enabledCheckbox.checked = true;
+    enabledCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Alpha Feed',
+          url: 'https://alpha.example.com/rss.xml',
+          category: 'Engineering',
+          enabled: 1,
+          poll_interval_mins: 30,
+          error_count: 0,
+        },
+      }),
+    });
+    mocks.refreshAll.mockRejectedValueOnce(new Error('transient refresh'));
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        type: 'update',
+        enabled: true,
+        category: 'Engineering',
+      }),
+      { resumed: true },
+    );
+  });
+
+  it('prevents a canceled manual sync that settles after a newer sync starts from clearing syncing or overwriting status', async () => {
+    let resolveRun1!: (outcome: string | boolean) => void;
+    let resolveRun2!: (outcome: string | boolean) => void;
+
+    mocks.syncFeed
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun2 = resolve;
+          }),
+      );
+
+    const target = mountFeedDetail({
+      feed: { enabled: 1, category: 'Tech' },
+    });
+
+    const refreshBtn = findButtonByText(target, 'Refresh feed');
+    const statusRegion = target.querySelector('[role="status"]') as HTMLElement;
+
+    // 1. Start manual sync 1
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+
+    // 2. Open Settings and pause the feed -> cancels feed sync and clears syncing
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const enabledCheckbox = (
+      Array.from(
+        target.querySelectorAll('input[type="checkbox"]'),
+      ) as HTMLInputElement[]
+    )[0];
+    enabledCheckbox.checked = false;
+    enabledCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Alpha Feed',
+          url: 'https://alpha.example.com/rss.xml',
+          category: 'Tech',
+          enabled: 0,
+          error_count: 0,
+        },
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(mocks.cancelFeedSync).toHaveBeenCalledWith('feed-1');
+    expect(statusRegion.textContent?.trim()).toBe(
+      'Feed is paused. Enable it to sync.',
+    );
+
+    // 3. Re-enable the feed and start manual sync 2 BEFORE run 1 settles
+    enabledCheckbox.checked = true;
+    enabledCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Alpha Feed',
+          url: 'https://alpha.example.com/rss.xml',
+          category: 'Tech',
+          enabled: 1,
+          error_count: 0,
+        },
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    mocks.refreshAll.mockClear();
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(2);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+
+    // 4. Settle canceled run 1 (even with 'failed') -> must NOT clear syncing or overwrite run 2's status
+    resolveRun1('failed');
+    await flushUi();
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
+
+    // 5. Settle run 2 -> updates status to finished and releases syncing
+    resolveRun2('completed');
+    await flushUi();
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('false');
+    expect(statusRegion.textContent?.trim()).toBe('Feed sync finished.');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+  });
+});

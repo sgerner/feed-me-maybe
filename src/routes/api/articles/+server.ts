@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -234,7 +235,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     });
   }
 
-  const category = url.searchParams.get('category');
+  const category = normalizeCategory(url.searchParams.get('category'));
 
   if (isArticleIdRequest) {
     const articleIds = Array.from(

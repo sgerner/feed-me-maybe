@@ -1,5 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
@@ -374,7 +377,20 @@ export function recordInteraction(
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (outcome.skipped) return;
+  if (type === 'hide' || type === 'thumbs_down' || type === 'unsave') {
+    settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
+  } else if (
+    type === 'save' ||
+    type === 'unhide' ||
+    type === 'boost' ||
+    type === 'thumbs_up'
+  ) {
+    if (enqueueAiForEligibleArticles([articleId], { now }) > 0) {
+      wakePoller();
+    }
+  }
+  if (!pendingWebhook) return;
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;

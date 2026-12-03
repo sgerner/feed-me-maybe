@@ -7,9 +7,9 @@ import {
 } from '#lib/offline/index.ts';
 import {
   EMPTY_SEARCH_QUERY_MESSAGE,
-  matchesOfflineTextQuery,
-  parseSearchQuery,
+  searchCachedArticles,
   SearchQueryError,
+  type CachedSearchableArticle,
   type SearchFeedMetadata,
 } from '#lib/search-query.ts';
 
@@ -44,6 +44,7 @@ export type RecoveryArticle = {
   hidden: boolean;
   rejected: boolean;
   thumbsDown: boolean;
+  thumbsUp?: boolean;
   hideReason?: HideReason;
   stateChangedAt?: number | null;
   cached?: OfflineArticle;
@@ -71,9 +72,14 @@ export const EMPTY_COUNTS: RecoveryReasonCounts = {
 };
 
 export function effectiveHideReason(article: RecoveryArticle): HideReason {
-  if (article.rejected || article.thumbsDown) return 'rejected';
-  if (article.hideReason) return article.hideReason;
-  return 'manual_hide';
+  return (
+    resolveOfflineHideReason({
+      hidden: article.hidden || true,
+      rejected: article.rejected,
+      thumbs_down: article.thumbsDown,
+      hide_reason: article.hideReason,
+    }) ?? 'manual_hide'
+  );
 }
 
 export function matchesActiveReason(
@@ -147,6 +153,9 @@ export function toOfflineCacheArticle(
   feeds: ReadonlyArray<RecoveryFeedOption | SearchFeedMetadata> = [],
 ): OfflineArticle {
   const reason = effectiveHideReason(article);
+  const isHiddenOrRejected = Boolean(
+    article.hidden || article.rejected || article.thumbsDown,
+  );
   const matchingFeeds = article.feedId
     ? feeds.filter((feed) => feed.id === article.feedId)
     : [];
@@ -171,93 +180,112 @@ export function toOfflineCacheArticle(
     ...(feedEnabled !== undefined && feedEnabled !== null
       ? { feed_enabled: Boolean(feedEnabled) }
       : {}),
-    read: article.read,
-    saved: article.saved,
-    hidden: article.hidden,
-    rejected: article.rejected,
-    thumbs_down: article.thumbsDown,
-    hide_reason: reason,
+    read: Boolean(article.read),
+    saved: Boolean(article.saved),
+    hidden: Boolean(article.hidden),
+    rejected: Boolean(article.rejected || article.thumbsDown),
+    thumbs_down: Boolean(article.thumbsDown),
+    ...(typeof article.thumbsUp === 'boolean'
+      ? { thumbs_up: article.thumbsUp }
+      : {}),
+    hide_reason: isHiddenOrRejected ? reason : null,
     ...(article.stateChangedAt !== undefined
       ? { state_changed_at: article.stateChangedAt }
       : {}),
   };
 }
 
-function matchesOfflineSearchFilters(
-  article: RecoveryArticle,
-  rawQuery: string,
+export function mapCachedToRecoveryArticle(
+  item: OfflineArticle & { updatedAt?: number },
   feedMetaById?: ReadonlyMap<string, SearchFeedMetadata>,
-): { matched: boolean; emptyMatch?: boolean } {
-  const trimmed = rawQuery.trim();
-  if (!trimmed) return { matched: true };
+): RecoveryArticle {
+  const rejected = Boolean(item.thumbs_down || item.rejected);
+  const hideReason: HideReason =
+    resolveOfflineHideReason(item) ?? (rejected ? 'rejected' : 'manual_hide');
+  const feedMeta = item.feed_id ? feedMetaById?.get(item.feed_id) : undefined;
+  return {
+    id: item.id,
+    title: item.title,
+    url: item.url,
+    feedId: item.feed_id ?? undefined,
+    feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
+    read: Boolean(item.read),
+    saved: Boolean(item.saved),
+    hidden: Boolean(item.hidden),
+    rejected,
+    thumbsDown: Boolean(item.thumbs_down),
+    thumbsUp: Boolean(item.thumbs_up),
+    hideReason,
+    stateChangedAt:
+      item.state_changed_at ??
+      item.updatedAt ??
+      item.fetched_at ??
+      item.published_at ??
+      null,
+    cached: item,
+  };
+}
 
-  const parsed = parseSearchQuery(trimmed);
-  const { filters, tokens } = parsed;
+function toCachedSearchableArticle(
+  article: RecoveryArticle,
+): CachedSearchableArticle {
   const cached = article.cached;
-  const feedMeta = article.feedId
-    ? feedMetaById?.get(article.feedId)
-    : undefined;
+  const rawFeedTitle =
+    cached?.feed_title !== undefined
+      ? cached.feed_title
+      : article.feedTitle && article.feedTitle !== 'Unknown source'
+        ? article.feedTitle
+        : null;
+  return {
+    id: article.id,
+    url: article.url,
+    title: article.title,
+    author: cached?.author ?? null,
+    summary: cached?.summary ?? null,
+    content: cached?.content ?? null,
+    categories: cached?.categories ?? null,
+    published_at: cached?.published_at ?? null,
+    fetched_at: cached?.fetched_at ?? null,
+    feed_id: article.feedId ?? cached?.feed_id ?? null,
+    feed_title: rawFeedTitle,
+    feed_url: cached?.feed_url ?? null,
+    feed_site_url: cached?.feed_site_url ?? null,
+    feed_category: cached?.feed_category ?? null,
+    feed_enabled: cached?.feed_enabled ?? null,
+    cleared_at: cached?.cleared_at ?? null,
+    read: article.read,
+    saved: article.saved,
+    hidden: article.hidden,
+    thumbs_up: article.thumbsUp ?? cached?.thumbs_up ?? false,
+    thumbs_down: article.thumbsDown,
+    rejected: article.rejected,
+  };
+}
 
-  if (filters.feed) {
-    const needle = filters.feed.trim().toLowerCase();
-    const feedId = (article.feedId || '').trim().toLowerCase();
-    const feedTitle = (article.feedTitle || feedMeta?.title || '')
-      .trim()
-      .toLowerCase();
-    const feedUrl = (cached?.feed_url || feedMeta?.url || '')
-      .trim()
-      .toLowerCase();
-    const feedSiteUrl = (cached?.feed_site_url || feedMeta?.site_url || '')
-      .trim()
-      .toLowerCase();
-    const matchesFeed =
-      feedId === needle ||
-      feedTitle === needle ||
-      feedUrl === needle ||
-      feedSiteUrl === needle ||
-      feedTitle.includes(needle);
-    if (!matchesFeed) return { matched: false };
+export function matchesOfflineRecoveryQuery(
+  article: RecoveryArticle,
+  filters: {
+    feedId: string;
+    appliedQuery: string;
+  },
+  feedMetadata: ReadonlyArray<SearchFeedMetadata> = [],
+): boolean {
+  if (filters.feedId && article.feedId !== filters.feedId) {
+    return false;
   }
-
-  if (filters.category) {
-    const needle = filters.category.trim().toLowerCase();
-    const feedCategory = (cached?.feed_category || feedMeta?.category || '')
-      .trim()
-      .toLowerCase();
-    const articleCategories = (cached?.categories || '').toLowerCase();
-    const matchesCategory =
-      feedCategory === needle || articleCategories.includes(needle);
-    if (!matchesCategory) return { matched: false };
+  const trimmed = filters.appliedQuery.trim();
+  if (!trimmed) return true;
+  try {
+    const result = searchCachedArticles([toCachedSearchableArticle(article)], {
+      query: trimmed,
+      sort: 'recent',
+      feeds: feedMetadata,
+      constrainToVisibleStream: false,
+    });
+    return result.articles.length > 0;
+  } catch {
+    return false;
   }
-
-  const effectiveDate =
-    cached?.published_at ?? cached?.fetched_at ?? article.stateChangedAt ?? 0;
-  if (filters.before !== undefined && effectiveDate >= filters.before) {
-    return { matched: false };
-  }
-  if (filters.after !== undefined && effectiveDate < filters.after) {
-    return { matched: false };
-  }
-
-  if (filters.unread && article.read) return { matched: false };
-  if (filters.read && !article.read) return { matched: false };
-  if (filters.saved && !article.saved) return { matched: false };
-  if (filters.hidden && !article.hidden) return { matched: false };
-  if (filters.rejected && !article.rejected && !article.thumbsDown) {
-    return { matched: false };
-  }
-
-  const blob = [
-    article.title,
-    article.feedTitle || feedMeta?.title || '',
-    cached?.author || '',
-    cached?.summary || '',
-    cached?.content || '',
-    cached?.feed_category || feedMeta?.category || '',
-    cached?.categories || '',
-  ].join(' ');
-
-  return { matched: matchesOfflineTextQuery(tokens, blob) };
 }
 
 export type OfflineRecoveryProjection = {
@@ -288,36 +316,12 @@ export function projectOfflineRecovery(
         matchesOfflineVisibility(item, 'rejected')),
   );
 
+  const previousFeedById = new Map(
+    previousFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
+  );
+
   const mapped: RecoveryArticle[] = hiddenOrRejected
-    .map((item) => {
-      const rejected = Boolean(item.thumbs_down || item.rejected);
-      const hideReason: HideReason =
-        resolveOfflineHideReason(item) ??
-        (rejected ? 'rejected' : 'manual_hide');
-      const feedMeta = item.feed_id
-        ? feedMetaById.get(item.feed_id)
-        : undefined;
-      return {
-        id: item.id,
-        title: item.title,
-        url: item.url,
-        feedId: item.feed_id ?? undefined,
-        feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
-        read: Boolean(item.read),
-        saved: Boolean(item.saved),
-        hidden: Boolean(item.hidden),
-        rejected,
-        thumbsDown: Boolean(item.thumbs_down),
-        hideReason,
-        stateChangedAt:
-          item.state_changed_at ??
-          item.updatedAt ??
-          item.fetched_at ??
-          item.published_at ??
-          null,
-        cached: item,
-      };
-    })
+    .map((item) => mapCachedToRecoveryArticle(item, feedMetaById))
     .sort(compareRecoveryOrder);
 
   const resolveFeedEnabled = (
@@ -342,7 +346,7 @@ export function projectOfflineRecovery(
   const buildSelectedOnlyFeeds = (): RecoveryFeedOption[] => {
     if (!filters.feedId) return [];
     const anyFromSelected = mapped.find((a) => a.feedId === filters.feedId);
-    const prior = previousFeeds.find((f) => f.id === filters.feedId);
+    const prior = previousFeedById.get(filters.feedId);
     const meta = feedMetaById.get(filters.feedId);
     return [
       {
@@ -359,16 +363,18 @@ export function projectOfflineRecovery(
   };
 
   let queryMatched: RecoveryArticle[] = mapped;
-  if (filters.appliedQuery.trim()) {
+  const trimmedQuery = filters.appliedQuery.trim();
+  if (trimmedQuery) {
     try {
-      queryMatched = mapped.filter(
-        (article) =>
-          matchesOfflineSearchFilters(
-            article,
-            filters.appliedQuery,
-            feedMetaById,
-          ).matched,
-      );
+      const searchable = mapped.map(toCachedSearchableArticle);
+      const searchResult = searchCachedArticles(searchable, {
+        query: trimmedQuery,
+        sort: 'recent',
+        feeds: feedMetadata,
+        constrainToVisibleStream: false,
+      });
+      const matchedIds = new Set(searchResult.articles.map((item) => item.id));
+      queryMatched = mapped.filter((article) => matchedIds.has(article.id));
     } catch (error) {
       if (error instanceof SearchQueryError) {
         if (error.message === EMPTY_SEARCH_QUERY_MESSAGE) {
@@ -393,7 +399,7 @@ export function projectOfflineRecovery(
   for (const article of queryMatched) {
     const id = article.feedId || '';
     if (!id) continue;
-    const prior = previousFeeds.find((f) => f.id === id);
+    const prior = previousFeedById.get(id);
     const enabled = resolveFeedEnabled(id, article, prior);
     const entry =
       feedMap[id] ||

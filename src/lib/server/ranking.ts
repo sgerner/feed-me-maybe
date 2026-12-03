@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
 import {
   ArticleCursorError,
   parseArticleSort,
@@ -300,9 +301,9 @@ export function buildGlobalStreamFilter(
     parts.push('a.hidden = 0', 'a.thumbs_down = 0');
   }
 
-  const category = options.category?.trim();
+  const category = normalizeCategory(options.category);
   if (category) {
-    parts.push('TRIM(f.category) = ?');
+    parts.push('normalize_category(f.category) = ?');
     params.push(category);
   }
 
@@ -353,7 +354,7 @@ const ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url, a.categories,
   a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
   a.heuristic_score, a.combined_score,
-  f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+  f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;
 
 export type GlobalArticlePageOptions = {

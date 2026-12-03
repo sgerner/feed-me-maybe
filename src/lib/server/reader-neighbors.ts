@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import {
   buildRecoveryHideReasonExpression,
@@ -226,12 +227,14 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
+  const normalizedCategory = normalizeCategory(options.category);
+
   if (options.sort === 'newest' || options.sort === 'oldest') {
     const targetWhereParts = ['a.id = ?', 'f.enabled = 1'];
     const targetParams: Array<string | number> = [articleId];
-    if (options.category) {
-      targetWhereParts.push('TRIM(f.category) = ?');
-      targetParams.push(options.category);
+    if (normalizedCategory) {
+      targetWhereParts.push('normalize_category(f.category) = ?');
+      targetParams.push(normalizedCategory);
     }
 
     const target = db
@@ -266,7 +269,7 @@ function queryGlobalStreamNeighbors(
     }
 
     const { whereClause, params: whereParams } = buildGlobalStreamFilter({
-      category: options.category,
+      category: normalizedCategory,
       unreadOnly: options.unreadOnly,
     });
 
@@ -284,9 +287,9 @@ function queryGlobalStreamNeighbors(
 
   const targetWhereParts = ['target.id = ?', 'f.enabled = 1'];
   const targetParams: Array<string | number> = [articleId];
-  if (options.category) {
-    targetWhereParts.push('TRIM(f.category) = ?');
-    targetParams.push(options.category);
+  if (normalizedCategory) {
+    targetWhereParts.push('normalize_category(f.category) = ?');
+    targetParams.push(normalizedCategory);
   }
 
   const target = db
@@ -327,7 +330,7 @@ function queryGlobalStreamNeighbors(
   }
 
   const { whereClause, params: whereParams } = buildGlobalStreamFilter({
-    category: options.category,
+    category: normalizedCategory,
     unreadOnly: options.unreadOnly,
   });
   const partitionRead = options.unreadOnly ? 0 : target.read;
@@ -1033,7 +1036,7 @@ export function resolveStreamNeighbors(
     return {
       returnPath: validFrom,
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
-        category: fromUrl.searchParams.get('category')?.trim() || '',
+        category: normalizeCategory(fromUrl.searchParams.get('category')),
         sort: parseArticleSort(fromUrl.searchParams.get('sort')),
         unreadOnly: false,
       }),
@@ -1044,7 +1047,7 @@ export function resolveStreamNeighbors(
     return {
       returnPath: validFrom,
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
-        category: fromUrl.searchParams.get('category')?.trim() || '',
+        category: normalizeCategory(fromUrl.searchParams.get('category')),
         sort: parseArticleSort(fromUrl.searchParams.get('sort')),
         unreadOnly: true,
       }),
