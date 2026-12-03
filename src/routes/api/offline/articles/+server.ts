@@ -19,12 +19,13 @@ export const GET: RequestHandler = async ({ locals }) => {
   const db = getDb();
   const optionalHideReasonExpr = buildOptionalHideReasonExpression('a');
   const recoveryHideReasonExpr = buildRecoveryHideReasonExpression('a');
+  const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
   const rejectedExpr =
     'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
   const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
+                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved, a.saved_at,
                    a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
@@ -37,7 +38,7 @@ export const GET: RequestHandler = async ({ locals }) => {
               (${optionalHideReasonExpr}) AS hide_reason,
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
-                THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+                THEN ${stateChangedExpr}
                 ELSE NULL
               END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
@@ -83,37 +84,65 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  // Stream over idx_articles_recovery_uncleared_order using two co-routine legs
+  // (actionable items first, then hide_on_open fallback) so SQLite stops early
+  // without a full-table TEMP B-TREE sort and loads 30KB bodies only for the top 100 IDs.
   const recoveryArticles = db
     .prepare(
-      `WITH classified_recovery AS (
-         SELECT a.id,
-                (${recoveryHideReasonExpr}) AS hide_reason,
-                COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.saved = 0
-           AND a.cleared_at IS NULL
-           AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
-       ),
-       top_recovery AS (
+      `WITH top_recovery AS (
          SELECT id, hide_reason, state_changed_at
-         FROM classified_recovery
-         ORDER BY CASE WHEN hide_reason != 'hide_on_open' THEN 0 ELSE 1 END ASC,
-                  state_changed_at DESC,
-                  id DESC
+         FROM (
+           SELECT id, hide_reason, state_changed_at
+           FROM (
+             SELECT a.id,
+                    (${recoveryHideReasonExpr}) AS hide_reason,
+                    ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             WHERE a.cleared_at IS NULL
+               AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+               AND a.saved = 0
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           WHERE hide_reason != 'hide_on_open'
+           LIMIT ?
+         )
+         UNION ALL
+         SELECT id, hide_reason, state_changed_at
+         FROM (
+           SELECT id, hide_reason, state_changed_at
+           FROM (
+             SELECT a.id,
+                    (${recoveryHideReasonExpr}) AS hide_reason,
+                    ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             WHERE a.cleared_at IS NULL
+               AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+               AND a.saved = 0
+               AND a.hidden = 1
+               AND COALESCE(a.rejected, 0) = 0
+               AND COALESCE(a.thumbs_down, 0) = 0
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           WHERE hide_reason = 'hide_on_open'
+           LIMIT ?
+         )
          LIMIT ?
        )
        SELECT ${baseColumns},
               r.hide_reason AS hide_reason,
               r.state_changed_at AS state_changed_at
        FROM top_recovery r
-       JOIN articles a ON a.id = r.id
-       JOIN feeds f ON f.id = a.feed_id
-       ORDER BY CASE WHEN r.hide_reason != 'hide_on_open' THEN 0 ELSE 1 END ASC,
-                r.state_changed_at DESC,
-                a.id DESC`,
+       CROSS JOIN articles a ON a.id = r.id
+       CROSS JOIN feeds f ON f.id = a.feed_id`,
     )
-    .all(RECOVERY_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
+    .all(
+      RECOVERY_ARTICLE_LIMIT,
+      RECOVERY_ARTICLE_LIMIT,
+      RECOVERY_ARTICLE_LIMIT,
+      MAX_BODY_CHARS,
+    ) as OfflineArticle[];
 
   return Response.json(
     { articles, savedArticles, recoveryArticles },

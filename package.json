@@ -13,7 +13,7 @@
     "build:worker": "wrangler deploy --config reddit-proxy/wrangler.toml --dry-run --outdir dist/reddit-proxy",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.scripts.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
+    "check:watch": "node scripts/check-watch.ts",
     "check:python": "mypy",
     "lint": "prettier --check . && eslint --max-warnings=0 .",
     "lint:python": "ruff format --check scripts && ruff check scripts",

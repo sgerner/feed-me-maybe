@@ -21,8 +21,8 @@ import {
 } from './types';
 import {
   activateOfflineUser,
-  applyMutationsToCachedArticles,
   applyMutationToCachedArticle,
+  applyMutationsToCachedArticles,
   refreshOfflineArticleBodies,
 } from './store';
 

@@ -43,6 +43,7 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(name, record), record);
     },
+    async settleOutboxReplay() {},
   };
 });
 
@@ -1180,5 +1181,137 @@ describe('offline article cache', () => {
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('hydrates large offline snapshots (1,100+ items) with a 250-item queued bulk restore outbox in single IndexedDB transactions while enforcing bounded quotas', async () => {
+    const { enqueueOfflineMutations } = await import('./outbox');
+    const { projectOfflineRecovery } = await import('#lib/client/recovery.ts');
+
+    const unreadItems = Array.from({ length: 500 }, (_, idx) => ({
+      id: `lg-unread-${String(idx + 1).padStart(4, '0')}`,
+      url: `https://example.com/u/${idx + 1}`,
+      title: `Large Unread ${idx + 1}`,
+      content: `<p>${'Paragraph '.repeat(40)}${idx + 1}</p>`,
+      feed_id: 'feed-main',
+      feed_title: 'Main Feed',
+      feed_enabled: true,
+      read: false,
+      saved: false,
+      hidden: false,
+      offline_rank_score: 10_000 - idx,
+    }));
+
+    const savedItems = Array.from({ length: 180 }, (_, idx) => ({
+      id: `lg-saved-${String(idx + 1).padStart(4, '0')}`,
+      url: `https://example.com/s/${idx + 1}`,
+      title: `Large Saved ${idx + 1}`,
+      content: `<p>Saved body ${idx + 1}</p>`,
+      feed_id: 'feed-main',
+      feed_title: 'Main Feed',
+      feed_enabled: true,
+      read: idx % 2 === 0,
+      saved: true,
+      saved_at: 800_000 - idx * 10,
+      hidden: false,
+    }));
+
+    const recoveryItems = Array.from({ length: 450 }, (_, idx) => {
+      const n = idx + 1;
+      const isOpenHide = n > 380;
+      const isRejected = !isOpenHide && n % 4 === 0;
+      return {
+        id: `lg-rec-${String(n).padStart(4, '0')}`,
+        url: `https://example.com/r/${n}`,
+        title: `Large Recovery ${n}`,
+        content: `<p>Recovery body ${n}</p>`,
+        feed_id: 'feed-main',
+        feed_title: 'Main Feed',
+        feed_enabled: true,
+        read: isOpenHide,
+        saved: false,
+        hidden: !isRejected,
+        rejected: isRejected,
+        thumbs_down: isRejected,
+        hide_reason: isOpenHide
+          ? ('hide_on_open' as const)
+          : isRejected
+            ? ('rejected' as const)
+            : ('preference_model' as const),
+        state_changed_at: 900_000 - n * 10,
+      };
+    });
+
+    // Seed initial snapshot so cached entries exist before offline bulk restore
+    await cacheOfflineSnapshot('reader', {
+      articles: unreadItems.slice(0, 150),
+      savedArticles: savedItems.slice(0, 100),
+      recoveryArticles: recoveryItems.slice(0, 100),
+    });
+
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    try {
+      // Queue a 250-item bulk restore spanning cached (lg-rec-0001..0100) and beyond-slice (lg-rec-0101..0250) items
+      const bulkRestoreBatch = recoveryItems.slice(0, 250).map((item) => ({
+        articleId: item.id,
+        type: 'restore' as const,
+      }));
+      const queued = await enqueueOfflineMutations('reader', bulkRestoreBatch);
+      expect(queued).toHaveLength(250);
+
+      const outboxWrites = replaceSpy.mock.calls.filter(
+        (call) => call[0] === 'outbox',
+      );
+      expect(outboxWrites).toHaveLength(1);
+      expect(outboxWrites[0][1]).toHaveLength(250);
+
+      replaceSpy.mockClear();
+
+      // Hydrate a massive pre-replay server snapshot (1,130 incoming records while the 250 restores are still pending in outbox)
+      await cacheOfflineSnapshot('reader', {
+        articles: unreadItems,
+        savedArticles: savedItems,
+        recoveryArticles: recoveryItems,
+      });
+
+      const articleWrites = replaceSpy.mock.calls.filter(
+        (call) => call[0] === 'articles',
+      );
+      expect(articleWrites).toHaveLength(1);
+
+      const cached = await getCachedArticles('reader');
+      // 150 top-ranked unread + 100 saved + 100 un-restored actionable recovery (lg-rec-0251..0350) = 350 bounded records
+      // Note: any previously cached lg-rec-0001..0100 items now have pending restore -> unread & visible, competing by rank/recency within the 150-item unread slice without exceeding total bounded quotas!
+      expect(cached.length).toBeLessThanOrEqual(350);
+
+      const cachedSaved = await getCachedSavedArticles('reader');
+      expect(cachedSaved).toHaveLength(100);
+
+      // None of the 250 bulk-restored items resurface as hidden/rejected in offline recovery!
+      const projected = projectOfflineRecovery(cached, {
+        reason: 'all',
+        feedId: '',
+        appliedQuery: '',
+      });
+      expect(projected.articles).toHaveLength(100);
+      expect(projected.articles[0]?.id).toBe('lg-rec-0251');
+      expect(projected.articles.at(-1)?.id).toBe('lg-rec-0350');
+      const restoredIdSet = new Set(bulkRestoreBatch.map((m) => m.articleId));
+      expect(
+        projected.articles.some((article) => restoredIdSet.has(article.id)),
+      ).toBe(false);
+
+      // Repeat identical large snapshot sync performs 0 redundant record rewrites
+      replaceSpy.mockClear();
+      await cacheOfflineSnapshot('reader', {
+        articles: unreadItems,
+        savedArticles: savedItems,
+        recoveryArticles: recoveryItems,
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(replaceSpy.mock.calls[0][1]).toHaveLength(0);
+      expect(replaceSpy.mock.calls[0][2]).toHaveLength(0);
+    } finally {
+      replaceSpy.mockRestore();
+    }
   });
 });

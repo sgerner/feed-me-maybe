@@ -602,4 +602,214 @@ describe('GET /api/offline/articles', () => {
       verifyBody.articles.find((a) => a.id === 'slice-122')?.hideReason,
     ).toBe('rejected');
   });
+
+  it('streams large offline snapshots (1,700+ rows including 1,200 hide_on_open reads) using v16 partial recovery indexes without a temp B-tree sort', async () => {
+    const { vi } = await import('vitest');
+    const { GET } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, open_mode, enabled, created_at, updated_at)
+       VALUES ('feed-large', 'https://large.example/rss.xml', 'Large Feed', 'Systems', 'reader', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, content, published_at, fetched_at,
+         read, saved, saved_at, hidden, hidden_at, rejected, rejected_at, thumbs_down,
+         heuristic_score, created_at, updated_at
+       ) VALUES (?, 'feed-large', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    const mediumBody = `<p>${'Offline body paragraph. '.repeat(80)}</p>`;
+    const oversizedBody = `<p>${'X'.repeat(32_000)}</p>`;
+
+    db.transaction(() => {
+      // 260 unread visible rows (> 150 limit)
+      for (let i = 1; i <= 260; i += 1) {
+        const id = `lg-u-${String(i).padStart(4, '0')}`;
+        const ts = now - i * 10;
+        insertArticle.run(
+          id,
+          `guid-${id}`,
+          `https://large.example/${id}`,
+          `Unread ${i}`,
+          i === 1 ? oversizedBody : mediumBody,
+          ts,
+          ts,
+          0,
+          0,
+          null,
+          0,
+          null,
+          0,
+          null,
+          0,
+          100 - (i % 50),
+          now,
+          now,
+        );
+      }
+
+      // 140 saved rows (> 100 limit)
+      for (let i = 1; i <= 140; i += 1) {
+        const id = `lg-s-${String(i).padStart(4, '0')}`;
+        const ts = now - i * 10;
+        insertArticle.run(
+          id,
+          `guid-${id}`,
+          `https://large.example/${id}`,
+          `Saved ${i}`,
+          mediumBody,
+          ts,
+          ts,
+          0,
+          1,
+          ts,
+          0,
+          null,
+          0,
+          null,
+          0,
+          50,
+          now,
+          now,
+        );
+      }
+
+      // 1,200 newer hide_on_open rows that must NOT force a temp B-tree sort or crowd out actionable recovery rows
+      for (let i = 1; i <= 1200; i += 1) {
+        const id = `lg-open-${String(i).padStart(4, '0')}`;
+        const ts = now - 500 - i;
+        insertArticle.run(
+          id,
+          `guid-${id}`,
+          `https://large.example/${id}`,
+          `Opened ${i}`,
+          mediumBody,
+          ts,
+          ts,
+          1,
+          0,
+          null,
+          1,
+          ts,
+          0,
+          null,
+          0,
+          50,
+          now,
+          now,
+        );
+        insertInteraction.run(
+          `ui-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"hide_on_open"}',
+        );
+      }
+
+      // 160 older actionable recovery rows (> 100 limit)
+      for (let i = 1; i <= 160; i += 1) {
+        const id = `lg-act-${String(i).padStart(4, '0')}`;
+        const ts = now - 50_000 - i * 10;
+        const isRejected = i % 3 === 0;
+        insertArticle.run(
+          id,
+          `guid-${id}`,
+          `https://large.example/${id}`,
+          `Actionable ${i}`,
+          mediumBody,
+          ts,
+          ts,
+          0,
+          0,
+          null,
+          isRejected ? 0 : 1,
+          isRejected ? null : ts,
+          isRejected ? 1 : 0,
+          isRejected ? ts : null,
+          0,
+          50,
+          now,
+          now,
+        );
+        if (!isRejected) {
+          insertInteraction.run(
+            `ui-${id}`,
+            id,
+            'hide',
+            ts,
+            i % 2 === 0 ? '{"auto":true,"reason":"preference_model"}' : '{}',
+          );
+        }
+      }
+    })();
+
+    const origPrepare = db.prepare.bind(db);
+    const recoveryEqpDetails: string[] = [];
+    const eqpSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes('WITH top_recovery AS')) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all') {
+              return (...args: unknown[]) => {
+                const plan = eqpStmt.all(...args) as Array<{ detail: string }>;
+                recoveryEqpDetails.push(...plan.map((p) => p.detail));
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    let res: Response;
+    try {
+      res = await GET({ locals: { sessionId: 'sess-large' } } as never);
+    } finally {
+      eqpSpy.mockRestore();
+    }
+
+    expect(res.status).toBe(200);
+    const planText = recoveryEqpDetails.join('\n');
+    expect(planText).toContain('idx_articles_recovery_uncleared_order');
+    expect(planText).toContain('idx_user_interactions_visibility_manual');
+    expect(planText).toContain('idx_user_interactions_visibility_active');
+    expect(planText).toContain('CO-ROUTINE');
+    expect(planText).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+
+    const body = (await res.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+    expect(body.articles).toHaveLength(150);
+    expect(body.savedArticles).toHaveLength(100);
+    expect(body.recoveryArticles).toHaveLength(100);
+    // All 100 recovery slots are filled by the newest 100 actionable rows (lg-act-0001..lg-act-0100), not hide_on_open
+    expect(
+      body.recoveryArticles.every((a) => a.hide_reason !== 'hide_on_open'),
+    ).toBe(true);
+    expect(body.recoveryArticles[0]?.id).toBe('lg-act-0001');
+    expect(body.recoveryArticles[99]?.id).toBe('lg-act-0100');
+    // Oversized >30KB body is omitted cleanly while normal bodies are included
+    expect(body.articles.find((a) => a.id === 'lg-u-0001')?.content).toBeNull();
+  });
 });

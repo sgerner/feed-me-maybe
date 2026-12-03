@@ -71,7 +71,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     ['div', 'role="presentation" aria-labelledby="heading-id"'],
     ['div', 'role="none" aria-label="Decorative box"'],
     ['div', 'role="" aria-label="Empty role"'],
-  ])('rejects <%s %s> outside /search', async (tag, attrs) => {
+  ])('rejects <%s %s>', async (tag, attrs) => {
     const messages = await lintSvelteSnippet(
       `<${tag} ${attrs}>Text</${tag}>\n`,
     );
@@ -99,12 +99,74 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     expect(messages).toHaveLength(0);
   });
 
-  it('temporarily ignores unroled aria-label inside src/routes/search/+page.svelte', async () => {
+  it('enforces no-restricted-syntax in /search while passing clean src/routes/search/+page.svelte', async () => {
     const messages = await lintSvelteSnippet(
       '<div aria-label="Matching feeds">Sources</div>\n',
       'src/routes/search/+page.svelte',
     );
-    expect(messages).toHaveLength(0);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.message).toContain('aria-label or aria-labelledby');
+
+    const [fileResult] = await eslint.lintFiles([
+      'src/routes/search/+page.svelte',
+    ]);
+    expect(fileResult.messages).toHaveLength(0);
+  }, 15_000);
+
+  it('ignores nested .wrangler and dist directories under reddit-proxy while linting worker sources', async () => {
+    await expect(eslint.isPathIgnored('reddit-proxy/.wrangler/')).resolves.toBe(
+      true,
+    );
+    await expect(
+      eslint.isPathIgnored('reddit-proxy/.wrangler/tmp/bundle.js'),
+    ).resolves.toBe(true);
+    await expect(eslint.isPathIgnored('reddit-proxy/dist/')).resolves.toBe(
+      true,
+    );
+    await expect(
+      eslint.isPathIgnored('reddit-proxy/dist/index.js'),
+    ).resolves.toBe(true);
+    await expect(eslint.isPathIgnored('.wrangler/state.js')).resolves.toBe(
+      true,
+    );
+    await expect(
+      eslint.isPathIgnored('dist/reddit-proxy/index.js'),
+    ).resolves.toBe(true);
+    await expect(eslint.isPathIgnored('reddit-proxy/index.js')).resolves.toBe(
+      false,
+    );
+  });
+
+  it('allows Node, DOM, and worker globals in src/test-setup.ts while banning them in shared src/lib/search-query.ts', async () => {
+    const [setupFileResult] = await eslint.lintFiles(['src/test-setup.ts']);
+    expect(setupFileResult.messages).toHaveLength(0);
+
+    const probeSource =
+      'export const probe = [typeof process, typeof window, typeof caches];\n';
+
+    const [setupProbe] = await eslint.lintText(probeSource, {
+      filePath: 'src/test-setup.ts',
+    });
+    expect(
+      setupProbe.messages.filter(
+        (msg) => msg.ruleId === 'no-restricted-globals',
+      ),
+    ).toHaveLength(0);
+
+    const [sharedProbe] = await eslint.lintText(probeSource, {
+      filePath: 'src/lib/search-query.ts',
+    });
+    const restrictedMessages = sharedProbe.messages.filter(
+      (msg) => msg.ruleId === 'no-restricted-globals',
+    );
+    expect(restrictedMessages).toHaveLength(3);
+    for (const globalName of ['process', 'window', 'caches']) {
+      expect(
+        restrictedMessages.some((msg) =>
+          msg.message.includes(`'${globalName}'`),
+        ),
+      ).toBe(true);
+    }
   });
 
   it('scopes src/lib/utils/focus-trap.ts as a browser module allowing document and blocking Node globals', async () => {

@@ -60,7 +60,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ?.trim()
       .toLowerCase();
     const includeCounts =
-      rawIncludeCounts === '0' || rawIncludeCounts === 'false' ? false : true;
+      rawIncludeCounts !== '0' && rawIncludeCounts !== 'false';
 
     return Response.json(
       listRecoveryArticles({

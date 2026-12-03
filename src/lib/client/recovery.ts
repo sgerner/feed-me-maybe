@@ -316,6 +316,10 @@ export function projectOfflineRecovery(
         matchesOfflineVisibility(item, 'rejected')),
   );
 
+  const previousFeedById = new Map(
+    previousFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
+  );
+
   const mapped: RecoveryArticle[] = hiddenOrRejected
     .map((item) => mapCachedToRecoveryArticle(item, feedMetaById))
     .sort(compareRecoveryOrder);
@@ -342,7 +346,7 @@ export function projectOfflineRecovery(
   const buildSelectedOnlyFeeds = (): RecoveryFeedOption[] => {
     if (!filters.feedId) return [];
     const anyFromSelected = mapped.find((a) => a.feedId === filters.feedId);
-    const prior = previousFeeds.find((f) => f.id === filters.feedId);
+    const prior = previousFeedById.get(filters.feedId);
     const meta = feedMetaById.get(filters.feedId);
     return [
       {
@@ -395,7 +399,7 @@ export function projectOfflineRecovery(
   for (const article of queryMatched) {
     const id = article.feedId || '';
     if (!id) continue;
-    const prior = previousFeeds.find((f) => f.id === id);
+    const prior = previousFeedById.get(id);
     const enabled = resolveFeedEnabled(id, article, prior);
     const entry =
       feedMap[id] ||

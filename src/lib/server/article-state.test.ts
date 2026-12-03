@@ -772,6 +772,31 @@ describe('article state foundation', () => {
         ?.hideReason,
     ).toBe('preference_model');
 
+    // Same-millisecond explicit hide over auto-hide breaks ties by rowid DESC and reverts cleanly when undone
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-pref-same-ms-hide',
+      'pref-false-positive',
+      'hide',
+      now - 100_000,
+      '{}',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('manual_hide');
+    db.prepare('UPDATE user_interactions SET metadata = ? WHERE id = ?').run(
+      JSON.stringify({ undone_at: now }),
+      'i-pref-same-ms-hide',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('preference_model');
+
     // Open-hidden filter paginates all 55 hide_on_open articles cleanly
     const openPage1 = listRecoveryArticles({
       reason: 'hide_on_open',
@@ -783,6 +808,7 @@ describe('article state foundation', () => {
     ).toBe(true);
     expect(openPage1.nextCursor).toBeTruthy();
 
+    // Direct callers omitting includeCounts still receive reasonCounts and feeds
     const openPage2 = listRecoveryArticles({
       reason: 'hide_on_open',
       limit: 50,
@@ -790,6 +816,108 @@ describe('article state foundation', () => {
     });
     expect(openPage2.articles).toHaveLength(5);
     expect(openPage2.nextCursor).toBeNull();
+    expect(openPage2.reasonCounts.hide_on_open).toBe(55);
+    expect(openPage2.feeds.map((f) => f.id)).toEqual(['feed-state']);
+
+    // Cursor requests with includeCounts=0 omit reasonCounts and feeds while returning identical page items
+    const openPage2NoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=hide_on_open&limit=50&includeCounts=0&cursor=${encodeURIComponent(openPage1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(openPage2NoCountsRes.status).toBe(200);
+    const openPage2NoCounts = (await openPage2NoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(openPage2NoCounts.articles.map((a) => a.id)).toEqual(
+      openPage2.articles.map((a) => a.id),
+    );
+    expect(openPage2NoCounts.nextCursor).toBeNull();
+    expect('reasonCounts' in openPage2NoCounts).toBe(false);
+    expect('feeds' in openPage2NoCounts).toBe(false);
+
+    // Multi-page append requests with includeCounts=0 preserve exact cursor ordering and id DESC tie-breaking
+    const tiedTimestamp = now - 500;
+    for (const [id, reasonMeta] of [
+      ['tie-rec-c', '{"auto":true,"reason":"preference_model"}'],
+      ['tie-rec-b', '{"auto":true,"reason":"hide_on_open"}'],
+      ['tie-rec-a', '{}'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, hidden, hidden_at, rejected, thumbs_down, rejected_at,
+           fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 1, ?, 0, 0, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Tie ${id}`,
+        tiedTimestamp,
+        tiedTimestamp,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`i-${id}`, id, 'hide', tiedTimestamp, reasonMeta);
+    }
+
+    for (const reasonFilter of ['actionable', 'all', 'hide_on_open'] as const) {
+      const withCountsIds: string[] = [];
+      const withCountsCursors: Array<string | null> = [];
+      let cursorWithCounts: string | undefined;
+      do {
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${cursorWithCounts ? `&cursor=${encodeURIComponent(cursorWithCounts)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        withCountsIds.push(...body.articles.map((a) => a.id));
+        withCountsCursors.push(body.nextCursor);
+        cursorWithCounts = body.nextCursor ?? undefined;
+      } while (cursorWithCounts && withCountsCursors.length < 6);
+
+      const appendIds: string[] = [];
+      const appendCursors: Array<string | null> = [];
+      let cursorAppend: string | undefined;
+      let pageIndex = 0;
+      do {
+        const isAppend = pageIndex > 0;
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${isAppend ? '&includeCounts=0' : ''}${cursorAppend ? `&cursor=${encodeURIComponent(cursorAppend)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Record<string, unknown> & {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        if (isAppend) {
+          expect('reasonCounts' in body).toBe(false);
+          expect('feeds' in body).toBe(false);
+        }
+        appendIds.push(...body.articles.map((a) => a.id));
+        appendCursors.push(body.nextCursor);
+        cursorAppend = body.nextCursor ?? undefined;
+        pageIndex += 1;
+      } while (cursorAppend && appendCursors.length < 6);
+
+      expect(appendIds).toEqual(withCountsIds);
+      expect(appendCursors).toEqual(withCountsCursors);
+    }
   });
 
   it('filters recovery by paused feeds and normalized FTS5 search queries with cursor pagination', async () => {
@@ -958,7 +1086,10 @@ describe('article state foundation', () => {
       ),
       locals: { sessionId: 'sess' },
     } as never);
-    const searchPage2 = (await searchPage2Res.json()) as {
+    const searchPage2 = (await searchPage2Res.json()) as Record<
+      string,
+      unknown
+    > & {
       articles: Array<{ id: string }>;
       nextCursor: string | null;
       reasonCounts?: unknown;
@@ -972,7 +1103,7 @@ describe('article state foundation', () => {
     expect('reasonCounts' in searchPage2).toBe(false);
     expect('feeds' in searchPage2).toBe(false);
 
-    // Search matches author, summary, feed_title, and category
+    // Search matches author, summary, feed_title, and category (with and without includeCounts=0)
     for (const [query, expectedIds] of [
       ['Chandrasekhar', ['rec-author-content']],
       ['magnetosphere', ['rec-author-content']],
@@ -992,6 +1123,21 @@ describe('article state foundation', () => {
       expect(res.status).toBe(200);
       const data = (await res.json()) as { articles: Array<{ id: string }> };
       expect(data.articles.map((a) => a.id)).toEqual(expectedIds);
+
+      const noCountsRes = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?feedId=feed-paused&includeCounts=0&q=${encodeURIComponent(query)}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(noCountsRes.status).toBe(200);
+      const noCountsData = (await noCountsRes.json()) as Record<
+        string,
+        unknown
+      > & { articles: Array<{ id: string }> };
+      expect(noCountsData.articles.map((a) => a.id)).toEqual(expectedIds);
+      expect('reasonCounts' in noCountsData).toBe(false);
+      expect('feeds' in noCountsData).toBe(false);
     }
 
     // Invalid reason or empty state list returns 400
@@ -1722,6 +1868,20 @@ describe('article state foundation', () => {
       action: 'restore',
     });
 
+    const refilledNoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=preference_model&limit=50&includeCounts=0&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(refilledNoCountsRes.status).toBe(200);
+    const refilledNoCounts = (await refilledNoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
     const refilled = listRecoveryArticles({
       reason: 'preference_model',
       limit: 50,
@@ -1729,7 +1889,57 @@ describe('article state foundation', () => {
     });
     expect(refilled.articles).toHaveLength(15);
     expect(refilled.nextCursor).toBeNull();
-    expect(refilled.reasonCounts.preference_model).toBe(15);
+    expect(refilled.reasonCounts!.preference_model).toBe(15);
+    expect(refilledNoCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.map((a) => a.id),
+    );
+    expect(refilledNoCounts.nextCursor).toBe(refilled.nextCursor);
+    expect('reasonCounts' in refilledNoCounts).toBe(false);
+    expect('feeds' in refilledNoCounts).toBe(false);
+
+    // Operator + keyword search append pages with includeCounts=0 match includeCounts=1 cursor ordering
+    const operatorWithCountsIds: string[] = [];
+    const operatorWithCountsCursors: Array<string | null> = [];
+    let operatorCursor: string | undefined;
+    do {
+      const page = listRecoveryArticles({
+        reason: 'preference_model',
+        q: 'category:Tech Compiler',
+        limit: 4,
+        cursor: operatorCursor,
+      });
+      operatorWithCountsIds.push(...page.articles.map((a) => a.id));
+      operatorWithCountsCursors.push(page.nextCursor);
+      operatorCursor = page.nextCursor ?? undefined;
+    } while (operatorCursor);
+
+    const operatorAppendIds: string[] = [];
+    const operatorAppendCursors: Array<string | null> = [];
+    let operatorAppendCursor: string | undefined;
+    let operatorPageIdx = 0;
+    do {
+      const res = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?reason=preference_model&q=${encodeURIComponent('category:Tech Compiler')}&limit=4${operatorPageIdx > 0 ? '&includeCounts=0' : ''}${operatorAppendCursor ? `&cursor=${encodeURIComponent(operatorAppendCursor)}` : ''}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown> & {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      if (operatorPageIdx > 0) {
+        expect('reasonCounts' in body).toBe(false);
+        expect('feeds' in body).toBe(false);
+      }
+      operatorAppendIds.push(...body.articles.map((a) => a.id));
+      operatorAppendCursors.push(body.nextCursor);
+      operatorAppendCursor = body.nextCursor ?? undefined;
+      operatorPageIdx += 1;
+    } while (operatorAppendCursor);
+    expect(operatorAppendIds).toEqual(operatorWithCountsIds);
+    expect(operatorAppendCursors).toEqual(operatorWithCountsCursors);
 
     // Lightweight cursor pagination with includeCounts: false omits facet counts while returning identical page items
     const pageWithoutCounts = listRecoveryArticles({
@@ -1759,11 +1969,101 @@ describe('article state foundation', () => {
       rejected: 0,
       hide_on_open: 3,
     });
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses MATERIALIZE classified_query and the v16 partial B-tree indexes
+    const origPrepare = db.prepare.bind(db);
+    const queryPlans: Array<{ kind: string; details: string[] }> = [];
+    const eqpSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      if (
+        !trimmed.startsWith('EXPLAIN') &&
+        (trimmed.includes('classified_query') ||
+          trimmed.includes('LIMIT -1 OFFSET 0'))
+      ) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        const kind = trimmed.includes('classified_query') ? 'facets' : 'rows';
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all' || prop === 'get') {
+              return (...args: unknown[]) => {
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                queryPlans.push({ kind, details });
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      listRecoveryArticles({ reason: 'actionable', limit: 5 });
+      listRecoveryArticles({
+        reason: 'actionable',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+      listRecoveryArticles({
+        reason: 'actionable',
+        feedId: 'feed-alpha',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+    } finally {
+      eqpSpy.mockRestore();
+    }
+
+    const facetPlan = queryPlans.find((entry) => entry.kind === 'facets');
+    expect(facetPlan?.details.join('\n')).toContain(
+      'MATERIALIZE classified_query',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_articles_recovery_uncleared_order',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_manual',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_active',
+    );
+
+    const rowPlans = queryPlans.filter((entry) => entry.kind === 'rows');
+    expect(rowPlans).toHaveLength(3);
+    // Global cursor page range-seeks idx_articles_recovery_uncleared_order (<expr><?) with co-routine streaming and no full ORDER BY temp sort
+    expect(rowPlans[1].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[1].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_recovery_uncleared_order (<expr><?)',
+    );
+    expect(rowPlans[1].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
+    // Feed-scoped cursor page range-seeks idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?) with no full ORDER BY temp sort
+    expect(rowPlans[2].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[2].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?)',
+    );
+    expect(rowPlans[2].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
   });
 
-  it('maintains 100% query parity across listRecoveryArticles, projectOfflineRecovery, and #211 searchCachedArticles while using master partial indexes without #187 migrations', async () => {
+  it('maintains 100% query parity across listRecoveryArticles, projectOfflineRecovery, and #163/#211 searchCachedArticles while preserving v16 partial indexes and 500-item bulk restore Undo', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { listRecoveryArticles } = await import('./article-state');
+    const { applyArticleState, listRecoveryArticles, undoArticleState } =
+      await import('./article-state');
     const { GET: getOfflineArticles } =
       await import('../../routes/api/offline/articles/+server');
     const { projectOfflineRecovery } = await import('#lib/client/recovery.ts');
@@ -1772,18 +2072,19 @@ describe('article state foundation', () => {
     const db = getDb();
     const now = Date.parse('2026-06-15T12:00:00Z');
 
-    // Verify no #187 index migration was added to master's schema
+    // Verify v16 partial recovery & visibility indexes are present on articles and user_interactions
     const indexRows = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('articles', 'user_interactions')",
       )
       .all() as Array<{ name: string }>;
     const indexNames = indexRows.map((row) => row.name);
-    expect(indexNames).toContain('idx_articles_recovery_order');
-    expect(indexNames).toContain('idx_articles_feed_recovery_order');
-    expect(indexNames).not.toContain('idx_articles_recovery_active_order');
+    expect(indexNames).toContain('idx_articles_recovery_uncleared_order');
+    expect(indexNames).toContain('idx_articles_feed_recovery_uncleared_order');
+    expect(indexNames).toContain('idx_user_interactions_visibility_manual');
+    expect(indexNames).toContain('idx_user_interactions_visibility_active');
 
-    // Verify EXPLAIN QUERY PLAN uses master's partial recovery indexes across all reason filters (including rejected) with zero temp B-tree sort
+    // Verify EXPLAIN QUERY PLAN uses v16 uncleared partial recovery indexes across all reason filters with zero temp B-tree sort
     const stateChangedExpr =
       'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
     const indexPred = '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
@@ -1797,31 +2098,31 @@ describe('article state foundation', () => {
         label: 'actionable',
         where: `a.cleared_at IS NULL AND ${indexPred}`,
         params: [],
-        expectedIndex: 'idx_articles_recovery_order',
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
       },
       {
         label: 'preference_model',
         where: `a.cleared_at IS NULL AND ${indexPred} AND (a.hidden = 1 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0)`,
         params: [],
-        expectedIndex: 'idx_articles_recovery_order',
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
       },
       {
         label: 'rejected',
         where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1)`,
         params: [],
-        expectedIndex: 'idx_articles_recovery_order',
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
       },
       {
         label: 'feed_scoped_rejected',
         where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1) AND a.feed_id = ?`,
         params: ['feed-sys'],
-        expectedIndex: 'idx_articles_feed_recovery_order',
+        expectedIndex: 'idx_articles_feed_recovery_uncleared_order',
       },
       {
         label: 'cursor_seek',
         where: `a.cleared_at IS NULL AND ${indexPred} AND ${stateChangedExpr} <= ? AND (${stateChangedExpr} < ? OR a.id < ?)`,
         params: [now, now, 'rec-50'],
-        expectedIndex: 'idx_articles_recovery_order',
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
       },
     ];
 
@@ -1845,7 +2146,7 @@ describe('article state foundation', () => {
       expect(details, planCase.label).not.toContain('USE TEMP B-TREE');
     }
 
-    // Seed diverse corpus for side-by-side search parity across SQLite FTS5, offline recovery, and #211 searchCachedArticles
+    // Seed diverse corpus for side-by-side search parity across SQLite FTS5, offline recovery, and #163/#211 searchCachedArticles
     const insertFeed = db.prepare(
       `INSERT INTO feeds (id, url, title, site_url, category, enabled, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -2082,9 +2383,18 @@ describe('article state foundation', () => {
       'category:"Distributed Systems"',
       'category:"Machine Learning"',
       'category:Security',
+      '-category:Changelog',
       'feed:"Systems Café"',
+      '-feed:"Paused ML Digest"',
       'from:https://ml.example',
       'from:https://untitled.example/atom.xml',
+      'domain:systems.example',
+      '-domain:ml.example',
+      'title:quantization',
+      'author:Lamport',
+      'content:quorum',
+      'url:/2',
+      '-url:/4',
       'Unknown',
       'feed:unknown',
       'before:2026-05-01',
@@ -2092,6 +2402,7 @@ describe('article state foundation', () => {
       'after:2026-04-01 before:2026-06-01',
       'is:unread',
       'is:read',
+      '-is:unread',
       'is:saved',
       'is:hidden',
       'is:rejected',
@@ -2140,12 +2451,24 @@ describe('article state foundation', () => {
       ).toEqual(onlineIds);
       expect(
         new Set(sharedEvaluator.articles.map((item) => String(item.id))),
-        `#211 searchCachedArticles set parity for q=${q}`,
+        `#163/#211 searchCachedArticles set parity for q=${q}`,
       ).toEqual(new Set(onlineIds));
       expect(online.reasonCounts, `reasonCounts parity for q=${q}`).toEqual(
         offlineFull.reasonCounts,
       );
     }
+
+    // Unsupported is: token throws 400 error in SQLite and reports identical errorMessage offline
+    expect(() =>
+      listRecoveryArticles({ reason: 'all', q: 'is:starred' }),
+    ).toThrow('Unsupported is:starred filter');
+    const offlineInvalid = projectOfflineRecovery(cachedCorpus, {
+      reason: 'all',
+      feedId: '',
+      appliedQuery: 'is:starred',
+    });
+    expect(offlineInvalid.articles).toEqual([]);
+    expect(offlineInvalid.errorMessage).toBe('Unsupported is:starred filter');
 
     // Punctuation-only query returns empty results on both online and offline recovery without error
     expect(listRecoveryArticles({ reason: 'all', q: '???' }).articles).toEqual(
@@ -2158,6 +2481,85 @@ describe('article state foundation', () => {
     });
     expect(punctOffline.articles).toEqual([]);
     expect(punctOffline.errorMessage).toBeUndefined();
+
+    // 500-article server bulk restore + Undo preserves exact hide_reason classification across all 4 reasons
+    const bulkIds: string[] = [];
+    db.transaction(() => {
+      for (let i = 1; i <= 500; i += 1) {
+        const id = `bulk-500-${String(i).padStart(3, '0')}`;
+        bulkIds.push(id);
+        const ts = now - 50_000 - i * 10;
+        const mod = i % 4;
+        const isRejected = mod === 2;
+        insertArticle.run(
+          id,
+          'feed-sys',
+          `https://systems.example/${id}`,
+          `Bulk Item ${id}`,
+          'Bulk Author',
+          '<p>Bulk summary</p>',
+          null,
+          '["Consensus"]',
+          ts,
+          ts,
+          mod === 3 ? 1 : 0,
+          0,
+          isRejected ? 0 : 1,
+          isRejected ? null : ts,
+          isRejected ? 1 : 0,
+          0,
+          isRejected ? ts : null,
+          now,
+          now,
+        );
+        if (mod === 0) {
+          insertInteraction.run(
+            `int-${id}`,
+            id,
+            'hide',
+            ts,
+            '{"auto":true,"reason":"preference_model"}',
+          );
+        } else if (mod === 1) {
+          insertInteraction.run(`int-${id}`, id, 'hide', ts, '{}');
+        } else if (mod === 3) {
+          insertInteraction.run(
+            `int-${id}`,
+            id,
+            'hide',
+            ts,
+            '{"auto":true,"reason":"hide_on_open"}',
+          );
+        }
+      }
+    })();
+
+    const beforeBulk = listRecoveryArticles({ reason: 'all', limit: 1 });
+    expect(beforeBulk.reasonCounts).toEqual({
+      actionable: 378, // 3 seeded + 375 bulk actionable
+      all: 504, // 4 seeded + 500 bulk
+      preference_model: 126, // 1 seeded + 125 bulk
+      manual_hide: 126, // 1 seeded + 125 bulk
+      rejected: 126, // 1 seeded + 125 bulk
+      hide_on_open: 126, // 1 seeded + 125 bulk
+    });
+
+    const bulkRestoreResult = applyArticleState({
+      articleIds: bulkIds,
+      action: 'restore',
+    });
+    expect(bulkRestoreResult.changes).toHaveLength(500);
+    expect(bulkRestoreResult.changes.every((c) => c.changed)).toBe(true);
+    expect(
+      listRecoveryArticles({ reason: 'all', limit: 1 }).reasonCounts?.all,
+    ).toBe(4);
+
+    const bulkUndoResult = undoArticleState(bulkRestoreResult.operationId);
+    expect(bulkUndoResult.restoredArticleIds).toHaveLength(500);
+    expect(bulkUndoResult.conflicts).toEqual([]);
+    expect(
+      listRecoveryArticles({ reason: 'all', limit: 1 }).reasonCounts,
+    ).toEqual(beforeBulk.reasonCounts);
   });
 
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {

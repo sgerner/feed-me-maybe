@@ -581,5 +581,40 @@ describe('recovery client helpers', () => {
         feeds,
       ),
     ).toBe(true);
+
+    // #163 structured operators (domain:, -feed:, title:, last-state-wins is:, and unsupported is: error reporting)
+    for (const q of [
+      'domain:alpha.example',
+      '-domain:alpha.example',
+      '-feed:"Alpha Kernel"',
+      'title:scheduler',
+      'is:read,unread',
+      '-is:unread',
+    ]) {
+      const recoveryIds = projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        feeds,
+      ).articles.map((item) => item.id);
+      const searchIds = searchCachedArticles(cached, {
+        query: q,
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((item) => item.id);
+      expect(new Set(recoveryIds), `#163 parity for ${q}`).toEqual(
+        new Set(searchIds),
+      );
+    }
+
+    const unsupportedState = projectOfflineRecovery(
+      cached,
+      { reason: 'all', feedId: '', appliedQuery: 'is:starred' },
+      [],
+      feeds,
+    );
+    expect(unsupportedState.articles).toEqual([]);
+    expect(unsupportedState.errorMessage).toBe('Unsupported is:starred filter');
   });
 });

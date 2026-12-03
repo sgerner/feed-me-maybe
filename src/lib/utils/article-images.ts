@@ -30,6 +30,8 @@ const NON_CONTENT_TAGS = new Set([
   'pre',
 ]);
 
+const RAW_TEXT_NON_CONTENT_TAGS = new Set(['script', 'style', 'textarea']);
+
 const ESCAPED_SCANNER_TAGS = new Set([
   'img',
   'picture',
@@ -39,6 +41,40 @@ const ESCAPED_SCANNER_TAGS = new Set([
   'a',
   'br',
 ]);
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+  'article',
+  'aside',
+  'blockquote',
+  'details',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'ul',
+]);
+
+const IMAGE_SRC_ATTRS = new Set([
+  'src',
+  'data-src',
+  'data-lazy-src',
+  'data-original',
+]);
+
+const SRCSET_ATTRS = new Set(['srcset', 'data-srcset']);
 
 const MAX_FIGURE_STACK_DEPTH = 64;
 
@@ -127,21 +163,33 @@ const WIDTH_HINT_QUERY_PARAMS = [
   'resize',
 ];
 
-function isPlaceholderImageSrc(value: string | undefined): boolean {
-  if (!value) return true;
-  const trimmed = decodeHtmlEntities(value).trim();
-  return !trimmed || /^(?:data:|blob:|about:)/i.test(trimmed);
+function stripControlAndSpace(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 32) {
+      out += value[i];
+    }
+  }
+  return out;
 }
 
-export function normalizeArticleImageUrl(
-  candidate: string,
+function isPlaceholderImageSrc(value: string | undefined): boolean {
+  if (!value) return true;
+  const compact = stripControlAndSpace(decodeHtmlEntities(value));
+  return !compact || /^(?:data:|blob:|about:)/i.test(compact);
+}
+
+function normalizeDecodedImageUrl(
+  decodedCandidate: string,
   baseUrl: string,
 ): string | null {
-  const trimmed = decodeHtmlEntities(candidate).trim();
+  const trimmed = decodedCandidate.trim();
   if (!trimmed) return null;
+  const compact = stripControlAndSpace(trimmed);
   if (
-    trimmed.startsWith('#') ||
-    /^(?:javascript:|data:|blob:|about:|mailto:|tel:)/i.test(trimmed)
+    !compact ||
+    compact.startsWith('#') ||
+    /^(?:javascript:|data:|blob:|about:|mailto:|tel:)/i.test(compact)
   ) {
     return null;
   }
@@ -179,8 +227,23 @@ export function normalizeArticleImageUrl(
       ? parsed.href
       : null;
   } catch {
-    return /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? null : trimmed;
+    return /^[a-z][a-z0-9+.-]*:/i.test(compact) ? null : trimmed;
   }
+}
+
+export function normalizeArticleImageUrl(
+  candidate: string,
+  baseUrl: string,
+): string | null {
+  return normalizeDecodedImageUrl(decodeHtmlEntities(candidate), baseUrl);
+}
+
+function normalizeDecodedLinkUrl(
+  decodedCandidate: string | undefined,
+  baseUrl: string,
+): string | undefined {
+  if (!decodedCandidate) return undefined;
+  return normalizeDecodedImageUrl(decodedCandidate, baseUrl) ?? undefined;
 }
 
 function normalizeLinkUrl(
@@ -188,21 +251,12 @@ function normalizeLinkUrl(
   baseUrl: string,
 ): string | undefined {
   if (!candidate) return undefined;
-  const trimmed = decodeHtmlEntities(candidate).trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith('#') ||
-    /^(?:javascript:|data:|blob:|about:|mailto:|tel:)/i.test(trimmed)
-  ) {
-    return undefined;
-  }
-  const normalized = normalizeArticleImageUrl(trimmed, baseUrl);
-  return normalized ?? undefined;
+  return normalizeDecodedLinkUrl(decodeHtmlEntities(candidate), baseUrl);
 }
 
 function isImageTargetUrl(url: string): boolean {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url, 'https://example.invalid');
     let pathname = parsed.pathname;
     try {
       pathname = decodeURIComponent(pathname);
@@ -347,8 +401,27 @@ function isTagNameCharCode(code: number): boolean {
   );
 }
 
-function isAttrNameCode(code: number): boolean {
-  return isTagNameCharCode(code) || code === 95 || code === 46;
+function toAsciiLowerCase(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      return value.replace(/[A-Z]/g, (ch) =>
+        String.fromCharCode(ch.charCodeAt(0) + 32),
+      );
+    }
+  }
+  return value;
+}
+
+function isAttrNameDelimiterCode(code: number): boolean {
+  return (
+    isWhitespaceCode(code) ||
+    code === 61 ||
+    code === 47 ||
+    code === 62 ||
+    code === 34 ||
+    code === 39
+  );
 }
 
 function isEscapedGtAt(text: string, index: number): boolean {
@@ -359,6 +432,91 @@ function isEscapedGtAt(text: string, index: number): boolean {
     (text.charCodeAt(index + 2) | 32) === 116 &&
     text.charCodeAt(index + 3) === 59
   );
+}
+
+type EscapedEntityToken = {
+  kind: 'lt' | 'gt' | 'dq' | 'sq';
+  length: number;
+};
+
+function matchEscapedEntityTokenAt(
+  text: string,
+  index: number,
+  end: number,
+): EscapedEntityToken | null {
+  if (index + 3 >= end || text.charCodeAt(index) !== 38) return null;
+
+  const c1 = text.charCodeAt(index + 1);
+  if (c1 === 35) {
+    // Numeric entity: &#34; / &#39; / &#x22; / &#x27;
+    if (index + 4 >= end) return null;
+    const c2 = text.charCodeAt(index + 2);
+    const isHex = (c2 | 32) === 120;
+    const digitStart = isHex ? index + 3 : index + 2;
+    const maxPos = Math.min(end, index + 16);
+    let pos = digitStart;
+    let codePoint = 0;
+    while (pos < maxPos) {
+      const code = text.charCodeAt(pos);
+      if (code === 59) {
+        if (pos === digitStart) return null;
+        if (codePoint === 34) return { kind: 'dq', length: pos - index + 1 };
+        if (codePoint === 39) return { kind: 'sq', length: pos - index + 1 };
+        return null;
+      }
+      let digit = -1;
+      if (code >= 48 && code <= 57) {
+        digit = code - 48;
+      } else if (isHex) {
+        const lower = code | 32;
+        if (lower >= 97 && lower <= 102) {
+          digit = lower - 87;
+        }
+      }
+      if (digit === -1) return null;
+      if (codePoint <= 0x10ffff) {
+        codePoint = codePoint * (isHex ? 16 : 10) + digit;
+      }
+      pos++;
+    }
+    return null;
+  }
+
+  const lower1 = c1 | 32;
+  if (lower1 === 108 || lower1 === 103) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 116 &&
+      text.charCodeAt(index + 3) === 59
+    ) {
+      return { kind: lower1 === 108 ? 'lt' : 'gt', length: 4 };
+    }
+    return null;
+  }
+
+  if (lower1 === 113 && index + 5 < end) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 117 &&
+      (text.charCodeAt(index + 3) | 32) === 111 &&
+      (text.charCodeAt(index + 4) | 32) === 116 &&
+      text.charCodeAt(index + 5) === 59
+    ) {
+      return { kind: 'dq', length: 6 };
+    }
+    return null;
+  }
+
+  if (lower1 === 97 && index + 5 < end) {
+    if (
+      (text.charCodeAt(index + 2) | 32) === 112 &&
+      (text.charCodeAt(index + 3) | 32) === 111 &&
+      (text.charCodeAt(index + 4) | 32) === 115 &&
+      text.charCodeAt(index + 5) === 59
+    ) {
+      return { kind: 'sq', length: 6 };
+    }
+  }
+
+  return null;
 }
 
 function matchEscapedScannerTagPrefix(text: string, index: number): number {
@@ -395,7 +553,7 @@ function matchEscapedScannerTagPrefix(text: string, index: number): number {
     return -1;
   }
 
-  const lowerName = text.slice(nameStart, pos).toLowerCase();
+  const lowerName = toAsciiLowerCase(text.slice(nameStart, pos));
   if (!ESCAPED_SCANNER_TAGS.has(lowerName)) {
     return -1;
   }
@@ -426,7 +584,92 @@ function findNextEscapedGt(text: string, fromIndex: number): number {
   return -1;
 }
 
+function decodeEscapedTagSlice(rawSlice: string): string {
+  const len = rawSlice.length;
+  const parts: string[] = [];
+  let plainStart = 0;
+  let pos = 0;
+
+  while (pos < len) {
+    const ch = rawSlice[pos];
+    if (ch === '"' || ch === "'") {
+      if (pos > plainStart) {
+        parts.push(decodeHtmlEntities(rawSlice.slice(plainStart, pos)));
+      }
+      let closePos = rawSlice.indexOf(ch, pos + 1);
+      if (closePos === -1) closePos = len;
+      const decodedInner = decodeHtmlEntities(
+        rawSlice.slice(pos + 1, closePos),
+      );
+      const escapedInner =
+        ch === '"'
+          ? decodedInner.replace(/"/g, '&quot;')
+          : decodedInner.replace(/'/g, '&#39;');
+      parts.push(ch, escapedInner);
+      if (closePos < len) {
+        parts.push(ch);
+        pos = closePos + 1;
+        plainStart = pos;
+      } else {
+        plainStart = len;
+        break;
+      }
+      continue;
+    }
+
+    if (ch === '&') {
+      const tok = matchEscapedEntityTokenAt(rawSlice, pos, len);
+      if (tok && (tok.kind === 'dq' || tok.kind === 'sq')) {
+        if (pos > plainStart) {
+          parts.push(decodeHtmlEntities(rawSlice.slice(plainStart, pos)));
+        }
+        const quoteChar = tok.kind === 'dq' ? '"' : "'";
+        const innerStart = pos + tok.length;
+        let scan = innerStart;
+        let closeStart = len;
+        let nextAfterClose = len;
+        while (scan < len) {
+          if (rawSlice.charCodeAt(scan) === 38) {
+            const innerTok = matchEscapedEntityTokenAt(rawSlice, scan, len);
+            if (innerTok && innerTok.kind === tok.kind) {
+              closeStart = scan;
+              nextAfterClose = scan + innerTok.length;
+              break;
+            }
+          }
+          scan++;
+        }
+        const decodedInner = decodeHtmlEntities(
+          rawSlice.slice(innerStart, closeStart),
+        );
+        const escapedInner =
+          quoteChar === '"'
+            ? decodedInner.replace(/"/g, '&quot;')
+            : decodedInner.replace(/'/g, '&#39;');
+        parts.push(quoteChar, escapedInner);
+        if (closeStart < len) {
+          parts.push(quoteChar);
+        }
+        pos = nextAfterClose;
+        plainStart = pos;
+        continue;
+      }
+    }
+
+    pos++;
+  }
+
+  if (plainStart === 0) {
+    return decodeHtmlEntities(rawSlice);
+  }
+  if (plainStart < len) {
+    parts.push(decodeHtmlEntities(rawSlice.slice(plainStart)));
+  }
+  return parts.join('');
+}
+
 function decodeEscapedScannerTags(text: string): string {
+  if (!/&lt;/i.test(text)) return text;
   let firstAmp = text.indexOf('&');
   if (firstAmp === -1) return text;
 
@@ -463,11 +706,77 @@ function decodeEscapedScannerTags(text: string): string {
       continue;
     }
 
-    const tagEnd = nextGtPos + 4;
+    let scanPos = afterPrefix;
+    let quote: '"' | "'" | 'dq' | 'sq' | null = null;
+    let quoteOpenPos = -1;
+    let tagEnd = -1;
+    let restartAt = -1;
+
+    while (scanPos < lineEnd) {
+      const ch = text[scanPos];
+      if (quote === '"' || quote === "'") {
+        if (ch === quote) {
+          quote = null;
+          quoteOpenPos = -1;
+        }
+        scanPos++;
+      } else if (quote === 'dq' || quote === 'sq') {
+        if (ch === '&') {
+          const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
+          if (tok && tok.kind === quote) {
+            quote = null;
+            quoteOpenPos = -1;
+            scanPos += tok.length;
+            continue;
+          }
+        }
+        scanPos++;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        quoteOpenPos = scanPos;
+        scanPos++;
+      } else if (ch === '&') {
+        const tok = matchEscapedEntityTokenAt(text, scanPos, lineEnd);
+        if (tok) {
+          if (tok.kind === 'gt') {
+            tagEnd = scanPos + tok.length;
+            break;
+          }
+          if (tok.kind === 'lt') {
+            restartAt = scanPos;
+            break;
+          }
+          quote = tok.kind;
+          quoteOpenPos = scanPos;
+          scanPos += tok.length;
+          continue;
+        }
+        scanPos++;
+      } else if (ch === '<') {
+        restartAt = scanPos + 1;
+        break;
+      } else {
+        scanPos++;
+      }
+    }
+
+    if (restartAt !== -1) {
+      cursor = restartAt;
+      continue;
+    }
+    if (tagEnd === -1) {
+      if (quote !== null && quoteOpenPos >= afterPrefix) {
+        cursor = quoteOpenPos + 1;
+      } else {
+        cursor = lineEnd < text.length ? lineEnd + 1 : text.length;
+      }
+      continue;
+    }
+
     if (amp > lastEmit) {
       chunks.push(text.slice(lastEmit, amp));
     }
-    chunks.push(decodeHtmlEntities(text.slice(amp, tagEnd)));
+    chunks.push(decodeEscapedTagSlice(text.slice(amp, tagEnd)));
     lastEmit = tagEnd;
     cursor = tagEnd;
   }
@@ -479,10 +788,47 @@ function decodeEscapedScannerTags(text: string): string {
   return chunks.join('');
 }
 
+function recordDecodedTagAttribute(
+  attrs: Map<string, string>,
+  name: string,
+  decodedValue: string,
+  baseUrl: string,
+  resolveDecodedUrl: (value: string | undefined) => string | undefined,
+): void {
+  if (!name || attrs.has(name)) return;
+  if (IMAGE_SRC_ATTRS.has(name)) {
+    const normalized = normalizeDecodedImageUrl(decodedValue, baseUrl);
+    if (normalized) {
+      attrs.set(name, normalized);
+    }
+    return;
+  }
+  if (SRCSET_ATTRS.has(name)) {
+    if (parseSrcsetCandidates(decodedValue, resolveDecodedUrl).length > 0) {
+      attrs.set(name, decodedValue);
+    }
+    return;
+  }
+  if (name === 'href') {
+    const trimmedHref = decodedValue.trim();
+    if (
+      trimmedHref &&
+      (trimmedHref.startsWith('#') ||
+        normalizeDecodedLinkUrl(trimmedHref, baseUrl) !== undefined)
+    ) {
+      attrs.set(name, trimmedHref);
+    }
+    return;
+  }
+  attrs.set(name, decodedValue);
+}
+
 function parseTagAttributesRange(
   html: string,
   startIndex: number,
   endIndex: number,
+  baseUrl: string,
+  resolveDecodedUrl: (value: string | undefined) => string | undefined,
 ): Map<string, string> {
   const attrs = new Map<string, string>();
   let pos = startIndex;
@@ -496,28 +842,33 @@ function parseTagAttributesRange(
     }
     if (pos >= endIndex) break;
 
-    const nameStart = pos;
-    while (pos < endIndex && isAttrNameCode(html.charCodeAt(pos))) {
+    const firstCh = html[pos];
+    if (firstCh === '"' || firstCh === "'") {
       pos++;
-    }
-    if (pos === nameStart) {
-      const ch = html[pos];
-      if (ch === '"' || ch === "'") {
-        pos++;
-        while (pos < endIndex && html[pos] !== ch) pos++;
-        if (pos < endIndex) pos++;
-      } else {
-        pos++;
-      }
+      while (pos < endIndex && html[pos] !== firstCh) pos++;
+      if (pos < endIndex) pos++;
       continue;
     }
 
-    const name = html.slice(nameStart, pos).toLowerCase();
+    const nameStart = pos;
+    if (html.charCodeAt(pos) === 61) {
+      // HTML5: leading '=' starts the attribute name (e.g. `=src="bad"`).
+      pos++;
+    }
+    while (pos < endIndex && !isAttrNameDelimiterCode(html.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos === nameStart) {
+      pos++;
+      continue;
+    }
+
+    const name = toAsciiLowerCase(html.slice(nameStart, pos));
     while (pos < endIndex && isWhitespaceCode(html.charCodeAt(pos))) {
       pos++;
     }
     if (pos >= endIndex || html.charCodeAt(pos) !== 61) {
-      attrs.set(name, '');
+      recordDecodedTagAttribute(attrs, name, '', baseUrl, resolveDecodedUrl);
       continue;
     }
 
@@ -525,7 +876,10 @@ function parseTagAttributesRange(
     while (pos < endIndex && isWhitespaceCode(html.charCodeAt(pos))) {
       pos++;
     }
-    if (pos >= endIndex) break;
+    if (pos >= endIndex) {
+      recordDecodedTagAttribute(attrs, name, '', baseUrl, resolveDecodedUrl);
+      break;
+    }
 
     const quote = html[pos];
     if (quote === '"' || quote === "'") {
@@ -534,7 +888,13 @@ function parseTagAttributesRange(
       while (pos < endIndex && html[pos] !== quote) {
         pos++;
       }
-      attrs.set(name, decodeHtmlEntities(html.slice(valueStart, pos)));
+      recordDecodedTagAttribute(
+        attrs,
+        name,
+        decodeHtmlEntities(html.slice(valueStart, pos)),
+        baseUrl,
+        resolveDecodedUrl,
+      );
       if (pos < endIndex) pos++;
     } else {
       const valueStart = pos;
@@ -550,9 +910,15 @@ function parseTagAttributesRange(
       if (valueEnd === endIndex && html.charCodeAt(valueEnd - 1) === 47) {
         valueEnd--;
       }
-      if (valueEnd > valueStart) {
-        attrs.set(name, decodeHtmlEntities(html.slice(valueStart, valueEnd)));
-      }
+      recordDecodedTagAttribute(
+        attrs,
+        name,
+        valueEnd > valueStart
+          ? decodeHtmlEntities(html.slice(valueStart, valueEnd))
+          : '',
+        baseUrl,
+        resolveDecodedUrl,
+      );
     }
   }
 
@@ -582,18 +948,161 @@ function isSelfClosingTagRange(
 }
 
 function selectAttrCandidateSrc(attrs: Map<string, string>): string | null {
-  const candidates = [
-    attrs.get('src'),
-    attrs.get('data-src'),
-    attrs.get('data-lazy-src'),
-    attrs.get('data-original'),
-  ];
-  for (const candidate of candidates) {
-    if (candidate && !isPlaceholderImageSrc(candidate)) {
-      return candidate;
+  return (
+    attrs.get('src') ??
+    attrs.get('data-src') ??
+    attrs.get('data-lazy-src') ??
+    attrs.get('data-original') ??
+    null
+  );
+}
+
+function findDeclarationEnd(html: string, startIndex: number): number {
+  let bracketDepth = 0;
+  for (let pos = startIndex; pos < html.length; pos++) {
+    const ch = html[pos];
+    if (ch === '"' || ch === "'") {
+      const closeQuote = html.indexOf(ch, pos + 1);
+      if (closeQuote === -1) return -1;
+      pos = closeQuote;
+    } else if (
+      ch === '<' &&
+      pos + 3 < html.length &&
+      html.charCodeAt(pos + 1) === 33 &&
+      html.charCodeAt(pos + 2) === 45 &&
+      html.charCodeAt(pos + 3) === 45
+    ) {
+      const closeComment = html.indexOf('-->', pos + 4);
+      if (closeComment === -1) return -1;
+      pos = closeComment + 2;
+    } else if (
+      ch === '<' &&
+      bracketDepth > 0 &&
+      pos + 1 < html.length &&
+      html.charCodeAt(pos + 1) === 63
+    ) {
+      const closePi = html.indexOf('?>', pos + 2);
+      if (closePi === -1) return -1;
+      pos = closePi + 1;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+    } else if (ch === '>' && bracketDepth === 0) {
+      return pos;
     }
   }
-  return null;
+  return -1;
+}
+
+function skipRawTextElement(
+  html: string,
+  fromIndex: number,
+  lowerHtml: string,
+  tagName: string,
+): number {
+  const closeNeedle = `</${tagName}`;
+  let searchFrom = fromIndex;
+  while (searchFrom < lowerHtml.length) {
+    const closeStart = lowerHtml.indexOf(closeNeedle, searchFrom);
+    if (closeStart === -1) {
+      return html.length;
+    }
+    const afterName = closeStart + closeNeedle.length;
+    if (afterName >= html.length) {
+      return html.length;
+    }
+    const delimCode = html.charCodeAt(afterName);
+    if (delimCode !== 62 && delimCode !== 47 && !isWhitespaceCode(delimCode)) {
+      searchFrom = afterName;
+      continue;
+    }
+    let scanPos = afterName;
+    let quote: '"' | "'" | null = null;
+    while (scanPos < html.length) {
+      const ch = html[scanPos];
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        return scanPos + 1;
+      }
+      scanPos++;
+    }
+    return html.length;
+  }
+  return html.length;
+}
+
+function matchesAsciiDoctypePrefix(text: string, index: number): boolean {
+  if (index + 9 > text.length) return false;
+  for (let offset = 0; offset < 9; offset++) {
+    let code = text.charCodeAt(index + offset);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== '<!doctype'.charCodeAt(offset)) return false;
+  }
+  const boundaryPos = index + 9;
+  if (boundaryPos >= text.length) return true;
+  const boundary = text[boundaryPos];
+  return (
+    boundary === '>' ||
+    boundary === '[' ||
+    boundary === '"' ||
+    boundary === "'" ||
+    isWhitespaceCode(text.charCodeAt(boundaryPos))
+  );
+}
+
+function stripCommentsAndDoctypesLinear(text: string): string {
+  if (text.indexOf('<!') === -1) return text;
+
+  let searchFrom = 0;
+  let cursor = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < text.length) {
+    const bangIndex = text.indexOf('<!', searchFrom);
+    if (bangIndex === -1) break;
+
+    if (text.startsWith('<!--', bangIndex)) {
+      parts ??= [];
+      if (bangIndex > cursor) {
+        parts.push(text.slice(cursor, bangIndex));
+      }
+      const closeComment = text.indexOf('-->', bangIndex + 4);
+      if (closeComment === -1) {
+        cursor = text.length;
+        break;
+      }
+      cursor = closeComment + 3;
+      searchFrom = cursor;
+      continue;
+    }
+
+    if (matchesAsciiDoctypePrefix(text, bangIndex)) {
+      parts ??= [];
+      if (bangIndex > cursor) {
+        parts.push(text.slice(cursor, bangIndex));
+      }
+      const closeDecl = findDeclarationEnd(text, bangIndex + 9);
+      if (closeDecl === -1) {
+        cursor = text.length;
+        break;
+      }
+      cursor = closeDecl + 1;
+      searchFrom = cursor;
+      continue;
+    }
+
+    searchFrom = bangIndex + 2;
+  }
+
+  if (!parts) return text;
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts.join('');
 }
 
 type RankedSourceOption = {
@@ -626,7 +1135,7 @@ type PictureContext = {
 };
 
 type AnchorContext = {
-  rawHref?: string;
+  decodedHref: string;
   hasText: boolean;
   images: ExtractedCandidate[];
 };
@@ -666,13 +1175,14 @@ function scanHtmlCandidates(
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  const resolveUrl = (value: string | undefined): string | undefined =>
-    value ? (normalizeArticleImageUrl(value, baseUrl) ?? undefined) : undefined;
+  const resolveDecodedUrl = (value: string | undefined): string | undefined =>
+    value ? (normalizeDecodedImageUrl(value, baseUrl) ?? undefined) : undefined;
 
   const figureStack: FigureContext[] = [];
   let excessFigureDepth = 0;
   let pictureContext: PictureContext | null = null;
   let anchorContext: AnchorContext | null = null;
+  let lowerHtml: string | undefined;
   const nonContentStack: string[] = [];
   const nonContentCounts = new Map<string, number>();
 
@@ -690,7 +1200,7 @@ function scanHtmlCandidates(
     anchorContext = null;
     if (ctx.hasText || !ctx.images.length) return true;
 
-    const linkUrl = normalizeLinkUrl(ctx.rawHref, baseUrl);
+    const linkUrl = normalizeDecodedLinkUrl(ctx.decodedHref, baseUrl);
     const upgradeToHref = Boolean(
       linkUrl && isImageTargetUrl(linkUrl) && ctx.images.length === 1,
     );
@@ -711,6 +1221,7 @@ function scanHtmlCandidates(
   };
 
   const flushFigure = (fig: FigureContext) => {
+    if (!fig.captionParts.length || !fig.candidates.length) return;
     const caption = fig.captionParts.join('').replace(/\s+/g, ' ').trim();
     if (!caption) return;
     for (const candidate of fig.candidates) {
@@ -720,22 +1231,32 @@ function scanHtmlCandidates(
     }
   };
 
-  const appendVisibleText = (rawChunk: string) => {
-    if (!rawChunk || nonContentStack.length > 0) return;
-    if (
-      !anchorContext &&
-      (figureStack.length === 0 ||
-        figureStack[figureStack.length - 1].figcaptionDepth === 0)
-    ) {
-      return;
+  const appendVisibleSlice = (start: number, end: number) => {
+    if (end <= start || nonContentStack.length > 0) return;
+    const activeFigure = figureStack[figureStack.length - 1];
+    const inFigcaption = Boolean(
+      activeFigure && activeFigure.figcaptionDepth > 0,
+    );
+    const needAnchorCheck = Boolean(anchorContext && !anchorContext.hasText);
+    if (!inFigcaption && !needAnchorCheck) return;
+
+    const decoded = decodeHtmlEntities(html.slice(start, end));
+    if (anchorContext && !anchorContext.hasText && decoded.trim()) {
+      anchorContext.hasText = true;
     }
-    const decoded = decodeHtmlEntities(rawChunk);
-    if (anchorContext && decoded.trim()) {
+    if (activeFigure && activeFigure.figcaptionDepth > 0) {
+      activeFigure.captionParts.push(decoded);
+    }
+  };
+
+  const appendVisibleLiteral = (literal: string) => {
+    if (!literal || nonContentStack.length > 0) return;
+    if (anchorContext && !anchorContext.hasText && literal.trim()) {
       anchorContext.hasText = true;
     }
     const activeFigure = figureStack[figureStack.length - 1];
     if (activeFigure && activeFigure.figcaptionDepth > 0) {
-      activeFigure.captionParts.push(decoded);
+      activeFigure.captionParts.push(literal);
     }
   };
 
@@ -743,22 +1264,22 @@ function scanHtmlCandidates(
   while (i < html.length) {
     const lt = html.indexOf('<', i);
     if (lt === -1) {
-      appendVisibleText(html.slice(i));
+      appendVisibleSlice(i, html.length);
       break;
     }
 
     if (lt > i) {
-      appendVisibleText(html.slice(i, lt));
+      appendVisibleSlice(i, lt);
     }
 
     if (lt + 1 >= html.length) {
-      appendVisibleText('<');
+      appendVisibleLiteral('<');
       break;
     }
 
     const nextCode = html.charCodeAt(lt + 1);
 
-    // Handle comments, CDATA, and <!...> declarations linearly without regex passes.
+    // Handle comments, CDATA, and <!DOCTYPE ...> declarations linearly without regex passes.
     if (nextCode === 33) {
       if (
         lt + 3 < html.length &&
@@ -773,16 +1294,27 @@ function scanHtmlCandidates(
       if (html.startsWith('<![CDATA[', lt)) {
         const closeCdata = html.indexOf(']]>', lt + 9);
         if (closeCdata === -1) {
-          appendVisibleText(html.slice(lt + 9));
+          appendVisibleSlice(lt + 9, html.length);
           break;
         }
-        appendVisibleText(html.slice(lt + 9, closeCdata));
+        appendVisibleSlice(lt + 9, closeCdata);
         i = closeCdata + 3;
         continue;
       }
-      const closeDecl = html.indexOf('>', lt + 2);
-      if (closeDecl === -1) break;
-      i = closeDecl + 1;
+      if (matchesAsciiDoctypePrefix(html, lt)) {
+        const closeDecl = findDeclarationEnd(html, lt + 9);
+        if (closeDecl === -1) break;
+        i = closeDecl + 1;
+        continue;
+      }
+      if (lt + 2 < html.length && isAsciiAlphaCode(html.charCodeAt(lt + 2))) {
+        const closeBogus = html.indexOf('>', lt + 2);
+        if (closeBogus === -1) break;
+        i = closeBogus + 1;
+        continue;
+      }
+      appendVisibleLiteral('<');
+      i = lt + 1;
       continue;
     }
 
@@ -799,7 +1331,7 @@ function scanHtmlCandidates(
       pos++;
     }
     if (pos >= html.length || !isAsciiAlphaCode(html.charCodeAt(pos))) {
-      appendVisibleText('<');
+      appendVisibleLiteral('<');
       i = lt + 1;
       continue;
     }
@@ -815,12 +1347,12 @@ function scanHtmlCandidates(
 
     const delimCode = html.charCodeAt(pos);
     if (delimCode !== 62 && delimCode !== 47 && !isWhitespaceCode(delimCode)) {
-      appendVisibleText('<');
+      appendVisibleLiteral('<');
       i = lt + 1;
       continue;
     }
 
-    const tagName = html.slice(nameStart, pos).toLowerCase();
+    const tagName = toAsciiLowerCase(html.slice(nameStart, pos));
     const attrStart = pos;
 
     let scanPos = attrStart;
@@ -858,6 +1390,17 @@ function scanHtmlCandidates(
     const selfClosing = isSelfClosingTagRange(html, attrStart, tagEnd);
     i = tagEnd + 1;
 
+    if (
+      nonContentStack.length === 0 &&
+      RAW_TEXT_NON_CONTENT_TAGS.has(tagName)
+    ) {
+      if (!isClosing && !selfClosing) {
+        lowerHtml ??= toAsciiLowerCase(html);
+        i = skipRawTextElement(html, i, lowerHtml, tagName);
+      }
+      continue;
+    }
+
     if (NON_CONTENT_TAGS.has(tagName)) {
       if (isClosing) {
         if ((nonContentCounts.get(tagName) ?? 0) > 0) {
@@ -881,8 +1424,17 @@ function scanHtmlCandidates(
       continue;
     }
 
+    if (
+      anchorContext &&
+      anchorContext.images.length > 0 &&
+      BLOCK_BOUNDARY_TAGS.has(tagName)
+    ) {
+      if (!flushAnchor()) return false;
+    }
+
     if (tagName === 'figure') {
       if (isClosing) {
+        pictureContext = null;
         if (excessFigureDepth > 0) {
           excessFigureDepth--;
         } else {
@@ -949,14 +1501,19 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'a') {
-      if (isClosing) {
-        if (!flushAnchor()) return false;
-      } else {
-        if (!flushAnchor()) return false;
-        if (!selfClosing) {
-          const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
+      if (!flushAnchor()) return false;
+      if (!isClosing && !selfClosing) {
+        const attrs = parseTagAttributesRange(
+          html,
+          attrStart,
+          tagEnd,
+          baseUrl,
+          resolveDecodedUrl,
+        );
+        const decodedHref = attrs.get('href')?.trim();
+        if (decodedHref) {
           anchorContext = {
-            rawHref: attrs.get('href'),
+            decodedHref,
             hasText: false,
             images: [],
           };
@@ -970,14 +1527,23 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'source' && pictureContext) {
-      const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
+      const attrs = parseTagAttributesRange(
+        html,
+        attrStart,
+        tagEnd,
+        baseUrl,
+        resolveDecodedUrl,
+      );
       const mimeType = attrs.get('type')?.trim();
       if (mimeType && !/^image\//i.test(mimeType)) {
         continue;
       }
       const rawSrcset = attrs.get('srcset') || attrs.get('data-srcset');
       if (!rawSrcset) continue;
-      const parsedCandidates = parseSrcsetCandidates(rawSrcset, resolveUrl);
+      const parsedCandidates = parseSrcsetCandidates(
+        rawSrcset,
+        resolveDecodedUrl,
+      );
       const tier = attrs.get('media')?.trim() ? 3 : 4;
       for (const entry of parsedCandidates) {
         pictureContext.matchUrls.push(entry.url);
@@ -993,21 +1559,27 @@ function scanHtmlCandidates(
     }
 
     if (tagName === 'img') {
-      const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
-      const chosenRawSrc = selectAttrCandidateSrc(attrs);
-      const normalizedImgSrc = chosenRawSrc
-        ? normalizeArticleImageUrl(chosenRawSrc, baseUrl)
-        : null;
+      const activePicture = pictureContext;
+      pictureContext = null;
+
+      const attrs = parseTagAttributesRange(
+        html,
+        attrStart,
+        tagEnd,
+        baseUrl,
+        resolveDecodedUrl,
+      );
+      const normalizedImgSrc = selectAttrCandidateSrc(attrs);
 
       const rawImgSrcset = attrs.get('srcset') || attrs.get('data-srcset');
       const imgSrcsetEntries = rawImgSrcset
-        ? parseSrcsetCandidates(rawImgSrcset, resolveUrl)
+        ? parseSrcsetCandidates(rawImgSrcset, resolveDecodedUrl)
         : [];
 
       const rankedOptions: RankedSourceOption[] = [
-        ...(pictureContext ? pictureContext.sourceOptions : []),
+        ...(activePicture ? activePicture.sourceOptions : []),
       ];
-      let localOrder = pictureContext ? pictureContext.nextOrder : 0;
+      let localOrder = activePicture ? activePicture.nextOrder : 0;
       for (const entry of imgSrcsetEntries) {
         rankedOptions.push({
           url: entry.url,
@@ -1030,7 +1602,7 @@ function scanHtmlCandidates(
 
       const matchUrls = uniqueUrls([
         bestSrc,
-        ...(pictureContext ? pictureContext.matchUrls : []),
+        ...(activePicture ? activePicture.matchUrls : []),
         ...imgSrcsetEntries.map((entry) => entry.url),
         ...(normalizedImgSrc ? [normalizedImgSrc] : []),
       ]);
@@ -1213,12 +1785,6 @@ function parseMarkdownParenTarget(
     return { matched: false, nextCursor: text.length };
   }
 
-  const resumeInSrc = findBangBracketInRange(
-    text,
-    lastBracketInSrc !== -1 ? lastBracketInSrc + 1 : srcStart,
-    srcEnd,
-  );
-
   if (text.charCodeAt(srcEnd) === 41) {
     return {
       matched: true,
@@ -1226,6 +1792,12 @@ function parseMarkdownParenTarget(
       nextCursor: srcEnd + 1,
     };
   }
+
+  const resumeInSrc = findBangBracketInRange(
+    text,
+    lastBracketInSrc !== -1 ? lastBracketInSrc + 1 : srcStart,
+    srcEnd,
+  );
 
   let wsEnd = srcEnd;
   while (wsEnd < text.length && isWhitespaceCode(text.charCodeAt(wsEnd))) {
@@ -1267,13 +1839,15 @@ function parseMarkdownParenTarget(
   };
 }
 
-function scanMarkdownCandidates(
-  rawText: string,
+const RAW_HTML_TAG_OUTSIDE_CODE_RE =
+  /<\/?(?:p|div|span|a|ul|ol|li|blockquote|h[1-6]|img|figure|figcaption|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|details|summary|pre|code|br|hr|picture|source|section|article|header|footer|main|aside)\b/i;
+
+function scanMarkdownCandidatesFromCleanedText(
+  text: string,
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  if (rawText.indexOf('![') === -1) return true;
-  const text = stripMarkdownCodeLinear(rawText);
+  if (text.indexOf('![') === -1) return true;
 
   let cursor = 0;
   let lastConsumedEnd = 0;
@@ -1396,11 +1970,28 @@ function scanContentImageCandidates(
   baseUrl: string,
   onCandidate: (candidate: ExtractedCandidate) => boolean,
 ): boolean {
-  const html = decodeEscapedScannerTags(text);
+  const withoutCode =
+    text.indexOf('`') === -1 ? text : stripMarkdownCodeLinear(text);
+  const cleanedWithoutCode =
+    withoutCode !== text ? stripCommentsAndDoctypesLinear(withoutCode) : null;
+  const htmlSource =
+    cleanedWithoutCode !== null &&
+    !RAW_HTML_TAG_OUTSIDE_CODE_RE.test(cleanedWithoutCode) &&
+    !/^\s*&lt;[a-zA-Z]/.test(text)
+      ? cleanedWithoutCode
+      : text;
+  const html = decodeEscapedScannerTags(htmlSource);
   if (!scanHtmlCandidates(html, baseUrl, onCandidate)) {
     return false;
   }
-  return scanMarkdownCandidates(text, baseUrl, onCandidate);
+  if (withoutCode.indexOf('![') === -1) {
+    return true;
+  }
+  return scanMarkdownCandidatesFromCleanedText(
+    cleanedWithoutCode ?? stripCommentsAndDoctypesLinear(withoutCode),
+    baseUrl,
+    onCandidate,
+  );
 }
 
 function extractImageCandidates(

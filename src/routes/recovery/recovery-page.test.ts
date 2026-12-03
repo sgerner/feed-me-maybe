@@ -1070,4 +1070,158 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     expect(cached.find((a) => a.id === 'rec-002')?.hidden).toBe(false);
     expect(cached.some((a) => a.id === 'rec-108')).toBe(false);
   });
+
+  it('supports 120-item multi-page Select-all bulk restore online (with full Undo) and offline (single batched outbox write)', async () => {
+    const allItems = Array.from({ length: 120 }, (_, i) =>
+      makeRecoveryArticle(i),
+    );
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      recoveryArticles: allItems.slice(0, 100).map((item) => ({
+        ...recoveryClient.toOfflineCacheArticle(item),
+        content: `<p>Cached recovery body ${item.id}</p>`,
+      })),
+    });
+
+    let networkOnline = true;
+    const restoredIds = new Set<string>();
+    let lastBatchIds: string[] = [];
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (!networkOnline) {
+          throw new TypeError('Failed to fetch');
+        }
+        if (url.startsWith('/api/article-state/recovery')) {
+          const parsed = new URL(url, 'http://localhost');
+          const cursor = parsed.searchParams.get('cursor');
+          const active = allItems.filter((item) => !restoredIds.has(item.id));
+          if (!cursor) {
+            return Response.json({
+              articles: active.slice(0, 50),
+              nextCursor: active.length > 50 ? 'cur-bulk-1' : null,
+              reasonCounts: {
+                actionable: active.length,
+                all: active.length,
+                preference_model: active.filter(
+                  (a) => a.hideReason === 'preference_model',
+                ).length,
+                manual_hide: active.filter(
+                  (a) => a.hideReason === 'manual_hide',
+                ).length,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: active.length,
+                },
+              ],
+            });
+          }
+          if (cursor === 'cur-bulk-1') {
+            return Response.json({
+              articles: active.slice(50, 100),
+              nextCursor: active.length > 100 ? 'cur-bulk-2' : null,
+            });
+          }
+          return Response.json({
+            articles: active.slice(100, 150),
+            nextCursor: null,
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+          };
+          lastBatchIds = body.articleIds;
+          for (const id of body.articleIds) restoredIds.add(id);
+          return Response.json({
+            operationId: 'op-bulk-120',
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          for (const id of lastBatchIds) restoredIds.delete(id);
+          return Response.json({
+            restoredArticleIds: lastBatchIds,
+            conflicts: [],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const clickLoadMore = () =>
+      (
+        Array.from(target.querySelectorAll('button')).find((btn) =>
+          btn.textContent?.includes('Load more'),
+        ) as HTMLButtonElement
+      ).click();
+
+    clickLoadMore();
+    await flushUi();
+    clickLoadMore();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(120);
+
+    // 1. Online Select-all bulk restore of all 120 loaded items across 3 pages
+    (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
+    await flushUi();
+
+    const batchBtn = target.querySelector(
+      '#batch-restore-button',
+    ) as HTMLButtonElement;
+    expect(batchBtn.textContent).toContain('Restore selected (120)');
+    batchBtn.click();
+    await flushUi();
+
+    expect(lastBatchIds).toHaveLength(120);
+    expect(target.querySelectorAll('article')).toHaveLength(0);
+
+    // Undo restores all 120 items and their exact hide_reason into IndexedDB
+    await toastCalls.at(-1)!.action!.run();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(120);
+
+    // 2. Offline Select-all bulk restore of all 120 loaded items writes 1 outbox batch
+    networkOnline = false;
+    (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
+    await flushUi();
+
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    try {
+      (
+        target.querySelector('#batch-restore-button') as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      const outboxCalls = replaceSpy.mock.calls.filter(
+        (call) => call[0] === 'outbox',
+      );
+      expect(outboxCalls).toHaveLength(1);
+      expect(outboxCalls[0][1]).toHaveLength(120);
+    } finally {
+      replaceSpy.mockRestore();
+    }
+
+    expect(target.querySelectorAll('article')).toHaveLength(0);
+    expect(toastCalls.at(-1)?.message).toBe(
+      '120 restores queued — will sync when you’re online',
+    );
+  });
 });

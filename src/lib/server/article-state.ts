@@ -2215,12 +2215,11 @@ export function listRecoveryArticles(
     ? decodeRecoveryCursor(options.cursor)
     : undefined;
 
-  const db = getDb();
-
   if (emptyMatch) {
     if (!includeCounts) {
       return { articles: [], nextCursor: null };
     }
+    const db = getDb();
     const selectedFeedRows = feedId
       ? (db
           .prepare(
@@ -2252,6 +2251,7 @@ export function listRecoveryArticles(
     };
   }
 
+  const db = getDb();
   const searchClauses = parsedSearch
     ? appendSearchFilterClauses(parsedSearch, {
         constrainToVisibleStream: false,

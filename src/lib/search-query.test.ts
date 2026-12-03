@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   applyMatchCountDelta,
@@ -7,16 +8,20 @@ import {
   buildUnreadSearchQuery,
   canonicalizeSearchQuery,
   findActiveSavedSearchId,
+  findActiveTokenBounds,
   formatCategorySearchToken,
+  getSearchOperatorSuggestions,
   isSavedSearchLoaded,
   isUnreadOnlyStream,
   parseSearchQuery,
   resolveSearchSort,
   searchCachedArticles,
   SearchQueryError,
+  setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
+  splitSearchStateFilters,
   type CachedSearchableArticle,
   type SavedSearchQueryTarget,
 } from './search-query';
@@ -121,14 +126,14 @@ describe('unread removal rules across streams', () => {
 });
 
 describe('single is: state token handling', () => {
-  it('strips duplicate unquoted is: tokens while preserving quoted phrases', () => {
+  it('applies last-state-wins across duplicate or comma-separated unquoted is: tokens while preserving quoted phrases', () => {
     expect(splitPrimaryStateFilter('quantum is:unread is:read')).toEqual({
       textQuery: 'quantum',
-      primaryFilter: 'unread',
+      primaryFilter: 'read',
     });
     expect(splitPrimaryStateFilter('is:SAVED quantum is:unread')).toEqual({
       textQuery: 'quantum',
-      primaryFilter: 'saved',
+      primaryFilter: 'unread',
     });
     expect(splitPrimaryStateFilter('quantum "is:unread"')).toEqual({
       textQuery: 'quantum "is:unread"',
@@ -136,13 +141,16 @@ describe('single is: state token handling', () => {
     });
 
     expect(canonicalizeSearchQuery('is:UNREAD quantum is:saved')).toBe(
-      'quantum is:unread',
+      'quantum is:saved',
     );
     expect(buildSearchQuery('quantum is:saved is:read', 'unread')).toBe(
       'quantum is:unread',
     );
     expect(buildSearchQuery('quantum is:unread is:read', 'all')).toBe(
-      'quantum is:unread',
+      'quantum is:read',
+    );
+    expect(setQueryStateFilter('quantum is:unread is:read', 'all')).toBe(
+      'quantum',
     );
     expect(buildSearchQuery('quantum "is:saved"', 'unread')).toBe(
       'quantum "is:saved" is:unread',
@@ -179,7 +187,7 @@ describe('pinned saved search links and active search matching', () => {
       'quantum "is:saved" is:unread',
     );
     expect(buildPinnedSearchQuery('quantum is:unread,saved')).toBe(
-      'quantum is:unread,saved',
+      'quantum is:saved',
     );
   });
 
@@ -471,7 +479,7 @@ describe('offline search evaluator and parser edge cases', () => {
       }).articles.map((a) => a.id),
     ).toEqual(['dated-rejected', 'null-dates-hidden']);
 
-    // Standalone negation and multi-value is: operators (AND semantics across comma-separated states)
+    // Standalone negation and last-state-wins is: operators (#163 parser parity)
     expect(
       searchCachedArticles(articles, {
         query: 'NOT consensus is:unread,saved',
@@ -495,5 +503,122 @@ describe('offline search evaluator and parser edge cases', () => {
         feeds,
       }).articles.map((a) => a.id),
     ).toEqual(['dated-rejected']);
+  });
+
+  it('keeps search-query.ts runtime-neutral and supports #163 structured operators, domain boundaries, relative dates, and strict state validation', () => {
+    const source = fs.readFileSync(
+      new URL('./search-query.ts', import.meta.url),
+      'utf8',
+    );
+    for (const forbidden of [
+      'node:',
+      '$app/',
+      '$env/',
+      'process.',
+      'window.',
+      'document.',
+      'navigator.',
+      'indexedDB',
+      'caches',
+      'self.',
+    ]) {
+      expect(source).not.toContain(forbidden);
+    }
+
+    const fixedNow = Date.UTC(2026, 5, 15, 12, 0, 0);
+    const parsed = parseSearchQuery(
+      'title:"Zero Copy" author:Hopper content:pipeline -feed:Consensus -category:Marketing domain:sub.example.com -domain:ads.example.com url:/articles/ -url:utm_ date:7d -is:read',
+      { now: fixedNow },
+    );
+    expect(parsed.filters).toMatchObject({
+      excludeFeeds: ['Consensus'],
+      excludeCategories: ['Marketing'],
+      domain: ['sub.example.com'],
+      excludeDomain: ['ads.example.com'],
+      url: ['/articles/'],
+      excludeUrl: ['utm_'],
+      unread: true,
+    });
+    expect(parsed.text).toContain('title : "Zero Copy"');
+    expect(parsed.text).toContain('author : "Hopper"');
+    expect(parsed.text).toContain('{summary content} : "pipeline"');
+
+    // Last-state-wins and negated state validation
+    expect(parseSearchQuery('is:hidden -is:hidden').filters).toEqual({
+      excludeHidden: true,
+    });
+    for (const invalid of [
+      'is:',
+      'is:starred',
+      '-is:saved',
+      '-is:rejected',
+      'domain:"not a domain"',
+      'date:fortnight',
+    ]) {
+      expect(() => parseSearchQuery(invalid), invalid).toThrow(
+        SearchQueryError,
+      );
+    }
+    expect(splitSearchStateFilters('quantum is:starred')).toEqual({
+      textQuery: 'quantum is:starred',
+      activeFilter: null,
+      stateFilters: [],
+      valid: false,
+    });
+
+    // Autocomplete active token bounds and suggestions
+    const activeBounds = findActiveTokenBounds('quantum cat', 11);
+    expect(activeBounds).toEqual({ start: 8, end: 11, token: 'cat' });
+    const suggestions = getSearchOperatorSuggestions(
+      'quantum category:Te',
+      19,
+      [],
+      ['Tech', 'Science'],
+    );
+    expect(suggestions[0]?.insertText).toBe('category:Tech');
+
+    // Domain boundary + field-scoped evaluation in searchCachedArticles
+    const domainCorpus: CachedSearchableArticle[] = [
+      {
+        id: 'exact-host',
+        url: 'https://example.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 2 * 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'subdomain-host',
+        url: 'https://blog.sub.example.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'lookalike-host',
+        url: 'https://badexample.com/articles/zero-copy',
+        title: 'Zero Copy Networking',
+        author: 'Grace Hopper',
+        content: '<p>Kernel pipeline details</p>',
+        published_at: fixedNow - 86_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+    expect(
+      searchCachedArticles(domainCorpus, {
+        query:
+          'title:"Zero Copy" author:Hopper content:pipeline domain:example.com -domain:sub.example.com url:/articles/ date:7d -is:read',
+        now: fixedNow,
+      }).articles.map((a) => a.id),
+    ).toEqual(['exact-host']);
   });
 });

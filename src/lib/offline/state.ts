@@ -17,12 +17,12 @@ export function isValidOfflineHideReason(
   );
 }
 
-export function resolveOfflineHideReason(
-  article: Pick<
-    OfflineArticle,
-    'hide_reason' | 'thumbs_down' | 'rejected' | 'hidden'
-  >,
-): OfflineHideReason | null {
+export function resolveOfflineHideReason(article: {
+  hide_reason?: OfflineHideReason | string | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hidden?: boolean | number | null;
+}): OfflineHideReason | null {
   if (!article.hidden && !article.thumbs_down && !article.rejected) {
     return null;
   }
