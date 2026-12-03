@@ -12,7 +12,9 @@ import {
   coerceText,
   normalizeTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
@@ -54,6 +56,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
+  bodyOrigin?: Exclude<ArticleBodyOrigin, 'crawled'>;
   imageUrl?: string;
   externalUrl?: string;
   categories: string[];
@@ -105,9 +108,7 @@ export function attachLazySanitizedBodies(
           if (bodies.rawSummary) {
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
             const bounded =
-              clean.length > 500
-                ? stripHtml(clean).slice(0, 500).trim()
-                : clean;
+              clean.length > 500 ? truncateSummary(clean, 500) : clean;
             sanitizedSummary = bounded || undefined;
           }
         }
@@ -417,9 +418,11 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
 
 export function readRetryAt(value: string | null): number | undefined {
   if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
   return Number.isSafeInteger(time) ? time : undefined;
 }
 
@@ -1507,14 +1510,22 @@ export async function fetchFeed(
         );
         let imageUrl = pickedMedia.url;
 
+        const rawExplicitContent =
+          format === 'rss'
+            ? coerceText(item['content:encoded'])
+            : coerceText(item.content);
         const summary =
           coerceText(item.summary) ||
           coerceText(item.content) ||
           coerceText(item.contentSnippet);
         const content =
-          coerceText(item['content:encoded']) ||
-          coerceText(item.content) ||
-          summary;
+          rawExplicitContent || coerceText(item.content) || summary;
+        const bodyOrigin: Exclude<ArticleBodyOrigin, 'crawled'> =
+          rawExplicitContent
+            ? 'full'
+            : content || summary
+              ? 'summary'
+              : 'empty';
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
@@ -1556,6 +1567,7 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
+            bodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,

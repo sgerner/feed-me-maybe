@@ -633,4 +633,131 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('debounces scheduleOfflineArticleBodyRefresh bursts, runs a trailing refresh for mid-flight updates, and parses article_updated SSE payloads', async () => {
+    vi.useFakeTimers();
+    const {
+      cancelScheduledOfflineArticleBodyRefresh,
+      getCachedArticles,
+      scheduleOfflineArticleBodyRefresh,
+    } = await import('./store');
+    const {
+      formatFullTextFetchError,
+      OFFLINE_FULL_TEXT_NOTICE,
+      parseArticleUpdatedPayload,
+    } = await import('#lib/client/reader-crawl.ts');
+
+    try {
+      expect(
+        parseArticleUpdatedPayload({
+          articleId: 'art-sse-1',
+          feedId: 'feed-1',
+          status: 'upgraded',
+          upgraded: true,
+          forced: true,
+          content: '<p>Full publisher body</p>',
+          imageUrl: 'https://example.com/hero.jpg',
+        }),
+      ).toEqual({
+        articleId: 'art-sse-1',
+        feedId: 'feed-1',
+        status: 'upgraded',
+        upgraded: true,
+        forced: true,
+        content: '<p>Full publisher body</p>',
+        imageUrl: 'https://example.com/hero.jpg',
+      });
+      expect(parseArticleUpdatedPayload({ articleId: '' })).toBeNull();
+      expect(
+        formatFullTextFetchError(new TypeError('Failed to fetch'), true),
+      ).toBe(OFFLINE_FULL_TEXT_NOTICE);
+      expect(formatFullTextFetchError(new Error('HTTP 502'), false)).toBe(
+        OFFLINE_FULL_TEXT_NOTICE,
+      );
+
+      let fetchCalls = 0;
+      let releaseFirstFetch!: () => void;
+      const firstFetchGate = new Promise<void>((resolve) => {
+        releaseFirstFetch = resolve;
+      });
+
+      const mockFetch = vi.fn(async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          await firstFetchGate;
+          return new Response(
+            JSON.stringify({
+              articles: [
+                {
+                  id: 'art-live-1',
+                  url: 'https://example.com/live-1',
+                  title: 'Live Story 1',
+                  summary: 'Short stub',
+                  content: '<p>Crawled body v1</p>',
+                },
+              ],
+              savedArticles: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 'art-live-1',
+                url: 'https://example.com/live-1',
+                title: 'Live Story 1',
+                summary: 'Short stub',
+                content:
+                  '<p>Crawled body v2 with expanded trailing refresh text</p>',
+              },
+            ],
+            savedArticles: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      // Rapid burst of 3 SSE upgrade notifications coalesces into 1 fetch
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: mockFetch,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: mockFetch,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: mockFetch,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchCalls).toBe(1);
+
+      // Update arriving while fetch #1 is in flight queues exactly one trailing refresh
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: mockFetch,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: mockFetch,
+      });
+
+      releaseFirstFetch();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchCalls).toBe(2);
+
+      const cached = await getCachedArticles('reader');
+      expect(cached[0]?.content).toBe(
+        '<p>Crawled body v2 with expanded trailing refresh text</p>',
+      );
+    } finally {
+      cancelScheduledOfflineArticleBodyRefresh();
+      vi.useRealTimers();
+    }
+  });
 });

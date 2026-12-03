@@ -240,7 +240,20 @@ const GROUPED_FEED_HEALTH_SELECT = `
         END
         WHERE cj.type = 'article_crawl'
           AND a.cleared_at IS NULL
-          AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+          AND (
+            COALESCE(a.hidden, 0) = 0
+            OR COALESCE(a.saved, 0) = 1
+            OR (
+              COALESCE(a.read, 0) = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM user_interactions ix
+                WHERE ix.article_id = a.id
+                  AND ix.interaction_type = 'hide'
+                  AND COALESCE(json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.auto'), 0) = 0
+                  AND json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.undone_at') IS NULL
+              )
+            )
+          )
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
       )

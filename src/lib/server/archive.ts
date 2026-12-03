@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
   formatContent,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
+import { readRetryAt } from './feed/fetcher';
 import {
   MAX_HTML_RESPONSE_BYTES,
   SafeFetchError,
@@ -86,6 +88,35 @@ export class PublisherFetchError extends Error {
   }
 }
 
+export type PublisherFetchFailureDetails = {
+  error: string;
+  retryable: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+};
+
+const publisherFailureStore = new AsyncLocalStorage<{
+  failure: PublisherFetchFailureDetails | null;
+}>();
+
+function recordPublisherFailure(details: PublisherFetchFailureDetails): void {
+  const store = publisherFailureStore.getStore();
+  if (store) {
+    store.failure = details;
+  }
+}
+
+export async function runWithPublisherFailureCapture<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; failure: PublisherFetchFailureDetails | null }> {
+  const store: { failure: PublisherFetchFailureDetails | null } = {
+    failure: null,
+  };
+  const value = await publisherFailureStore.run(store, fn);
+  return { value, failure: store.failure };
+}
+
 type PageFetchResult =
   | { ok: true; url: string; html: string }
   | {
@@ -94,20 +125,16 @@ type PageFetchResult =
       retryable: boolean;
       httpStatus?: number;
       retryAt?: number;
+      ssrfBlocked?: boolean;
     };
 
-function parseRetryAfterHeader(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  const parsed = /^\d+$/.test(trimmed)
-    ? Date.now() + Number(trimmed) * 1000
-    : Date.parse(trimmed);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
-}
-
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
 }
 
 async function fetchPageResult(
@@ -142,7 +169,7 @@ async function fetchPageResult(
       const status = response.status;
       const retryable = isRetryableHttpStatus(status);
       const retryAt = retryable
-        ? parseRetryAfterHeader(response.headers.get('retry-after'))
+        ? readRetryAt(response.headers.get('retry-after'))
         : undefined;
       await response.body?.cancel();
       return {
@@ -151,16 +178,20 @@ async function fetchPageResult(
         retryable,
         httpStatus: status,
         retryAt,
+        ssrfBlocked: false,
       };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { ok: true, url: finalUrl, html };
   } catch (error) {
     if (error instanceof SafeFetchError) {
+      const ssrfBlocked =
+        error.code === 'private_network' || error.code === 'unsafe_redirect';
       return {
         ok: false,
         error: error.message,
         retryable: error.code === 'dns_failure',
+        ssrfBlocked,
       };
     }
     const isTimeout =
@@ -1375,24 +1406,66 @@ const STRIPPED_CONTROL_TAGS = new Set([
   'label',
   'form',
   'dialog',
+  'nav',
+  'script',
+  'style',
+  'noscript',
+  'template',
 ]);
 
-function isInsideOrMatchesStrippedControl(candidate: {
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
+
+type SelectorCandidateNode = {
   tagName?: string;
   parentNode?: unknown;
-}): boolean {
-  const tag = candidate.tagName?.toLowerCase() || '';
+  hasAttribute?: (name: string) => boolean;
+  getAttribute?: (name: string) => string | null;
+  cloneNode?: (deep?: boolean) => SelectorCandidateNode;
+  querySelectorAll?: (
+    selector: string,
+  ) => ArrayLike<SelectorCandidateNode & { remove?: () => void }>;
+  outerHTML?: string;
+  innerHTML?: string;
+};
+
+function isHiddenOrStrippedElement(node: SelectorCandidateNode): boolean {
+  const tag = node.tagName?.toLowerCase() || '';
   if (STRIPPED_CONTROL_TAGS.has(tag)) return true;
-  let ancestor = candidate.parentNode as {
-    tagName?: string;
-    parentNode?: unknown;
-  } | null;
+  if (node.hasAttribute?.('hidden')) return true;
+  const ariaHidden = node.getAttribute?.('aria-hidden')?.trim().toLowerCase();
+  if (ariaHidden === 'true') return true;
+  const role = node.getAttribute?.('role')?.trim().toLowerCase();
+  if (role === 'navigation') return true;
+  const style = node.getAttribute?.('style') || '';
+  if (style && INLINE_HIDDEN_STYLE_RE.test(style)) return true;
+  return false;
+}
+
+function isInsideOrMatchesStrippedControl(
+  candidate: SelectorCandidateNode,
+): boolean {
+  if (isHiddenOrStrippedElement(candidate)) return true;
+  let ancestor = (candidate.parentNode as SelectorCandidateNode | null) ?? null;
   while (ancestor) {
-    const ancestorTag = ancestor.tagName?.toLowerCase() || '';
-    if (STRIPPED_CONTROL_TAGS.has(ancestorTag)) return true;
-    ancestor = (ancestor.parentNode as typeof ancestor) ?? null;
+    if (isHiddenOrStrippedElement(ancestor)) return true;
+    ancestor = (ancestor.parentNode as SelectorCandidateNode | null) ?? null;
   }
   return false;
+}
+
+function pruneHiddenAndNoiseDescendants(root: SelectorCandidateNode): void {
+  if (!root.querySelectorAll) return;
+  const noiseNodes = Array.from(
+    root.querySelectorAll(
+      '[hidden], [aria-hidden="true"], nav, [role="navigation"], button, select, label, form, dialog, script, style, noscript, template, [style]',
+    ),
+  );
+  for (const node of noiseNodes) {
+    if (isHiddenOrStrippedElement(node)) {
+      node.remove?.();
+    }
+  }
 }
 
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
@@ -1433,7 +1506,12 @@ function extractFromDocumentWithCssSelector(
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => {
+        const candidate = element as unknown as SelectorCandidateNode;
+        const clone = candidate.cloneNode?.(true) ?? candidate;
+        pruneHiddenAndNoiseDescendants(clone);
+        return clone.outerHTML || clone.innerHTML || '';
+      })
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1525,15 +1603,31 @@ export async function fetchPublisherArticle(
         retryAt: pageResult.retryAt,
       });
     }
+    recordPublisherFailure({
+      error: pageResult.error,
+      retryable: false,
+      httpStatus: pageResult.httpStatus,
+      ssrfBlocked: pageResult.ssrfBlocked,
+    });
     return null;
   }
   const page = { url: pageResult.url, html: pageResult.html };
-  if (isCloudflareChallenge(page.html)) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(page.html));
   } catch {
+    recordPublisherFailure({
+      error: 'Failed to parse publisher HTML',
+      retryable: false,
+    });
     return null;
   }
 
@@ -1562,6 +1656,10 @@ export async function fetchPublisherArticle(
     !readabilityParsed.content.trim() ||
     isGarbageContent(readabilityParsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+    });
     return null;
   }
 

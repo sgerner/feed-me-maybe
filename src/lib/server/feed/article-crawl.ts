@@ -1,22 +1,25 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import {
-  PublisherFetchError,
-  fetchPublisherArticle,
-} from '#lib/server/archive.ts';
+import * as archiveMod from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
+  queueFallbackScoringAfterTerminalCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
+  hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { broadcast } from '#lib/server/realtime.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
+
+const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
 export type ArticleCrawlOutcome =
   | {
@@ -46,6 +49,8 @@ export type ArticleCrawlOutcome =
       error: string;
       retryable?: boolean;
       retryAt?: number;
+      httpStatus?: number;
+      ssrfBlocked?: boolean;
     };
 
 export type ArticleCrawlRow = {
@@ -55,6 +60,7 @@ export type ArticleCrawlRow = {
   external_url: string | null;
   summary: string | null;
   content: string | null;
+  body_origin: string | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -70,6 +76,7 @@ export type ArticleCrawlRow = {
 
 const ARTICLE_CRAWL_SELECT_SQL = `
   SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+         a.body_origin,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
          a.cleared_at,
          f.enabled AS feed_enabled,
@@ -100,9 +107,12 @@ function getCrawlSkipOutcome(
     if (!row.feed_enabled || !row.feed_fetch_full_text) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
+    const hiddenBlocksCrawl = Boolean(
+      row.hidden && !row.saved && (!row.read || hasExplicitHide(row.id)),
+    );
     if (
       row.cleared_at != null ||
-      (row.hidden && !row.saved) ||
+      hiddenBlocksCrawl ||
       row.rejected ||
       row.thumbs_down
     ) {
@@ -135,7 +145,7 @@ export async function fetchArticlePublisherContent(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
+  const extracted = await archiveMod.fetchPublisherArticle(
     targetUrl,
     proxyBaseUrl,
     cssSelector,
@@ -147,6 +157,7 @@ export function updateArticleExtractedContent(
   articleId: string,
   options: {
     content: string;
+    bodyOrigin?: ArticleBodyOrigin;
     imageUrl?: string | null;
     now?: number;
     clearJev?: boolean;
@@ -156,6 +167,7 @@ export function updateArticleExtractedContent(
   db = getDb(),
 ): boolean {
   const commitNow = options.now ?? Date.now();
+  const bodyOrigin = options.bodyOrigin ?? 'crawled';
   const hasExpectedContent = 'expectedContent' in options;
   const whereClause = hasExpectedContent
     ? 'WHERE id = ? AND content IS ?'
@@ -163,12 +175,19 @@ export function updateArticleExtractedContent(
   const params = hasExpectedContent
     ? [
         options.content,
+        bodyOrigin,
         options.imageUrl || null,
         commitNow,
         articleId,
         options.expectedContent ?? null,
       ]
-    : [options.content, options.imageUrl || null, commitNow, articleId];
+    : [
+        options.content,
+        bodyOrigin,
+        options.imageUrl || null,
+        commitNow,
+        articleId,
+      ];
 
   const update = db
     .prepare(
@@ -176,6 +195,7 @@ export function updateArticleExtractedContent(
         ? `
             UPDATE articles
             SET content = ?,
+                body_origin = ?,
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
@@ -186,6 +206,7 @@ export function updateArticleExtractedContent(
         : `
             UPDATE articles
             SET content = ?,
+                body_origin = ?,
                 image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}
@@ -200,7 +221,7 @@ export function updateArticleExtractedContent(
       `
         DELETE FROM jobs
         WHERE type = 'jev_process'
-          AND status IN ('completed', 'failed')
+          AND status != 'processing'
           AND json_valid(payload) = 1
           AND json_extract(payload, '$.articleId') = ?
       `,
@@ -232,6 +253,62 @@ function getStoredPlainTextLength(
   );
 }
 
+export async function captureArticlePublisherContent(
+  article: ArticleCrawlRow,
+): Promise<{
+  extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>>;
+  failure: archiveMod.PublisherFetchFailureDetails | null;
+}> {
+  let runCapture: typeof archiveMod.runWithPublisherFailureCapture | undefined;
+  try {
+    if (typeof archiveMod.runWithPublisherFailureCapture === 'function') {
+      runCapture = archiveMod.runWithPublisherFailureCapture;
+    }
+  } catch {
+    runCapture = undefined;
+  }
+  if (runCapture) {
+    const captured = await runCapture(() =>
+      fetchArticlePublisherContent(article),
+    );
+    return { extracted: captured.value, failure: captured.failure };
+  }
+  return {
+    extracted: await fetchArticlePublisherContent(article),
+    failure: null,
+  };
+}
+
+export function asPublisherFetchError(error: unknown): {
+  retryable: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  message: string;
+} | null {
+  try {
+    if (
+      typeof archiveMod.PublisherFetchError === 'function' &&
+      error instanceof archiveMod.PublisherFetchError
+    ) {
+      return error;
+    }
+  } catch {
+    // Partial test mocks of #lib/server/archive.ts may omit PublisherFetchError.
+  }
+  if (
+    error instanceof Error &&
+    error.name === 'PublisherFetchError' &&
+    typeof (error as { retryable?: unknown }).retryable === 'boolean'
+  ) {
+    return error as Error & {
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+    };
+  }
+  return null;
+}
+
 export async function crawlAndSaveArticleFullText(
   articleId: string,
   options: {
@@ -246,6 +323,12 @@ export async function crawlAndSaveArticleFullText(
   const initial = getArticleCrawlRow(articleId, db);
   const initialSkip = getCrawlSkipOutcome(initial, options.interactive);
   if (initialSkip || !initial) {
+    if (initial) {
+      queueFallbackScoringAfterTerminalCrawl(articleId, {
+        feedId: initial.feed_id,
+        now: options.now,
+      });
+    }
     return (
       initialSkip ?? {
         status: 'skipped',
@@ -265,16 +348,22 @@ export async function crawlAndSaveArticleFullText(
   }
 
   let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>>;
+  let capturedFailure: archiveMod.PublisherFetchFailureDetails | null;
   try {
-    extracted = await fetchArticlePublisherContent(initial);
+    const captured = await captureArticlePublisherContent(initial);
+    extracted = captured.extracted;
+    capturedFailure = captured.failure;
   } catch (error) {
-    if (error instanceof PublisherFetchError) {
+    const publisherErr = asPublisherFetchError(error);
+    if (publisherErr) {
       return {
         status: 'failed',
         upgraded: false,
-        error: error.message || 'Failed to fetch publisher article',
-        retryable: error.retryable,
-        retryAt: error.retryAt,
+        error: publisherErr.message || 'Failed to fetch publisher article',
+        retryable: publisherErr.retryable,
+        retryAt: publisherErr.retryAt,
+        httpStatus: publisherErr.httpStatus,
+        ssrfBlocked: false,
       };
     }
     if (error instanceof SafeFetchError) {
@@ -283,6 +372,8 @@ export async function crawlAndSaveArticleFullText(
         upgraded: false,
         error: error.message,
         retryable: error.code === 'dns_failure',
+        ssrfBlocked:
+          error.code === 'private_network' || error.code === 'unsafe_redirect',
       };
     }
     return {
@@ -296,6 +387,18 @@ export async function crawlAndSaveArticleFullText(
     };
   }
   if (!extracted) {
+    if (capturedFailure) {
+      return {
+        status: 'failed',
+        upgraded: false,
+        error:
+          capturedFailure.error || 'Failed to extract full text from publisher',
+        retryable: capturedFailure.retryable,
+        retryAt: capturedFailure.retryAt,
+        httpStatus: capturedFailure.httpStatus,
+        ssrfBlocked: capturedFailure.ssrfBlocked,
+      };
+    }
     return {
       status: 'failed',
       upgraded: false,
@@ -328,8 +431,11 @@ export async function crawlAndSaveArticleFullText(
       const freshCssSelector = fresh.feed_css_selector?.trim() || '';
       const selectorMatched =
         extracted.selectorMatched ?? Boolean(freshCssSelector);
-      const allowShorterForcedSelector = Boolean(
-        options.force && selectorMatched && extractedPlainLength > 0,
+      const summaryPlainLength = stripHtml(fresh.summary || '').length;
+      const allowShorterForcedReplacement = Boolean(
+        options.force &&
+        ((selectorMatched && extractedPlainLength > 0) ||
+          extractedPlainLength > summaryPlainLength),
       );
       const previousLength = getStoredPlainTextLength(
         fresh.content,
@@ -337,7 +443,7 @@ export async function crawlAndSaveArticleFullText(
       );
       if (
         (extractedPlainLength <= previousLength &&
-          !allowShorterForcedSelector) ||
+          !allowShorterForcedReplacement) ||
         extracted.content === (fresh.content || '')
       ) {
         return {
@@ -411,14 +517,49 @@ export async function crawlAndSaveArticleFullText(
     })
     .immediate();
 
-  if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
-    if (
-      queueAi &&
-      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
-    ) {
-      enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    } else {
-      enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
+  if (txResult.outcome.upgraded) {
+    broadcast('article_updated', {
+      articleId,
+      feedId: txResult.feedId,
+      status: 'upgraded',
+      upgraded: true,
+      updatedAt: commitNow,
+      ...(txResult.outcome.content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+        ? { content: txResult.outcome.content }
+        : {}),
+      ...(txResult.outcome.imageUrl
+        ? { imageUrl: txResult.outcome.imageUrl }
+        : {}),
+    });
+    if (txResult.shouldQueueScoring) {
+      if (
+        queueAi &&
+        hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
+      ) {
+        enqueueAiProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      } else {
+        enqueueJevProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      }
+    }
+  } else {
+    queueFallbackScoringAfterTerminalCrawl(articleId, {
+      feedId: txResult.feedId,
+      now: commitNow,
+    });
+    if (txResult.outcome.status === 'unchanged') {
+      broadcast('article_updated', {
+        articleId,
+        feedId: txResult.feedId,
+        status: 'unchanged',
+        upgraded: false,
+        updatedAt: commitNow,
+      });
     }
   }
 

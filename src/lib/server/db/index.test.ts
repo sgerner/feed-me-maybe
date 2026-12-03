@@ -306,7 +306,9 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -551,5 +553,161 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('migrates v13 databases through v14 FTS rebuild and v15 body_origin backfill, and classifies legacy bodies before 30-day job pruning', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = 200_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run('mig-feed', 'Migration Feed', 'https://mig.example/rss', now, now);
+
+    // Insert representative legacy articles with default body_origin = ''
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES (?, 'mig-feed', ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'legacy-empty',
+      'https://mig.example/empty',
+      'Empty Row',
+      '',
+      '',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'legacy-summary',
+      'https://mig.example/summary',
+      'Summary Row',
+      'Short summary teaser.',
+      '<p>Short summary teaser.</p>',
+      0,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArticle.run(
+      'legacy-crawled',
+      'https://mig.example/crawled',
+      'Crawled Row',
+      'Short teaser.',
+      '<article><p>Extracted full article body with <code>&lt;WidgetProp /&gt;</code> markup.</p></article>',
+      1,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+    insertArticle.run(
+      'legacy-long-full',
+      'https://mig.example/full',
+      'Long Feed Row',
+      'Intro.',
+      `<p>${'Comprehensive inline feed essay paragraph with rich technical detail. '.repeat(25)}</p>`,
+      1,
+      now - 3,
+      now - 3,
+      now - 3,
+    );
+    insertArticle.run(
+      'legacy-ambiguous',
+      'https://mig.example/ambiguous',
+      'Medium Feed Row',
+      'Brief intro.',
+      '<p>Brief intro plus one extra paragraph of medium length under 1200 chars.</p>',
+      1,
+      now - 4,
+      now - 4,
+      now - 4,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-crawled-up', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'legacy-crawled', feedId: 'mig-feed' }),
+      JSON.stringify({ upgraded: true, status: 'upgraded' }),
+      now,
+      now,
+    );
+
+    // Simulate pre-v14 state: poison FTS with old double-decoded strip_html behavior and remove v14/v15 migration rows
+    db.prepare('DELETE FROM article_search WHERE article_id = ?').run(
+      'legacy-crawled',
+    );
+    db.prepare(
+      'INSERT INTO article_search (article_id, title, author, summary, content, feed_title, category) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-crawled',
+      'Crawled Row',
+      '',
+      'Short teaser.',
+      'Extracted full article body with markup.',
+      'Migration Feed',
+      '',
+    );
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (14, 15)').run();
+
+    // Re-running initializeDatabase applies v14 (rebuilds FTS preserving WidgetProp) and v15 (backfills body_origin)
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'WidgetProp'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'legacy-crawled' }]);
+
+    const migratedOrigins = Object.fromEntries(
+      (
+        db
+          .prepare('SELECT id, body_origin FROM articles WHERE feed_id = ?')
+          .all('mig-feed') as Array<{ id: string; body_origin: string }>
+      ).map((r) => [r.id, r.body_origin]),
+    );
+    expect(migratedOrigins).toEqual({
+      'legacy-empty': 'empty',
+      'legacy-summary': 'summary',
+      'legacy-crawled': 'crawled',
+      'legacy-long-full': 'full',
+      'legacy-ambiguous': 'full',
+    });
+
+    // Simulate un-backfilled crawled + medium-length rows right before 30-day job pruning
+    db.prepare("UPDATE articles SET body_origin = '' WHERE id IN (?, ?)").run(
+      'legacy-crawled',
+      'legacy-ambiguous',
+    );
+    const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
+    pruneOperationalHistory(now + thirtyOneDaysMs);
+
+    // Read article's >30-day crawl job was pruned, AFTER backfilling legacy-crawled -> 'crawled' and classifying legacy-ambiguous -> 'full'
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM jobs WHERE id = ?')
+        .pluck()
+        .get('job-crawled-up'),
+    ).toBe(0);
+    const postPruneOrigins = Object.fromEntries(
+      (
+        db
+          .prepare('SELECT id, body_origin FROM articles WHERE id IN (?, ?)')
+          .all('legacy-crawled', 'legacy-ambiguous') as Array<{
+          id: string;
+          body_origin: string;
+        }>
+      ).map((r) => [r.id, r.body_origin]),
+    );
+    expect(postPruneOrigins).toEqual({
+      'legacy-crawled': 'crawled',
+      'legacy-ambiguous': 'full',
+    });
   });
 });

@@ -1189,4 +1189,74 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('validates POST /api/feeds/crawl-retry and re-queues global or feed-scoped failed article_crawl jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: crawlRetryPost } = await import('./crawl-retry/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES
+         ('feed-cr-1', 'https://cr1.example/rss', 'Crawl Feed 1', 1, 1, '.body', ?, ?),
+         ('feed-cr-2', 'https://cr2.example/rss', 'Crawl Feed 2', 1, 1, NULL, ?, ?),
+         ('feed-cr-disabled', 'https://cr3.example/rss', 'Disabled Feed', 0, 1, NULL, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-cr-1', 'feed-cr-1', 'https://cr1.example/1', 'Story 1', 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?),
+         ('art-cr-2', 'feed-cr-2', 'https://cr2.example/2', 'Story 2', 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?),
+         ('art-cr-3', 'feed-cr-disabled', 'https://cr3.example/3', 'Story 3', 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now - 1, now - 1, now - 2, now - 2, now - 2);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES
+         ('fail-1', 'article_crawl', 'failed', ?, '{"retryable":true}', 'HTTP 503', 3, 3, ?, ?),
+         ('fail-2', 'article_crawl', 'failed', ?, '{"retryable":false}', 'No readable text', 1, 3, ?, ?),
+         ('fail-3', 'article_crawl', 'failed', ?, '{"retryable":true}', 'HTTP 503', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-cr-1', feedId: 'feed-cr-1' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-cr-2', feedId: 'feed-cr-2' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-cr-3', feedId: 'feed-cr-disabled' }),
+      now,
+      now,
+    );
+
+    const unauth = await crawlRetryPost(
+      requestEvent('POST', {}, { sessionId: '' }),
+    );
+    expect(unauth.status).toBe(401);
+
+    const badLimit = await crawlRetryPost(requestEvent('POST', { limit: 0 }));
+    expect(badLimit.status).toBe(400);
+
+    // Scoped retry for feed-cr-1 queues only art-cr-1
+    const scoped = await crawlRetryPost(
+      requestEvent('POST', { feedId: 'feed-cr-1' }),
+    );
+    expect(scoped.status).toBe(200);
+    expect(await scoped.json()).toEqual({
+      success: true,
+      queued: 1,
+      limit: 25,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    // Global retry queues remaining active full-text feed failure (art-cr-2), skipping disabled feed (art-cr-3)
+    const globalRes = await crawlRetryPost(requestEvent('POST', undefined));
+    expect(globalRes.status).toBe(200);
+    expect(await globalRes.json()).toEqual({
+      success: true,
+      queued: 1,
+      limit: 25,
+    });
+  });
 });

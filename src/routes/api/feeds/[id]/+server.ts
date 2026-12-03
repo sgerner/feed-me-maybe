@@ -320,7 +320,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
-  const crawlRulesUpdated = fullTextEnabledNow || cssSelectorChanged;
+  const crawlRulesUpdated =
+    fullTextEnabledNow ||
+    cssSelectorChanged ||
+    (useProxyChanged && nextFetchFullText);
   let crawlBackfillQueued = 0;
   updates.push('updated_at = ?');
   values.push(now);

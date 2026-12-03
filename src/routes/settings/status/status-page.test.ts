@@ -199,4 +199,104 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('exposes Full-Text Crawling counts, retryableFailedCount, and recent transient/permanent crawl failures', async () => {
+    const cooldownUntil = Date.now() + 90_000;
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn((param?: string) => {
+          if (sql.includes('retryable_count')) {
+            return { retryable_count: 1 };
+          }
+          if (sql.includes('FROM feeds')) return { c: 2 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 2, scored: 2, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 2 };
+          if (sql.includes("status = 'queued'")) return { c: 1 };
+          if (param) return undefined;
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (sql.includes('GROUP BY status') && param === 'article_crawl') {
+            return [
+              { status: 'queued', count: 1 },
+              { status: 'completed', count: 4 },
+              { status: 'failed', count: 2 },
+            ];
+          }
+          if (
+            sql.includes('LEFT JOIN articles a') &&
+            param === 'article_crawl'
+          ) {
+            return [
+              {
+                id: 'crawl-fail-1',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                completed_at: 75_000,
+                created_at: 70_000,
+                error_message: 'Publisher returned HTTP 429',
+                payload: JSON.stringify({
+                  articleId: 'art-429',
+                  feedId: 'feed-429',
+                }),
+                result: JSON.stringify({
+                  httpStatus: 429,
+                  retryable: true,
+                  cooldownUntil,
+                }),
+                article_id: 'art-429',
+                article_title: 'Rate Limited Article',
+                feed_id: 'feed-429',
+                feed_title: 'Example Publisher',
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(true);
+    mockIsRankingProviderConfigured.mockReturnValue(true);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    if (!result) throw new Error('Expected status page load data');
+    expect(result.crawl).toEqual({
+      jobs: [
+        { status: 'queued', count: 1 },
+        { status: 'completed', count: 4 },
+        { status: 'failed', count: 2 },
+      ],
+      counts: {
+        queued: 1,
+        processing: 0,
+        completed: 4,
+        failed: 2,
+      },
+      retryableFailedCount: 1,
+      recentFailures: [
+        {
+          id: 'crawl-fail-1',
+          status: 'failed',
+          articleId: 'art-429',
+          articleTitle: 'Rate Limited Article',
+          feedId: 'feed-429',
+          feedTitle: 'Example Publisher',
+          attempts: 3,
+          maxAttempts: 3,
+          errorMessage: 'Publisher returned HTTP 429',
+          httpStatus: 429,
+          retryable: true,
+          cooldownUntil,
+          scheduledAt: null,
+          failedAt: 75_000,
+        },
+      ],
+    });
+  });
 });

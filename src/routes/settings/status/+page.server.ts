@@ -8,6 +8,7 @@ import {
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_JOB_TYPE,
   getProviderCooldown,
   JEV_PROCESS_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -122,6 +123,164 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_error: string;
     error_count: number;
   }>;
+  const crawlJobGroups = db
+    .prepare(
+      `
+      SELECT status, COUNT(*) AS count FROM jobs
+      WHERE type = ? GROUP BY status
+    `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{ status: string; count: number }>;
+  const crawlCounts = {
+    queued: 0,
+    processing: 0,
+    completed: 0,
+    failed: 0,
+  };
+  for (const group of crawlJobGroups) {
+    if (
+      group.status === 'queued' ||
+      group.status === 'processing' ||
+      group.status === 'completed' ||
+      group.status === 'failed'
+    ) {
+      crawlCounts[group.status] = Number(group.count || 0);
+    }
+  }
+  const retryableCrawlRow = db
+    .prepare(
+      `
+      SELECT COUNT(*) AS retryable_count
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE f.enabled = 1
+        AND f.fetch_full_text = 1
+        AND a.cleared_at IS NULL
+        AND (
+          COALESCE(a.hidden, 0) = 0
+          OR COALESCE(a.saved, 0) = 1
+          OR (
+            COALESCE(a.read, 0) = 1
+            AND NOT EXISTS (
+              SELECT 1 FROM user_interactions ix
+              WHERE ix.article_id = a.id
+                AND ix.interaction_type = 'hide'
+                AND COALESCE(json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.auto'), 0) = 0
+                AND json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.undone_at') IS NULL
+            )
+          )
+        )
+        AND COALESCE(a.rejected, 0) = 0
+        AND COALESCE(a.thumbs_down, 0) = 0
+        AND (
+          SELECT j.status
+          FROM jobs j
+          WHERE j.type = ?
+            AND CASE WHEN json_valid(j.payload) = 1
+                     THEN json_extract(j.payload, '$.articleId') END = +a.id
+          ORDER BY COALESCE(j.completed_at, j.started_at, j.created_at) DESC,
+                   j.created_at DESC,
+                   j.rowid DESC
+          LIMIT 1
+        ) = 'failed'
+    `,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE) as { retryable_count?: number } | undefined;
+  const retryableFailedCount =
+    typeof retryableCrawlRow?.retryable_count === 'number'
+      ? retryableCrawlRow.retryable_count
+      : crawlCounts.failed;
+  const rawCrawlFailures = db
+    .prepare(
+      `
+      SELECT j.id,
+             j.status,
+             j.attempts,
+             j.max_attempts,
+             j.scheduled_at,
+             j.completed_at,
+             j.created_at,
+             j.error_message,
+             j.payload,
+             j.result,
+             a.id AS article_id,
+             a.title AS article_title,
+             COALESCE(
+               a.feed_id,
+               CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+             ) AS feed_id,
+             f.title AS feed_title
+      FROM jobs j
+      LEFT JOIN articles a ON a.id = CASE
+        WHEN json_valid(j.payload) = 1
+        THEN json_extract(j.payload, '$.articleId')
+      END
+      LEFT JOIN feeds f ON f.id = COALESCE(
+        a.feed_id,
+        CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+      )
+      WHERE j.type = ?
+        AND (
+          j.status = 'failed'
+          OR (j.status = 'queued' AND j.attempts > 0 AND COALESCE(j.error_message, '') != '')
+        )
+      ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.id DESC
+      LIMIT 10
+    `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{
+    id: string;
+    status: string;
+    attempts: number;
+    max_attempts: number;
+    scheduled_at: number | null;
+    completed_at: number | null;
+    created_at: number;
+    error_message: string | null;
+    payload?: string | null;
+    result?: string | null;
+    article_id?: string | null;
+    article_title?: string | null;
+    feed_id?: string | null;
+    feed_title?: string | null;
+  }>;
+  const crawl = {
+    jobs: crawlJobGroups,
+    counts: crawlCounts,
+    retryableFailedCount,
+    recentFailures: rawCrawlFailures.map((row) => {
+      const payload = parseDetails(row.payload);
+      const resultObj = parseDetails(row.result);
+      const articleId =
+        row.article_id ||
+        (typeof payload.articleId === 'string' ? payload.articleId : '');
+      const feedId =
+        row.feed_id ||
+        (typeof payload.feedId === 'string' ? payload.feedId : '');
+      return {
+        id: row.id,
+        status: row.status,
+        articleId,
+        articleTitle: row.article_title || '',
+        feedId,
+        feedTitle: row.feed_title || '',
+        attempts: Number(row.attempts || 0),
+        maxAttempts: Number(row.max_attempts || 0),
+        errorMessage: row.error_message || '',
+        httpStatus:
+          typeof resultObj.httpStatus === 'number'
+            ? resultObj.httpStatus
+            : null,
+        retryable: resultObj.retryable === true,
+        cooldownUntil:
+          typeof resultObj.cooldownUntil === 'number'
+            ? resultObj.cooldownUntil
+            : null,
+        scheduledAt: row.scheduled_at ?? null,
+        failedAt: row.completed_at ?? row.created_at,
+      };
+    }),
+  };
   const recentJobs = db
     .prepare(
       `SELECT id, feed_id, status, articles_found, articles_new,
@@ -152,6 +311,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     recentJobs,
     recentErrors,
     jev,
+    crawl,
     failingFeeds,
   };
 };

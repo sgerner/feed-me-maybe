@@ -11,7 +11,11 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
+import {
+  decodeHtmlEntities,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 export type RedditKind =
@@ -280,22 +284,11 @@ export function extractBestRedditImage(post: any): string | undefined {
   return undefined;
 }
 
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'")
-    .replace(/&#x2F;/g, '/')
-    .replace(/&#39;/g, "'")
-    .replace(/&#47;/g, '/');
-}
-
 function stripHtmlOrDecode(html: string | null | undefined): string | null {
   if (!html) return null;
-  // Reddit HTML entities are often escaped inside the JSON string.
-  return stripHtml(html) || null;
+  // Reddit HTML entities are escaped inside the JSON string; decode one layer
+  // so sanitizeHtml preserves formatting and double-escaped literal code tags.
+  return decodeHtmlEntities(html).trim() || null;
 }
 
 function absolutizeRedditUrl(value: unknown): string | undefined {
@@ -313,7 +306,7 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return stripHtml(text).slice(0, 500).trim();
+  return truncateSummary(text, 500);
 }
 
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
@@ -363,6 +356,15 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
   if (post.subreddit) categories.push(`r/${post.subreddit}`);
   if (post.link_flair_text) categories.push(post.link_flair_text);
 
+  const normalizedExternalUrl =
+    externalUrl && externalUrl !== permalink ? externalUrl : undefined;
+  const bodyOrigin: Exclude<ArticleBodyOrigin, 'crawled'> =
+    cleanContent && !normalizedExternalUrl
+      ? 'full'
+      : cleanContent || summary
+        ? 'summary'
+        : 'empty';
+
   return {
     guid: `reddit_${post.id}`,
     url: permalink,
@@ -370,9 +372,9 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     author: post.author ? `u/${post.author}` : undefined,
     summary,
     content: cleanContent,
+    bodyOrigin,
     imageUrl: extractBestRedditImage(post),
-    externalUrl:
-      externalUrl && externalUrl !== permalink ? externalUrl : undefined,
+    externalUrl: normalizedExternalUrl,
     categories,
     publishedAt: post.created_utc
       ? new Date(post.created_utc * 1000)

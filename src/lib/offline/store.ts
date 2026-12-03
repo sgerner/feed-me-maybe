@@ -1048,6 +1048,71 @@ export async function refreshOfflineArticleBodies(
   return true;
 }
 
+const DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS = 600;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightBodyRefresh: Promise<boolean> | null = null;
+let pendingTrailingRefresh: {
+  userScope: string;
+  delayMs: number;
+  fetchImpl: typeof fetch;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingTrailingRefresh = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: {
+    delayMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    Math.floor(options.delayMs ?? DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS),
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (inFlightBodyRefresh) {
+    pendingTrailingRefresh = { userScope, delayMs, fetchImpl };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const run = refreshOfflineArticleBodies(userScope, fetchImpl)
+      .catch(() => false)
+      .finally(() => {
+        if (inFlightBodyRefresh === run) {
+          inFlightBodyRefresh = null;
+        }
+        const trailing = pendingTrailingRefresh;
+        pendingTrailingRefresh = null;
+        if (trailing) {
+          scheduleOfflineArticleBodyRefresh(trailing.userScope, {
+            delayMs: trailing.delayMs,
+            fetchImpl: trailing.fetchImpl,
+          });
+        }
+      });
+    inFlightBodyRefresh = run;
+  }, delayMs);
+}
+
 export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
@@ -1069,6 +1134,7 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  cancelScheduledOfflineArticleBodyRefresh();
   return serialize(async () => {
     await clearOfflineStores();
 

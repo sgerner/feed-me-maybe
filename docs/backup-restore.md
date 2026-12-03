@@ -339,5 +339,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
 
 The poller retains 30 days of app errors, finished feed fetch logs, and
 finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
+fetch log and latest successful fetch for diagnostics, and unread
+summary-only articles keep their latest completed full-text crawl marker
+so older items are not re-crawled after log pruning. Reader history,
 active jobs, and ranking jobs are excluded from this cleanup.

@@ -8,18 +8,24 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_BATCH_STAGGER_MS,
   ARTICLE_CRAWL_JOB_TYPE,
+  canAutoEnqueueArticleCrawl,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
   MAX_RETRY_DELAY_MS,
+  normalizeCrawlSettingsSignature,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
@@ -32,8 +38,6 @@ import {
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
-const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MIN_CRAWLED_PLAIN_TEXT_CHARS = 1200;
 const MIN_PER_FEED_RECENT_ARTICLES = 25;
 const MAX_PER_FEED_RECENT_ARTICLES = 100;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
@@ -71,13 +75,17 @@ type ResumeArticleCandidateRow = {
   saved: number;
   summary: string | null;
   content: string | null;
+  body_origin: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
   fetch_full_text: number;
+  css_selector: string | null;
+  use_proxy: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
-  has_any_crawl_job: number;
+  has_active_crawl_job: number;
+  has_upgraded_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
@@ -293,18 +301,32 @@ export function reconcileResumedFeeds(
                COALESCE(a.saved, 0) AS saved,
                a.summary,
                a.content,
+               a.body_origin,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
+               f.css_selector,
+               COALESCE(f.use_proxy, 0) AS use_proxy,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
-               CASE WHEN EXISTS (
+               CASE WHEN f.fetch_full_text = 1 AND EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing')
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_any_crawl_job,
+               ) THEN 1 ELSE 0 END AS has_active_crawl_job,
+               CASE WHEN f.fetch_full_text = 1 AND a.body_origin = '' AND EXISTS (
+                 SELECT 1 FROM jobs crawl_up
+                 WHERE crawl_up.type = 'article_crawl'
+                   AND crawl_up.status = 'completed'
+                   AND CASE WHEN json_valid(crawl_up.payload) = 1
+                            THEN json_extract(crawl_up.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(crawl_up.result) = 1
+                            THEN json_extract(crawl_up.result, '$.upgraded') IN (1, true)
+                            ELSE 0 END
+               ) THEN 1 ELSE 0 END AS has_upgraded_crawl_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
@@ -426,19 +448,20 @@ export function reconcileResumedFeeds(
       updateHeuristicScore(row.id);
     }
 
-    if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
-      const olderThanJobRetention =
-        row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-      const shouldCrawl = !olderThanJobRetention
-        ? true
-        : (() => {
-            const contentLen = stripHtml(row.content || '').length;
-            const summaryLen = stripHtml(row.summary || '').length;
-            return (
-              contentLen <= summaryLen ||
-              contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-            );
-          })();
+    if (row.fetch_full_text === 1 && row.has_active_crawl_job === 0) {
+      const origin = resolveArticleBodyOrigin({
+        bodyOrigin: row.body_origin,
+        content: row.content,
+        summary: row.summary,
+        hasUpgradedCrawlJob: Boolean(row.has_upgraded_crawl_job),
+      });
+      const settings = normalizeCrawlSettingsSignature({
+        cssSelector: row.css_selector,
+        useProxy: row.use_proxy,
+      });
+      const shouldCrawl =
+        shouldCrawlArticleBody(origin, settings.cssSelector) &&
+        canAutoEnqueueArticleCrawl(row.id, settings, { now, db });
       if (shouldCrawl) {
         insertQueuedJob.run(
           crypto.randomUUID(),
@@ -446,9 +469,12 @@ export function reconcileResumedFeeds(
           JSON.stringify({
             articleId: row.id,
             feedId: row.feed_id,
+            ...(settings.cssSelector ? { force: true } : {}),
+            cssSelector: settings.cssSelector,
+            useProxy: settings.useProxy,
           } satisfies ArticleCrawlJobPayload),
           DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-          now,
+          now + crawlJobsQueued * ARTICLE_CRAWL_BATCH_STAGGER_MS,
           now,
         );
         crawlJobsQueued += 1;
