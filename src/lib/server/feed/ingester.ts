@@ -193,7 +193,7 @@ export async function ingestFeed(
               error_message = 'Fetch abandoned after its lease expired',
               completed_at = ?
           WHERE feed_id = ? AND status IN ('pending', 'fetching')
-            AND started_at IS NOT NULL AND started_at < ?
+            AND COALESCE(started_at, created_at) <= ?
         `,
       ).run(startedAt, feedId, staleBefore);
 
