@@ -1594,11 +1594,19 @@ export function updateHeuristicScore(articleId: string): void {
 }
 
 /** Batch-recompute heuristic_score and combined_score for a set of articles. */
-export function updateHeuristicScores(articleIds: string[]): void {
+export function updateHeuristicScores(
+  articleIds: string[],
+  options?: { autoHideIds?: ReadonlySet<string> },
+): void {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return;
+  const autoHideIds = options?.autoHideIds;
   if (uniqueIds.length === 1) {
-    updateHeuristicScore(uniqueIds[0]);
+    if (autoHideIds?.has(uniqueIds[0])) {
+      applyPreferenceModelToArticle(uniqueIds[0]);
+    } else {
+      updateHeuristicScore(uniqueIds[0]);
+    }
     return;
   }
 
@@ -1608,6 +1616,8 @@ export function updateHeuristicScores(articleIds: string[]): void {
   type BatchScoringRow = ArticleContext & {
     read: number;
     saved: number;
+    hidden: number;
+    rejected: number;
     thumbs_up: number;
     thumbs_down: number;
     jev_score: number | null;
@@ -1627,7 +1637,10 @@ export function updateHeuristicScores(articleIds: string[]): void {
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down, a.jev_score,
+        SELECT a.id, a.read, a.saved,
+               COALESCE(a.hidden, 0) AS hidden,
+               COALESCE(a.rejected, 0) AS rejected,
+               a.thumbs_up, a.thumbs_down, a.jev_score,
                a.title, a.summary, substr(a.content, 1, 8000) AS content,
                substr(a.author, 1, 512) AS author, a.categories,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
@@ -1693,6 +1706,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
     heuristicScore: number;
     combinedScore: number | null;
   }> = [];
+  const autoHideCandidates: string[] = [];
   for (const row of rows) {
     const features = featuresByArticle.get(row.id) || [];
     const preferenceState = computePreferenceStateFromFeatures(
@@ -1727,6 +1741,17 @@ export function updateHeuristicScores(articleIds: string[]): void {
       hasAiAnalysis: row.has_ai_analysis === 1,
     });
     updates.push({ id: row.id, heuristicScore, combinedScore });
+    if (
+      autoHideIds?.has(row.id) &&
+      !row.saved &&
+      !row.hidden &&
+      !row.rejected &&
+      !row.thumbs_up &&
+      !row.thumbs_down &&
+      shouldAutoHideFromPreferenceState(preferenceState)
+    ) {
+      autoHideCandidates.push(row.id);
+    }
   }
 
   for (let offset = 0; offset < updates.length; offset += 200) {
@@ -1747,6 +1772,28 @@ export function updateHeuristicScores(articleIds: string[]): void {
        FROM scores
        WHERE articles.id = scores.id`,
     ).run(...params);
+  }
+
+  if (autoHideCandidates.length > 0) {
+    const markAutoHidden = db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+    );
+    const insertAutoHideInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const candidateId of autoHideCandidates) {
+      if (isArticleExemptFromAutoHide(candidateId)) continue;
+      const updated = markAutoHidden.run(now, now, candidateId);
+      if (updated.changes > 0) {
+        insertAutoHideInteraction.run(
+          crypto.randomUUID(),
+          candidateId,
+          'hide',
+          now,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    }
   }
 }
 

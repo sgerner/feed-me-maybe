@@ -21,10 +21,7 @@ import {
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
-} from '#lib/server/preferences.ts';
+import { updateHeuristicScores } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
@@ -354,16 +351,6 @@ export function reconcileResumedFeeds(
       failedJevCooldownCutoff,
     ) as ResumeArticleCandidateRow[];
 
-  const readVisibility = db.prepare(
-    `
-      SELECT COALESCE(hidden, 0) AS hidden,
-             COALESCE(rejected, 0) AS rejected,
-             COALESCE(thumbs_down, 0) AS thumbs_down,
-             cleared_at
-      FROM articles
-      WHERE id = ?
-    `,
-  );
   const resetSkippedAiMetadata = db.prepare(
     `
       UPDATE article_ai_metadata
@@ -427,34 +414,47 @@ export function reconcileResumedFeeds(
         )
       : new Set<string>();
 
+  const candidateIds = candidates.map((row) => row.id);
+  const unreadCandidateIds = new Set(
+    candidates.filter((row) => row.read === 0).map((row) => row.id),
+  );
+  if (candidateIds.length > 0) {
+    updateHeuristicScores(candidateIds, { autoHideIds: unreadCandidateIds });
+  }
+  const hiddenUnreadIds =
+    unreadCandidateIds.size > 0
+      ? new Set(
+          (
+            db
+              .prepare(
+                `
+                  SELECT id
+                  FROM articles
+                  WHERE id IN (SELECT value FROM json_each(?))
+                    AND (
+                      COALESCE(hidden, 0) != 0
+                      OR COALESCE(rejected, 0) != 0
+                      OR COALESCE(thumbs_down, 0) != 0
+                      OR cleared_at IS NOT NULL
+                    )
+                `,
+              )
+              .all(JSON.stringify([...unreadCandidateIds])) as Array<{
+              id: string;
+            }>
+          ).map((entry) => entry.id),
+        )
+      : new Set<string>();
+
   let articlesHidden = 0;
   let refreshesQueued = 0;
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
 
   for (const row of candidates) {
-    if (row.read === 0) {
-      applyPreferenceModelToArticle(row.id);
-      const visibility = readVisibility.get(row.id) as
-        | {
-            hidden: number;
-            rejected: number;
-            thumbs_down: number;
-            cleared_at: number | null;
-          }
-        | undefined;
-      if (
-        !visibility ||
-        visibility.hidden ||
-        visibility.rejected ||
-        visibility.thumbs_down ||
-        visibility.cleared_at != null
-      ) {
-        articlesHidden += 1;
-        continue;
-      }
-    } else {
-      updateHeuristicScore(row.id);
+    if (row.read === 0 && hiddenUnreadIds.has(row.id)) {
+      articlesHidden += 1;
+      continue;
     }
 
     if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
