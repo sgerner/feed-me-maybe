@@ -689,6 +689,7 @@
       id: article.id,
       url: article.url,
       title: article.title,
+      summary: article.summary ?? null,
       published_at: article.published_at ?? null,
       fetched_at: article.fetched_at ?? null,
       feed_id: article.feed_id ?? null,

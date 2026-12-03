@@ -262,6 +262,33 @@ describe('offline PWA contract', () => {
     expect(results.textContent).not.toContain('Fallback Story');
   });
 
+  it('caches briefings per window and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const clientDigest = readFileSync(
+      resolve(root, 'src/lib/client/digest.ts'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('`briefing-${nextDays}`');
+    expect(digestPage).not.toContain(
+      '`briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(`${digestPage}\n${clientDigest}`).toContain(
+      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    );
+    expect(digestPage).toContain('summary: article.summary ?? null');
+    expect(layoutPage).toContain(
+      'summary: matched.summary || article.summary || null',
+    );
+  });
+
   describe('offline hidden controls and focus management', () => {
     interface TestOfflineEnvOptions {
       pathname?: string;

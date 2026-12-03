@@ -234,11 +234,45 @@ export function findMatchingCachedBriefing<
     }
     return item.id === expectedId || payload.windowDays === query.days;
   };
-  const matchingWindow = cached.filter(matchesScopeAndWindow);
+  const getItemTimestamp = (item: T): number => {
+    const record = item as { updatedAt?: unknown; generatedAt?: unknown };
+    if (
+      typeof record.updatedAt === 'number' &&
+      Number.isFinite(record.updatedAt)
+    ) {
+      return record.updatedAt;
+    }
+    if (
+      typeof record.generatedAt === 'number' &&
+      Number.isFinite(record.generatedAt)
+    ) {
+      return record.generatedAt;
+    }
+    const payload = item.payload as Partial<WeeklyDigest> | undefined;
+    return typeof payload?.generatedAt === 'number' &&
+      Number.isFinite(payload.generatedAt)
+      ? payload.generatedAt
+      : 0;
+  };
+
+  const matchingWindow = cached.filter(matchesScopeAndWindow).sort((a, b) => {
+    const aPayload = a.payload as Partial<WeeklyDigest>;
+    const bPayload = b.payload as Partial<WeeklyDigest>;
+    const aFallback = inferDigestSynthesisStatus(aPayload) === 'fallback';
+    const bFallback = inferDigestSynthesisStatus(bPayload) === 'fallback';
+    if (aFallback !== bFallback) return Number(aFallback) - Number(bFallback);
+    const timeDiff = getItemTimestamp(b) - getItemTimestamp(a);
+    if (timeDiff !== 0) return timeDiff;
+    const aAi =
+      aPayload.aiGenerated === true || aPayload.synthesisStatus === 'ai';
+    const bAi =
+      bPayload.aiGenerated === true || bPayload.synthesisStatus === 'ai';
+    return Number(bAi) - Number(aAi);
+  });
   return (
     matchingWindow.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest>;
-      return payload.aiGenerated === true || payload.synthesisStatus === 'ai';
+      return inferDigestSynthesisStatus(payload) !== 'fallback';
     }) ??
     matchingWindow[0] ??
     (options?.allowCrossWindowFallback ? cached[0] : undefined)

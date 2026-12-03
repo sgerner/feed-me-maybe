@@ -13,6 +13,7 @@ export type DigestArticle = {
   thumbs_down?: number;
   author?: string | null;
   summary?: string | null;
+  rank_score?: number;
 };
 
 export type WeeklyDigestRawTheme = {

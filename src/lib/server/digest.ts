@@ -220,6 +220,8 @@ type DigestCachePayload = {
 
 const DIGEST_CONTENT_EXCERPT_SQL_CHARS = 8000;
 const DIGEST_SUMMARY_FALLBACK_MAX_CHARS = 320;
+const DIGEST_PROMPT_SUMMARY_MAX_CHARS = 180;
+const DIGEST_PROJECTED_SUMMARY_MAX_CHARS = 300;
 
 function buildFeedArticleSelect(): string {
   return `
@@ -357,11 +359,11 @@ function clipText(value: unknown, limit: number): string {
 }
 
 function resolveArticleSummary(article: ArticleSummaryCandidate): string {
-  const directSummary = stripHtml(toText(article.summary));
-  if (directSummary) return directSummary;
-
   const aiSummary = stripHtml(toText(article.ai_summary));
   if (aiSummary) return aiSummary;
+
+  const directSummary = stripHtml(toText(article.summary));
+  if (directSummary) return directSummary;
 
   return clipText(
     article.content_excerpt ?? article.content ?? '',
@@ -682,6 +684,7 @@ function formatWindowLabel(timestamp: number): string {
 
 function hashArticles(
   articles: FeedArticleRow[],
+  clusters: ReadonlyMap<string, DigestCluster>,
   windowDays: number,
   windowStartLabel: string,
   windowEndLabel: string,
@@ -690,16 +693,27 @@ function hashArticles(
 ): string {
   const canonicalArticles = [...articles]
     .sort((a, b) => a.id.localeCompare(b.id))
-    .map((article) => ({
-      id: article.id,
-      feedId: article.feed_id,
-      url: article.url,
-      title: article.title ?? '',
-      summary: resolveArticleSummary(article),
-      categories: article.categories ?? '',
-      feedTitle: article.feed_title ?? '',
-      publishedAt: article.published_at ?? '',
-    }));
+    .map((article) => {
+      const cluster = clusters.get(article.id);
+      return {
+        id: article.id,
+        feedId: article.feed_id,
+        url: article.url,
+        title: article.title ?? '',
+        summary: clipText(
+          resolveArticleSummary(article),
+          DIGEST_PROMPT_SUMMARY_MAX_CHARS,
+        ),
+        categories: article.categories ?? '',
+        feedTitle: article.feed_title ?? '',
+        publishedAt: article.published_at ?? '',
+        read: Boolean(article.read),
+        saved: Boolean(article.saved),
+        clusterId: cluster?.id ?? article.id,
+        clusterArticleIds: cluster ? [...cluster.articleIds] : [article.id],
+        clusterFeedIds: cluster ? [...cluster.feedIds] : [article.feed_id],
+      };
+    });
 
   const cleanCategory = normalizeScopeValue(scope?.category);
   const cleanFeedId = normalizeScopeValue(scope?.feedId);
@@ -1863,7 +1877,18 @@ async function buildWeeklyDigestRaw(
       const promptedArticleIds = new Set(includedArticleIds);
       for (const item of corpus) {
         if (!includedArticleIds.has(sanitizePromptArticleId(item.id))) continue;
-        promptedArticleIds.add(item.clusterId);
+        const cleanClusterId = item.clusterId.replace(/\s+/g, ' ').trim();
+        if (cleanClusterId) promptedArticleIds.add(cleanClusterId);
+        const safeClusterId = sanitizePromptArticleId(item.clusterId);
+        if (safeClusterId) promptedArticleIds.add(safeClusterId);
+        for (const relatedId of item.relatedArticleIds
+          .map((id) => id.replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+          .slice(0, 4)) {
+          promptedArticleIds.add(relatedId);
+          const safeRelatedId = sanitizePromptArticleId(relatedId);
+          if (safeRelatedId) promptedArticleIds.add(safeRelatedId);
+        }
       }
       const response = await digestClient.completeChat(
         WEEKLY_DIGEST_SYSTEM_PROMPT,
@@ -2362,18 +2387,31 @@ function buildDigestResult(
   };
 }
 
-function projectDigestArticle(article: FeedArticleRow): DigestArticle {
+function projectDigestArticle(
+  article: FeedArticleRow,
+  referenceNow?: number,
+): DigestArticle {
+  const precomputed = (article as DigestArticleRow).rank_score;
+  const rawScore =
+    typeof precomputed === 'number' && Number.isFinite(precomputed)
+      ? precomputed
+      : scoreArticle(article, referenceNow);
   return {
     id: article.id,
     feed_id: article.feed_id,
     url: article.url,
     title: article.title,
+    summary: clipText(
+      resolveArticleSummary(article),
+      DIGEST_PROJECTED_SUMMARY_MAX_CHARS,
+    ),
     feed_title: article.feed_title ?? null,
     published_at: article.published_at ?? null,
     fetched_at: article.fetched_at ?? null,
     read: Number(article.read),
     saved: Number(article.saved),
     hidden: Number(article.hidden),
+    rank_score: Number.isFinite(rawScore) ? rawScore : 0,
     ...(article.thumbs_up ? { thumbs_up: 1 } : {}),
     ...(article.thumbs_down ? { thumbs_down: 1 } : {}),
   };
@@ -2402,7 +2440,7 @@ export function projectDigestResponse(
   const toArticle = (article: FeedArticleRow): DigestArticle => {
     let projected = projectedById.get(article.id);
     if (!projected) {
-      projected = projectDigestArticle(article);
+      projected = projectDigestArticle(article, digest.windowEnd);
       projectedById.set(article.id, projected);
     }
     return projected;
@@ -2729,6 +2767,7 @@ export async function getWeeklyDigestArticles(
   });
   const signature = hashArticles(
     promptCandidate.includedArticles,
+    clusterLookup(clusters),
     windowDays,
     windowStartLabel,
     windowEndLabel,
