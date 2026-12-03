@@ -4,6 +4,19 @@ export const EMPTY_SEARCH_QUERY_MESSAGE =
 
 export type SearchSort = 'relevance' | 'recent';
 
+export type SearchScope =
+  'all' | 'title' | 'content' | 'author' | 'domain' | 'url';
+
+export const STATE_FILTER_VALUES = [
+  'unread',
+  'saved',
+  'read',
+  'hidden',
+  'rejected',
+] as const;
+
+export type ExplicitSearchStateFilter = (typeof STATE_FILTER_VALUES)[number];
+
 export const SEARCH_STATE_FILTERS = [
   { value: 'all', label: 'Everything', operator: '' },
   { value: 'unread', label: 'Unread', operator: 'is:unread' },
@@ -14,6 +27,11 @@ export const SEARCH_STATE_FILTERS = [
 ] as const;
 
 export type SearchStateFilter = (typeof SEARCH_STATE_FILTERS)[number]['value'];
+export type SearchStateFilterValue = SearchStateFilter;
+export type SearchFilterPillValue = SearchStateFilter;
+
+export type SearchDatePresetValue =
+  '' | '24h' | '7d' | '30d' | 'P1Y' | 'custom';
 
 export type SavedSearchQueryTarget = {
   id: string;
@@ -23,27 +41,46 @@ export type SavedSearchQueryTarget = {
 
 export type SearchFilters = {
   feed?: string;
+  excludeFeeds?: string[];
   category?: string;
+  excludeCategories?: string[];
+  title?: string[];
+  excludeTitle?: string[];
+  author?: string[];
+  excludeAuthor?: string[];
+  content?: string[];
+  excludeContent?: string[];
+  url?: string[];
+  excludeUrl?: string[];
+  domain?: string[];
+  excludeDomain?: string[];
   before?: number;
   after?: number;
   unread?: boolean;
   read?: boolean;
   saved?: boolean;
   hidden?: boolean;
+  excludeHidden?: boolean;
   rejected?: boolean;
 };
 
-export type SearchFeedMetadata = {
-  id: string;
-  title?: string | null;
-  category?: string | null;
-  url?: string | null;
-  site_url?: string | null;
-  enabled?: boolean | number | null;
+export type FtsFieldTarget = 'all' | 'title' | 'author' | 'content';
+
+export type FtsClauseItem = {
+  kind: 'term';
+  target: FtsFieldTarget;
+  phrase: string;
+  words: string[];
+  negated: boolean;
 };
+
+export type FtsTokenEntry = FtsClauseItem | { kind: 'or' };
 
 export type ParsedSearchQuery = {
   text: string;
+  standaloneNegation?: string | null;
+  positiveTerms?: string[];
+  ftsEntries?: FtsTokenEntry[];
   filters: SearchFilters;
   tokens: string[];
 };
@@ -61,25 +98,62 @@ export class SearchQueryError extends Error {
   }
 }
 
-const SINGLE_STATE_TOKEN_PATTERN = /^is:(unread|saved|read|hidden|rejected)$/i;
-const EXPLICIT_STATE_TOKEN_PATTERN =
-  /^is:(?:unread|saved|read|hidden|rejected)(?:,(?:unread|saved|read|hidden|rejected))*$/i;
-const SUPPORTED_FILTER_OPERATOR_PATTERN =
-  /^(?:feed|from|category|before|after|is)\s*:(.*)$/i;
+export type StreamRemovalOptions = {
+  unreadOnly?: boolean;
+  savedOnly?: boolean;
+  historyOnly?: boolean;
+  removeOnUnsave?: boolean;
+  removeOnRestore?: boolean;
+  keepHiddenCards?: boolean;
+};
+
 const KNOWN_OPERATORS = new Set([
   'feed',
   'from',
   'category',
   'before',
   'after',
+  'date',
   'is',
+  'title',
+  'intitle',
+  'author',
+  'content',
+  'intext',
+  'url',
+  'inurl',
+  'domain',
 ]);
+
+const VALID_STATE_SET = new Set<string>(STATE_FILTER_VALUES);
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  apos: "'",
+  gt: '>',
+  hellip: '…',
+  ldquo: '“',
+  lsquo: '‘',
+  lt: '<',
+  mdash: '—',
+  nbsp: ' ',
+  ndash: '–',
+  quot: '"',
+  rdquo: '”',
+  rsquo: '’',
+};
+
+function isExplicitSearchStateFilter(
+  value: string,
+): value is ExplicitSearchStateFilter {
+  return VALID_STATE_SET.has(value);
+}
 
 function isQuotedToken(token: string): boolean {
   return token.length >= 2 && token.startsWith('"') && token.endsWith('"');
 }
 
-function unquoteSearchValue(value: string): string {
+export function unquoteSearchValue(value: string): string {
   const trimmed = value.trim();
   if (isQuotedToken(trimmed)) {
     return trimmed.slice(1, -1).replace(/""/g, '"');
@@ -87,23 +161,24 @@ function unquoteSearchValue(value: string): string {
   return trimmed;
 }
 
-export function tokenizeSearchInput(raw: string): string[] {
-  return raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-}
-
-function parseDate(value: string, operator: 'before' | 'after'): number {
-  const normalized = unquoteSearchValue(value);
-  const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(normalized)
-    ? `${normalized}T00:00:00.000Z`
-    : normalized;
-  const timestamp = Date.parse(isoDate);
-  if (!normalized || !Number.isFinite(timestamp)) {
-    throw new SearchQueryError(`${operator} must be an ISO date or YYYY-MM-DD`);
+export function quoteSearchTokenIfNeeded(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/[\s"]/u.test(trimmed)) {
+    return `"${trimmed.replace(/"/g, '""')}"`;
   }
-  return timestamp;
+  return trimmed;
 }
 
-function normalizePhraseWords(raw: string): string[] {
+export function tokenizeSearchQuery(value: string): string[] {
+  return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+}
+
+export function tokenizeSearchInput(value: string): string[] {
+  return tokenizeSearchQuery(value);
+}
+
+export function extractPhraseWords(raw: string): string[] {
   return unquoteSearchValue(raw)
     .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
     .trim()
@@ -111,72 +186,464 @@ function normalizePhraseWords(raw: string): string[] {
     .filter((word) => /[\p{L}\p{N}]/u.test(word));
 }
 
-function normalizeFtsPhrase(raw: string): string {
-  const words = normalizePhraseWords(raw);
+export function normalizeFtsPhrase(raw: string): string {
+  const words = extractPhraseWords(raw);
   return words.length ? `"${words.join(' ').replace(/"/g, '""')}"` : '';
 }
 
-function makeFtsQuery(terms: string[]): string {
+export function formatFtsColumnExpr(
+  target: FtsFieldTarget,
+  phrase: string,
+): string {
+  if (!phrase) return '';
+  if (target === 'title') return `title : ${phrase}`;
+  if (target === 'author') return `author : ${phrase}`;
+  if (target === 'content') return `{summary content} : ${phrase}`;
+  return phrase;
+}
+
+function daysInUtcMonth(year: number, monthZeroBased: number): number {
+  return new Date(Date.UTC(year, monthZeroBased + 1, 0)).getUTCDate();
+}
+
+function subtractCalendarDuration(
+  nowMs: number,
+  parts: {
+    years?: number;
+    months?: number;
+    weeks?: number;
+    days?: number;
+    hours?: number;
+    minutes?: number;
+    seconds?: number;
+  },
+): number {
+  const years = parts.years ?? 0;
+  const months = parts.months ?? 0;
+  const weeks = parts.weeks ?? 0;
+  const days = parts.days ?? 0;
+  const hours = parts.hours ?? 0;
+  const minutes = parts.minutes ?? 0;
+  const seconds = parts.seconds ?? 0;
+
+  if (years > 5000 || months > 60000 || weeks > 260000 || days > 2000000) {
+    throw new RangeError('Duration out of range');
+  }
+
+  let ts = nowMs;
+  if (years > 0 || months > 0) {
+    const base = new Date(ts);
+    const totalMonths =
+      base.getUTCFullYear() * 12 + base.getUTCMonth() - (years * 12 + months);
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonth = ((totalMonths % 12) + 12) % 12;
+    const clampedDay = Math.min(
+      base.getUTCDate(),
+      daysInUtcMonth(targetYear, targetMonth),
+    );
+    ts = Date.UTC(
+      targetYear,
+      targetMonth,
+      clampedDay,
+      base.getUTCHours(),
+      base.getUTCMinutes(),
+      base.getUTCSeconds(),
+      base.getUTCMilliseconds(),
+    );
+  }
+
+  const fixedOffsetMs =
+    (weeks * 7 + days) * 86_400_000 +
+    hours * 3_600_000 +
+    minutes * 60_000 +
+    seconds * 1_000;
+  const result = ts - fixedOffsetMs;
+  if (!Number.isFinite(result)) {
+    throw new RangeError('Duration out of range');
+  }
+  return result;
+}
+
+function tryParseRelativeDuration(raw: string, nowMs: number): number | null {
+  const shorthand = raw.match(/^(\d+)([hdwmy])$/i);
+  if (shorthand) {
+    const amount = Number.parseInt(shorthand[1], 10);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new RangeError('Zero duration');
+    }
+    const unit = shorthand[2].toLowerCase();
+    if (unit === 'h') return subtractCalendarDuration(nowMs, { hours: amount });
+    if (unit === 'd') return subtractCalendarDuration(nowMs, { days: amount });
+    if (unit === 'w') return subtractCalendarDuration(nowMs, { weeks: amount });
+    if (unit === 'm')
+      return subtractCalendarDuration(nowMs, { months: amount });
+    if (unit === 'y') return subtractCalendarDuration(nowMs, { years: amount });
+  }
+
+  if (/^P/i.test(raw)) {
+    const hasTimeSeparator = /T/i.test(raw);
+    const isoMatch = raw.match(
+      /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i,
+    );
+    if (!isoMatch) {
+      throw new RangeError('Invalid ISO duration');
+    }
+    const [
+      ,
+      yearsRaw,
+      monthsRaw,
+      weeksRaw,
+      daysRaw,
+      hoursRaw,
+      minutesRaw,
+      secondsRaw,
+    ] = isoMatch;
+    if (
+      hasTimeSeparator &&
+      hoursRaw === undefined &&
+      minutesRaw === undefined &&
+      secondsRaw === undefined
+    ) {
+      throw new RangeError('Empty time component in ISO duration');
+    }
+    if (
+      yearsRaw === undefined &&
+      monthsRaw === undefined &&
+      weeksRaw === undefined &&
+      daysRaw === undefined &&
+      hoursRaw === undefined &&
+      minutesRaw === undefined &&
+      secondsRaw === undefined
+    ) {
+      throw new RangeError('Empty ISO duration');
+    }
+    const years = yearsRaw ? Number.parseInt(yearsRaw, 10) : 0;
+    const months = monthsRaw ? Number.parseInt(monthsRaw, 10) : 0;
+    const weeks = weeksRaw ? Number.parseInt(weeksRaw, 10) : 0;
+    const days = daysRaw ? Number.parseInt(daysRaw, 10) : 0;
+    const hours = hoursRaw ? Number.parseInt(hoursRaw, 10) : 0;
+    const minutes = minutesRaw ? Number.parseInt(minutesRaw, 10) : 0;
+    const seconds = secondsRaw ? Number.parseInt(secondsRaw, 10) : 0;
+    if (years + months + weeks + days + hours + minutes + seconds <= 0) {
+      throw new RangeError('Zero ISO duration');
+    }
+    return subtractCalendarDuration(nowMs, {
+      years,
+      months,
+      weeks,
+      days,
+      hours,
+      minutes,
+      seconds,
+    });
+  }
+
+  return null;
+}
+
+const STRICT_ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const STRICT_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+export function parseDate(
+  value: string,
+  operator: 'before' | 'after' | 'date' = 'after',
+  now: number = Date.now(),
+): number {
+  const errorMessage = `${operator} must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)`;
+  let normalized = unquoteSearchValue(value);
+  if (!normalized) {
+    throw new SearchQueryError(errorMessage);
+  }
+
+  if (/^date:/i.test(normalized)) {
+    normalized = unquoteSearchValue(normalized.slice(5));
+  }
+  if (operator !== 'before' && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1).trim();
+  } else if (operator === 'before' && normalized.startsWith('/')) {
+    normalized = normalized.slice(1).trim();
+  }
+  if (!normalized || normalized.includes('/')) {
+    throw new SearchQueryError(errorMessage);
+  }
+
+  try {
+    const relative = tryParseRelativeDuration(normalized, now);
+    if (relative !== null) {
+      return relative;
+    }
+  } catch {
+    throw new SearchQueryError(errorMessage);
+  }
+
+  const dateOnlyMatch = normalized.match(STRICT_ISO_DATE_ONLY_RE);
+  if (dateOnlyMatch) {
+    const year = Number.parseInt(dateOnlyMatch[1], 10);
+    const month = Number.parseInt(dateOnlyMatch[2], 10);
+    const day = Number.parseInt(dateOnlyMatch[3], 10);
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > daysInUtcMonth(year, month - 1)
+    ) {
+      throw new SearchQueryError(errorMessage);
+    }
+    return Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  }
+
+  if (!STRICT_ISO_DATETIME_RE.test(normalized)) {
+    throw new SearchQueryError(errorMessage);
+  }
+
+  const timestamp = Date.parse(normalized);
+  if (!Number.isFinite(timestamp)) {
+    throw new SearchQueryError(errorMessage);
+  }
+  return timestamp;
+}
+
+export function normalizeDomainFilter(raw: string): string {
+  let cleaned = unquoteSearchValue(raw).trim().toLowerCase();
+  if (!cleaned) {
+    throw new SearchQueryError('domain requires a value');
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+    try {
+      cleaned = new URL(cleaned).hostname.toLowerCase();
+    } catch {
+      cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    }
+  }
+  cleaned = (cleaned.split(/[/?#]/)[0] ?? '').trim();
+  const atIndex = cleaned.lastIndexOf('@');
+  if (atIndex !== -1) {
+    cleaned = cleaned.slice(atIndex + 1);
+  }
+  cleaned = cleaned.replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
+  if (!cleaned || /\s/.test(cleaned) || !/[\p{L}\p{N}]/u.test(cleaned)) {
+    throw new SearchQueryError('domain must be a valid hostname');
+  }
+  return cleaned;
+}
+
+function compileFtsEntries(entries: FtsTokenEntry[]): {
+  text: string;
+  standaloneNegation: string | null;
+  positiveTerms: string[];
+} {
   const positiveParts: string[] = [];
-  const negatedPhrases: string[] = [];
+  const negatedExprs: string[] = [];
+  const positiveTerms: string[] = [];
   let pendingOr = false;
 
-  for (let i = 0; i < terms.length; i += 1) {
-    const token = terms[i];
-    if (token === 'NOT' && i + 1 < terms.length) {
-      const next = terms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-        const phrase = normalizeFtsPhrase(next);
-        if (phrase) negatedPhrases.push(phrase);
-      }
-      pendingOr = false;
-      continue;
-    }
-
-    if (token.startsWith('-') && token.length > 1) {
-      const phrase = normalizeFtsPhrase(token.slice(1));
-      if (phrase) negatedPhrases.push(phrase);
-      pendingOr = false;
-      continue;
-    }
-
-    if (token === 'OR') {
+  for (const entry of entries) {
+    if (entry.kind === 'or') {
       if (positiveParts.length > 0) {
         pendingOr = true;
       }
       continue;
     }
 
-    const phrase = normalizeFtsPhrase(token);
-    if (!phrase) continue;
+    const expr = formatFtsColumnExpr(entry.target, entry.phrase);
+    if (!expr) continue;
+
+    if (entry.negated) {
+      negatedExprs.push(expr);
+      pendingOr = false;
+      continue;
+    }
+
+    const joinedWords = entry.words.join(' ');
+    if (joinedWords && !positiveTerms.includes(joinedWords)) {
+      positiveTerms.push(joinedWords);
+    }
     if (pendingOr && positiveParts.length > 0) {
-      positiveParts.push('OR', phrase);
+      positiveParts.push('OR', expr);
     } else {
-      positiveParts.push(phrase);
+      positiveParts.push(expr);
     }
     pendingOr = false;
   }
 
   const positiveExpr = positiveParts.join(' ');
-  const negationExpr = negatedPhrases
-    .map((phrase) => `NOT ${phrase}`)
-    .join(' ');
-  if (!positiveExpr) return negationExpr;
-  if (!negationExpr) return positiveExpr;
+  const negationExpr = negatedExprs.map((expr) => `NOT ${expr}`).join(' ');
+
+  if (!positiveExpr) {
+    return {
+      text: negationExpr,
+      standaloneNegation: negatedExprs.length
+        ? negatedExprs.join(' OR ')
+        : null,
+      positiveTerms,
+    };
+  }
+  if (!negationExpr) {
+    return { text: positiveExpr, standaloneNegation: null, positiveTerms };
+  }
   const wrappedPositive = positiveParts.includes('OR')
     ? `(${positiveExpr})`
     : positiveExpr;
-  return `${wrappedPositive} ${negationExpr}`;
+  return {
+    text: `${wrappedPositive} ${negationExpr}`,
+    standaloneNegation: null,
+    positiveTerms,
+  };
 }
 
+/**
+ * Extracts a quote-safe standalone FTS5 negation expression when `ftsText`
+ * contains only `NOT ...` clauses, preserving literal `NOT` inside double quotes
+ * (e.g. `NOT "do NOT merge"` -> `"do NOT merge"`).
+ */
 export function extractStandaloneNegation(ftsText: string): string | null {
   if (!ftsText.startsWith('NOT ')) return null;
-  const phrases = ftsText
-    .split(/\bNOT\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return phrases.length ? phrases.join(' OR ') : null;
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < ftsText.length; i += 1) {
+    const ch = ftsText[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (
+      !inQuotes &&
+      (i === 0 || /\s/.test(ftsText[i - 1])) &&
+      ftsText.slice(i, i + 4) === 'NOT '
+    ) {
+      const trimmed = current.trim();
+      if (trimmed) parts.push(trimmed);
+      current = '';
+      i += 3;
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail) parts.push(tail);
+  return parts.length ? parts.join(' OR ') : null;
+}
+
+export const extractStandaloneNegationFromFts = extractStandaloneNegation;
+
+function pushFilterValue(
+  filters: SearchFilters,
+  key: keyof SearchFilters,
+  value: string,
+): void {
+  const existing = filters[key] as string[] | undefined;
+  if (existing) {
+    existing.push(value);
+  } else {
+    (filters as Record<string, unknown>)[key] = [value];
+  }
+}
+
+function applyDateOperator(
+  filters: SearchFilters,
+  rawValue: string,
+  negated: boolean,
+  now: number,
+): void {
+  if (negated) {
+    throw new SearchQueryError('Date filters do not support negation');
+  }
+  const value = unquoteSearchValue(rawValue);
+  if (!value) {
+    throw new SearchQueryError('date requires a value');
+  }
+  const slashIndex = value.indexOf('/');
+  if (slashIndex !== -1) {
+    const startPart = value.slice(0, slashIndex).trim();
+    const endPart = value.slice(slashIndex + 1).trim();
+    if (!startPart && !endPart) {
+      throw new SearchQueryError(
+        'date must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)',
+      );
+    }
+    if (startPart) {
+      filters.after = parseDate(startPart, 'date', now);
+    } else {
+      delete filters.after;
+    }
+    if (endPart) {
+      filters.before = parseDate(endPart, 'date', now);
+    } else {
+      delete filters.before;
+    }
+    return;
+  }
+
+  const exactDayMatch = value.match(STRICT_ISO_DATE_ONLY_RE);
+  if (exactDayMatch) {
+    const startOfDay = parseDate(value, 'date', now);
+    filters.after = startOfDay;
+    filters.before = startOfDay + 86_400_000;
+    return;
+  }
+
+  filters.after = parseDate(value, 'date', now);
+  delete filters.before;
+}
+
+function parseStateTokenValues(rawValue: string): ExplicitSearchStateFilter[] {
+  const unquoted = unquoteSearchValue(rawValue);
+  if (!unquoted) {
+    throw new SearchQueryError('is requires a value');
+  }
+  const rawParts = unquoted.toLowerCase().split(',');
+  const states: ExplicitSearchStateFilter[] = [];
+  for (const rawPart of rawParts) {
+    const state = rawPart.trim();
+    if (!state) {
+      throw new SearchQueryError('is requires a value');
+    }
+    if (!isExplicitSearchStateFilter(state)) {
+      throw new SearchQueryError(`Unsupported is:${state} filter`);
+    }
+    states.push(state);
+  }
+  return states;
+}
+
+function clearStateFilters(filters: SearchFilters): void {
+  delete filters.unread;
+  delete filters.read;
+  delete filters.saved;
+  delete filters.hidden;
+  delete filters.excludeHidden;
+  delete filters.rejected;
+}
+
+function applyRecognizedStateFilter(
+  filters: SearchFilters,
+  state: ExplicitSearchStateFilter,
+  negated: boolean,
+): void {
+  if (negated) {
+    if (state === 'unread') {
+      clearStateFilters(filters);
+      filters.read = true;
+      return;
+    }
+    if (state === 'read') {
+      clearStateFilters(filters);
+      filters.unread = true;
+      return;
+    }
+    if (state === 'hidden') {
+      clearStateFilters(filters);
+      filters.excludeHidden = true;
+      return;
+    }
+    throw new SearchQueryError(`Unsupported -is:${state} filter`);
+  }
+  clearStateFilters(filters);
+  filters[state] = true;
 }
 
 export function normalizeFtsSearchQuery(
@@ -189,18 +656,97 @@ export function normalizeFtsSearchQuery(
       `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
     );
   }
-  const ftsQuery = makeFtsQuery(tokenizeSearchInput(query));
-  if (!ftsQuery) {
+
+  const tokens = tokenizeSearchInput(query);
+  const ftsEntries: FtsTokenEntry[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    let token = tokens[i];
+    let negated = false;
+
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const next = tokens[i + 1];
+      if (next !== 'OR' && next !== 'NOT') {
+        negated = true;
+        i += 1;
+        token = next;
+      } else {
+        continue;
+      }
+    } else if (token.startsWith('-') && token.length > 1) {
+      negated = true;
+      token = token.slice(1);
+    } else if (!negated && token === 'OR') {
+      ftsEntries.push({ kind: 'or' });
+      continue;
+    }
+
+    const opMatch = isQuotedToken(token)
+      ? null
+      : token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+    if (opMatch) {
+      const opName = opMatch[1].toLowerCase();
+      const opVal = unquoteSearchValue(opMatch[2]);
+      if (
+        opName === 'title' ||
+        opName === 'intitle' ||
+        opName === 'author' ||
+        opName === 'content' ||
+        opName === 'intext'
+      ) {
+        const words = extractPhraseWords(opVal);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (phrase) {
+          const target: FtsFieldTarget =
+            opName === 'title' || opName === 'intitle'
+              ? 'title'
+              : opName === 'author'
+                ? 'author'
+                : 'content';
+          ftsEntries.push({
+            kind: 'term',
+            target,
+            phrase,
+            words,
+            negated,
+          });
+        }
+        continue;
+      }
+    }
+
+    const words = extractPhraseWords(token);
+    const phrase = words.length
+      ? `"${words.join(' ').replace(/"/g, '""')}"`
+      : '';
+    if (phrase) {
+      ftsEntries.push({
+        kind: 'term',
+        target: 'all',
+        phrase,
+        words,
+        negated,
+      });
+    }
+  }
+
+  const compiled = compileFtsEntries(ftsEntries);
+  if (!compiled.text) {
     return { ftsQuery: '', standaloneNegation: null, emptyMatch: true };
   }
   return {
-    ftsQuery,
-    standaloneNegation: extractStandaloneNegation(ftsQuery),
+    ftsQuery: compiled.text,
+    standaloneNegation: compiled.standaloneNegation,
     emptyMatch: false,
   };
 }
 
-export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
+export function parseSearchQuery(
+  rawQuery: string,
+  options: { now?: number } = {},
+): ParsedSearchQuery {
   const query = rawQuery.trim();
   if (query.length > MAX_SEARCH_LENGTH) {
     throw new SearchQueryError(
@@ -208,180 +754,324 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
     );
   }
 
+  const now = options.now ?? Date.now();
   const filters: SearchFilters = {};
-  const textTerms: string[] = [];
+  const ftsEntries: FtsTokenEntry[] = [];
   const tokens = tokenizeSearchInput(query);
 
-  for (const token of tokens) {
-    const operator = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (!operator) {
-      textTerms.push(token);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const rawToken = tokens[i];
+
+    if (rawToken === 'OR') {
+      ftsEntries.push({ kind: 'or' });
+      continue;
+    }
+
+    let negated = false;
+    let candidate = rawToken;
+
+    if (rawToken === 'NOT') {
+      if (i + 1 < tokens.length) {
+        const next = tokens[i + 1];
+        if (next !== 'OR' && next !== 'NOT') {
+          negated = true;
+          i += 1;
+          candidate = next;
+          if (candidate.startsWith('-') && candidate.length > 1) {
+            candidate = candidate.slice(1);
+          }
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    } else if (rawToken.startsWith('-') && rawToken.length > 1) {
+      negated = true;
+      candidate = rawToken.slice(1);
+    }
+
+    const operator = isQuotedToken(candidate)
+      ? null
+      : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+
+    if (!operator || !KNOWN_OPERATORS.has(operator[1].toLowerCase())) {
+      const words = extractPhraseWords(candidate);
+      const phrase = words.length
+        ? `"${words.join(' ').replace(/"/g, '""')}"`
+        : '';
+      if (phrase) {
+        ftsEntries.push({
+          kind: 'term',
+          target: 'all',
+          phrase,
+          words,
+          negated,
+        });
+      }
       continue;
     }
 
     const name = operator[1].toLowerCase();
     const value = unquoteSearchValue(operator[2]);
-    if (!value) throw new SearchQueryError(`${name} requires a value`);
+    if (!value) {
+      throw new SearchQueryError(`${name} requires a value`);
+    }
 
     switch (name) {
       case 'feed':
       case 'from':
-        filters.feed = value;
+        if (negated) {
+          pushFilterValue(filters, 'excludeFeeds', value);
+        } else {
+          filters.feed = value;
+        }
         break;
       case 'category':
-        filters.category = value;
+        if (negated) {
+          pushFilterValue(filters, 'excludeCategories', value);
+        } else {
+          filters.category = value;
+        }
         break;
       case 'before':
-        filters.before = parseDate(value, 'before');
+        if (negated) {
+          throw new SearchQueryError('before filter does not support negation');
+        }
+        filters.before = parseDate(value, 'before', now);
         break;
       case 'after':
-        filters.after = parseDate(value, 'after');
+        if (negated) {
+          throw new SearchQueryError('after filter does not support negation');
+        }
+        filters.after = parseDate(value, 'after', now);
+        break;
+      case 'date':
+        applyDateOperator(filters, value, negated, now);
         break;
       case 'is': {
-        const states = value
-          .toLowerCase()
-          .split(',')
-          .map((item) => item.trim())
-          .filter(Boolean);
+        const states = parseStateTokenValues(operator[2]);
         for (const state of states) {
-          if (state === 'unread') filters.unread = true;
-          else if (state === 'read') filters.read = true;
-          else if (state === 'saved') filters.saved = true;
-          else if (state === 'hidden') filters.hidden = true;
-          else if (state === 'rejected') filters.rejected = true;
-          else throw new SearchQueryError(`Unsupported is:${state} filter`);
+          applyRecognizedStateFilter(filters, state, negated);
         }
         break;
       }
-      default:
-        // Unknown field syntax is searched as ordinary text rather than
-        // interpolated into SQL or FTS syntax.
-        textTerms.push(token);
+      case 'title':
+      case 'intitle': {
+        const words = extractPhraseWords(value);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (!phrase) {
+          throw new SearchQueryError(`${name} requires a searchable word`);
+        }
+        if (negated) pushFilterValue(filters, 'excludeTitle', value);
+        else pushFilterValue(filters, 'title', value);
+        ftsEntries.push({
+          kind: 'term',
+          target: 'title',
+          phrase,
+          words,
+          negated,
+        });
+        break;
+      }
+      case 'author': {
+        const words = extractPhraseWords(value);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (!phrase) {
+          throw new SearchQueryError('author requires a searchable word');
+        }
+        if (negated) pushFilterValue(filters, 'excludeAuthor', value);
+        else pushFilterValue(filters, 'author', value);
+        ftsEntries.push({
+          kind: 'term',
+          target: 'author',
+          phrase,
+          words,
+          negated,
+        });
+        break;
+      }
+      case 'content':
+      case 'intext': {
+        const words = extractPhraseWords(value);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (!phrase) {
+          throw new SearchQueryError(`${name} requires a searchable word`);
+        }
+        if (negated) pushFilterValue(filters, 'excludeContent', value);
+        else pushFilterValue(filters, 'content', value);
+        ftsEntries.push({
+          kind: 'term',
+          target: 'content',
+          phrase,
+          words,
+          negated,
+        });
+        break;
+      }
+      case 'url':
+      case 'inurl': {
+        const cleaned = value.trim();
+        if (!cleaned) {
+          throw new SearchQueryError(`${name} requires a value`);
+        }
+        if (negated) pushFilterValue(filters, 'excludeUrl', cleaned);
+        else pushFilterValue(filters, 'url', cleaned);
+        break;
+      }
+      case 'domain': {
+        const domain = normalizeDomainFilter(value);
+        if (negated) pushFilterValue(filters, 'excludeDomain', domain);
+        else filters.domain = [domain];
+        break;
+      }
     }
   }
 
-  const text = makeFtsQuery(textTerms);
-  const hasFilters = Object.values(filters).some(
-    (value) => value !== undefined,
-  );
-  if (query && !text && !hasFilters) {
+  const compiled = compileFtsEntries(ftsEntries);
+  const hasFilters = hasSearchFilters(filters);
+  if (query && !compiled.text && !hasFilters) {
     throw new SearchQueryError(EMPTY_SEARCH_QUERY_MESSAGE);
   }
 
-  return { text, filters, tokens };
-}
-
-export function extractTextTermsFromTokens(tokens: string[]): string[] {
-  const terms: string[] = [];
-  for (const token of tokens) {
-    const operator = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (operator && KNOWN_OPERATORS.has(operator[1].toLowerCase())) {
-      continue;
-    }
-    terms.push(token);
-  }
-  return terms;
-}
-
-function decodeBasicHtmlEntities(value: string): string {
-  return value
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_match, dec) => {
-      const code = Number(dec);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ' ';
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_match, hex) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ' ';
-    });
-}
-
-function stripHtmlAndFoldOfflineText(value: string): string {
-  return decodeBasicHtmlEntities(value.replace(/<[^>]*>/g, ' '))
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-export function matchesOfflineTextQuery(
-  tokens: string[],
-  rawHaystack: string,
-): boolean {
-  const terms = extractTextTermsFromTokens(tokens);
-  if (terms.length === 0) return true;
-
-  const normalizedHaystack = stripHtmlAndFoldOfflineText(rawHaystack)
-    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
-  const haystackPadded = ` ${normalizedHaystack} `;
-
-  const offlinePhraseWords = (raw: string): string[] =>
-    normalizePhraseWords(stripHtmlAndFoldOfflineText(unquoteSearchValue(raw)));
-
-  const phraseMatches = (raw: string): boolean => {
-    const words = offlinePhraseWords(raw).map((w) => w.toLowerCase());
-    if (words.length === 0) return false;
-    const target = words.join(' ');
-    return (
-      haystackPadded.includes(` ${target} `) ||
-      normalizedHaystack.includes(target)
-    );
+  return {
+    text: compiled.text,
+    standaloneNegation: compiled.standaloneNegation,
+    positiveTerms: compiled.positiveTerms,
+    ftsEntries,
+    filters,
+    tokens,
   };
-
-  const positiveGroups: string[][] = [];
-  const negatedPhrases: string[] = [];
-  let pendingOr = false;
-
-  for (let i = 0; i < terms.length; i += 1) {
-    const token = terms[i];
-    if (token === 'NOT' && i + 1 < terms.length) {
-      const next = terms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-        if (offlinePhraseWords(next).length > 0) negatedPhrases.push(next);
-      }
-      pendingOr = false;
-      continue;
-    }
-    if (token.startsWith('-') && token.length > 1) {
-      const stripped = token.slice(1);
-      if (offlinePhraseWords(stripped).length > 0) {
-        negatedPhrases.push(stripped);
-      }
-      pendingOr = false;
-      continue;
-    }
-    if (token === 'OR') {
-      if (positiveGroups.length > 0) pendingOr = true;
-      continue;
-    }
-    if (offlinePhraseWords(token).length === 0) continue;
-    if (pendingOr && positiveGroups.length > 0) {
-      positiveGroups[positiveGroups.length - 1].push(token);
-    } else {
-      positiveGroups.push([token]);
-    }
-    pendingOr = false;
-  }
-
-  for (const neg of negatedPhrases) {
-    if (phraseMatches(neg)) return false;
-  }
-  for (const group of positiveGroups) {
-    if (!group.some(phraseMatches)) return false;
-  }
-  return true;
 }
+
+export function hasSearchFilters(filters: SearchFilters): boolean {
+  return Object.values(filters).some((val) =>
+    Array.isArray(val) ? val.length > 0 : val !== undefined,
+  );
+}
+
+export function hasPositiveFts(
+  parsed: Pick<ParsedSearchQuery, 'text' | 'standaloneNegation'>,
+): boolean {
+  const standalone =
+    parsed.standaloneNegation !== undefined
+      ? parsed.standaloneNegation
+      : parsed.text
+        ? extractStandaloneNegation(parsed.text)
+        : null;
+  return Boolean(parsed.text && !standalone);
+}
+
+export function extractPositiveHighlightTerms(rawQuery: string): string[] {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = parseSearchQuery(trimmed);
+    return parsed.positiveTerms ?? [];
+  } catch {
+    const terms: string[] = [];
+    const tokens = tokenizeSearchInput(trimmed);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === 'OR') continue;
+      if (token === 'NOT') {
+        i += 1;
+        continue;
+      }
+      if (token.startsWith('-') && token.length > 1) continue;
+      const op = isQuotedToken(token)
+        ? null
+        : token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+      if (op) {
+        const name = op[1].toLowerCase();
+        if (
+          name === 'title' ||
+          name === 'intitle' ||
+          name === 'author' ||
+          name === 'content' ||
+          name === 'intext'
+        ) {
+          const words = extractPhraseWords(op[2]);
+          if (words.length) terms.push(words.join(' '));
+        } else if (!KNOWN_OPERATORS.has(name)) {
+          const words = extractPhraseWords(token);
+          if (words.length) terms.push(words.join(' '));
+        }
+        continue;
+      }
+      const words = extractPhraseWords(token);
+      if (words.length) terms.push(words.join(' '));
+    }
+    return [...new Set(terms)];
+  }
+}
+
+export function hasPositiveSearchTerms(
+  queryOrParsed:
+    string | Pick<ParsedSearchQuery, 'text' | 'standaloneNegation'>,
+): boolean {
+  if (typeof queryOrParsed !== 'string') {
+    return hasPositiveFts(queryOrParsed);
+  }
+  return extractPositiveHighlightTerms(queryOrParsed).length > 0;
+}
+
+export function hasSearchCriteria(
+  queryOrParsed: string | Pick<ParsedSearchQuery, 'text' | 'filters'>,
+): boolean {
+  if (typeof queryOrParsed !== 'string') {
+    return Boolean(
+      queryOrParsed.text || hasSearchFilters(queryOrParsed.filters),
+    );
+  }
+  const trimmed = queryOrParsed.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = parseSearchQuery(trimmed);
+    return Boolean(parsed.text || hasSearchFilters(parsed.filters));
+  } catch {
+    return true;
+  }
+}
+
+export function resolveSearchSort(
+  parsed: Pick<ParsedSearchQuery, 'text' | 'standaloneNegation'>,
+  requestedSort?: SearchSort,
+): SearchSort {
+  if (
+    requestedSort !== undefined &&
+    requestedSort !== 'recent' &&
+    requestedSort !== 'relevance'
+  ) {
+    throw new SearchQueryError('sort must be recent or relevance');
+  }
+  if (!hasPositiveSearchTerms(parsed)) {
+    return 'recent';
+  }
+  return requestedSort ?? 'relevance';
+}
+
+export function resolveEffectiveSearchSort(
+  rawQuery: string,
+  requestedSort?: string | null,
+): SearchSort {
+  if (!hasPositiveSearchTerms(rawQuery)) {
+    return 'recent';
+  }
+  return requestedSort === 'recent' ? 'recent' : 'relevance';
+}
+
+export const resolveClientSearchSort = resolveEffectiveSearchSort;
+
+/* =====================================================================
+   STATE FILTER CANONICALIZATION & PINNED SEARCH HELPERS
+   ===================================================================== */
 
 export function operatorForStateFilter(value: string): string {
   return (
@@ -390,67 +1080,272 @@ export function operatorForStateFilter(value: string): string {
   );
 }
 
-export function hasExplicitStateFilter(rawQuery: string): boolean {
+type AnalyzedQueryStateTokens = {
+  nonStateTokens: string[];
+  effectiveState: ExplicitSearchStateFilter | 'excludeHidden' | null;
+  sawValidStateToken: boolean;
+  hasInvalidStateToken: boolean;
+};
+
+function analyzeQueryStateTokens(rawQuery: string): AnalyzedQueryStateTokens {
   const tokens = tokenizeSearchInput(rawQuery);
-  return tokens.some(
-    (token) =>
-      !isQuotedToken(token) && EXPLICIT_STATE_TOKEN_PATTERN.test(token),
+  const nonStateTokens: string[] = [];
+  let effectiveState: ExplicitSearchStateFilter | 'excludeHidden' | null = null;
+  let sawValidStateToken = false;
+  let hasInvalidStateToken = false;
+
+  const applyStates = (
+    states: readonly ExplicitSearchStateFilter[],
+    negated: boolean,
+  ): void => {
+    for (const state of states) {
+      if (negated) {
+        if (state === 'unread') {
+          effectiveState = 'read';
+        } else if (state === 'read') {
+          effectiveState = 'unread';
+        } else if (state === 'hidden') {
+          effectiveState = 'excludeHidden';
+        } else {
+          throw new SearchQueryError(`Unsupported -is:${state} filter`);
+        }
+      } else {
+        effectiveState = state;
+      }
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (isQuotedToken(token)) {
+      nonStateTokens.push(token);
+      continue;
+    }
+
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const nextRaw = tokens[i + 1];
+      if (nextRaw !== 'OR' && nextRaw !== 'NOT' && !isQuotedToken(nextRaw)) {
+        const strippedNext =
+          nextRaw.startsWith('-') && nextRaw.length > 1
+            ? nextRaw.slice(1)
+            : nextRaw;
+        const nextMatch = strippedNext.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+        if (nextMatch && nextMatch[1].toLowerCase() === 'is') {
+          try {
+            const states = parseStateTokenValues(nextMatch[2]);
+            applyStates(states, true);
+            sawValidStateToken = true;
+            i += 1;
+            continue;
+          } catch {
+            hasInvalidStateToken = true;
+            nonStateTokens.push(token, nextRaw);
+            i += 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    const negatedPrefix = token.startsWith('-') && token.length > 1;
+    const candidate = negatedPrefix ? token.slice(1) : token;
+    const match = isQuotedToken(candidate)
+      ? null
+      : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+    if (match && match[1].toLowerCase() === 'is') {
+      try {
+        const states = parseStateTokenValues(match[2]);
+        applyStates(states, negatedPrefix);
+        sawValidStateToken = true;
+        continue;
+      } catch {
+        hasInvalidStateToken = true;
+        nonStateTokens.push(token);
+        continue;
+      }
+    }
+
+    nonStateTokens.push(token);
+  }
+
+  return {
+    nonStateTokens,
+    effectiveState,
+    sawValidStateToken,
+    hasInvalidStateToken,
+  };
+}
+
+export function extractSearchStateFilters(
+  rawQuery: string,
+): ExplicitSearchStateFilter[] {
+  const analyzed = analyzeQueryStateTokens(rawQuery);
+  if (
+    analyzed.hasInvalidStateToken ||
+    !analyzed.effectiveState ||
+    analyzed.effectiveState === 'excludeHidden'
+  ) {
+    return [];
+  }
+  return [analyzed.effectiveState];
+}
+
+export function hasExplicitStateFilter(rawQuery: string): boolean {
+  const analyzed = analyzeQueryStateTokens(rawQuery);
+  return (
+    !analyzed.hasInvalidStateToken &&
+    Boolean(
+      analyzed.effectiveState && analyzed.effectiveState !== 'excludeHidden',
+    )
   );
 }
+
+export function isReadOnlySearchQuery(rawQuery: string): boolean {
+  try {
+    const parsed = parseSearchQuery(rawQuery);
+    return Boolean(parsed.filters.read && !parsed.filters.unread);
+  } catch {
+    const analyzed = analyzeQueryStateTokens(rawQuery);
+    return !analyzed.hasInvalidStateToken && analyzed.effectiveState === 'read';
+  }
+}
+
+export function stripSearchStateFilters(rawQuery: string): string {
+  return analyzeQueryStateTokens(rawQuery).nonStateTokens.join(' ').trim();
+}
+
+export const stripUnquotedStateOperators = stripSearchStateFilters;
 
 export function splitPrimaryStateFilter(rawQuery: string): {
   textQuery: string;
   primaryFilter: SearchStateFilter;
 } {
-  const tokens = tokenizeSearchInput(rawQuery);
-  const remaining: string[] = [];
-  let primaryFilter: SearchStateFilter | null = null;
+  const trimmed = rawQuery.trim();
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return {
+      textQuery: trimmed,
+      primaryFilter: 'all',
+    };
+  }
+  if (analyzed.effectiveState === 'excludeHidden') {
+    return {
+      textQuery: [...analyzed.nonStateTokens, '-is:hidden']
+        .filter(Boolean)
+        .join(' ')
+        .trim(),
+      primaryFilter: 'all',
+    };
+  }
+  const primaryFilter: SearchStateFilter = analyzed.effectiveState ?? 'all';
+  return {
+    textQuery: analyzed.nonStateTokens.join(' ').trim(),
+    primaryFilter,
+  };
+}
 
-  for (const token of tokens) {
-    if (isQuotedToken(token)) {
-      remaining.push(token);
-      continue;
-    }
-    const match = token.match(SINGLE_STATE_TOKEN_PATTERN);
-    if (match) {
-      if (primaryFilter === null) {
-        primaryFilter = match[1].toLowerCase() as SearchStateFilter;
-      }
-      continue;
-    }
-    remaining.push(token);
+export type SplitSearchStateResult = {
+  textQuery: string;
+  activeFilter: SearchFilterPillValue | null;
+  stateFilters: ExplicitSearchStateFilter[];
+  valid: boolean;
+};
+
+export function splitSearchStateFilters(
+  rawQuery: string,
+): SplitSearchStateResult {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return {
+      textQuery: '',
+      activeFilter: 'all',
+      stateFilters: [],
+      valid: true,
+    };
   }
 
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return {
+      textQuery: trimmed,
+      activeFilter: null,
+      stateFilters: [],
+      valid: false,
+    };
+  }
+
+  if (analyzed.effectiveState === 'excludeHidden') {
+    return {
+      textQuery: [...analyzed.nonStateTokens, '-is:hidden']
+        .filter(Boolean)
+        .join(' ')
+        .trim(),
+      activeFilter: 'all',
+      stateFilters: [],
+      valid: true,
+    };
+  }
+
+  const activeState = analyzed.effectiveState;
+
   return {
-    textQuery: remaining.join(' ').trim(),
-    primaryFilter: primaryFilter ?? 'all',
+    textQuery: analyzed.nonStateTokens.join(' ').trim(),
+    activeFilter: activeState ?? 'all',
+    stateFilters: activeState ? [activeState] : [],
+    valid: true,
   };
 }
 
 export function canonicalizeSearchQuery(rawQuery: string): string {
-  const parsed = splitPrimaryStateFilter(rawQuery);
-  const operator = operatorForStateFilter(parsed.primaryFilter);
-  return [parsed.textQuery, operator].filter(Boolean).join(' ').trim();
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return '';
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return trimmed;
+  }
+  const stateToken =
+    analyzed.effectiveState === 'excludeHidden'
+      ? '-is:hidden'
+      : analyzed.effectiveState
+        ? `is:${analyzed.effectiveState}`
+        : '';
+
+  return [...analyzed.nonStateTokens, stateToken]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
 }
 
 export function buildSearchQuery(
   rawQuery: string,
-  activeFilter: SearchStateFilter = 'all',
+  activeFilter: SearchFilterPillValue | null = 'all',
 ): string {
+  const trimmed = rawQuery.trim();
+  if (activeFilter === null) {
+    return trimmed;
+  }
   const operator = operatorForStateFilter(activeFilter);
   if (!operator) {
-    return canonicalizeSearchQuery(rawQuery);
+    return canonicalizeSearchQuery(trimmed);
   }
-  const { textQuery } = splitPrimaryStateFilter(rawQuery);
-  return [textQuery, operator].filter(Boolean).join(' ').trim();
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  return [...analyzed.nonStateTokens, operator]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
 }
 
 export function buildPinnedSearchQuery(rawQuery: string): string {
-  if (!rawQuery.trim()) return '';
-  if (hasExplicitStateFilter(rawQuery)) {
-    return canonicalizeSearchQuery(rawQuery);
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return '';
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return trimmed;
   }
-  return buildSearchQuery(rawQuery, 'unread');
+  if (analyzed.effectiveState && analyzed.effectiveState !== 'excludeHidden') {
+    return canonicalizeSearchQuery(trimmed);
+  }
+  return buildSearchQuery(trimmed, 'unread');
 }
 
 export function buildPinnedSearchHref(search: {
@@ -463,53 +1358,6 @@ export function buildPinnedSearchHref(search: {
   return `/search?${params.toString()}`;
 }
 
-export function hasPositiveSearchTerms(rawQuery: string): boolean {
-  const tokens = tokenizeSearchInput(rawQuery);
-  const textTerms: string[] = [];
-
-  for (const token of tokens) {
-    if (!isQuotedToken(token)) {
-      const operatorMatch = token.match(SUPPORTED_FILTER_OPERATOR_PATTERN);
-      if (operatorMatch && unquoteSearchValue(operatorMatch[1])) {
-        continue;
-      }
-    }
-    textTerms.push(token);
-  }
-
-  for (let i = 0; i < textTerms.length; i += 1) {
-    const token = textTerms[i];
-    if (token === 'NOT' && i + 1 < textTerms.length) {
-      const next = textTerms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-      }
-      continue;
-    }
-    if (token.startsWith('-') && token.length > 1) {
-      continue;
-    }
-    if (token === 'OR') {
-      continue;
-    }
-    if (/[\p{L}\p{N}]/u.test(unquoteSearchValue(token))) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-export function resolveClientSearchSort(
-  rawQuery: string,
-  rawSort?: string | null,
-): SearchSort {
-  if (!hasPositiveSearchTerms(rawQuery)) {
-    return 'recent';
-  }
-  return rawSort === 'recent' ? 'recent' : 'relevance';
-}
-
 export function findActiveSavedSearchId(
   searches: readonly SavedSearchQueryTarget[],
   current: { query: string; sort?: string | null },
@@ -520,11 +1368,11 @@ export function findActiveSavedSearchId(
   const currentCanonical = canonicalizeSearchQuery(rawQuery);
   if (!currentCanonical) return null;
 
-  const currentSort = resolveClientSearchSort(rawQuery, current.sort);
+  const currentSort = resolveEffectiveSearchSort(rawQuery, current.sort);
 
   const exactMatch = searches.find(
     (search) =>
-      resolveClientSearchSort(search.query, search.sort) === currentSort &&
+      resolveEffectiveSearchSort(search.query, search.sort) === currentSort &&
       canonicalizeSearchQuery(search.query) === currentCanonical,
   );
   if (exactMatch) {
@@ -533,11 +1381,13 @@ export function findActiveSavedSearchId(
 
   const unscopedFallbackMatch = searches.find((search) => {
     if (hasExplicitStateFilter(search.query)) return false;
-    if (resolveClientSearchSort(search.query, search.sort) !== currentSort) {
+    if (resolveEffectiveSearchSort(search.query, search.sort) !== currentSort) {
       return false;
     }
     const storedCanonical = canonicalizeSearchQuery(search.query);
-    const unreadCanonical = buildPinnedSearchQuery(search.query);
+    const unreadCanonical = canonicalizeSearchQuery(
+      buildPinnedSearchQuery(search.query),
+    );
     return (
       currentCanonical === unreadCanonical ||
       currentCanonical === storedCanonical
@@ -581,14 +1431,43 @@ export function applyMatchCountDelta(
   return Math.max(0, currentTotal + delta);
 }
 
+export function buildSearchOriginUrl(
+  rawQuery: string,
+  requestedSort?: string | null,
+): string {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return '/search';
+  const params = new URLSearchParams();
+  params.set('q', trimmed);
+  params.set('sort', resolveClientSearchSort(trimmed, requestedSort));
+  return `/search?${params.toString()}`;
+}
+
+export function isHistoryStream(options: {
+  historyOnly?: boolean;
+  pathname?: string;
+  loadMoreSearchParams?: Record<string, string>;
+}): boolean {
+  return Boolean(
+    options.historyOnly ||
+    options.loadMoreSearchParams?.history === '1' ||
+    options.pathname === '/history',
+  );
+}
+
 export function isUnreadOnlyStream(options: {
   unreadOnly?: boolean;
   savedOnly?: boolean;
+  historyOnly?: boolean;
   feedbackMode?: 'standard' | 'boost';
   pathname?: string;
   loadMoreSearchParams?: Record<string, string>;
 }): boolean {
-  if (options.savedOnly || options.feedbackMode === 'boost') {
+  if (
+    options.savedOnly ||
+    options.historyOnly ||
+    options.feedbackMode === 'boost'
+  ) {
     return false;
   }
   return Boolean(
@@ -600,17 +1479,29 @@ export function isUnreadOnlyStream(options: {
 
 export function shouldRemoveArticleFromStream(
   action: string,
-  options: { unreadOnly?: boolean; savedOnly?: boolean },
+  options: StreamRemovalOptions = {},
 ): boolean {
-  if (options.savedOnly) {
-    return action === 'unsave';
-  }
-  return (
-    action === 'hide' ||
-    action === 'thumbs_down' ||
-    action === 'boost' ||
-    (action === 'read' && Boolean(options.unreadOnly))
+  const effectiveRemoveOnUnsave = Boolean(
+    options.savedOnly || options.removeOnUnsave,
   );
+  const isRestoreAction = action === 'restore' || action === 'unhide';
+
+  if (options.historyOnly) {
+    return action === 'unread' || action === 'hide' || action === 'thumbs_down';
+  }
+  if (action === 'unsave' && effectiveRemoveOnUnsave) {
+    return true;
+  }
+  if (options.removeOnRestore && (isRestoreAction || action === 'boost')) {
+    return true;
+  }
+  if (action === 'read' && options.unreadOnly && !options.savedOnly) {
+    return true;
+  }
+  if (options.savedOnly || options.keepHiddenCards) {
+    return false;
+  }
+  return action === 'hide' || action === 'thumbs_down' || action === 'boost';
 }
 
 export function shouldRemoveOfflineUpdatedArticle(
@@ -618,13 +1509,1385 @@ export function shouldRemoveOfflineUpdatedArticle(
     read?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_on_open?: boolean | null;
+    hidden_by_open?: boolean | null;
     thumbs_down?: boolean | null;
+    rejected?: boolean | null;
   },
-  options: { unreadOnly?: boolean; savedOnly?: boolean },
+  options: StreamRemovalOptions & {
+    wasHiddenOrRejected?: boolean;
+  } = {},
 ): boolean {
+  if (options.historyOnly) {
+    const isRejected = Boolean(updated.thumbs_down || updated.rejected);
+    const isPureHideOnOpen = Boolean(
+      updated.hide_on_open || updated.hidden_by_open,
+    );
+    return (
+      !updated.read ||
+      isRejected ||
+      Boolean(updated.hidden && !isPureHideOnOpen)
+    );
+  }
+
+  const effectiveRemoveOnUnsave = Boolean(
+    options.savedOnly || options.removeOnUnsave,
+  );
+  const isNowHiddenOrRejected = Boolean(
+    updated.hidden || updated.thumbs_down || updated.rejected,
+  );
+  const becameRestored = Boolean(
+    options.wasHiddenOrRejected && !isNowHiddenOrRejected,
+  );
+
   return Boolean(
-    (!options.savedOnly && (updated.hidden || updated.thumbs_down)) ||
-    (options.savedOnly && !updated.saved) ||
+    (!options.savedOnly && !options.keepHiddenCards && isNowHiddenOrRejected) ||
+    (effectiveRemoveOnUnsave && !updated.saved) ||
+    (options.removeOnRestore && becameRestored) ||
     (options.unreadOnly && !options.savedOnly && updated.read),
   );
+}
+
+/* =====================================================================
+   CLIENT TWO-WAY TOOLBAR SYNC & AUTOCOMPLETE HELPERS
+   ===================================================================== */
+
+export type FeedPickerOption = {
+  id: string;
+  title: string;
+  category?: string | null;
+};
+
+export type DerivedSearchToolbarState = {
+  stateFilter: SearchStateFilterValue;
+  scope: SearchScope;
+  feedValue: string;
+  categoryValue: string;
+  datePreset: SearchDatePresetValue;
+  activeFilterCount: number;
+};
+
+function isUnquotedOperatorToken(
+  token: string,
+): { negated: boolean; name: string; rawValue: string; value: string } | null {
+  if (isQuotedToken(token)) {
+    return null;
+  }
+  let negated = false;
+  let rest = token;
+  if (rest.startsWith('-') && rest.length > 1) {
+    negated = true;
+    rest = rest.slice(1);
+  }
+  const match = rest.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+  if (!match) return null;
+  const name = match[1].toLowerCase();
+  if (!KNOWN_OPERATORS.has(name)) return null;
+  return {
+    negated,
+    name,
+    rawValue: match[2],
+    value: unquoteSearchValue(match[2]),
+  };
+}
+
+function normalizeDatePresetToken(
+  name: string,
+  value: string,
+): SearchDatePresetValue {
+  const lower = value.trim().toLowerCase();
+  if (!lower) return '';
+  if (name === 'before') return 'custom';
+  const stripped =
+    name === 'date' && lower.endsWith('/') ? lower.slice(0, -1) : lower;
+  if (name === 'date' && stripped.includes('/')) return 'custom';
+  if (
+    stripped === '24h' ||
+    stripped === '1d' ||
+    stripped === 'p1d' ||
+    stripped === 'pt24h'
+  ) {
+    return '24h';
+  }
+  if (stripped === '7d' || stripped === '1w' || stripped === 'p1w') {
+    return '7d';
+  }
+  if (stripped === '30d' || stripped === '1m' || stripped === 'p1m') {
+    return '30d';
+  }
+  if (stripped === '365d' || stripped === '1y' || stripped === 'p1y') {
+    return 'P1Y';
+  }
+  return 'custom';
+}
+
+function scopeFromOperatorName(name: string): SearchScope | null {
+  if (name === 'title' || name === 'intitle') return 'title';
+  if (name === 'content' || name === 'intext') return 'content';
+  if (name === 'author') return 'author';
+  if (name === 'domain') return 'domain';
+  if (name === 'url' || name === 'inurl') return 'url';
+  return null;
+}
+
+export function resolveMatchedFeedOption(
+  rawFeedTokenValue: string,
+  feeds: readonly FeedPickerOption[],
+): string {
+  const needle = rawFeedTokenValue.trim().toLowerCase();
+  if (!needle) return '';
+  const exact = feeds.find(
+    (feed) =>
+      feed.id.trim().toLowerCase() === needle ||
+      feed.title.trim().toLowerCase() === needle,
+  );
+  if (exact) return exact.title || exact.id;
+  const partial = feeds.find((feed) =>
+    feed.title.toLowerCase().includes(needle),
+  );
+  return partial ? partial.title || partial.id : rawFeedTokenValue.trim();
+}
+
+export function resolveMatchedCategoryOption(
+  rawCategoryValue: string,
+  categories: readonly string[],
+): string {
+  const needle = rawCategoryValue.trim().toLowerCase();
+  if (!needle) return '';
+  const exact = categories.find((cat) => cat.trim().toLowerCase() === needle);
+  return exact ?? rawCategoryValue.trim();
+}
+
+export function deriveToolbarStateFromQuery(
+  rawQuery: string,
+  feeds: readonly FeedPickerOption[] = [],
+  categories: readonly string[] = [],
+): DerivedSearchToolbarState {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const analyzedStates = analyzeQueryStateTokens(rawQuery);
+  let feedValue = '';
+  let categoryValue = '';
+  let afterPreset: SearchDatePresetValue = '';
+  let hasBeforeBound = false;
+  const positiveScopes = new Set<SearchScope>();
+  let hasExclusions = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === 'OR') continue;
+    if (token === 'NOT') {
+      if (i + 1 < tokens.length) {
+        const nextOp = isUnquotedOperatorToken(tokens[i + 1]);
+        if (nextOp && nextOp.name === 'is') {
+          i += 1;
+          continue;
+        }
+      }
+      hasExclusions = true;
+      i += 1;
+      continue;
+    }
+    const op = isUnquotedOperatorToken(token);
+    if (!op) {
+      if (token.startsWith('-') && token.length > 1) {
+        hasExclusions = true;
+      } else {
+        positiveScopes.add('all');
+      }
+      continue;
+    }
+
+    if (op.name === 'is') {
+      if (op.negated && analyzedStates.effectiveState === 'excludeHidden') {
+        hasExclusions = true;
+      }
+      continue;
+    }
+
+    if (op.negated) {
+      hasExclusions = true;
+      continue;
+    }
+
+    if (op.name === 'feed' || op.name === 'from') {
+      if (op.value) {
+        feedValue = resolveMatchedFeedOption(op.value, feeds);
+      }
+      continue;
+    }
+
+    if (op.name === 'category') {
+      if (op.value) {
+        categoryValue = resolveMatchedCategoryOption(op.value, categories);
+      }
+      continue;
+    }
+
+    if (op.name === 'after') {
+      const detected = normalizeDatePresetToken('after', op.value);
+      if (detected) {
+        afterPreset = detected;
+      }
+      continue;
+    }
+
+    if (op.name === 'before') {
+      if (op.value.trim()) {
+        hasBeforeBound = true;
+      }
+      continue;
+    }
+
+    if (op.name === 'date') {
+      const trimmedVal = op.value.trim();
+      if (!trimmedVal) continue;
+      const slashIndex = trimmedVal.indexOf('/');
+      if (slashIndex !== -1) {
+        const startPart = trimmedVal.slice(0, slashIndex).trim();
+        const endPart = trimmedVal.slice(slashIndex + 1).trim();
+        if (!startPart && !endPart) {
+          afterPreset = 'custom';
+        } else {
+          afterPreset = startPart
+            ? normalizeDatePresetToken('after', startPart)
+            : '';
+          hasBeforeBound = Boolean(endPart);
+        }
+      } else if (STRICT_ISO_DATE_ONLY_RE.test(trimmedVal)) {
+        afterPreset = 'custom';
+        hasBeforeBound = true;
+      } else {
+        afterPreset = normalizeDatePresetToken('after', trimmedVal);
+        hasBeforeBound = false;
+      }
+      continue;
+    }
+
+    const opScope = scopeFromOperatorName(op.name);
+    if (opScope) {
+      positiveScopes.add(opScope);
+    }
+  }
+
+  const datePreset: SearchDatePresetValue = hasBeforeBound
+    ? 'custom'
+    : afterPreset;
+
+  const stateFilter: SearchStateFilterValue =
+    analyzedStates.effectiveState &&
+    analyzedStates.effectiveState !== 'excludeHidden'
+      ? analyzedStates.effectiveState
+      : 'all';
+
+  let scope: SearchScope = 'all';
+  if (positiveScopes.size === 1) {
+    const [only] = positiveScopes;
+    scope = only;
+  }
+
+  let activeFilterCount = 0;
+  if (stateFilter !== 'all') activeFilterCount += 1;
+  if (scope !== 'all') activeFilterCount += 1;
+  if (feedValue) activeFilterCount += 1;
+  if (categoryValue) activeFilterCount += 1;
+  if (datePreset) activeFilterCount += 1;
+  if (hasExclusions) activeFilterCount += 1;
+
+  return {
+    stateFilter,
+    scope,
+    feedValue,
+    categoryValue,
+    datePreset,
+    activeFilterCount,
+  };
+}
+
+export function setQueryStateFilter(
+  rawQuery: string,
+  nextState: SearchStateFilterValue,
+): string {
+  if (nextState === 'all') {
+    return stripSearchStateFilters(rawQuery);
+  }
+  return buildSearchQuery(rawQuery, nextState);
+}
+
+export function setQueryFeedFilter(rawQuery: string, nextFeed: string): string {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  for (const token of tokens) {
+    const op = isUnquotedOperatorToken(token);
+    if (op && !op.negated && (op.name === 'feed' || op.name === 'from')) {
+      continue;
+    }
+    kept.push(token);
+  }
+  const trimmed = nextFeed.trim();
+  if (trimmed) {
+    kept.push(`feed:${quoteSearchTokenIfNeeded(trimmed)}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function toggleQueryFeedExclusion(
+  rawQuery: string,
+  feedLabel: string,
+): string {
+  const targetLower = feedLabel.trim().toLowerCase();
+  if (!targetLower) return rawQuery.trim();
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  let removedExclusion = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const nextOp = isUnquotedOperatorToken(tokens[i + 1]);
+      if (
+        nextOp &&
+        (nextOp.name === 'feed' || nextOp.name === 'from') &&
+        nextOp.value.trim().toLowerCase() === targetLower
+      ) {
+        removedExclusion = true;
+        i += 1;
+        continue;
+      }
+    }
+    const op = isUnquotedOperatorToken(token);
+    if (
+      op &&
+      (op.name === 'feed' || op.name === 'from') &&
+      op.value.trim().toLowerCase() === targetLower
+    ) {
+      if (op.negated) {
+        removedExclusion = true;
+      }
+      continue;
+    }
+    kept.push(token);
+  }
+
+  if (!removedExclusion) {
+    kept.push(`-feed:${quoteSearchTokenIfNeeded(feedLabel.trim())}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function setQueryCategoryFilter(
+  rawQuery: string,
+  nextCategory: string,
+): string {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  for (const token of tokens) {
+    const op = isUnquotedOperatorToken(token);
+    if (op && !op.negated && op.name === 'category') {
+      continue;
+    }
+    kept.push(token);
+  }
+  const trimmed = nextCategory.trim();
+  if (trimmed) {
+    kept.push(`category:${quoteSearchTokenIfNeeded(trimmed)}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function setQueryDatePreset(
+  rawQuery: string,
+  preset: Exclude<SearchDatePresetValue, 'custom'>,
+): string {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  for (const token of tokens) {
+    const op = isUnquotedOperatorToken(token);
+    if (
+      op &&
+      !op.negated &&
+      (op.name === 'after' || op.name === 'before' || op.name === 'date')
+    ) {
+      continue;
+    }
+    kept.push(token);
+  }
+  if (preset) {
+    kept.push(`after:${preset}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function setQueryScope(
+  rawQuery: string,
+  nextScope: SearchScope,
+): { query: string; hasCompleteSearchTerm: boolean } {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const updated: string[] = [];
+  let rewroteAnyTerm = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === 'OR') {
+      updated.push(token);
+      continue;
+    }
+    if (token === 'NOT') {
+      updated.push(token);
+      if (i + 1 < tokens.length) {
+        i += 1;
+        updated.push(tokens[i]);
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1) {
+      updated.push(token);
+      continue;
+    }
+
+    const op = isUnquotedOperatorToken(token);
+    if (op) {
+      const opScope = scopeFromOperatorName(op.name);
+      if (opScope) {
+        if (!op.value) {
+          continue;
+        }
+        rewroteAnyTerm = true;
+        const formattedVal = quoteSearchTokenIfNeeded(op.value);
+        updated.push(
+          nextScope === 'all' ? formattedVal : `${nextScope}:${formattedVal}`,
+        );
+        continue;
+      }
+      updated.push(token);
+      continue;
+    }
+
+    rewroteAnyTerm = true;
+    if (nextScope === 'all') {
+      updated.push(token);
+    } else {
+      const cleanVal = unquoteSearchValue(token);
+      updated.push(`${nextScope}:${quoteSearchTokenIfNeeded(cleanVal)}`);
+    }
+  }
+
+  if (!rewroteAnyTerm && nextScope !== 'all') {
+    updated.push(`${nextScope}:`);
+    return {
+      query: updated.join(' ').trim(),
+      hasCompleteSearchTerm: false,
+    };
+  }
+
+  return {
+    query: updated.join(' ').trim(),
+    hasCompleteSearchTerm: true,
+  };
+}
+
+export function stripIncompleteTrailingOperators(rawQuery: string): string {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept = tokens.filter((token) => {
+    if (token === 'NOT') return false;
+    const op = isUnquotedOperatorToken(token);
+    if (op && !op.value) return false;
+    return true;
+  });
+  return kept.join(' ').trim();
+}
+
+export type SearchOperatorSuggestion = {
+  label: string;
+  insertText: string;
+  description: string;
+  complete: boolean;
+};
+
+const BASE_OPERATOR_SUGGESTIONS: ReadonlyArray<{
+  operator: string;
+  description: string;
+  complete?: boolean;
+}> = [
+  { operator: 'title:', description: 'Match words in article title' },
+  { operator: 'author:', description: 'Match article author' },
+  { operator: 'content:', description: 'Match article summary or body text' },
+  { operator: 'domain:', description: 'Match publisher domain' },
+  { operator: 'url:', description: 'Match URL substring' },
+  { operator: 'feed:', description: 'Filter by feed name or URL' },
+  { operator: 'category:', description: 'Filter by feed or article category' },
+  {
+    operator: 'after:7d',
+    description: 'Published in the last 7 days',
+    complete: true,
+  },
+  {
+    operator: 'after:24h',
+    description: 'Published in the last 24 hours',
+    complete: true,
+  },
+  {
+    operator: 'after:30d',
+    description: 'Published in the last 30 days',
+    complete: true,
+  },
+  {
+    operator: 'date:P1W/',
+    description: 'Rolling ISO 1-week interval',
+    complete: true,
+  },
+  { operator: 'is:unread', description: 'Only unread stories', complete: true },
+  { operator: 'is:saved', description: 'Only saved stories', complete: true },
+  { operator: 'is:read', description: 'Only read stories', complete: true },
+  { operator: '-author:', description: 'Exclude an author' },
+  { operator: '-domain:', description: 'Exclude a domain' },
+  { operator: '-feed:', description: 'Exclude a feed' },
+  { operator: '-category:', description: 'Exclude a category' },
+];
+
+export function findActiveTokenBounds(
+  rawQuery: string,
+  cursorIndex: number,
+): { start: number; end: number; token: string } {
+  const clamped = Math.max(0, Math.min(cursorIndex, rawQuery.length));
+  let inQuotes = false;
+  let start = 0;
+  for (let i = 0; i < clamped; i += 1) {
+    const ch = rawQuery[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      start = i + 1;
+    }
+  }
+
+  let end = clamped;
+  while (end < rawQuery.length) {
+    const ch = rawQuery[end];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      break;
+    }
+    end += 1;
+  }
+
+  return {
+    start,
+    end,
+    token: rawQuery.slice(start, end),
+  };
+}
+
+export function getSearchOperatorSuggestions(
+  rawQuery: string,
+  cursorIndex: number,
+  feeds: readonly FeedPickerOption[] = [],
+  categories: readonly string[] = [],
+  maxResults = 8,
+): SearchOperatorSuggestion[] {
+  const { token } = findActiveTokenBounds(rawQuery, cursorIndex);
+  const lower = token.toLowerCase();
+  const negatedPrefix = lower.startsWith('-') ? '-' : '';
+  const bareLower = negatedPrefix ? lower.slice(1) : lower;
+
+  const opMatch = bareLower.match(/^([a-z_]+):(.*)$/);
+  if (opMatch) {
+    const opName = opMatch[1];
+    const partialVal = unquoteSearchValue(
+      (negatedPrefix ? token.slice(1) : token).slice(opName.length + 1),
+    ).toLowerCase();
+
+    if (opName === 'feed' || opName === 'from') {
+      return feeds
+        .filter(
+          (f) =>
+            f.title.trim() &&
+            (!partialVal || f.title.toLowerCase().includes(partialVal)),
+        )
+        .slice(0, maxResults)
+        .map((f) => {
+          const insertText = `${negatedPrefix}${opName}:${quoteSearchTokenIfNeeded(f.title.trim())}`;
+          return {
+            label: insertText,
+            insertText,
+            description: negatedPrefix
+              ? `Exclude ${f.title}`
+              : `Filter to ${f.title}`,
+            complete: true,
+          };
+        });
+    }
+
+    if (opName === 'category') {
+      return categories
+        .filter((cat) => !partialVal || cat.toLowerCase().includes(partialVal))
+        .slice(0, maxResults)
+        .map((cat) => {
+          const insertText = `${negatedPrefix}category:${quoteSearchTokenIfNeeded(cat)}`;
+          return {
+            label: insertText,
+            insertText,
+            description: negatedPrefix
+              ? `Exclude ${cat} category`
+              : `Filter to ${cat} category`,
+            complete: true,
+          };
+        });
+    }
+
+    if (!negatedPrefix && opName === 'is') {
+      const states = [
+        { val: 'unread', desc: 'Unread stories' },
+        { val: 'saved', desc: 'Saved bookmarks' },
+        { val: 'read', desc: 'Read stories' },
+        { val: 'hidden', desc: 'Hidden stories' },
+        { val: 'rejected', desc: 'Disliked / rejected stories' },
+      ];
+      return states
+        .filter((s) => !partialVal || s.val.startsWith(partialVal))
+        .slice(0, maxResults)
+        .map((s) => ({
+          label: `is:${s.val}`,
+          insertText: `is:${s.val}`,
+          description: s.desc,
+          complete: true,
+        }));
+    }
+
+    if (!negatedPrefix && (opName === 'after' || opName === 'date')) {
+      const presets =
+        opName === 'date'
+          ? [
+              { val: 'P1D/', desc: 'Last 24 hours (ISO interval)' },
+              { val: 'P1W/', desc: 'Last 7 days (ISO interval)' },
+              { val: 'P1M/', desc: 'Last month (ISO interval)' },
+              { val: 'P1Y/', desc: 'Last year (ISO interval)' },
+            ]
+          : [
+              { val: '24h', desc: 'Last 24 hours' },
+              { val: '7d', desc: 'Last 7 days' },
+              { val: '30d', desc: 'Last 30 days' },
+              { val: 'P1W', desc: 'Past 1 week (ISO)' },
+              { val: 'P1M', desc: 'Past 1 month (ISO)' },
+              { val: 'P1Y', desc: 'Past 1 year (ISO)' },
+            ];
+      return presets
+        .filter(
+          (p) => !partialVal || p.val.toLowerCase().startsWith(partialVal),
+        )
+        .slice(0, maxResults)
+        .map((p) => ({
+          label: `${opName}:${p.val}`,
+          insertText: `${opName}:${p.val}`,
+          description: p.desc,
+          complete: true,
+        }));
+    }
+  }
+
+  if (!token) {
+    return BASE_OPERATOR_SUGGESTIONS.slice(0, maxResults).map((entry) => ({
+      label: entry.operator,
+      insertText: entry.operator,
+      description: entry.description,
+      complete: Boolean(entry.complete),
+    }));
+  }
+
+  return BASE_OPERATOR_SUGGESTIONS.filter(
+    (entry) =>
+      entry.operator.toLowerCase().startsWith(lower) &&
+      entry.operator.toLowerCase() !== lower,
+  )
+    .slice(0, maxResults)
+    .map((entry) => ({
+      label: entry.operator,
+      insertText: entry.operator,
+      description: entry.description,
+      complete: Boolean(entry.complete),
+    }));
+}
+
+export function applyOperatorSuggestionToQuery(
+  rawQuery: string,
+  cursorIndex: number,
+  suggestion: SearchOperatorSuggestion,
+): { query: string; nextCursor: number } {
+  const { start, end } = findActiveTokenBounds(rawQuery, cursorIndex);
+  const before = rawQuery.slice(0, start);
+  const after = rawQuery.slice(end);
+  const suffix = suggestion.complete ? (after.startsWith(' ') ? '' : ' ') : '';
+  const inserted = `${suggestion.insertText}${suffix}`;
+  const nextQuery = `${before}${inserted}${after}`;
+  return {
+    query: nextQuery,
+    nextCursor: before.length + inserted.length,
+  };
+}
+
+/* =====================================================================
+   OFFLINE SEARCH EVALUATOR & MATCHER
+   ===================================================================== */
+
+export type CachedSearchableArticle = {
+  id: string;
+  url: string;
+  title: string;
+  author?: string | null;
+  summary?: string | null;
+  content?: string | null;
+  categories?: string | null;
+  published_at?: number | null;
+  fetched_at?: number | null;
+  read_at?: number | null;
+  updatedAt?: number | null;
+  updated_at?: number | null;
+  feed_id?: string | null;
+  feed_title?: string | null;
+  feed_url?: string | null;
+  feed_site_url?: string | null;
+  feed_category?: string | null;
+  feed_enabled?: boolean | number | null;
+  cleared_at?: number | null;
+  read?: boolean | number | null;
+  saved?: boolean | number | null;
+  hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
+  hidden_by_open?: boolean | number | null;
+  thumbs_up?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  heuristic_score?: number | null;
+  combined_score?: number | null;
+  offline_rank_score?: number | null;
+  rank_score?: number | null;
+};
+
+export type OfflineSearchableArticle = CachedSearchableArticle;
+
+export type SearchFeedMetadata = {
+  id: string;
+  title?: string | null;
+  category?: string | null;
+  url?: string | null;
+  site_url?: string | null;
+  enabled?: boolean | number | null;
+};
+
+function decodeHtmlEntities(value: string): string {
+  return value.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity: string) => {
+    const lower = entity.toLowerCase();
+    if (lower in NAMED_HTML_ENTITIES) return NAMED_HTML_ENTITIES[lower];
+    if (lower.startsWith('#x')) {
+      const code = Number.parseInt(lower.slice(2), 16);
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    if (lower.startsWith('#')) {
+      const code = Number.parseInt(lower.slice(1), 10);
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    return match;
+  });
+}
+
+function stripSearchHtml(value: string | null | undefined): string {
+  if (!value) return '';
+  const withoutTags = decodeHtmlEntities(value)
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-z!][^>]*>/gi, ' ');
+  return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+}
+
+export function foldSearchDiacritics(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase();
+}
+
+function tokenizeNormalizedWords(raw: string): string[] {
+  return extractPhraseWords(foldSearchDiacritics(raw));
+}
+
+function countPhraseOccurrences(
+  fieldTokens: readonly string[],
+  phraseTokens: readonly string[],
+): number {
+  const phraseLen = phraseTokens.length;
+  if (phraseLen === 0 || fieldTokens.length < phraseLen) return 0;
+  let matches = 0;
+  const limit = fieldTokens.length - phraseLen;
+  for (let i = 0; i <= limit; i += 1) {
+    let matched = true;
+    for (let j = 0; j < phraseLen; j += 1) {
+      if (fieldTokens[i + j] !== phraseTokens[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) matches += 1;
+  }
+  return matches;
+}
+
+function extractUrlHost(rawUrl: string): string {
+  const trimmed = rawUrl.trim().toLowerCase();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).hostname.toLowerCase();
+  } catch {
+    let rest = trimmed.includes('://')
+      ? trimmed.slice(trimmed.indexOf('://') + 3)
+      : trimmed;
+    rest = rest.split(/[/?#]/)[0] ?? '';
+    const atIdx = rest.lastIndexOf('@');
+    if (atIdx !== -1) rest = rest.slice(atIdx + 1);
+    return rest.replace(/:\d+$/, '');
+  }
+}
+
+function matchesDomainHost(articleUrl: string, domainFilter: string): boolean {
+  const host = extractUrlHost(articleUrl);
+  if (!host) return false;
+  const target = domainFilter.trim().toLowerCase();
+  return host === target || host.endsWith(`.${target}`);
+}
+
+function matchesFeedPredicate(
+  article: CachedSearchableArticle,
+  needleRaw: string,
+  fallbackFeed?: SearchFeedMetadata,
+): boolean {
+  const needle = needleRaw.trim().toLowerCase();
+  if (!needle) return false;
+  const feedId = (article.feed_id ?? '').trim().toLowerCase();
+  const feedTitle = (article.feed_title ?? fallbackFeed?.title ?? '')
+    .trim()
+    .toLowerCase();
+  const feedUrl = (article.feed_url ?? fallbackFeed?.url ?? '')
+    .trim()
+    .toLowerCase();
+  const feedSiteUrl = (article.feed_site_url ?? fallbackFeed?.site_url ?? '')
+    .trim()
+    .toLowerCase();
+  return (
+    feedId === needle ||
+    feedTitle === needle ||
+    feedUrl === needle ||
+    feedSiteUrl === needle ||
+    feedTitle.includes(needle)
+  );
+}
+
+function matchesCategoryPredicate(
+  article: CachedSearchableArticle,
+  needleRaw: string,
+  resolvedFeedCategory: string,
+): boolean {
+  const needle = needleRaw.trim().toLowerCase();
+  if (!needle) return false;
+  const feedCatLower = resolvedFeedCategory.toLowerCase();
+  const itemCatsLower = (article.categories ?? '').toLowerCase();
+  return feedCatLower === needle || itemCatsLower.includes(needle);
+}
+
+type TokenizedArticleFields = {
+  title: string[];
+  author: string[];
+  summary: string[];
+  content: string[];
+  feedTitle: string[];
+  category: string[];
+};
+
+const FIELD_WEIGHTS: ReadonlyArray<{
+  key: keyof TokenizedArticleFields;
+  weight: number;
+}> = [
+  { key: 'title', weight: 8 },
+  { key: 'author', weight: 5 },
+  { key: 'summary', weight: 3 },
+  { key: 'feedTitle', weight: 2 },
+  { key: 'category', weight: 1.5 },
+  { key: 'content', weight: 1 },
+];
+
+function clauseMatchesFields(
+  item: FtsClauseItem,
+  fields: TokenizedArticleFields,
+): boolean {
+  const phrase = item.words.map((w) => foldSearchDiacritics(w)).filter(Boolean);
+  if (phrase.length === 0) return true;
+  if (item.target === 'title') {
+    return countPhraseOccurrences(fields.title, phrase) > 0;
+  }
+  if (item.target === 'author') {
+    return countPhraseOccurrences(fields.author, phrase) > 0;
+  }
+  if (item.target === 'content') {
+    return (
+      countPhraseOccurrences(fields.summary, phrase) > 0 ||
+      countPhraseOccurrences(fields.content, phrase) > 0
+    );
+  }
+  for (const { key } of FIELD_WEIGHTS) {
+    if (countPhraseOccurrences(fields[key], phrase) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function evaluateOfflineFtsClauses(
+  entries: readonly FtsTokenEntry[],
+  fields: TokenizedArticleFields,
+): { matched: boolean; positiveClauses: FtsClauseItem[] } {
+  if (entries.length === 0) {
+    return { matched: true, positiveClauses: [] };
+  }
+
+  for (const entry of entries) {
+    if (
+      entry.kind === 'term' &&
+      entry.negated &&
+      clauseMatchesFields(entry, fields)
+    ) {
+      return { matched: false, positiveClauses: [] };
+    }
+  }
+
+  const orGroups: FtsClauseItem[][] = [];
+  const positiveClauses: FtsClauseItem[] = [];
+  let pendingOr = false;
+
+  for (const entry of entries) {
+    if (entry.kind === 'or') {
+      if (orGroups.length > 0) pendingOr = true;
+      continue;
+    }
+    if (entry.negated) {
+      pendingOr = false;
+      continue;
+    }
+    positiveClauses.push(entry);
+    if (pendingOr && orGroups.length > 0) {
+      orGroups[orGroups.length - 1].push(entry);
+    } else {
+      orGroups.push([entry]);
+    }
+    pendingOr = false;
+  }
+
+  for (const group of orGroups) {
+    if (!group.some((item) => clauseMatchesFields(item, fields))) {
+      return { matched: false, positiveClauses };
+    }
+  }
+
+  return { matched: true, positiveClauses };
+}
+
+function computeOfflinePersonalizedRankScore(
+  article: CachedSearchableArticle,
+  nowMs: number,
+): number {
+  if (
+    typeof article.offline_rank_score === 'number' &&
+    Number.isFinite(article.offline_rank_score)
+  ) {
+    return article.offline_rank_score;
+  }
+  if (
+    typeof article.rank_score === 'number' &&
+    Number.isFinite(article.rank_score)
+  ) {
+    return article.rank_score;
+  }
+  const baseScore =
+    typeof article.combined_score === 'number' &&
+    Number.isFinite(article.combined_score) &&
+    article.combined_score !== 0
+      ? article.combined_score
+      : typeof article.heuristic_score === 'number' &&
+          Number.isFinite(article.heuristic_score)
+        ? article.heuristic_score
+        : 0;
+  const pubTs = effectivePublicationTimestamp(article);
+  if (pubTs === null) {
+    return baseScore;
+  }
+  const ageMs = nowMs - pubTs;
+  const recentBoost = ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+  const ageDays = Math.max(0, ageMs / 86_400_000);
+  const decay = Math.min(18, ageDays / 45);
+  return baseScore + recentBoost - decay;
+}
+
+function scorePositiveFtsRelevance(
+  fields: TokenizedArticleFields,
+  positiveClauses: readonly FtsClauseItem[],
+  personalizedRank: number,
+): number {
+  const seen = new Set<string>();
+  let lexicalScore = 0;
+
+  for (const clause of positiveClauses) {
+    const phrase = clause.words
+      .map((w) => foldSearchDiacritics(w))
+      .filter(Boolean);
+    if (phrase.length === 0) continue;
+    const signature = `${clause.target}:${phrase.join(' ')}`;
+    if (seen.has(signature)) continue;
+    seen.add(signature);
+
+    const candidateWeights =
+      clause.target === 'title'
+        ? FIELD_WEIGHTS.filter((w) => w.key === 'title')
+        : clause.target === 'author'
+          ? FIELD_WEIGHTS.filter((w) => w.key === 'author')
+          : clause.target === 'content'
+            ? FIELD_WEIGHTS.filter(
+                (w) => w.key === 'summary' || w.key === 'content',
+              )
+            : FIELD_WEIGHTS;
+
+    let matchedAny = false;
+    for (const { key, weight } of candidateWeights) {
+      const count = countPhraseOccurrences(fields[key], phrase);
+      if (count > 0) {
+        matchedAny = true;
+        lexicalScore += (count / (count + 1.2)) * weight;
+      }
+    }
+    if (matchedAny) {
+      lexicalScore += 10;
+    }
+  }
+
+  const clampedRank = Math.max(-25, Math.min(120, personalizedRank));
+  return lexicalScore + 0.05 * clampedRank;
+}
+
+function effectivePublicationTimestamp(
+  article: Pick<CachedSearchableArticle, 'published_at' | 'fetched_at'>,
+): number | null {
+  if (
+    typeof article.published_at === 'number' &&
+    Number.isFinite(article.published_at)
+  ) {
+    return article.published_at;
+  }
+  if (
+    typeof article.fetched_at === 'number' &&
+    Number.isFinite(article.fetched_at)
+  ) {
+    return article.fetched_at;
+  }
+  return null;
+}
+
+function effectiveReadTimestamp(
+  article: CachedSearchableArticle,
+): number | null {
+  for (const candidate of [
+    article.read_at,
+    article.updated_at,
+    article.fetched_at,
+    article.updatedAt,
+    article.published_at,
+  ]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function evaluateSingleArticleMatch(
+  article: CachedSearchableArticle,
+  parsed: ParsedSearchQuery,
+  options: {
+    fallbackFeed?: SearchFeedMetadata;
+    feedCategoryById?: Readonly<Record<string, string>>;
+    sort: SearchSort;
+    nowMs: number;
+    constrainToVisibleStream: boolean;
+  },
+): { matched: boolean; score: number; sortTimestamp: number } {
+  const { filters } = parsed;
+  const {
+    fallbackFeed,
+    feedCategoryById,
+    sort,
+    nowMs,
+    constrainToVisibleStream,
+  } = options;
+
+  const isRead = Boolean(article.read);
+  const isSaved = Boolean(article.saved);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.rejected || article.thumbs_down);
+  const isPureHideOnOpenRead =
+    isRead &&
+    article.cleared_at == null &&
+    Boolean(article.hide_on_open || article.hidden_by_open) &&
+    !isRejected;
+
+  if (article.cleared_at != null && !isSaved) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
+  const isFeedEnabled = rawEnabled !== false && rawEnabled !== 0;
+
+  if (constrainToVisibleStream) {
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !filters.hidden &&
+      !filters.rejected &&
+      !isFeedEnabled
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (filters.excludeHidden) {
+      if (isHidden || isRejected) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    } else if (!filters.hidden && !filters.rejected && !filters.saved) {
+      if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+  } else if (filters.excludeHidden && isHidden) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  if (filters.unread && isRead) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (filters.read && !isRead) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (filters.saved && !isSaved) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (filters.hidden && !isHidden) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (filters.rejected && !isRejected) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  if (
+    filters.feed &&
+    !matchesFeedPredicate(article, filters.feed, fallbackFeed)
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (
+    filters.excludeFeeds?.some((f) =>
+      matchesFeedPredicate(article, f, fallbackFeed),
+    )
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  const resolvedFeedTitle = (
+    article.feed_title ??
+    fallbackFeed?.title ??
+    ''
+  ).trim();
+  const resolvedFeedCategory = (
+    article.feed_category ??
+    fallbackFeed?.category ??
+    (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
+    ''
+  ).trim();
+
+  if (
+    filters.category &&
+    !matchesCategoryPredicate(article, filters.category, resolvedFeedCategory)
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (
+    filters.excludeCategories?.some((c) =>
+      matchesCategoryPredicate(article, c, resolvedFeedCategory),
+    )
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  const pubTimestamp = effectivePublicationTimestamp(article);
+  if (filters.before !== undefined) {
+    if (pubTimestamp === null || !(pubTimestamp < filters.before)) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+  }
+  if (filters.after !== undefined) {
+    if (pubTimestamp === null || !(pubTimestamp >= filters.after)) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+  }
+
+  const lowerUrl = (article.url || '').toLowerCase();
+  if (
+    filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (
+    filters.excludeUrl?.some((sub) =>
+      lowerUrl.includes(sub.trim().toLowerCase()),
+    )
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  if (
+    filters.domain?.some((dom) => !matchesDomainHost(article.url || '', dom))
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (
+    filters.excludeDomain?.some((dom) =>
+      matchesDomainHost(article.url || '', dom),
+    )
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  const entries = parsed.ftsEntries ?? [];
+  let score = 0;
+
+  if (entries.length > 0) {
+    const fields: TokenizedArticleFields = {
+      title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
+      author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
+      summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
+      content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
+      feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
+      category: tokenizeNormalizedWords(
+        stripSearchHtml(`${resolvedFeedCategory} ${article.categories ?? ''}`),
+      ),
+    };
+    const evaluated = evaluateOfflineFtsClauses(entries, fields);
+    if (!evaluated.matched) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (sort === 'relevance') {
+      const personalized = computeOfflinePersonalizedRankScore(article, nowMs);
+      score =
+        evaluated.positiveClauses.length > 0
+          ? scorePositiveFtsRelevance(
+              fields,
+              evaluated.positiveClauses,
+              personalized,
+            )
+          : personalized;
+    }
+  } else if (sort === 'relevance') {
+    score = computeOfflinePersonalizedRankScore(article, nowMs);
+  }
+
+  const isReadOrder = Boolean(filters.read && !filters.unread);
+  const sortTimestamp = isReadOrder
+    ? (effectiveReadTimestamp(article) ?? 0)
+    : (pubTimestamp ?? 0);
+
+  return { matched: true, score, sortTimestamp };
+}
+
+export function matchesOfflineSearchArticle(
+  article: OfflineSearchableArticle,
+  parsed: ParsedSearchQuery,
+  feedCategoryById?: Readonly<Record<string, string>>,
+): boolean {
+  return evaluateSingleArticleMatch(article, parsed, {
+    feedCategoryById,
+    sort: 'recent',
+    nowMs: Date.now(),
+    constrainToVisibleStream: true,
+  }).matched;
+}
+
+export type SearchCachedArticlesOptions = {
+  query?: string;
+  sort?: SearchSort;
+  feeds?: readonly SearchFeedMetadata[];
+  now?: number;
+  constrainToVisibleStream?: boolean;
+};
+
+export type CachedSearchResult<T = CachedSearchableArticle> = {
+  parsed: ParsedSearchQuery;
+  sort: SearchSort;
+  total: number;
+  articles: T[];
+};
+
+export function searchCachedArticles<T extends CachedSearchableArticle>(
+  articles: readonly T[],
+  options: SearchCachedArticlesOptions = {},
+): CachedSearchResult<T> {
+  const nowMs = options.now ?? Date.now();
+  const rawQuery = options.query ?? '';
+  const constrainToVisibleStream = options.constrainToVisibleStream !== false;
+  const parsed = parseSearchQuery(rawQuery, { now: nowMs });
+  const sort =
+    options.sort === 'relevance' || options.sort === 'recent'
+      ? options.sort
+      : resolveSearchSort(parsed, options.sort);
+
+  const feedMap = new Map<string, SearchFeedMetadata>();
+  for (const feed of options.feeds ?? []) {
+    if (feed?.id) {
+      feedMap.set(feed.id, feed);
+    }
+  }
+
+  const matched: Array<{ article: T; score: number; timestamp: number }> = [];
+
+  for (const article of articles) {
+    const fallbackFeed = article.feed_id
+      ? feedMap.get(article.feed_id)
+      : undefined;
+    const evaluation = evaluateSingleArticleMatch(article, parsed, {
+      fallbackFeed,
+      sort,
+      nowMs,
+      constrainToVisibleStream,
+    });
+    if (!evaluation.matched) continue;
+    matched.push({
+      article,
+      score: evaluation.score,
+      timestamp: evaluation.sortTimestamp,
+    });
+  }
+
+  matched.sort((left, right) => {
+    if (sort === 'relevance' && right.score !== left.score) {
+      return right.score - left.score;
+    }
+    if (right.timestamp !== left.timestamp) {
+      return right.timestamp - left.timestamp;
+    }
+    return right.article.id.localeCompare(left.article.id);
+  });
+
+  return {
+    parsed,
+    sort,
+    total: matched.length,
+    articles: matched.map((entry) => entry.article),
+  };
 }

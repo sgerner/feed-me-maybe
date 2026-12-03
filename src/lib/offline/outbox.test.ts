@@ -12,12 +12,16 @@ const memory = vi.hoisted(() => {
     stores.set(name, new Map());
   }
 
-  return {
+  const api = {
     stores,
     meta,
+    outboxWrites: 0,
+    articleWrites: 0,
     reset() {
       for (const records of stores.values()) records.clear();
       meta.clear();
+      api.outboxWrites = 0;
+      api.articleWrites = 0;
     },
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
@@ -35,6 +39,8 @@ const memory = vi.hoisted(() => {
       meta.clear();
     },
     async putRecords(name: string, records: unknown[]) {
+      if (name === 'outbox') api.outboxWrites += 1;
+      else if (name === 'articles') api.articleWrites += 1;
       const store = stores.get(name)!;
       for (const record of records) store.set(keyFor(name, record), record);
     },
@@ -43,6 +49,8 @@ const memory = vi.hoisted(() => {
       records: unknown[],
       removed: string[] = [],
     ) {
+      if (name === 'outbox') api.outboxWrites += 1;
+      else if (name === 'articles') api.articleWrites += 1;
       const store = stores.get(name)!;
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(name, record), record);
@@ -58,6 +66,7 @@ const memory = vi.hoisted(() => {
       }
     },
   };
+  return api;
 });
 
 vi.mock('./db', async (importOriginal) => {
@@ -75,6 +84,7 @@ import {
   coalesceMutations,
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineMutations,
   getOfflineSyncStatus,
   replayMutationBatch,
@@ -438,6 +448,80 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('batches 200 offline restores across cached and uncached page-boundary IDs in 1 outbox write and 1 articles write', async () => {
+    const articlesStore = memory.stores.get('articles')!;
+    const outboxStore = memory.stores.get('outbox')!;
+    // Seed 100 cached recovery items (rec-001..rec-100); rec-101..rec-200 represent uncached page-boundary items
+    for (let i = 1; i <= 100; i += 1) {
+      const id = `rec-${String(i).padStart(3, '0')}`;
+      articlesStore.set(`test-user\u0000${id}`, {
+        key: `test-user\u0000${id}`,
+        scope: 'test-user',
+        cacheVersion: 'v1',
+        id,
+        url: `https://example.com/${id}`,
+        title: `Recovery ${id}`,
+        read: false,
+        saved: false,
+        hidden: i % 2 === 1,
+        rejected: i % 2 === 0,
+        thumbs_down: false,
+        hide_reason: i % 2 === 1 ? 'preference_model' : 'rejected',
+        cachedAt: 1_000,
+        updatedAt: 1_000,
+      });
+    }
+    // Pre-seed a superseded 'hide' mutation on rec-050 to verify dedupe replacement in the same single outbox pass
+    const prior = mutation(1, 'rec-050', 'hide');
+    outboxStore.set(prior.id, prior);
+
+    const target = new EventTarget();
+    vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
+    const emittedDetails: OfflineOutboxChangeDetail[] = [];
+    target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
+      emittedDetails.push(
+        (event as CustomEvent<OfflineOutboxChangeDetail>).detail,
+      );
+    });
+
+    const inputs = Array.from({ length: 200 }, (_, index) => ({
+      articleId: `rec-${String(index + 1).padStart(3, '0')}`,
+      type: 'restore' as const,
+      queuedAt: 5_000 + index,
+    }));
+
+    const queued = await enqueueOfflineMutations('test-user', inputs);
+
+    expect(queued).toHaveLength(200);
+    expect(memory.outboxWrites).toBe(1);
+    expect(memory.articleWrites).toBe(1);
+    expect(outboxStore.size).toBe(200);
+    expect(outboxStore.has(prior.id)).toBe(false);
+    expect(emittedDetails).toEqual([
+      {
+        scope: 'test-user',
+        pendingCount: 200,
+        blocked: false,
+        needsSignIn: false,
+      },
+    ]);
+
+    // Cached items (1..100) have hidden/rejected/hide_reason cleared, while uncached IDs (101..200) did not create stub cache entries
+    expect(articlesStore.size).toBe(100);
+    expect(articlesStore.get('test-user\u0000rec-001')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: null,
+    });
+    expect(articlesStore.get('test-user\u0000rec-002')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: null,
+    });
   });
 
   it('advances queuedAt on conflict retries while preserving queuedAt on HTTP 401 blocked records', () => {

@@ -8,7 +8,11 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
   } from '#lib/utils/format.ts';
-  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
+  import {
+    findReaderFragmentTarget,
+    openClosedDetailsAncestors,
+    scrollElementIntoContainer,
+  } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -261,41 +265,19 @@
     }
     if (!targetEl) return;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== cachedReader) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
-    }
+    openClosedDetailsAncestors(targetEl, cachedReader);
 
     const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
     if (focusEl !== targetEl) {
-      let focusAncestor = focusEl.parentElement;
-      while (focusAncestor && focusAncestor !== cachedReader) {
-        if (
-          focusAncestor instanceof HTMLDetailsElement &&
-          !focusAncestor.open
-        ) {
-          focusAncestor.open = true;
-        }
-        focusAncestor = focusAncestor.parentElement;
-      }
+      openClosedDetailsAncestors(focusEl, cachedReader);
     }
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
-    const dialogRect = cachedReader.getBoundingClientRect();
-    const focusRect = focusEl.getBoundingClientRect();
-    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
-    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
-    const nextTop = Math.max(
-      0,
-      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
-    );
-    cachedReader.scrollTo({ top: nextTop, behavior });
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
     focusEl.focus({ preventScroll: true });
   }
 
@@ -1856,12 +1838,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden || cachedArticle?.thumbs_down
+                cachedArticle?.hidden ||
+                  cachedArticle?.rejected ||
+                  cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden || cachedArticle.thumbs_down
+            {cachedArticle.hidden ||
+            cachedArticle.rejected ||
+            cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
