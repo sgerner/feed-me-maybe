@@ -405,4 +405,90 @@ describe('offline outbox 401 re-authentication replay', () => {
     ]);
     stop();
   });
+
+  it('wraps injected fetchImpl with fetchWithCsrf and replays 401-blocked items in FIFO order on window focus after sign-in', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'focus-auth-1',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'focus-auth-2',
+      type: 'hide',
+      queuedAt: 2_000,
+    });
+
+    const winListeners = new Map<string, Set<EventListener>>();
+    let cookieJar = 'feed-me-maybe-csrf=pre-login-csrf';
+    let authenticated = false;
+    const seen: string[] = [];
+
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, cb: EventListener) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: EventListener) => {
+        winListeners.get(type)?.delete(cb);
+      },
+    });
+    vi.stubGlobal('document', {
+      get cookie() {
+        return cookieJar;
+      },
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/api/offline/articles')) {
+        return Response.json({ articles: [], savedArticles: [] });
+      }
+      const headers = new Headers(init?.headers);
+      const csrf = headers.get('x-csrf-token');
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        articleId: string;
+      };
+      seen.push(`${body.articleId}:${csrf}`);
+      if (!authenticated) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      if (csrf === 'pre-login-csrf') {
+        cookieJar = 'feed-me-maybe-csrf=post-login-csrf';
+        return new Response('CSRF rotated', { status: 403 });
+      }
+      return Response.json({ success: true });
+    };
+
+    const replayStates: string[] = [];
+    const stop = installOfflineSync('admin', {
+      fetchImpl: customFetch,
+      onReplay: (result) =>
+        replayStates.push(`${result.state}:${result.synced}`),
+    });
+
+    await vi.waitFor(() => {
+      expect(replayStates).toEqual(['blocked:0']);
+    });
+    expect(seen).toEqual(['focus-auth-1:pre-login-csrf']);
+
+    // Sign in in a popup/second window and focus back onto the visible app window
+    authenticated = true;
+    for (const cb of winListeners.get('focus') ?? []) {
+      cb(new Event('focus'));
+    }
+
+    await vi.waitFor(() => {
+      expect(replayStates).toEqual(['blocked:0', 'idle:2']);
+    });
+    expect(seen).toEqual([
+      'focus-auth-1:pre-login-csrf',
+      'focus-auth-1:pre-login-csrf',
+      'focus-auth-1:post-login-csrf',
+      'focus-auth-2:post-login-csrf',
+    ]);
+    stop();
+  });
 });

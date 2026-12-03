@@ -22,14 +22,14 @@ export function installOfflineSync(
   if (typeof window === 'undefined') return () => undefined;
 
   const normalizedScope = normalizeOfflineScope(userScope);
-  const defaultBrowserFetch: typeof fetch = (input, init) => {
+  const baseFetch: typeof fetch = options.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch = (input, init) => {
     const method = init?.method?.toUpperCase() ?? 'GET';
     if (method === 'GET' || method === 'HEAD') {
-      return fetch(input, init);
+      return baseFetch(input, init);
     }
-    return fetchWithCsrf(input, { ...init, timeoutMs: null });
+    return fetchWithCsrf(input, { ...init, timeoutMs: null }, baseFetch);
   };
-  const fetchImpl = options.fetchImpl ?? defaultBrowserFetch;
   let replaying = false;
   let queuedReplay: {
     forceSnapshot: boolean;
@@ -152,6 +152,11 @@ export function installOfflineSync(
     }
     replay();
   };
+  const handleWindowFocus = () => {
+    if (!sawBlockedReplay) return;
+    retryExpiredSession = true;
+    replay();
+  };
   const unsubscribeDismissed = onOutboxDismissed((detail) => {
     if (!detail.refreshed && detail.scope === normalizedScope) {
       refreshSnapshot(true);
@@ -189,6 +194,7 @@ export function installOfflineSync(
   };
 
   window.addEventListener('online', handleOnline);
+  window.addEventListener('focus', handleWindowFocus);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
@@ -196,6 +202,7 @@ export function installOfflineSync(
 
   return () => {
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('focus', handleWindowFocus);
     unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();

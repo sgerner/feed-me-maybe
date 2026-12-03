@@ -234,6 +234,19 @@
   }
 
   /**
+   * @template T
+   * @param {string | null} scope
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withOutboxLock(scope, fn) {
+    if (scope && typeof navigator !== 'undefined' && navigator.locks) {
+      return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, fn);
+    }
+    return fn();
+  }
+
+  /**
    * @param {string} scope
    * @returns {Promise<boolean>}
    */
@@ -277,60 +290,66 @@
     scope,
     retryUnauthorized = false,
   ) {
-    return new Promise((resolve) => {
-      if (
-        !database ||
-        !scope ||
-        !database.objectStoreNames.contains('outbox')
-      ) {
-        resolve(0);
-        return;
-      }
-      const tx = database.transaction('outbox', 'readwrite');
-      const store = tx.objectStore('outbox');
-      const req = /** @type {IDBRequest<OfflineMutation[]>} */ (store.getAll());
-      let pendingCount = 0;
-      req.onsuccess = () => {
-        const now = Date.now();
-        for (const item of req.result || []) {
-          if (item.scope !== scope) continue;
+    return withOutboxLock(
+      scope,
+      () =>
+        new Promise((resolve) => {
           if (
-            retryUnauthorized &&
-            item.state === 'blocked' &&
-            item.blockedStatus === 401
+            !database ||
+            !scope ||
+            !database.objectStoreNames.contains('outbox')
           ) {
-            pendingCount += 1;
-            store.put({
-              ...item,
-              attempts: 0,
-              state: 'pending',
-              processingAt: undefined,
-              nextAttemptAt: now,
-              lastError: undefined,
-              blockedStatus: undefined,
-            });
-          } else if (
-            item.state === 'processing' &&
-            (item.processingAt || 0) + processingLeaseMs <= now
-          ) {
-            pendingCount += 1;
-            store.put({
-              ...item,
-              state: 'pending',
-              processingAt: undefined,
-              nextAttemptAt: now,
-            });
-          } else if (item.state === 'pending') {
-            pendingCount += 1;
-            if (item.nextAttemptAt > now) {
-              store.put({ ...item, nextAttemptAt: now });
-            }
+            resolve(0);
+            return;
           }
-        }
-      };
-      tx.oncomplete = () => resolve(pendingCount);
-      tx.onerror = () => resolve(0);
-    });
+          const tx = database.transaction('outbox', 'readwrite');
+          const store = tx.objectStore('outbox');
+          const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+            store.getAll()
+          );
+          let pendingCount = 0;
+          req.onsuccess = () => {
+            const now = Date.now();
+            for (const item of req.result || []) {
+              if (item.scope !== scope) continue;
+              if (
+                retryUnauthorized &&
+                item.state === 'blocked' &&
+                item.blockedStatus === 401
+              ) {
+                pendingCount += 1;
+                store.put({
+                  ...item,
+                  attempts: 0,
+                  state: 'pending',
+                  processingAt: undefined,
+                  nextAttemptAt: now,
+                  lastError: undefined,
+                  blockedStatus: undefined,
+                });
+              } else if (
+                item.state === 'processing' &&
+                (item.processingAt || 0) + processingLeaseMs <= now
+              ) {
+                pendingCount += 1;
+                store.put({
+                  ...item,
+                  state: 'pending',
+                  processingAt: undefined,
+                  nextAttemptAt: now,
+                });
+              } else if (item.state === 'pending') {
+                pendingCount += 1;
+                if (item.nextAttemptAt > now) {
+                  store.put({ ...item, nextAttemptAt: now });
+                }
+              }
+            }
+          };
+          tx.oncomplete = () => resolve(pendingCount);
+          tx.onerror = () => resolve(0);
+        }),
+    );
   }
 
   /**
@@ -438,6 +457,7 @@
       let remaining;
 
       while (true) {
+        const now = Date.now();
         const all = /** @type {OfflineMutation[]} */ (
           await new Promise((resolve) => {
             const tx = database.transaction('outbox', 'readonly');
@@ -448,13 +468,23 @@
               resolve(
                 (req.result || [])
                   .filter((item) => item.scope === scope)
+                  .map((item) =>
+                    item.state === 'processing' &&
+                    (item.processingAt || 0) + processingLeaseMs <= now
+                      ? {
+                          ...item,
+                          state: /** @type {const} */ ('pending'),
+                          processingAt: undefined,
+                          nextAttemptAt: now,
+                        }
+                      : item,
+                  )
                   .sort(compareMutations),
               );
             tx.onerror = () => resolve([]);
           })
         );
 
-        const now = Date.now();
         /** @type {OfflineMutation[]} */
         const ready = [];
         let haltedBeforeReady = false;
@@ -636,15 +666,7 @@
       };
     };
 
-    const runLocked = () => {
-      if (typeof navigator !== 'undefined' && navigator.locks) {
-        return navigator.locks.request(
-          `feed-me-maybe-outbox:${scope}`,
-          runReplay,
-        );
-      }
-      return runReplay();
-    };
+    const runLocked = () => withOutboxLock(scope, runReplay);
     const next = directReplayQueue.then(runLocked, runLocked);
     directReplayQueue = next;
     return next;
@@ -776,6 +798,15 @@
       void syncOnReconnect(true, false);
     }
   };
+  const handleWindowFocus = () => {
+    if (navigator.onLine === false || document.visibilityState === 'hidden') {
+      return;
+    }
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+      void syncOnReconnect(true, false);
+    }
+  };
   if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
     navigator.serviceWorker.addEventListener('message', (event) => {
       const message =
@@ -789,6 +820,19 @@
         message.result
       ) {
         applyReplayResultStatus(message.result);
+        return;
+      }
+      if (
+        message &&
+        message.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
+        (!message.scope || !activeScope || message.scope === activeScope) &&
+        navigator.onLine !== false &&
+        activeDatabase &&
+        activeScope
+      ) {
+        void replayOutboxDirectly(activeDatabase, activeScope).then(
+          applyReplayResultStatus,
+        );
       }
     });
   }
@@ -797,6 +841,7 @@
   }
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
+  window.addEventListener('focus', handleWindowFocus);
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', handleVisibilityChange);
   }

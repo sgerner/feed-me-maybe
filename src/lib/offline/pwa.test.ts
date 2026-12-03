@@ -761,6 +761,7 @@ describe('offline PWA contract', () => {
       onLine?: boolean;
       scope?: string | null;
       cookie?: string;
+      withServiceWorker?: boolean;
       articles?: Array<Record<string, unknown>>;
       fetchImpl?: typeof fetch;
     }
@@ -996,7 +997,40 @@ describe('offline PWA contract', () => {
       };
 
       const listeners = new Map<string, Array<() => void>>();
-      const fakeNavigator = { onLine: options.onLine ?? false };
+      const registeredSyncTags: string[] = [];
+      const swPostedMessages: unknown[] = [];
+      const swMessageListeners: Array<(event: { data: unknown }) => void> = [];
+      const fakeWorker = {
+        postMessage: (msg: unknown) => {
+          swPostedMessages.push(msg);
+        },
+      };
+      const fakeRegistration = {
+        active: fakeWorker,
+        sync: {
+          register: async (tag: string) => {
+            registeredSyncTags.push(tag);
+          },
+        },
+      };
+      const fakeNavigator: Record<string, unknown> = {
+        onLine: options.onLine ?? false,
+        ...(options.withServiceWorker
+          ? {
+              serviceWorker: {
+                controller: fakeWorker,
+                ready: Promise.resolve(fakeRegistration),
+                getRegistration: async () => fakeRegistration,
+                addEventListener: (
+                  type: string,
+                  cb: (event: { data: unknown }) => void,
+                ) => {
+                  if (type === 'message') swMessageListeners.push(cb);
+                },
+              },
+            }
+          : {}),
+      };
       const baseOrigin = options.origin ?? 'http://localhost:4173';
       const fakeLocation = {
         pathname: options.pathname ?? '/',
@@ -1086,6 +1120,13 @@ describe('offline PWA contract', () => {
         setVisibilityState: (next: 'visible' | 'hidden') => {
           visibilityState = next;
           document.dispatchEvent(new LinkedomEvent('visibilitychange'));
+        },
+        registeredSyncTags,
+        swPostedMessages,
+        emitSwMessage: (data: unknown) => {
+          for (const cb of swMessageListeners) {
+            cb({ data });
+          }
         },
         getLastFocusOptions: () => lastFocusOptions,
       };
@@ -1851,6 +1892,219 @@ describe('offline PWA contract', () => {
       expect(env.document.getElementById('status')?.textContent).toContain(
         '3 offline actions synced.',
       );
+    });
+
+    it('enforces bounded CSRF retry, transient/auth FIFO barriers, and window-focus sign-in replay across direct and service-worker paths', async () => {
+      let signedIn = false;
+      let rejectRotatedCsrfOnce = true;
+      let failSecondTransientOnce = true;
+      const seenCalls: Array<{
+        articleId: string;
+        type: string;
+        csrfHeader: string | null;
+      }> = [];
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        cookie: 'feed-me-maybe-csrf=expired-csrf',
+        articles: [
+          { id: 'sw-1', title: 'SW Story 1', offline_rank_score: 30 },
+          { id: 'sw-2', title: 'SW Story 2', offline_rank_score: 20 },
+          { id: 'sw-3', title: 'SW Story 3', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (_input, init) => {
+          const headers =
+            init?.headers && typeof init.headers === 'object'
+              ? (init.headers as Record<string, string>)
+              : {};
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+          };
+          const csrfHeader = headers['x-csrf-token'] ?? null;
+          seenCalls.push({
+            articleId: body.articleId,
+            type: body.type,
+            csrfHeader,
+          });
+          if (!signedIn) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          if (csrfHeader === 'expired-csrf') {
+            env.setCookie('feed-me-maybe-csrf=login-csrf-1');
+            return new Response('CSRF mismatch', { status: 403 });
+          }
+          if (csrfHeader === 'login-csrf-1' && rejectRotatedCsrfOnce) {
+            rejectRotatedCsrfOnce = false;
+            env.setCookie('feed-me-maybe-csrf=login-csrf-2');
+            return new Response('Still forbidden', { status: 403 });
+          }
+          if (body.articleId === 'sw-2' && failSecondTransientOnce) {
+            failSecondTransientOnce = false;
+            return new Response('Gateway timeout', { status: 503 });
+          }
+          return Response.json({ success: true });
+        },
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      (
+        cards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[2].querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+
+      // 1. Reconnect while session is expired: halts at head-of-line 401
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+      ]);
+
+      // 2. Sign in via side-by-side desktop window (window focus event without visibilitychange):
+      // sw-1 retries rotated CSRF at most ONCE (2 requests max: expired-csrf -> 403, login-csrf-1 -> 403) and halts FIFO at 403!
+      signedIn = true;
+      env.fakeWindow.dispatch('focus');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'login-csrf-1' },
+      ]);
+      expect(
+        env.outboxStore.get(Array.from(env.outboxStore.keys())[0]!),
+      ).toMatchObject({
+        articleId: 'sw-1',
+        state: 'blocked',
+        blockedStatus: 403,
+      });
+
+      // Reset blockedStatus to 401 to verify transient 503 FIFO barrier + final drain on subsequent focus
+      const firstKey = Array.from(env.outboxStore.keys())[0]!;
+      const firstMutation = env.outboxStore.get(firstKey)!;
+      env.outboxStore.set(firstKey, { ...firstMutation, blockedStatus: 401 });
+
+      env.fakeWindow.dispatch('focus');
+      await env.flush();
+      await env.flush();
+
+      // sw-1 succeeds with login-csrf-2; sw-2 hits transient 503 and halts BEFORE sw-3!
+      expect(seenCalls.slice(3)).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'login-csrf-2' },
+        { articleId: 'sw-2', type: 'save', csrfHeader: 'login-csrf-2' },
+      ]);
+      expect(env.outboxStore.size).toBe(2);
+      expect(env.document.getElementById('status')?.textContent).toBe(
+        'Back online — retrying queued actions…',
+      );
+
+      // Re-trigger online reconnect to reset backoff timer and drain sw-2, sw-3 in FIFO order
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls.slice(5)).toEqual([
+        { articleId: 'sw-2', type: 'save', csrfHeader: 'login-csrf-2' },
+        { articleId: 'sw-3', type: 'hide', csrfHeader: 'login-csrf-2' },
+      ]);
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.document.getElementById('status')?.textContent).toContain(
+        '2 offline actions synced.',
+      );
+
+      // 3. Also verify service-worker controlled offline.html unblocks 401 in FIFO order and delegates replay on window focus after sign-in
+      const swEnv = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        withServiceWorker: true,
+        articles: [
+          { id: 'ctrl-1', title: 'Controlled 1', offline_rank_score: 20 },
+          { id: 'ctrl-2', title: 'Controlled 2', offline_rank_score: 10 },
+        ],
+      });
+      const swCards = swEnv.results.querySelectorAll('article');
+      (
+        swCards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await swEnv.flush();
+      (
+        swCards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await swEnv.flush();
+      expect(swEnv.registeredSyncTags).toContain('feed-me-maybe-outbox-v1');
+      expect(swEnv.swPostedMessages).toEqual([]);
+
+      swEnv.fakeNavigator.onLine = true;
+      swEnv.fakeWindow.dispatch('online');
+      await swEnv.flush();
+      expect(swEnv.swPostedMessages).toEqual([
+        { type: 'FEED_ME_MAYBE_REPLAY_OUTBOX', scope: 'admin' },
+      ]);
+
+      // Simulate SW reporting head-of-line 401 auth failure
+      const orderedKeys = Array.from(swEnv.outboxStore.entries())
+        .sort(([, a], [, b]) => Number(a.sequence) - Number(b.sequence))
+        .map(([k]) => k);
+      swEnv.outboxStore.set(orderedKeys[0]!, {
+        ...swEnv.outboxStore.get(orderedKeys[0]!)!,
+        state: 'blocked',
+        blockedStatus: 401,
+      });
+      swEnv.emitSwMessage({
+        type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
+        scope: 'admin',
+        result: {
+          state: 'blocked',
+          synced: 0,
+          retried: 0,
+          blocked: 1,
+          conflicts: 0,
+          remaining: 2,
+          nextAttemptAt: null,
+        },
+      });
+      expect(swEnv.document.getElementById('status')?.textContent).toBe(
+        'Some offline actions need attention. Reload online to review.',
+      );
+
+      // Sign in on desktop window -> focus unblocks 401 item back to pending preserving sequence order and posts replay to SW
+      swEnv.fakeWindow.dispatch('focus');
+      await swEnv.flush();
+      const unblocked = Array.from(swEnv.outboxStore.values()).sort(
+        (a, b) => Number(a.sequence) - Number(b.sequence),
+      );
+      expect(unblocked).toMatchObject([
+        { articleId: 'ctrl-1', sequence: 1, state: 'pending' },
+        { articleId: 'ctrl-2', sequence: 2, state: 'pending' },
+      ]);
+      expect(swEnv.swPostedMessages).toHaveLength(2);
+      expect(swEnv.swPostedMessages[1]).toEqual({
+        type: 'FEED_ME_MAYBE_REPLAY_OUTBOX',
+        scope: 'admin',
+      });
     });
   });
 });
