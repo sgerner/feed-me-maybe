@@ -19,7 +19,11 @@ import {
   type OfflineReplayResult,
   type OfflineSyncStatus,
 } from './types';
-import { activateOfflineUser, applyMutationToCachedArticle } from './store';
+import {
+  activateOfflineUser,
+  applyMutationToCachedArticle,
+  refreshOfflineArticleBodies,
+} from './store';
 
 export interface ReplayResponse {
   ok: boolean;
@@ -563,6 +567,81 @@ async function replayScopedMutations(
   };
 }
 
+function isDismissableBlockedMutation(mutation: OfflineMutation): boolean {
+  return (
+    mutation.state === 'conflict' ||
+    (mutation.state === 'blocked' && mutation.blockedStatus !== 401)
+  );
+}
+
+const SNAPSHOT_REFRESH_THROTTLE_MS = 5 * 60 * 1_000;
+const snapshotRefreshState = new Map<
+  string,
+  { lastRefreshedAt: number; inFlight?: Promise<boolean> }
+>();
+
+export interface OutboxDismissedDetail {
+  scope: string;
+  dismissed: number;
+  refreshed: boolean;
+}
+
+const outboxDismissedListeners = new Set<
+  (detail: OutboxDismissedDetail) => void
+>();
+
+export function onOutboxDismissed(
+  listener: (detail: OutboxDismissedDetail) => void,
+): () => void {
+  outboxDismissedListeners.add(listener);
+  return () => {
+    outboxDismissedListeners.delete(listener);
+  };
+}
+
+export function getSnapshotRefreshInFlight(
+  userScope: string,
+): Promise<boolean> | undefined {
+  return snapshotRefreshState.get(normalizeOfflineScope(userScope))?.inFlight;
+}
+
+export function refreshCachedSnapshot(
+  userScope: string,
+  options: { force?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.resolve(false);
+  }
+  const scope = normalizeOfflineScope(userScope);
+  const entry = snapshotRefreshState.get(scope) ?? { lastRefreshedAt: 0 };
+  snapshotRefreshState.set(scope, entry);
+  const now = Date.now();
+
+  if (
+    !options.force &&
+    (entry.inFlight ||
+      now - entry.lastRefreshedAt < SNAPSHOT_REFRESH_THROTTLE_MS)
+  ) {
+    return entry.inFlight ?? Promise.resolve(false);
+  }
+
+  const run = async (): Promise<boolean> => {
+    entry.lastRefreshedAt = Date.now();
+    return refreshOfflineArticleBodies(scope, options.fetchImpl).catch(
+      () => false,
+    );
+  };
+
+  const next = entry.inFlight ? entry.inFlight.then(run, run) : run();
+  const tracked = next.finally(() => {
+    if (entry.inFlight === tracked) {
+      entry.inFlight = undefined;
+    }
+  });
+  entry.inFlight = tracked;
+  return tracked;
+}
+
 export async function retryBlockedOfflineMutations(
   userScope: string,
   options: { fetchImpl?: typeof fetch; now?: number } = {},
@@ -575,10 +654,59 @@ export async function retryBlockedOfflineMutations(
     (mutation, index) => mutation !== mutations[index],
   );
   await putRecords('outbox', requeued);
+  for (const mutation of requeued) {
+    await applyMutationToCachedArticle(
+      scope,
+      mutation.articleId,
+      mutation.type,
+    );
+  }
   if (requeued.length > 0) {
     emitOutboxChange(scope, nextMutations);
   }
-  return replayOfflineMutations(scope, { ...options, now });
+  const result = await replayOfflineMutations(scope, { ...options, now });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshCachedSnapshot(scope, {
+      force: true,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+  return result;
+}
+
+export async function dismissBlockedOfflineMutations(
+  userScope: string,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<{ dismissed: number; remaining: number; refreshed: boolean }> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
+  const dismissableIds = mutations
+    .filter(isDismissableBlockedMutation)
+    .map((mutation) => mutation.id);
+  if (dismissableIds.length > 0) {
+    await replaceRecords('outbox', [], dismissableIds);
+  }
+  const remaining = await getOfflineMutations(scope);
+  if (dismissableIds.length > 0) {
+    emitOutboxChange(scope, remaining);
+  }
+  const refreshed =
+    dismissableIds.length > 0
+      ? await refreshCachedSnapshot(scope, {
+          force: true,
+          fetchImpl: options.fetchImpl,
+        })
+      : false;
+  if (dismissableIds.length > 0) {
+    for (const listener of outboxDismissedListeners) {
+      listener({ scope, dismissed: dismissableIds.length, refreshed });
+    }
+  }
+  return {
+    dismissed: dismissableIds.length,
+    remaining: remaining.length,
+    refreshed,
+  };
 }
 
 export async function getOfflineSyncStatus(

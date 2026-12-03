@@ -3,6 +3,7 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
@@ -10,9 +11,10 @@ export {
   reconcileCachedFeed,
 } from './store';
 export {
-  OFFLINE_OUTBOX_CHANGE_EVENT,
+  dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
+  OFFLINE_OUTBOX_CHANGE_EVENT,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
   type OfflineOutboxChangeDetail,

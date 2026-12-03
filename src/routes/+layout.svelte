@@ -39,6 +39,7 @@
     activateOfflineUser,
     applyMutationToArticle,
     clearOfflinePrivateData,
+    dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
@@ -270,11 +271,28 @@
     }
   }
 
+  async function restoreFocusIfStatusUnmounted(hadStatusFocus: boolean) {
+    if (!hadStatusFocus) return;
+    await tick();
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    ) {
+      focusMainContent();
+    }
+  }
+
   async function retryOfflineActions() {
     if (syncing || isOffline()) {
       return;
     }
 
+    const hadStatusFocus = Boolean(
+      document.activeElement?.closest('.sync-status, .mobile-status-strip'),
+    );
     const scope = userId;
     syncing = true;
     offlineState = 'syncing';
@@ -299,7 +317,37 @@
       addToast('Could not retry offline actions.', 'error');
     } finally {
       syncing = false;
-      void refreshOfflineStatus(scope);
+      await refreshOfflineStatus(scope);
+      await restoreFocusIfStatusUnmounted(hadStatusFocus);
+    }
+  }
+
+  async function dismissOfflineActions() {
+    if (syncing) return;
+
+    const hadStatusFocus = Boolean(
+      document.activeElement?.closest('.sync-status, .mobile-status-strip'),
+    );
+    const scope = userId;
+    syncing = true;
+    try {
+      const result = await dismissBlockedOfflineMutations(scope);
+      syncing = false;
+      if (result.dismissed > 0) {
+        if (!isOffline()) {
+          void refreshAll();
+        }
+        addToast(
+          `${result.dismissed} offline conflict${result.dismissed === 1 ? '' : 's'} dismissed`,
+          'info',
+        );
+      }
+    } catch {
+      addToast('Could not dismiss offline conflicts.', 'error');
+    } finally {
+      syncing = false;
+      await refreshOfflineStatus(scope);
+      await restoreFocusIfStatusUnmounted(hadStatusFocus);
     }
   }
 
@@ -382,6 +430,8 @@
                 `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
                 'success',
               );
+            } else if (result.conflicts > 0) {
+              void refreshAll();
             }
             if (result.blocked > 0 || result.conflicts > 0) {
               void refreshOfflineStatus(scope);
@@ -1440,14 +1490,24 @@
                   href={signInHref}>Sign in</a
                 >
               {:else if offlineState === 'blocked'}
-                <button
-                  class="ml-2 text-xs underline underline-offset-2"
-                  type="button"
-                  disabled={syncing || isOffline()}
-                  onclick={retryOfflineActions}
-                >
-                  Retry
-                </button>
+                <span class="inline-flex items-center gap-2.5 pl-3.5">
+                  <button
+                    class="text-xs underline underline-offset-2"
+                    type="button"
+                    disabled={syncing || isOffline()}
+                    onclick={retryOfflineActions}
+                  >
+                    Retry
+                  </button>
+                  <button
+                    class="text-xs underline underline-offset-2"
+                    type="button"
+                    disabled={syncing}
+                    onclick={dismissOfflineActions}
+                  >
+                    Dismiss
+                  </button>
+                </span>
               {/if}
             </div>
           </nav>
@@ -1490,6 +1550,14 @@
               onclick={retryOfflineActions}
             >
               Retry
+            </button>
+            <button
+              class="px-1.5 py-1 underline underline-offset-2"
+              type="button"
+              disabled={syncing}
+              onclick={dismissOfflineActions}
+            >
+              Dismiss
             </button>
           {/if}
         {:else if offlineState === 'syncing'}
