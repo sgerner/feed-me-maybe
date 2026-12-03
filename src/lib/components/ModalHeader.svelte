@@ -1,19 +1,37 @@
 <script lang="ts">
+  import {
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
+
   interface Props {
     id: string;
     title: string;
     onClose: () => void;
-    spacingClass?: 'mb-4' | 'mb-6';
     closeDisabled?: boolean;
+    spacingClass?: 'mb-4' | 'mb-6';
   }
 
   let {
     id,
     title,
     onClose,
-    spacingClass = 'mb-4',
     closeDisabled = false,
+    spacingClass = 'mb-4',
   }: Props = $props();
+
+  function handleCloseClick(
+    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    if (guardAriaDisabledClick(event, closeDisabled)) return;
+    onClose();
+  }
+
+  function handleCloseKeydown(
+    event: KeyboardEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    guardAriaDisabledKeydown(event, closeDisabled);
+  }
 </script>
 
 <div class="{spacingClass} flex items-center justify-between">
@@ -21,8 +39,9 @@
   <button
     type="button"
     class="btn-icon"
-    onclick={onClose}
-    disabled={closeDisabled}
+    onclick={handleCloseClick}
+    onkeydown={handleCloseKeydown}
+    aria-disabled={closeDisabled ? 'true' : undefined}
     aria-label="Close"
   >
     <svg

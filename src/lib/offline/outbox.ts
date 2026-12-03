@@ -22,6 +22,7 @@ import {
 import {
   activateOfflineUser,
   applyMutationToCachedArticle,
+  applyMutationsToCachedArticles,
   refreshOfflineArticleBodies,
 } from './store';
 
@@ -531,6 +532,103 @@ export function buildInteractionRequest(
   };
 }
 
+export async function enqueueOfflineMutations(
+  userScope: string,
+  inputs: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+    queuedAt?: number;
+    visibleArticleIds?: string[];
+    blockedStatus?: number;
+    lastError?: string;
+  }>,
+): Promise<OfflineMutation[]> {
+  if (inputs.length === 0) return [];
+  return serializeEnqueue(async () => {
+    const scope = await activateOfflineUser(userScope);
+    const normalizedInputs = inputs.map((input) => {
+      const articleId = input.articleId.trim();
+      if (!articleId) throw new Error('An article id is required');
+      return {
+        articleId,
+        type: input.type,
+        queuedAt: input.queuedAt,
+        visibleArticleIds: normalizeVisibleArticleIds(input.visibleArticleIds),
+        blockedStatus: input.blockedStatus,
+        lastError: input.lastError,
+      };
+    });
+
+    const { built, next, hasAuthBlock } = await withOutboxLock(
+      scope,
+      async () => {
+        const existing = await getScopedMutations(scope);
+        let nextSequence = Math.max(
+          Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+          ...existing.map((mutation) => mutation.sequence),
+        );
+        const latestQueuedAtByArticle = new Map<string, number>();
+        for (const item of existing) {
+          latestQueuedAtByArticle.set(
+            item.articleId,
+            Math.max(
+              latestQueuedAtByArticle.get(item.articleId) ?? 0,
+              item.queuedAt,
+            ),
+          );
+        }
+        const batchBuilt: OfflineMutation[] = [];
+        for (const item of normalizedInputs) {
+          nextSequence += 1;
+          const latestArticleQueuedAt =
+            latestQueuedAtByArticle.get(item.articleId) ?? 0;
+          const queuedAt =
+            item.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
+          latestQueuedAtByArticle.set(
+            item.articleId,
+            Math.max(latestArticleQueuedAt, queuedAt),
+          );
+          batchBuilt.push(
+            buildMutation(
+              scope,
+              item.articleId,
+              item.type,
+              nextSequence,
+              queuedAt,
+              item.visibleArticleIds,
+              item.blockedStatus,
+              item.lastError,
+            ),
+          );
+        }
+        const coalesced = coalesceMutations([...existing, ...batchBuilt]);
+        const nextKeys = new Set(coalesced.map((item) => item.id));
+        const removed = existing
+          .filter((item) => !nextKeys.has(item.id))
+          .map((item) => item.id);
+
+        await replaceRecords('outbox', coalesced, removed);
+        await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
+        await applyMutationsToCachedArticles(
+          scope,
+          normalizedInputs.map(({ articleId, type }) => ({ articleId, type })),
+        );
+        return {
+          built: batchBuilt,
+          next: coalesced,
+          hasAuthBlock: coalesced.some(isAuthBlockedMutation),
+        };
+      },
+    );
+    emitOutboxChange(scope, next);
+    notifyOfflineOutboxChanged(scope);
+    if (!hasAuthBlock) {
+      void requestOfflineBackgroundSync(scope);
+    }
+    return built;
+  });
+}
+
 export async function enqueueOfflineMutation(
   userScope: string,
   input: {
@@ -542,58 +640,8 @@ export async function enqueueOfflineMutation(
     lastError?: string;
   },
 ): Promise<OfflineMutation> {
-  return serializeEnqueue(async () => {
-    const scope = await activateOfflineUser(userScope);
-    const articleId = input.articleId.trim();
-    if (!articleId) throw new Error('An article id is required');
-
-    const { mutation, next, hasAuthBlock } = await withOutboxLock(
-      scope,
-      async () => {
-        const existing = await getScopedMutations(scope);
-        const nextSequence =
-          Math.max(
-            Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
-            ...existing.map((item) => item.sequence),
-          ) + 1;
-        const latestArticleQueuedAt = existing
-          .filter((item) => item.articleId === articleId)
-          .reduce((max, item) => Math.max(max, item.queuedAt), 0);
-        const queuedAt =
-          input.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
-        const built = buildMutation(
-          scope,
-          articleId,
-          input.type,
-          nextSequence,
-          queuedAt,
-          normalizeVisibleArticleIds(input.visibleArticleIds),
-          input.blockedStatus,
-          input.lastError,
-        );
-        const coalesced = coalesceMutations([...existing, built]);
-        const nextKeys = new Set(coalesced.map((item) => item.id));
-        const removed = existing
-          .filter((item) => !nextKeys.has(item.id))
-          .map((item) => item.id);
-
-        await replaceRecords('outbox', coalesced, removed);
-        await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
-        await applyMutationToCachedArticle(scope, articleId, input.type);
-        return {
-          mutation: built,
-          next: coalesced,
-          hasAuthBlock: coalesced.some(isAuthBlockedMutation),
-        };
-      },
-    );
-    emitOutboxChange(scope, next);
-    notifyOfflineOutboxChanged(scope);
-    if (!hasAuthBlock) {
-      void requestOfflineBackgroundSync(scope);
-    }
-    return mutation;
-  });
+  const [mutation] = await enqueueOfflineMutations(userScope, [input]);
+  return mutation;
 }
 
 export async function getOfflineMutations(
