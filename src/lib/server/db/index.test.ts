@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,9 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-      ]);
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -318,6 +317,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -555,7 +561,50 @@ describe('Database initialization', () => {
     }
   });
 
-  it('migrates v13 databases through v14 FTS rebuild and v15 body_origin backfill, and classifies legacy bodies before 30-day job pruning', async () => {
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
+  });
+
+  it('migrates v15 databases through v16 FTS rebuild and v17 body_origin backfill, and classifies legacy bodies before 30-day job pruning', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
@@ -637,7 +686,7 @@ describe('Database initialization', () => {
       now,
     );
 
-    // Simulate pre-v14 state: poison FTS with old double-decoded strip_html behavior and remove v14/v15 migration rows
+    // Simulate pre-v16 state: poison FTS with old double-decoded strip_html behavior and remove v16/v17 migration rows
     db.prepare('DELETE FROM article_search WHERE article_id = ?').run(
       'legacy-crawled',
     );
@@ -652,9 +701,9 @@ describe('Database initialization', () => {
       'Migration Feed',
       '',
     );
-    db.prepare('DELETE FROM schema_migrations WHERE version IN (14, 15)').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
 
-    // Re-running initializeDatabase applies v14 (rebuilds FTS preserving WidgetProp) and v15 (backfills body_origin)
+    // Re-running initializeDatabase applies v16 (rebuilds FTS preserving WidgetProp) and v17 (backfills body_origin)
     initializeDatabase();
 
     expect(

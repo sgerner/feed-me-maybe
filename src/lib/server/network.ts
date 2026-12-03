@@ -12,6 +12,8 @@ export const MAX_FEED_RESPONSE_BYTES = 5 * 1024 * 1024;
 export const MAX_HTML_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_REDIRECTS = 4;
+export const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.test'];
@@ -33,6 +35,20 @@ export class SafeFetchError extends Error {
     this.code = code;
     this.name = 'SafeFetchError';
   }
+}
+
+export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
+  return err instanceof SafeFetchError && err.code !== 'dns_failure';
+}
+
+export function retryAtFromHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(time) && time > 0 ? time : undefined;
 }
 
 const PRIVATE_IP_BLOCKLIST = new net.BlockList();
