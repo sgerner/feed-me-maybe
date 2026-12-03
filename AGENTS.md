@@ -17,7 +17,7 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
 - **Service Worker (`tsconfig.sw.json`)**: Extends `$app/tsconfig/service-worker` with `"types": []` and `"erasableSyntaxOnly": true` for `src/sw.ts` and its worker-safe `src/lib/offline/{db,outbox,state,store,types}.ts` dependencies. Keep `window`/`document` listeners in `src/lib/offline/sync.ts`, and do not reference DOM or Node globals in worker-imported modules.
 - **CLI Evaluation Scripts (`tsconfig.scripts.json`)**: Covers `scripts/**` with `"types": ["node"]` and `"erasableSyntaxOnly": true` so scripts and imported server helpers run directly under `node --experimental-strip-types` (avoid `enum`, `namespace`, and constructor parameter properties).
 - **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals).
-- **Tests (`**/*.test.ts`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` so tests can read `process.env` and stub DOM/worker globals.
+- **Tests (`src/test-setup.ts`, `**/*.{test,spec}.{ts,js}`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` (with `no-restricted-globals` disabled) so the shared setup harness and test suites can read `process.env` and stub DOM/worker globals.
 
 ## Environment Setup
 
@@ -133,7 +133,7 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
   ```bash
   npm run format
   ```
-- Clean untracked local build or migration scratch directories (`./dist`, `./.wrangler`, `./data`, `./drizzle`) before committing.
+- Clean untracked local build or migration scratch directories (`./dist`, `./.wrangler`, `reddit-proxy/dist`, `reddit-proxy/.wrangler`, `./data`, `./drizzle`) before committing.
 
 ## Production Build & Dependency Auditing
 
@@ -145,7 +145,7 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
 
 - **CI workflow & branch protection**: Preserve the `verify` and `docker` job names and `permissions: contents: read` in `.github/workflows/ci.yml` for branch protection.
 - **Python formatting and line length (`scripts/`)**: `pyproject.toml` enforces `line-length = 100` with Ruff formatter checks and rule `E501`. `ruff format` wraps Python expressions automatically, but long comments, docstrings, and SQL or provenance strings must be wrapped manually. Use parenthesized string concatenation when wrapping SQL clauses or provenance strings so whitespace and serialized cohort outputs stay identical.
-- **Ignored local directories**: `.wrangler/`, `.venv/`, `data/`, and `drizzle/` are untracked in `.gitignore` and globally ignored in `eslint.config.js` (alongside `build/`, `.svelte-kit/`, `dist/`, and `.opencode/`). Do not commit files from these directories.
+- **Ignored local directories**: `.wrangler/`, `dist/`, `.venv/`, `data/`, and `drizzle/` are untracked in `.gitignore` and globally ignored in `eslint.config.js` via `**/.wrangler/` and `**/dist/` (alongside `build/`, `.svelte-kit/`, and `.opencode/`). Do not commit files from these directories.
 - **Database migrations**: Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts` (executed at server startup), while `drizzle.config.ts` outputs generated files to `./drizzle` and targets `./data/drizzle-scratch.db`.
 - **Service Worker & offline fallback**: Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
 - **ESLint rules**: Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.

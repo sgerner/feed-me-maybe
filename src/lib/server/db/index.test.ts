@@ -316,7 +316,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -331,6 +347,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -604,7 +649,7 @@ describe('Database initialization', () => {
     ]);
   });
 
-  it('migrates v15 databases through v16 FTS rebuild and v17 body_origin backfill, and classifies legacy bodies before 30-day job pruning', async () => {
+  it('migrates databases through v16 recovery indexes and v17 body_origin backfill, preserves escaped code in FTS, and classifies legacy bodies before 30-day job pruning', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
@@ -614,6 +659,9 @@ describe('Database initialization', () => {
     db.prepare(
       'INSERT INTO feeds (id, title, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
     ).run('mig-feed', 'Migration Feed', 'https://mig.example/rss', now, now);
+
+    const longTeaser = 'Long single-paragraph RSS teaser sentence. '.repeat(16);
+    const capTeaserSummary = `${longTeaser.slice(0, 497).trimEnd()}...`;
 
     // Insert representative legacy articles with default body_origin = ''
     const insertArticle = db.prepare(
@@ -675,6 +723,28 @@ describe('Database initialization', () => {
       now - 4,
       now - 4,
     );
+    insertArticle.run(
+      'legacy-cap-teaser',
+      'https://mig.example/cap-teaser',
+      'Truncated >500 Teaser',
+      capTeaserSummary,
+      `<p>${longTeaser}</p>`,
+      0,
+      now - 5,
+      now - 5,
+      now - 5,
+    );
+    insertArticle.run(
+      'legacy-media-only',
+      'https://mig.example/media',
+      'Webcomic Strip',
+      '',
+      '<figure><img src="https://mig.example/comic.png" alt=""></figure>',
+      0,
+      now - 6,
+      now - 6,
+      now - 6,
+    );
 
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
@@ -686,26 +756,7 @@ describe('Database initialization', () => {
       now,
     );
 
-    // Simulate pre-v16 state: poison FTS with old double-decoded strip_html behavior and remove v16/v17 migration rows
-    db.prepare('DELETE FROM article_search WHERE article_id = ?').run(
-      'legacy-crawled',
-    );
-    db.prepare(
-      'INSERT INTO article_search (article_id, title, author, summary, content, feed_title, category) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'legacy-crawled',
-      'Crawled Row',
-      '',
-      'Short teaser.',
-      'Extracted full article body with markup.',
-      'Migration Feed',
-      '',
-    );
-    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
-
-    // Re-running initializeDatabase applies v16 (rebuilds FTS preserving WidgetProp) and v17 (backfills body_origin)
-    initializeDatabase();
-
+    // Quote-aware tag-first strip_html preserves escaped <WidgetProp /> in FTS triggers without an extra FTS rebuild
     expect(
       db
         .prepare(
@@ -713,6 +764,10 @@ describe('Database initialization', () => {
         )
         .all(),
     ).toEqual([{ article_id: 'legacy-crawled' }]);
+
+    // Simulate upgrading from v15 through v16 (recovery indexes) and v17 (body_origin provenance backfill)
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
+    initializeDatabase();
 
     const migratedOrigins = Object.fromEntries(
       (
@@ -727,6 +782,8 @@ describe('Database initialization', () => {
       'legacy-crawled': 'crawled',
       'legacy-long-full': 'full',
       'legacy-ambiguous': 'full',
+      'legacy-cap-teaser': 'summary',
+      'legacy-media-only': 'full',
     });
 
     // Simulate un-backfilled crawled + medium-length rows right before 30-day job pruning

@@ -8,7 +8,7 @@ import {
   fetchSafe,
   isPermanentSafeFetchError,
   readResponseText,
-  retryAtFromHeader as readRetryAt,
+  retryAtFromHeader,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
@@ -19,8 +19,6 @@ import {
 } from '#lib/server/normalization.ts';
 import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
-
-export { readRetryAt };
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
 
@@ -422,6 +420,15 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   } catch {
     return '';
   }
+}
+
+export function readRetryAt(
+  value: string | null | undefined,
+  now = Date.now(),
+  maxDelayMs?: number,
+): number | undefined {
+  const parsed = retryAtFromHeader(value, now, maxDelayMs);
+  return parsed !== undefined && parsed > now ? parsed : undefined;
 }
 
 function safeCommentsHttpUrl(value: unknown, baseUrl: string): string {

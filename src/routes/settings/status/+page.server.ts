@@ -51,8 +51,8 @@ export const load: PageServerLoad = async ({ locals }) => {
     Number.isFinite(oldestQueuedRow.oldest)
       ? oldestQueuedRow.oldest
       : null;
-  const aiCooldownRaw = getProviderCooldown(AI_PROCESS_JOB_TYPE, db);
-  const jevCooldownRaw = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db);
+  const aiCooldownRaw = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
+  const jevCooldownRaw = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const aiCooldownUntil = aiCooldownRaw > now ? aiCooldownRaw : null;
   const jevCooldownUntil = jevCooldownRaw > now ? jevCooldownRaw : null;
   const jevErrors = db

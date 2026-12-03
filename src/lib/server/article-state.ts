@@ -14,8 +14,11 @@ import {
   updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
 import {
-  normalizeFtsSearchQuery,
+  appendSearchFilterClauses,
+  EMPTY_SEARCH_QUERY_MESSAGE,
+  parseSearchQuery,
   SearchQueryError,
+  type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
@@ -2015,11 +2018,26 @@ export type RecoveryArticle = ArticleState & {
   stateChangedAt: number | null;
 };
 
-export type RecoveryListResult = {
+export type RecoveryCursorPageResult = {
   articles: RecoveryArticle[];
   nextCursor: string | null;
+  reasonCounts?: RecoveryReasonCounts;
+  feeds?: RecoveryFeedOption[];
+};
+
+export type RecoveryListResult = RecoveryCursorPageResult & {
   reasonCounts: RecoveryReasonCounts;
   feeds: RecoveryFeedOption[];
+};
+
+export type RecoveryListOptions = {
+  limit?: number;
+  cursor?: string;
+  feedId?: string;
+  q?: string;
+  reason?: RecoveryReasonFilter;
+  kind?: RecoveryKind;
+  includeCounts?: boolean;
 };
 
 type RecoveryCursor = { timestamp: number; id: string };
@@ -2039,7 +2057,7 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
-function buildRecoveryHideReasonExpression(alias: string): string {
+export function buildRecoveryHideReasonExpression(alias: string): string {
   const safeMeta =
     "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
   return `
@@ -2075,16 +2093,85 @@ function buildRecoveryHideReasonExpression(alias: string): string {
   `;
 }
 
+export function buildOptionalHideReasonExpression(alias: string): string {
+  return `
+    CASE
+      WHEN COALESCE(${alias}.hidden, 0) = 0
+        AND COALESCE(${alias}.rejected, 0) = 0
+        AND COALESCE(${alias}.thumbs_down, 0) = 0
+      THEN NULL
+      ELSE (${buildRecoveryHideReasonExpression(alias)})
+    END
+  `;
+}
+
+function buildRecoveryReasonPredicate(
+  alias: string,
+  effectiveReason: RecoveryReasonFilter | null,
+  kind?: RecoveryKind,
+): { sql: string; params: Array<string | number> } {
+  const prefix = alias ? `${alias}.` : '';
+  if (effectiveReason === 'actionable') {
+    return { sql: `${prefix}hide_reason != 'hide_on_open'`, params: [] };
+  }
+  if (effectiveReason && effectiveReason !== 'all') {
+    return { sql: `${prefix}hide_reason = ?`, params: [effectiveReason] };
+  }
+  if (!effectiveReason && kind === 'hidden') {
+    return { sql: `${prefix}hidden = 1`, params: [] };
+  }
+  if (!effectiveReason && kind === 'rejected') {
+    return {
+      sql: `(${prefix}rejected = 1 OR ${prefix}thumbs_down = 1)`,
+      params: [],
+    };
+  }
+  return { sql: '1 = 1', params: [] };
+}
+
+function buildRecoveryBaseRowCondition(
+  alias: string,
+  effectiveReason: RecoveryReasonFilter | null,
+  kind?: RecoveryKind,
+): string {
+  const prefix = alias ? `${alias}.` : '';
+  if (
+    effectiveReason === 'rejected' ||
+    (!effectiveReason && kind === 'rejected')
+  ) {
+    return `(${prefix}rejected = 1 OR ${prefix}thumbs_down = 1)`;
+  }
+  if (
+    effectiveReason === 'preference_model' ||
+    effectiveReason === 'manual_hide' ||
+    effectiveReason === 'hide_on_open'
+  ) {
+    return `(${prefix}hidden = 1 AND COALESCE(${prefix}rejected, 0) = 0 AND COALESCE(${prefix}thumbs_down, 0) = 0)`;
+  }
+  if (!effectiveReason && kind === 'hidden') {
+    return `${prefix}hidden = 1`;
+  }
+  return `(${prefix}hidden = 1 OR ${prefix}rejected = 1 OR ${prefix}thumbs_down = 1)`;
+}
+
 export function listRecoveryArticles(
-  options: {
-    limit?: number;
-    cursor?: string;
-    feedId?: string;
-    q?: string;
-    reason?: RecoveryReasonFilter;
-    kind?: RecoveryKind;
-  } = {},
-): RecoveryListResult {
+  options: Omit<RecoveryListOptions, 'includeCounts'> & {
+    includeCounts: false;
+  },
+): RecoveryCursorPageResult;
+export function listRecoveryArticles(
+  options: RecoveryListOptions & {
+    includeCounts: boolean;
+  },
+): RecoveryCursorPageResult;
+export function listRecoveryArticles(
+  options?: Omit<RecoveryListOptions, 'includeCounts'> & {
+    includeCounts?: true;
+  },
+): RecoveryListResult;
+export function listRecoveryArticles(
+  options: RecoveryListOptions = {},
+): RecoveryCursorPageResult {
   const limit = Math.min(100, Math.max(1, Math.floor(options.limit || 25)));
   if (
     options.reason !== undefined &&
@@ -2101,75 +2188,49 @@ export function listRecoveryArticles(
     throw new ArticleStateError('kind must be all, hidden, or rejected');
   }
 
-  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
-  if (options.q !== undefined) {
+  let parsedSearch: ParsedSearchQuery | null = null;
+  let emptyMatch = false;
+  if (options.q !== undefined && options.q.trim() !== '') {
     try {
-      normalizedSearch = normalizeFtsSearchQuery(options.q);
+      parsedSearch = parseSearchQuery(options.q);
     } catch (error: unknown) {
       if (error instanceof SearchQueryError) {
-        throw new ArticleStateError(error.message, 400);
+        if (error.message === EMPTY_SEARCH_QUERY_MESSAGE) {
+          emptyMatch = true;
+        } else {
+          throw new ArticleStateError(error.message, 400);
+        }
+      } else {
+        throw error;
       }
-      throw error;
     }
   }
 
   const effectiveReason: RecoveryReasonFilter | null =
     options.reason ?? (options.kind ? null : 'actionable');
+  const includeCounts = options.includeCounts !== false;
 
   const feedId = options.feedId?.trim() || undefined;
   const cursor = options.cursor
     ? decodeRecoveryCursor(options.cursor)
     : undefined;
 
-  const db = getDb();
-  const feedRows = (
-    feedId
-      ? db
+  if (emptyMatch) {
+    if (!includeCounts) {
+      return { articles: [], nextCursor: null };
+    }
+    const db = getDb();
+    const selectedFeedRows = feedId
+      ? (db
           .prepare(
             `
-            SELECT f.id, COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS title,
-                   f.enabled, COUNT(a.id) AS item_count
+            SELECT f.id, COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS title, f.enabled
             FROM feeds f
-            LEFT JOIN articles a
-              ON a.feed_id = f.id
-              AND a.cleared_at IS NULL
-              AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
-            GROUP BY f.id, f.title, f.url, f.enabled
-            HAVING COUNT(a.id) > 0 OR f.id = ?
-            ORDER BY LOWER(COALESCE(NULLIF(TRIM(f.title), ''), f.url)) ASC, f.id ASC
+            WHERE f.id = ?
           `,
           )
-          .all(feedId)
-      : db
-          .prepare(
-            `
-            SELECT f.id, COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS title,
-                   f.enabled, COUNT(a.id) AS item_count
-            FROM feeds f
-            JOIN articles a
-              ON a.feed_id = f.id
-              AND a.cleared_at IS NULL
-              AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
-            GROUP BY f.id, f.title, f.url, f.enabled
-            ORDER BY LOWER(COALESCE(NULLIF(TRIM(f.title), ''), f.url)) ASC, f.id ASC
-          `,
-          )
-          .all()
-  ) as Array<{
-    id: string;
-    title: string;
-    enabled: number;
-    item_count: number;
-  }>;
-
-  const feeds: RecoveryFeedOption[] = feedRows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    enabled: Boolean(row.enabled),
-    count: Number(row.item_count || 0),
-  }));
-
-  if (normalizedSearch?.emptyMatch) {
+          .all(feedId) as Array<{ id: string; title: string; enabled: number }>)
+      : [];
     return {
       articles: [],
       nextCursor: null,
@@ -2181,124 +2242,227 @@ export function listRecoveryArticles(
         rejected: 0,
         hide_on_open: 0,
       },
-      feeds,
+      feeds: selectedFeedRows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        enabled: Boolean(row.enabled),
+        count: 0,
+      })),
     };
   }
 
-  const hasPositiveFts = Boolean(
-    normalizedSearch &&
-    normalizedSearch.ftsQuery &&
-    !normalizedSearch.standaloneNegation,
+  const db = getDb();
+  const searchClauses = parsedSearch
+    ? appendSearchFilterClauses(parsedSearch, {
+        constrainToVisibleStream: false,
+      })
+    : { searchJoin: '', whereParts: [], params: [], hasPositiveFts: false };
+
+  let feeds: RecoveryFeedOption[] | undefined;
+  let reasonCounts: RecoveryReasonCounts | undefined;
+
+  if (includeCounts) {
+    const queryWhereParts = [
+      'a.cleared_at IS NULL',
+      '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
+      ...searchClauses.whereParts,
+    ];
+    const queryParams: Array<string | number> = [...searchClauses.params];
+    const classifiedOrderClause =
+      searchClauses.whereParts.length === 0 && !searchClauses.hasPositiveFts
+        ? 'ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC'
+        : '';
+
+    const classifiedFacetCte = `
+      WITH classified_query AS MATERIALIZED (
+        SELECT a.id, a.feed_id,
+               COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS option_feed_title,
+               f.enabled AS feed_enabled,
+               a.hidden, a.rejected, a.thumbs_down,
+               ${buildRecoveryHideReasonExpression('a')} AS hide_reason
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        ${searchClauses.searchJoin}
+        WHERE ${queryWhereParts.join(' AND ')}
+        ${classifiedOrderClause}
+      )
+    `;
+
+    const facetPredicate = buildRecoveryReasonPredicate(
+      'c',
+      effectiveReason,
+      options.kind,
+    );
+
+    type FacetSummaryRow = {
+      id: string;
+      title: string;
+      enabled: number;
+      item_count: number;
+      actionable: number;
+      total_all: number;
+      preference_model: number;
+      manual_hide: number;
+      rejected: number;
+      hide_on_open: number;
+    };
+
+    const facetRows = (
+      feedId
+        ? db
+            .prepare(
+              `
+              ${classifiedFacetCte}
+              SELECT f.id, COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS title,
+                     f.enabled,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND (${facetPredicate.sql}) THEN 1 ELSE 0 END), 0) AS item_count,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason != 'hide_on_open' THEN 1 ELSE 0 END), 0) AS actionable,
+                     COUNT(c.id) AS total_all,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'preference_model' THEN 1 ELSE 0 END), 0) AS preference_model,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'manual_hide' THEN 1 ELSE 0 END), 0) AS manual_hide,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END), 0) AS hide_on_open
+              FROM feeds f
+              LEFT JOIN classified_query c ON c.feed_id = f.id
+              GROUP BY f.id, f.title, f.url, f.enabled
+              HAVING COUNT(c.id) > 0 OR f.id = ?
+              ORDER BY LOWER(COALESCE(NULLIF(TRIM(f.title), ''), f.url)) ASC, f.id ASC
+            `,
+            )
+            .all(...queryParams, ...facetPredicate.params, feedId)
+        : db
+            .prepare(
+              `
+              ${classifiedFacetCte}
+              SELECT c.feed_id AS id, c.option_feed_title AS title,
+                     c.feed_enabled AS enabled,
+                     COALESCE(SUM(CASE WHEN ${facetPredicate.sql} THEN 1 ELSE 0 END), 0) AS item_count,
+                     COALESCE(SUM(CASE WHEN c.hide_reason != 'hide_on_open' THEN 1 ELSE 0 END), 0) AS actionable,
+                     COUNT(*) AS total_all,
+                     COALESCE(SUM(CASE WHEN c.hide_reason = 'preference_model' THEN 1 ELSE 0 END), 0) AS preference_model,
+                     COALESCE(SUM(CASE WHEN c.hide_reason = 'manual_hide' THEN 1 ELSE 0 END), 0) AS manual_hide,
+                     COALESCE(SUM(CASE WHEN c.hide_reason = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
+                     COALESCE(SUM(CASE WHEN c.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END), 0) AS hide_on_open
+              FROM classified_query c
+              GROUP BY c.feed_id, c.option_feed_title, c.feed_enabled
+              ORDER BY LOWER(c.option_feed_title) ASC, c.feed_id ASC
+            `,
+            )
+            .all(...queryParams, ...facetPredicate.params)
+    ) as FacetSummaryRow[];
+
+    feeds = facetRows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      enabled: Boolean(row.enabled),
+      count: Number(row.item_count || 0),
+    }));
+
+    const relevantRows = feedId
+      ? facetRows.filter((row) => row.id === feedId)
+      : facetRows;
+
+    reasonCounts = {
+      actionable: 0,
+      all: 0,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 0,
+    };
+    for (const row of relevantRows) {
+      reasonCounts.actionable += Number(row.actionable || 0);
+      reasonCounts.all += Number(row.total_all || 0);
+      reasonCounts.preference_model += Number(row.preference_model || 0);
+      reasonCounts.manual_hide += Number(row.manual_hide || 0);
+      reasonCounts.rejected += Number(row.rejected || 0);
+      reasonCounts.hide_on_open += Number(row.hide_on_open || 0);
+    }
+
+    if (
+      reasonCounts.all === 0 ||
+      (effectiveReason && reasonCounts[effectiveReason] === 0)
+    ) {
+      return {
+        articles: [],
+        nextCursor: null,
+        reasonCounts,
+        feeds,
+      };
+    }
+  }
+
+  const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
+  const baseRowCondition = buildRecoveryBaseRowCondition(
+    'a',
+    effectiveReason,
+    options.kind,
   );
-  const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
-    : '';
-  const baseWhereParts = [
+  const rowWhereParts = [
     'a.cleared_at IS NULL',
     '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
+    ...(baseRowCondition !==
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
+      ? [baseRowCondition]
+      : []),
+    ...searchClauses.whereParts,
   ];
-  const baseParams: Array<string | number> = [];
+  const rowParams: Array<string | number> = [...searchClauses.params];
 
   if (feedId) {
-    baseWhereParts.push('a.feed_id = ?');
-    baseParams.push(feedId);
-  }
-  if (hasPositiveFts && normalizedSearch) {
-    baseWhereParts.push('article_search MATCH ?');
-    baseParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    baseWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    baseParams.push(normalizedSearch.standaloneNegation);
-  }
-
-  const classifiedCte = `
-    WITH classified AS (
-      SELECT a.id, a.title, a.url, a.feed_id, COALESCE(f.title, '') AS feed_title,
-             a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
-             a.thumbs_up, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
-             COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at,
-             ${buildRecoveryHideReasonExpression('a')} AS hide_reason
-      FROM articles a
-      JOIN feeds f ON f.id = a.feed_id
-      ${searchJoin}
-      WHERE ${baseWhereParts.join(' AND ')}
-    )
-  `;
-
-  const rawCounts = db
-    .prepare(
-      `
-      ${classifiedCte}
-      SELECT
-        COALESCE(SUM(CASE WHEN hide_reason != 'hide_on_open' THEN 1 ELSE 0 END), 0) AS actionable,
-        COUNT(*) AS total_all,
-        COALESCE(SUM(CASE WHEN hide_reason = 'preference_model' THEN 1 ELSE 0 END), 0) AS preference_model,
-        COALESCE(SUM(CASE WHEN hide_reason = 'manual_hide' THEN 1 ELSE 0 END), 0) AS manual_hide,
-        COALESCE(SUM(CASE WHEN hide_reason = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
-        COALESCE(SUM(CASE WHEN hide_reason = 'hide_on_open' THEN 1 ELSE 0 END), 0) AS hide_on_open
-      FROM classified
-    `,
-    )
-    .get(...baseParams) as {
-    actionable: number;
-    total_all: number;
-    preference_model: number;
-    manual_hide: number;
-    rejected: number;
-    hide_on_open: number;
-  };
-
-  const reasonCounts: RecoveryReasonCounts = {
-    actionable: Number(rawCounts?.actionable || 0),
-    all: Number(rawCounts?.total_all || 0),
-    preference_model: Number(rawCounts?.preference_model || 0),
-    manual_hide: Number(rawCounts?.manual_hide || 0),
-    rejected: Number(rawCounts?.rejected || 0),
-    hide_on_open: Number(rawCounts?.hide_on_open || 0),
-  };
-
-  const filterWhereParts: string[] = [];
-  const filterParams: Array<string | number> = [];
-
-  if (effectiveReason === 'actionable') {
-    filterWhereParts.push("hide_reason != 'hide_on_open'");
-  } else if (effectiveReason && effectiveReason !== 'all') {
-    filterWhereParts.push('hide_reason = ?');
-    filterParams.push(effectiveReason);
-  } else if (!effectiveReason && options.kind === 'hidden') {
-    filterWhereParts.push('hidden = 1');
-  } else if (!effectiveReason && options.kind === 'rejected') {
-    filterWhereParts.push('(rejected = 1 OR thumbs_down = 1)');
+    rowWhereParts.push('a.feed_id = ?');
+    rowParams.push(feedId);
   }
 
   if (cursor) {
-    filterWhereParts.push(
-      '(state_changed_at < ? OR (state_changed_at = ? AND id < ?))',
+    rowWhereParts.push(
+      `${stateChangedExpr} <= ?`,
+      `(${stateChangedExpr} < ? OR a.id < ?)`,
     );
-    filterParams.push(cursor.timestamp, cursor.timestamp, cursor.id);
+    rowParams.push(cursor.timestamp, cursor.timestamp, cursor.id);
   }
 
-  const filterWhere = filterWhereParts.length
-    ? `WHERE ${filterWhereParts.join(' AND ')}`
-    : '';
+  const needsPostClassificationFilter =
+    effectiveReason === 'actionable' ||
+    effectiveReason === 'preference_model' ||
+    effectiveReason === 'manual_hide' ||
+    effectiveReason === 'hide_on_open';
+
+  const outerReasonPredicate = needsPostClassificationFilter
+    ? buildRecoveryReasonPredicate('', effectiveReason, options.kind)
+    : { sql: '1 = 1', params: [] as Array<string | number> };
+
+  const outerReasonWhere =
+    outerReasonPredicate.sql !== '1 = 1'
+      ? `WHERE ${outerReasonPredicate.sql}`
+      : '';
 
   const rows = db
     .prepare(
       `
-      ${classifiedCte}
       SELECT id, title, url, feed_id, feed_title,
              read, read_at, saved, saved_at, hidden, hidden_at,
              thumbs_up, thumbs_down, rejected, rejected_at, state_version,
              state_changed_at, hide_reason
-      FROM classified
-      ${filterWhere}
-      ORDER BY state_changed_at DESC, id DESC
+      FROM (
+        SELECT a.id, a.title, a.url, a.feed_id,
+               COALESCE(f.title, '') AS feed_title,
+               a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
+               a.thumbs_up, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
+               ${stateChangedExpr} AS state_changed_at,
+               (${buildRecoveryHideReasonExpression('a')}) AS hide_reason
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        ${searchClauses.searchJoin}
+        WHERE ${rowWhereParts.join(' AND ')}
+        ORDER BY ${stateChangedExpr} DESC, a.id DESC
+        LIMIT -1 OFFSET 0
+      )
+      ${outerReasonWhere}
       LIMIT ?
     `,
     )
-    .all(...baseParams, ...filterParams, limit + 1) as Array<
+    .all(...rowParams, ...outerReasonPredicate.params, limit + 1) as Array<
     RawArticleState & {
       title: string;
       url: string;
@@ -2331,5 +2495,13 @@ export function listRecoveryArticles(
           }),
         ).toString('base64url')
       : null;
-  return { articles, nextCursor, reasonCounts, feeds };
+  if (!includeCounts) {
+    return { articles, nextCursor };
+  }
+  return {
+    articles,
+    nextCursor,
+    reasonCounts: reasonCounts!,
+    feeds: feeds!,
+  };
 }

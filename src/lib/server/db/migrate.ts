@@ -782,16 +782,29 @@ const migrations: Migration[] = [
   },
   {
     version: 16,
-    name: 'rebuild_fts_preserved_escaped_code',
+    name: 'recovery_visibility_and_uncleared_indexes',
     apply: (db) => {
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
       db.exec(`
-        DELETE FROM article_search;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a JOIN feeds f ON f.id = a.feed_id;
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND (
+              interaction_type != 'hide'
+              OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+            )
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
+          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
       `);
     },
   },
@@ -801,54 +814,72 @@ const migrations: Migration[] = [
     apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
 
-      const priorV16 = db
-        .prepare('SELECT name FROM schema_migrations WHERE version = 16')
-        .get() as { name: string } | undefined;
-      if (priorV16 && priorV16.name !== 'rebuild_fts_preserved_escaped_code') {
+      if (hasColumn(db, 'articles', 'content_source')) {
         db.exec(`
-          DELETE FROM article_search;
-          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-                 COALESCE(f.title, ''),
-                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-          FROM articles a JOIN feeds f ON f.id = a.feed_id;
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
+            )
+            THEN 'crawled'
+            WHEN content_source IN ('extracted', 'crawled') THEN 'crawled'
+            WHEN content_source = 'empty' THEN 'empty'
+            WHEN content_source IN ('feed', 'feed_full') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'full'
+              END
+            WHEN content_source IN ('summary', 'feed_summary', 'feed_excerpt') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'summary'
+              END
+            ELSE body_origin
+          END
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_source, '') IN (
+              'extracted', 'crawled', 'feed', 'feed_full',
+              'summary', 'feed_summary', 'feed_excerpt', 'empty'
+            );
         `);
       }
 
-      const hasLegacyExtractedFlag = hasColumn(
-        db,
-        'articles',
-        'content_extracted',
-      );
-      const hasLegacyContentSource = hasColumn(
-        db,
-        'articles',
-        'content_source',
-      );
-      const legacyCrawledExpr = [
-        hasLegacyExtractedFlag ? 'COALESCE(content_extracted, 0) = 1' : '',
-        hasLegacyContentSource
-          ? "COALESCE(content_source, '') = 'extracted'"
-          : '',
-      ]
-        .filter(Boolean)
-        .map((expr) => `${expr} OR `)
-        .join('');
-      const legacyFeedSourceClause = hasLegacyContentSource
-        ? "WHEN COALESCE(content_source, '') = 'feed' AND (length(strip_html(COALESCE(content, ''))) > 0 OR TRIM(COALESCE(content, '')) != '') THEN 'full'"
-        : '';
+      if (hasColumn(db, 'articles', 'content_extracted')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = 'crawled'
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_extracted, 0) = 1;
+        `);
+      }
 
-      db.prepare(
-        `
+      db.exec(`
         UPDATE articles
         SET body_origin = CASE
-          WHEN length(strip_html(COALESCE(content, ''))) = 0
-               AND length(strip_html(COALESCE(summary, ''))) = 0
-               AND TRIM(COALESCE(content, '')) = ''
-               AND TRIM(COALESCE(summary, '')) = ''
-            THEN 'empty'
-          WHEN ${legacyCrawledExpr}EXISTS (
+          WHEN body_origin = 'extracted' THEN 'crawled'
+          WHEN EXISTS (
             SELECT 1 FROM jobs j
             WHERE j.type = 'article_crawl'
               AND j.status = 'completed'
@@ -857,20 +888,92 @@ const migrations: Migration[] = [
               AND json_valid(j.result) = 1
               AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
           )
-            THEN 'crawled'
-          ${legacyFeedSourceClause}
-          WHEN length(strip_html(COALESCE(content, ''))) = 0
-               AND length(strip_html(COALESCE(summary, ''))) = 0
-               AND TRIM(COALESCE(content, '')) != ''
-               AND TRIM(COALESCE(summary, '')) = ''
-            THEN 'full'
-          WHEN length(strip_html(COALESCE(content, ''))) <= length(strip_html(COALESCE(summary, '')))
-            THEN 'summary'
+          THEN 'crawled'
+          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'empty'
+          WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+          WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND json_valid(j.payload) = 1
+              AND json_extract(j.payload, '$.articleId') = articles.id
+              AND json_valid(j.result) = 1
+              AND json_extract(j.result, '$.upgraded') = 0
+          )
+           AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+           AND (
+             length(TRIM(strip_html(COALESCE(content, '')))) <
+               length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+             OR (
+               LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+             )
+           )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'summary'
+          WHEN (
+            length(TRIM(strip_html(COALESCE(content, '')))) <=
+              length(TRIM(strip_html(COALESCE(summary, ''))))
+            OR (
+              length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+              AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+              AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+              AND substr(
+                TRIM(strip_html(COALESCE(content, ''))),
+                1,
+                length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+              ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'summary'
           ELSE 'full'
         END
-        WHERE body_origin NOT IN ('empty', 'summary', 'full', 'crawled')
-      `,
-      ).run();
+        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled');
+      `);
     },
   },
 ];
@@ -888,6 +991,12 @@ function runVersionedMigrations(): void {
   const db = getDb();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)',
+  ).run();
+  db.prepare(
+    "DELETE FROM schema_migrations WHERE name = 'rebuild_fts_preserved_escaped_code' AND version = 16",
+  ).run();
+  db.prepare(
+    "DELETE FROM schema_migrations WHERE name = 'article_body_origin_provenance' AND version != 17",
   ).run();
 
   for (const migration of migrations) {
@@ -1059,6 +1168,30 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_user_interactions_type_article ON user_interactions(interaction_type, article_id)',
+  ).run();
+  const safeInteractionMeta =
+    "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeInteractionMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',

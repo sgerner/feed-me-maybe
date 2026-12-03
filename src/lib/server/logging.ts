@@ -100,6 +100,7 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare(
       `UPDATE articles
        SET body_origin = CASE
+         WHEN body_origin = 'extracted' THEN 'crawled'
          WHEN EXISTS (
            SELECT 1 FROM jobs j
            WHERE j.type = 'article_crawl'
@@ -110,21 +111,90 @@ export function pruneOperationalHistory(now: number): void {
              AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
          )
            THEN 'crawled'
-         WHEN length(strip_html(COALESCE(content, ''))) = 0
-              AND length(strip_html(COALESCE(summary, ''))) = 0
-              AND TRIM(COALESCE(content, '')) = ''
-              AND TRIM(COALESCE(summary, '')) = ''
+         WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+              AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
            THEN 'empty'
-         WHEN length(strip_html(COALESCE(content, ''))) = 0
-              AND length(strip_html(COALESCE(summary, ''))) = 0
-              AND TRIM(COALESCE(content, '')) != ''
-              AND TRIM(COALESCE(summary, '')) = ''
-           THEN 'full'
-         WHEN length(strip_html(COALESCE(content, ''))) <= length(strip_html(COALESCE(summary, '')))
+         WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+         WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+         WHEN EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'article_crawl'
+             AND j.status = 'completed'
+             AND json_valid(j.payload) = 1
+             AND json_extract(j.payload, '$.articleId') = articles.id
+             AND json_valid(j.result) = 1
+             AND json_extract(j.result, '$.upgraded') = 0
+         )
+              AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+              AND (
+                length(TRIM(strip_html(COALESCE(content, '')))) <
+                  length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+                OR (
+                  LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+                )
+              )
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+           THEN 'summary'
+         WHEN (
+           length(TRIM(strip_html(COALESCE(content, '')))) <=
+             length(TRIM(strip_html(COALESCE(summary, ''))))
+           OR (
+             length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+             AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+             AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+             AND substr(
+               TRIM(strip_html(COALESCE(content, ''))),
+               1,
+               length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+             ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+           )
+         )
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
            THEN 'summary'
          ELSE 'full'
        END
-       WHERE body_origin NOT IN ('empty', 'summary', 'full', 'crawled')
+       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
           OR (
             body_origin != 'crawled'
             AND EXISTS (
