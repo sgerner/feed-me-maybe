@@ -6,13 +6,36 @@ import { getDb } from '#lib/server/db/index.ts';
 import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
 const RECOVERY_ARTICLE_LIMIT = 100;
+const MAX_SUMMARY_CHARS = 3_000;
 const MAX_BODY_CHARS = 30_000;
 const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
+
+function normalizeOfflineSummarySlice(
+  value: string | null | undefined,
+): string {
+  if (typeof value !== 'string' || !value) return '';
+  if (value.length < MAX_SUMMARY_CHARS) return value;
+  let cleaned = value;
+  const lastCharCode = cleaned.charCodeAt(cleaned.length - 1);
+  if (lastCharCode >= 0xd800 && lastCharCode <= 0xdbff) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned.replace(/&[#a-zA-Z0-9]{0,31}$/, '');
+}
+
+function normalizeOfflineArticleRow<T extends OfflineArticle>(row: T): T {
+  return {
+    ...row,
+    summary: normalizeOfflineSummarySlice(row.summary),
+    feed_site_url: safeFeedSiteUrl(row.feed_site_url),
+  };
+}
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store, max-age=0',
@@ -112,7 +135,11 @@ export const GET: RequestHandler = async ({ locals }) => {
     .all(MAX_BODY_CHARS, RECOVERY_ARTICLE_LIMIT) as OfflineArticle[];
 
   return Response.json(
-    { articles, savedArticles, recoveryArticles },
+    {
+      articles: articles.map(normalizeOfflineArticleRow),
+      savedArticles: savedArticles.map(normalizeOfflineArticleRow),
+      recoveryArticles: recoveryArticles.map(normalizeOfflineArticleRow),
+    },
     {
       headers: NO_STORE_HEADERS,
     },
@@ -188,7 +215,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   >;
 
   const articles = rows.map((row) => ({
-    ...row,
+    ...normalizeOfflineArticleRow(row),
     crawl_status: row.crawl_status ?? 'idle',
   }));
 

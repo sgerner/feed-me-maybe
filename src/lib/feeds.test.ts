@@ -19,6 +19,7 @@ vi.mock('#lib/offline/index.ts', () => ({
 import {
   importOpmlWithToasts,
   openOpmlImportPicker,
+  retryFailedCrawls,
   syncFeed,
   syncFeeds,
 } from './feeds';
@@ -735,5 +736,33 @@ describe('feed sync 401 redirect handling', () => {
     expect(ok).toBe(false);
     expect(mocks.addToast).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
+  });
+
+  it('toasts once and navigates to /login?returnTo=... on 401 from retryFailedCrawls without generic error toast', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    const globalResult = await retryFailedCrawls();
+    expect(globalResult).toBe(false);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Finbox%3Fcategory%3DTech',
+      { replace: true },
+    );
+
+    mocks.addToast.mockClear();
+    mocks.goto.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    const scopedResult = await retryFailedCrawls('feed-1');
+    expect(scopedResult).toBe(false);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Finbox%3Fcategory%3DTech',
+      { replace: true },
+    );
   });
 });

@@ -271,6 +271,8 @@ export async function fetchArticlePublisherOutcome(
   return fetchArticlePublisherWithDiagnostics(row);
 }
 
+const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
+
 export function broadcastArticleUpdated(payload: {
   articleId: string;
   feedId?: string | null;
@@ -282,7 +284,13 @@ export function broadcastArticleUpdated(payload: {
   error?: string;
   retryable?: boolean;
 }): void {
-  broadcast('article_updated', payload);
+  const { content, ...rest } = payload;
+  const boundedPayload =
+    typeof content === 'string' &&
+    content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+      ? { ...rest, content }
+      : rest;
+  broadcast('article_updated', boundedPayload);
 }
 
 export function updateArticleExtractedContent(
@@ -397,6 +405,14 @@ export async function crawlAndSaveArticleFullText(
   if (initialSkip || !initial) {
     if (initial) {
       queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
+      if (options.broadcast !== false) {
+        broadcastArticleUpdated({
+          articleId,
+          feedId: initial.feed_id,
+          status: 'unchanged',
+          upgraded: false,
+        });
+      }
     }
     return (
       initialSkip ?? {
@@ -593,6 +609,14 @@ export async function crawlAndSaveArticleFullText(
     }
   } else if (txResult.outcome.status === 'skipped') {
     queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
+    if (options.broadcast !== false) {
+      broadcastArticleUpdated({
+        articleId,
+        feedId: txResult.feedId,
+        status: 'unchanged',
+        upgraded: false,
+      });
+    }
   }
 
   return txResult.outcome;

@@ -1070,4 +1070,179 @@ describe('offline article cache', () => {
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
+
+  it('reconciles read cached stubs and >30KB crawled bodies via POST /api/offline/articles during snapshot refresh without mislabeling missing bodies', async () => {
+    // Seed a cached article that was marked read (omitted from GET /api/offline/articles) with only a summary stub
+    await cacheArticles('reader', [
+      {
+        id: 'read-while-offline',
+        url: 'https://example.com/read-while-offline',
+        title: 'Read While Offline',
+        summary: 'Short stub',
+        content: '<p>Short stub</p>',
+        body_origin: 'summary',
+        read: true,
+        saved: false,
+        published_at: 5_000,
+      },
+    ]);
+
+    const largeCrawledHtml = `<p>${'Full crawled prose paragraph. '.repeat(1_200)}</p>`;
+    const seenCalls: Array<{ method: string; body: unknown }> = [];
+
+    // 1. If targeted POST fails transiently, GET's body_origin='crawled' with content=null must NOT stamp body_origin='crawled' onto an empty/summary body
+    await refreshOfflineArticleBodies('reader', async (_input, init) => {
+      const method = init?.method ?? 'GET';
+      seenCalls.push({
+        method,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (method === 'POST') {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return Response.json({
+        articles: [
+          {
+            id: 'unread-large-crawled',
+            url: 'https://example.com/large',
+            title: 'Large Crawled Story',
+            summary: 'Short summary',
+            content: null,
+            body_origin: 'crawled',
+            read: false,
+            saved: false,
+            offline_rank_score: 80,
+          },
+        ],
+        savedArticles: [],
+      });
+    });
+
+    expect(seenCalls).toEqual([
+      { method: 'GET', body: null },
+      {
+        method: 'POST',
+        body: { ids: ['unread-large-crawled', 'read-while-offline'] },
+      },
+    ]);
+    const afterFailedPost = await getCachedArticles('reader');
+    expect(
+      afterFailedPost.find((item) => item.id === 'unread-large-crawled'),
+    ).toMatchObject({
+      id: 'unread-large-crawled',
+      content: null,
+      body_origin: null,
+    });
+
+    // 2. Next snapshot refresh succeeds on targeted POST -> both >30KB unread article and read-offline article receive crawled bodies
+    await cacheArticles('reader', [
+      {
+        id: 'read-while-offline',
+        url: 'https://example.com/read-while-offline',
+        title: 'Read While Offline',
+        summary: 'Short stub',
+        content: '<p>Short stub</p>',
+        body_origin: 'summary',
+        read: true,
+        saved: false,
+        published_at: 5_000,
+      },
+    ]);
+
+    await refreshOfflineArticleBodies('reader', async (_input, init) => {
+      if (init?.method === 'POST') {
+        return Response.json({
+          articles: [
+            {
+              id: 'unread-large-crawled',
+              url: 'https://example.com/large',
+              title: 'Large Crawled Story',
+              summary: 'Short summary',
+              content: largeCrawledHtml,
+              body_origin: 'crawled',
+              read: false,
+              saved: false,
+            },
+            {
+              id: 'read-while-offline',
+              url: 'https://example.com/read-while-offline',
+              title: 'Read While Offline',
+              summary: 'Short stub',
+              content:
+                '<p>Crawled full body delivered after offline interval for read story.</p>',
+              body_origin: 'crawled',
+              read: true,
+              saved: false,
+              published_at: 5_000,
+            },
+          ],
+        });
+      }
+      return Response.json({
+        articles: [
+          {
+            id: 'unread-large-crawled',
+            url: 'https://example.com/large',
+            title: 'Large Crawled Story',
+            summary: 'Short summary',
+            content: null,
+            body_origin: 'crawled',
+            read: false,
+            saved: false,
+            offline_rank_score: 80,
+          },
+        ],
+        savedArticles: [],
+      });
+    });
+
+    const afterReconcile = await getCachedArticles('reader');
+    expect(
+      afterReconcile.find((item) => item.id === 'unread-large-crawled'),
+    ).toMatchObject({
+      id: 'unread-large-crawled',
+      content: largeCrawledHtml,
+      body_origin: 'crawled',
+    });
+    expect(
+      afterReconcile.find((item) => item.id === 'read-while-offline'),
+    ).toMatchObject({
+      id: 'read-while-offline',
+      content:
+        '<p>Crawled full body delivered after offline interval for read story.</p>',
+      body_origin: 'crawled',
+      read: true,
+    });
+
+    // 3. Subsequent snapshot refresh retains the already-crawled read article without extra POST requests
+    const followUpCalls: string[] = [];
+    await refreshOfflineArticleBodies('reader', async (_input, init) => {
+      followUpCalls.push(init?.method ?? 'GET');
+      return Response.json({
+        articles: [
+          {
+            id: 'unread-large-crawled',
+            url: 'https://example.com/large',
+            title: 'Large Crawled Story',
+            summary: 'Short summary',
+            content: '<p>Smaller body</p>',
+            body_origin: 'full',
+            read: false,
+            saved: false,
+            offline_rank_score: 80,
+          },
+        ],
+        savedArticles: [],
+      });
+    });
+    expect(followUpCalls).toEqual(['GET']);
+    const afterFollowUp = await getCachedArticles('reader');
+    expect(
+      afterFollowUp.find((item) => item.id === 'read-while-offline')
+        ?.body_origin,
+    ).toBe('crawled');
+    expect(
+      afterFollowUp.find((item) => item.id === 'unread-large-crawled')?.content,
+    ).toBe(largeCrawledHtml);
+  });
 });

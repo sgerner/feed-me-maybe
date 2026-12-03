@@ -23,13 +23,13 @@ export function installOfflineSync(
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryExpiredSession = true;
   let sawBlockedReplay = false;
+  let pendingForcedSnapshot = false;
 
-  const refreshSnapshot = (force = false) => {
-    void refreshCachedSnapshot(normalizedScope, {
+  const refreshSnapshot = (force = false): Promise<boolean> =>
+    refreshCachedSnapshot(normalizedScope, {
       force,
       fetchImpl: options.fetchImpl,
     });
-  };
 
   const clearRetryTimer = () => {
     if (retryTimer !== undefined) clearTimeout(retryTimer);
@@ -52,6 +52,9 @@ export function installOfflineSync(
   };
 
   const replay = (forceSnapshot = false) => {
+    if (forceSnapshot) {
+      pendingForcedSnapshot = true;
+    }
     if (
       replaying ||
       navigator.onLine === false ||
@@ -62,6 +65,8 @@ export function installOfflineSync(
     replaying = true;
     clearRetryTimer();
     void (async () => {
+      const consumedForcedSnapshot = pendingForcedSnapshot;
+      pendingForcedSnapshot = false;
       try {
         await getSnapshotRefreshInFlight(normalizedScope);
         const shouldRetryUnauthorized = retryExpiredSession;
@@ -82,18 +87,27 @@ export function installOfflineSync(
           result.blocked > 0 &&
           !statusAfterReplay.needsSignIn,
         );
-        refreshSnapshot(
-          forceSnapshot ||
-            result.synced > 0 ||
-            result.conflicts > 0 ||
-            hasNonAuthBlocked,
-        );
+        const shouldForceSnapshot =
+          consumedForcedSnapshot ||
+          result.synced > 0 ||
+          result.conflicts > 0 ||
+          hasNonAuthBlocked;
+        if (shouldForceSnapshot) {
+          const refreshed = await refreshSnapshot(true);
+          if (!refreshed) {
+            pendingForcedSnapshot = true;
+          }
+        } else {
+          void refreshSnapshot(false);
+        }
+      } catch {
+        if (consumedForcedSnapshot) {
+          pendingForcedSnapshot = true;
+        }
       } finally {
         replaying = false;
       }
-    })().catch(() => {
-      replaying = false;
-    });
+    })();
   };
   const handleOnline = () => {
     clearRetryTimer();
@@ -101,6 +115,10 @@ export function installOfflineSync(
       retryExpiredSession = true;
     }
     replay(true);
+  };
+  const handleOffline = () => {
+    pendingForcedSnapshot = true;
+    clearRetryTimer();
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -114,7 +132,7 @@ export function installOfflineSync(
   };
   const unsubscribeDismissed = onOutboxDismissed((detail) => {
     if (!detail.refreshed && detail.scope === normalizedScope) {
-      refreshSnapshot(true);
+      void refreshSnapshot(true);
     }
   });
   const handleWorkerMessage = (event: MessageEvent<unknown>) => {
@@ -130,7 +148,7 @@ export function installOfflineSync(
     ) {
       options.onReplay?.(message.result);
       if (message.result.synced > 0 || message.result.conflicts > 0) {
-        refreshSnapshot(true);
+        void refreshSnapshot(true);
       }
       return;
     }
@@ -143,6 +161,7 @@ export function installOfflineSync(
   };
 
   window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
@@ -150,6 +169,7 @@ export function installOfflineSync(
 
   return () => {
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('offline', handleOffline);
     unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
