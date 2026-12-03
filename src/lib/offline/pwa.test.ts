@@ -262,4 +262,658 @@ describe('offline PWA contract', () => {
     expect(results.textContent).toContain('AI Lead Story');
     expect(results.textContent).not.toContain('Fallback Story');
   });
+
+  describe('offline hidden controls and focus management', () => {
+    interface TestOfflineEnvOptions {
+      pathname?: string;
+      search?: string;
+      onLine?: boolean;
+      scope?: string | null;
+      articles?: Array<Record<string, unknown>>;
+    }
+
+    async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
+      const { parseHTML } = await import('linkedom');
+      const offlineHtml = readFileSync(
+        resolve(root, 'static/offline.html'),
+        'utf8',
+      );
+      const offlineScript = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      const parsed = parseHTML(offlineHtml);
+      const {
+        document,
+        Event: LinkedomEvent,
+        Element,
+        HTMLElement,
+        HTMLAnchorElement,
+        HTMLInputElement,
+        Node,
+        DOMParser,
+      } = parsed;
+
+      let focusedElement: Element | null = null;
+      let lastFocusOptions: FocusOptions | undefined;
+      const setFocusedElement = (
+        element: Element | null,
+        focusOptions?: FocusOptions,
+      ) => {
+        focusedElement = element;
+        if (element) {
+          lastFocusOptions = focusOptions;
+        }
+      };
+      const htmlProto = (
+        HTMLElement as unknown as {
+          prototype: {
+            focus?: (focusOptions?: FocusOptions) => void;
+            blur?: () => void;
+          };
+        }
+      ).prototype;
+      htmlProto.focus = function (this: Element, focusOptions?: FocusOptions) {
+        if (!document.contains(this)) return;
+        if ((this as HTMLElement).hidden) return;
+        if ((this as HTMLButtonElement).disabled) return;
+        setFocusedElement(this, focusOptions);
+      };
+      htmlProto.blur = function (this: Element) {
+        if (focusedElement === this) {
+          setFocusedElement(null);
+        }
+      };
+      Object.defineProperty(document, 'activeElement', {
+        configurable: true,
+        get() {
+          if (
+            focusedElement &&
+            document.contains(focusedElement) &&
+            !(focusedElement as HTMLElement).hidden
+          ) {
+            return focusedElement;
+          }
+          return document.body;
+        },
+      });
+
+      const metaStore = new Map<string, Record<string, unknown>>();
+      if (options.scope !== null) {
+        metaStore.set('active-scope', {
+          key: 'active-scope',
+          value: options.scope ?? 'admin',
+        });
+      }
+      const articleStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.articles ?? []) {
+        const scope = String(raw.scope ?? options.scope ?? 'admin');
+        const id = String(raw.id);
+        const record = {
+          key: `${scope}\u0000${id}`,
+          scope,
+          cacheVersion: 'v1',
+          cachedAt: 1000,
+          updatedAt: 1000,
+          url: `https://example.com/${encodeURIComponent(id)}`,
+          title: `Title ${id}`,
+          summary: `Summary for ${id}`,
+          content: `<p>Content for ${id} <a href="https://example.com/ref">Reference</a></p>`,
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_down: false,
+          ...raw,
+        };
+        articleStore.set(record.key, record);
+      }
+      const digestStore = new Map<string, Record<string, unknown>>();
+      const outboxStore = new Map<string, Record<string, unknown>>();
+
+      const stores: Record<string, Map<string, Record<string, unknown>>> = {
+        meta: metaStore,
+        articles: articleStore,
+        digests: digestStore,
+        outbox: outboxStore,
+      };
+      const keyPaths: Record<string, string> = {
+        meta: 'key',
+        articles: 'key',
+        digests: 'key',
+        outbox: 'id',
+      };
+
+      function makeIdbRequest<T>(
+        computeResult: () => T,
+        trackPending: () => () => void,
+      ) {
+        const done = trackPending();
+        let onsuccessHandler: (() => void) | undefined;
+        const result = computeResult();
+        const req = {
+          result,
+          get onsuccess() {
+            return onsuccessHandler;
+          },
+          set onsuccess(fn: (() => void) | undefined) {
+            onsuccessHandler = fn;
+            if (typeof fn === 'function') {
+              queueMicrotask(() => {
+                fn();
+                done();
+              });
+            } else {
+              done();
+            }
+          },
+        };
+        queueMicrotask(() => {
+          if (!onsuccessHandler) {
+            done();
+          }
+        });
+        return req;
+      }
+
+      const fakeIndexedDB = {
+        open: () => {
+          const req: Record<string, unknown> = {
+            result: {
+              objectStoreNames: { contains: () => true },
+              transaction: () => {
+                let pending = 0;
+                let finished = false;
+                const tx: Record<string, unknown> = {};
+                const maybeComplete = () => {
+                  if (finished || pending > 0) return;
+                  finished = true;
+                  queueMicrotask(() => {
+                    if (typeof tx.oncomplete === 'function') {
+                      tx.oncomplete();
+                    }
+                  });
+                };
+                const trackPending = () => {
+                  pending += 1;
+                  let released = false;
+                  return () => {
+                    if (released) return;
+                    released = true;
+                    pending -= 1;
+                    maybeComplete();
+                  };
+                };
+                tx.objectStore = (name: string) => {
+                  const store = stores[name];
+                  const keyPath = keyPaths[name];
+                  return {
+                    get: (key: string) =>
+                      makeIdbRequest(() => store.get(key), trackPending),
+                    getAll: () =>
+                      makeIdbRequest(
+                        () => Array.from(store.values()),
+                        trackPending,
+                      ),
+                    put: (value: Record<string, unknown>) => {
+                      store.set(String(value[keyPath]), value);
+                      return makeIdbRequest(() => value[keyPath], trackPending);
+                    },
+                    delete: (key: string) => {
+                      store.delete(key);
+                      return makeIdbRequest(() => undefined, trackPending);
+                    },
+                  };
+                };
+                queueMicrotask(maybeComplete);
+                return tx;
+              },
+            },
+          };
+          queueMicrotask(() => {
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+          });
+          return req;
+        },
+      };
+
+      const listeners = new Map<string, Array<() => void>>();
+      const fakeNavigator = { onLine: options.onLine ?? false };
+      const fakeLocation = {
+        pathname: options.pathname ?? '/',
+        search: options.search ?? '',
+        origin: 'http://localhost:4173',
+        reload: () => undefined,
+      };
+      const SafeURL = class extends URL {
+        constructor(input: string | URL, base?: string | URL) {
+          super(input, base ?? 'http://localhost:4173');
+        }
+      };
+      const fakeWindow = {
+        location: fakeLocation,
+        addEventListener: (type: string, cb: () => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(cb);
+          listeners.set(type, list);
+        },
+        dispatch(type: string) {
+          for (const cb of listeners.get(type) ?? []) {
+            cb();
+          }
+        },
+      };
+
+      const runScript = new Function(
+        'window',
+        'document',
+        'location',
+        'navigator',
+        'indexedDB',
+        'Element',
+        'HTMLElement',
+        'HTMLAnchorElement',
+        'HTMLInputElement',
+        'Node',
+        'DOMParser',
+        'URL',
+        'URLSearchParams',
+        offlineScript,
+      );
+
+      runScript(
+        fakeWindow,
+        document,
+        fakeLocation,
+        fakeNavigator,
+        fakeIndexedDB,
+        Element,
+        HTMLElement,
+        HTMLAnchorElement,
+        HTMLInputElement,
+        Node,
+        DOMParser,
+        SafeURL,
+        URLSearchParams,
+      );
+
+      const flush = () => new Promise((r) => setTimeout(r, 15));
+      await flush();
+
+      return {
+        offlineHtml,
+        document,
+        LinkedomEvent,
+        heading: document.getElementById('heading') as HTMLElement,
+        reconnect: document.getElementById('reconnect') as HTMLButtonElement,
+        searchLabel: document.getElementById('search-label') as HTMLElement,
+        query: document.getElementById('query') as HTMLInputElement,
+        results: document.getElementById('results') as HTMLElement,
+        fakeNavigator,
+        fakeWindow,
+        articleStore,
+        outboxStore,
+        flush,
+        getLastFocusOptions: () => lastFocusOptions,
+      };
+    }
+
+    it('enforces [hidden], :focus-visible styles, #reconnect visibility, and reconnect-to-heading focus handoff', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        articles: [{ id: 'a1', title: 'Offline Story' }],
+      });
+
+      expect(env.offlineHtml).toMatch(
+        /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/,
+      );
+      expect(env.offlineHtml).toMatch(
+        /:where\(a,\s*button,\s*input,\s*\[tabindex\]\):focus-visible\s*\{[^}]*outline:/,
+      );
+      expect(env.heading.getAttribute('tabindex')).toBe('-1');
+      expect(env.reconnect.hidden).toBe(true);
+      expect(env.searchLabel.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(env.document.body);
+
+      // Going online reveals #reconnect; going offline while #reconnect holds focus moves focus to #heading
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      expect(env.reconnect.hidden).toBe(false);
+
+      env.reconnect.focus();
+      expect(env.document.activeElement).toBe(env.reconnect);
+
+      env.fakeNavigator.onLine = false;
+      env.fakeWindow.dispatch('offline');
+      expect(env.reconnect.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(env.heading);
+      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+
+      // Going offline when focus is on another control does not steal focus
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      const navLink = env.document.querySelector('nav a') as HTMLElement;
+      navLink.focus();
+      expect(env.document.activeElement).toBe(navLink);
+
+      env.fakeNavigator.onLine = false;
+      env.fakeWindow.dispatch('offline');
+      expect(env.reconnect.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(navLink);
+    });
+
+    it('keeps focus on the matching data-action button for kept cards and ignores #query input on /search', async () => {
+      const specialId = 'art-"1":special?[id]';
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        articles: [
+          {
+            id: specialId,
+            title: 'Rust Async Runtime',
+            offline_rank_score: 10,
+          },
+          {
+            id: 'art-2',
+            title: 'SQLite WAL Notes',
+            offline_rank_score: 5,
+          },
+        ],
+      });
+
+      expect(env.searchLabel.hidden).toBe(false);
+
+      // Typing in #query triggers renderArticles without stealing focus from #query
+      env.query.focus();
+      expect(env.document.activeElement).toBe(env.query);
+
+      env.query.value = 'nomatch';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(env.results.querySelector('p')?.textContent).toBe(
+        'No cached stories in this view.',
+      );
+      expect(env.document.activeElement).toBe(env.query);
+
+      env.query.value = 'rust';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(env.document.activeElement).toBe(env.query);
+
+      const initialCard = env.results.querySelector('article')!;
+      expect(initialCard.getAttribute('data-article-id')).toBe(specialId);
+
+      // Clicking Mark read keeps card in /search and restores focus to [data-action="read"]
+      const readBtn = initialCard.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      readBtn.focus();
+      readBtn.click();
+      await env.flush();
+
+      const updatedCardAfterRead = env.results.querySelector('article')!;
+      const nextReadBtn = updatedCardAfterRead.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(nextReadBtn).not.toBe(readBtn);
+      expect(nextReadBtn.textContent).toBe('Mark unread');
+      expect(env.document.activeElement).toBe(nextReadBtn);
+      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+
+      // Clicking Save keeps card in /search and restores focus to [data-action="save"]
+      const saveBtn = updatedCardAfterRead.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtn.focus();
+      saveBtn.click();
+      await env.flush();
+
+      const updatedCardAfterSave = env.results.querySelector('article')!;
+      const nextSaveBtn = updatedCardAfterSave.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(nextSaveBtn.textContent).toBe('Unsave');
+      expect(env.document.activeElement).toBe(nextSaveBtn);
+      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+    });
+
+    it('restores neighbor link or empty-state focus when filtering removes stories on /inbox, /saved, and /recovery', async () => {
+      // 1. /inbox: first-card removal -> next card link, last-card removal -> preceding card link, final card -> empty <p tabindex="-1">
+      const inboxEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: [
+          { id: 'in-1', title: 'Inbox First', offline_rank_score: 30 },
+          { id: 'in-2', title: 'Inbox Middle', offline_rank_score: 20 },
+          { id: 'in-3', title: 'Inbox Last', offline_rank_score: 10 },
+        ],
+      });
+
+      const firstInboxRead = inboxEnv.results
+        .querySelectorAll('article')[0]
+        .querySelector('button[data-action="read"]') as HTMLButtonElement;
+      firstInboxRead.focus();
+      firstInboxRead.click();
+      await inboxEnv.flush();
+
+      const remainingAfterFirst = inboxEnv.results.querySelectorAll('article');
+      expect(remainingAfterFirst.length).toBe(2);
+      expect(inboxEnv.document.activeElement).toBe(
+        remainingAfterFirst[0].querySelector('a'),
+      );
+      expect(inboxEnv.document.activeElement?.textContent).toBe('Inbox Middle');
+
+      const lastInboxHide = remainingAfterFirst[1].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      lastInboxHide.focus();
+      lastInboxHide.click();
+      await inboxEnv.flush();
+
+      const remainingAfterLast = inboxEnv.results.querySelectorAll('article');
+      expect(remainingAfterLast.length).toBe(1);
+      expect(inboxEnv.document.activeElement).toBe(
+        remainingAfterLast[0].querySelector('a'),
+      );
+      expect(inboxEnv.document.activeElement?.textContent).toBe('Inbox Middle');
+
+      const finalInboxRead = remainingAfterLast[0].querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      finalInboxRead.focus();
+      finalInboxRead.click();
+      await inboxEnv.flush();
+
+      const inboxEmpty = inboxEnv.results.querySelector('p') as HTMLElement;
+      expect(inboxEmpty.textContent).toBe('No cached stories in this view.');
+      expect(inboxEmpty.getAttribute('tabindex')).toBe('-1');
+      expect(inboxEnv.document.activeElement).toBe(inboxEmpty);
+
+      // 2. /saved: Hide keeps card & focuses Restore button; Unsave removes card -> neighbor link -> empty <p tabindex="-1">
+      const savedEnv = await bootOfflinePage({
+        pathname: '/saved',
+        articles: [
+          {
+            id: 'sv-1',
+            title: 'Saved One',
+            saved: true,
+            offline_rank_score: 20,
+          },
+          {
+            id: 'sv-2',
+            title: 'Saved Two',
+            saved: true,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const savedHideBtn = savedEnv.results
+        .querySelectorAll('article')[0]
+        .querySelector('button[data-action="hide"]') as HTMLButtonElement;
+      savedHideBtn.focus();
+      savedHideBtn.click();
+      await savedEnv.flush();
+
+      const keptSavedCard = savedEnv.results.querySelectorAll('article')[0];
+      const restoreOnSaved = keptSavedCard.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(restoreOnSaved.textContent).toBe('Restore');
+      expect(savedEnv.document.activeElement).toBe(restoreOnSaved);
+
+      const unsaveFirstBtn = keptSavedCard.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      unsaveFirstBtn.focus();
+      unsaveFirstBtn.click();
+      await savedEnv.flush();
+
+      const savedRemaining = savedEnv.results.querySelectorAll('article');
+      expect(savedRemaining.length).toBe(1);
+      expect(savedEnv.document.activeElement).toBe(
+        savedRemaining[0].querySelector('a'),
+      );
+      expect(savedEnv.document.activeElement?.textContent).toBe('Saved Two');
+
+      const unsaveFinalBtn = savedRemaining[0].querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      unsaveFinalBtn.focus();
+      unsaveFinalBtn.click();
+      await savedEnv.flush();
+
+      const savedEmpty = savedEnv.results.querySelector('p') as HTMLElement;
+      expect(savedEmpty.getAttribute('tabindex')).toBe('-1');
+      expect(savedEnv.document.activeElement).toBe(savedEmpty);
+
+      // 3. /recovery: Restore removes card -> preceding neighbor link -> empty <p tabindex="-1">
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'rec-1',
+            title: 'Hidden Alpha',
+            hidden: true,
+            offline_rank_score: 20,
+          },
+          {
+            id: 'rec-2',
+            title: 'Disliked Beta',
+            thumbs_down: true,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const restoreSecond = recoveryEnv.results
+        .querySelectorAll('article')[1]
+        .querySelector('button[data-action="hide"]') as HTMLButtonElement;
+      expect(restoreSecond.textContent).toBe('Restore');
+      restoreSecond.focus();
+      restoreSecond.click();
+      await recoveryEnv.flush();
+
+      const recoveryRemaining = recoveryEnv.results.querySelectorAll('article');
+      expect(recoveryRemaining.length).toBe(1);
+      expect(recoveryEnv.document.activeElement).toBe(
+        recoveryRemaining[0].querySelector('a'),
+      );
+      expect(recoveryEnv.document.activeElement?.textContent).toBe(
+        'Hidden Alpha',
+      );
+
+      const restoreFinal = recoveryRemaining[0].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      restoreFinal.focus();
+      restoreFinal.click();
+      await recoveryEnv.flush();
+
+      const recoveryEmpty = recoveryEnv.results.querySelector(
+        'p',
+      ) as HTMLElement;
+      expect(recoveryEmpty.getAttribute('tabindex')).toBe('-1');
+      expect(recoveryEnv.document.activeElement).toBe(recoveryEmpty);
+    });
+
+    it('restores reader focus without overwriting an explicit Mark unread action and falls back to #heading', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/articles/reader-1',
+        articles: [
+          {
+            id: 'reader-1',
+            title: 'Deep Dive Into Offline Readers',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      });
+
+      expect(env.heading.textContent).toBe('Deep Dive Into Offline Readers');
+      expect(env.document.activeElement).toBe(env.document.body);
+
+      // Opening the unread article auto-queued 'read' once and shows 'Mark unread'
+      const initialReadBtn = env.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(initialReadBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(env.outboxStore.values()).map((item) => item.type),
+      ).toEqual(['read']);
+
+      // Explicit 'Mark unread' must persist as 'unread' and keep focus on [data-action="read"]
+      initialReadBtn.focus();
+      initialReadBtn.click();
+      await env.flush();
+
+      const unreadBtnAfterClick = env.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(unreadBtnAfterClick.textContent).toBe('Mark read');
+      expect(env.document.activeElement).toBe(unreadBtnAfterClick);
+      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+      expect(
+        Array.from(env.outboxStore.values()).map((item) => item.type),
+      ).toEqual(['unread']);
+
+      // Subsequent reader Save re-render must NOT auto-read over the explicit unread state
+      const saveBtn = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtn.focus();
+      saveBtn.click();
+      await env.flush();
+
+      const nextSaveBtn = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(nextSaveBtn.textContent).toBe('Unsave');
+      expect(env.document.activeElement).toBe(nextSaveBtn);
+      expect(
+        env.results.querySelector('button[data-action="read"]')?.textContent,
+      ).toBe('Mark read');
+      expect(
+        Array.from(env.outboxStore.values())
+          .map((item) => item.type)
+          .sort(),
+      ).toEqual(['save', 'unread']);
+
+      // If focus sits on a non-action element inside #results when reader re-renders, fallback focuses #heading
+      const hideBtn = env.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      const articleBody = env.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      const inlineLink = env.document.createElement('a');
+      inlineLink.href = 'https://example.com/ref';
+      inlineLink.textContent = 'Reference';
+      articleBody.append(inlineLink);
+      hideBtn.click();
+      inlineLink.focus();
+      expect(env.document.activeElement).toBe(inlineLink);
+      await env.flush();
+
+      expect(env.document.activeElement).toBe(env.heading);
+      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+    });
+  });
 });
