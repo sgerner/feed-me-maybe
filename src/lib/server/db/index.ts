@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 
@@ -10,6 +11,18 @@ export function registerDbFunctions(database: Database.Database): void {
   if (typeof database.function !== 'function') return;
   database.function('strip_html', { deterministic: true }, (value: unknown) =>
     typeof value === 'string' ? stripHtml(value) : '',
+  );
+  database.function(
+    'normalize_category',
+    { deterministic: true },
+    (value: unknown) =>
+      typeof value === 'string' ? normalizeCategory(value) : '',
+  );
+  database.function(
+    'lower_category',
+    { deterministic: true },
+    (value: unknown) =>
+      typeof value === 'string' ? normalizeCategoryKey(value) : '',
   );
 }
 
