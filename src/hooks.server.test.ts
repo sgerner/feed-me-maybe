@@ -164,4 +164,190 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       location: '/login?returnTo=%2Fsaved%3Fsort%3Dnewest',
     });
   });
+
+  it('rotates an existing CSRF cookie when evicting an invalid session on 401', async () => {
+    const { handle } = await import('./hooks.server');
+    const { getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+    const staleCsrf = 'stale-csrf-from-expired-session';
+    const cookies = createMockCookies({
+      [getSessionCookieName()]: 'revoked-session-id',
+      'feed-me-maybe-csrf': staleCsrf,
+    });
+    const url = new URL('http://localhost/api/feeds/preview');
+    const request = new Request(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': staleCsrf,
+      },
+      body: JSON.stringify({ url: 'https://example.com/feed.xml' }),
+    });
+
+    const response = await handle({
+      event: {
+        cookies,
+        locals: {},
+        request,
+        url,
+      } as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: vi.fn(),
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    const setCookies = response.headers.getSetCookie();
+    const csrfHeader = setCookies.find((header) =>
+      header.startsWith('feed-me-maybe-csrf='),
+    );
+    expect(csrfHeader).toBeDefined();
+    expect(csrfHeader).not.toContain(staleCsrf);
+    expect(csrfHeader).toContain('SameSite=Strict');
+    expect(
+      setCookies.some(
+        (header) =>
+          header.startsWith('feed-me-maybe-session=;') &&
+          header.includes('Max-Age=0'),
+      ),
+    ).toBe(true);
+  });
+
+  it('rotates CSRF cookies on login and clears both session and CSRF cookies on logout after bounded 403 recovery', async () => {
+    const previousPassword = process.env.APP_PASSWORD;
+    process.env.APP_PASSWORD = 'hooks-rotation-password';
+    try {
+      const { handle } = await import('./hooks.server');
+      const { POST: apiLogin } = await import('./routes/api/login/+server');
+      const { POST: apiLogout } = await import('./routes/api/logout/+server');
+      const { getSessionCookieName } =
+        await import('#lib/server/auth/session.ts');
+
+      // 1. POST /api/login issues both session and rotated CSRF cookies without duplicates
+      const loginUrl = new URL('http://localhost/api/login');
+      const loginCookies = createMockCookies({
+        'feed-me-maybe-csrf': 'pre-login-csrf',
+      });
+      const loginReq = new Request(loginUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: 'hooks-rotation-password' }),
+      });
+      const loginEvent = {
+        cookies: loginCookies,
+        locals: {},
+        request: loginReq,
+        url: loginUrl,
+        getClientAddress: () => '127.0.0.1',
+      };
+      const loginRes = await handle({
+        event: loginEvent as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          apiLogin(loginEvent as unknown as Parameters<typeof apiLogin>[0]),
+      });
+      expect(loginRes.status).toBe(200);
+      const loginSetCookies = loginRes.headers.getSetCookie();
+      const issuedSession = loginSetCookies
+        .find((h) => h.startsWith('feed-me-maybe-session='))
+        ?.split(';')[0]
+        ?.split('=')[1];
+      const issuedCsrf = loginSetCookies
+        .find((h) => h.startsWith('feed-me-maybe-csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1];
+      expect(issuedSession).toBeTruthy();
+      expect(issuedCsrf).toBeTruthy();
+      expect(issuedCsrf).not.toBe('pre-login-csrf');
+
+      // 2. POST /login form redirect rotates pre-existing CSRF cookie
+      const formLoginUrl = new URL('http://localhost/login');
+      const formLoginCookies = createMockCookies({
+        'feed-me-maybe-csrf': 'pre-form-csrf',
+      });
+      const formRedirectRes = await handle({
+        event: {
+          cookies: formLoginCookies,
+          locals: {},
+          request: new Request(formLoginUrl, { method: 'POST' }),
+          url: formLoginUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          new Response(null, {
+            status: 303,
+            headers: { Location: '/saved' },
+          }),
+      });
+      expect(formRedirectRes.status).toBe(303);
+      const formCsrfHeaders = formRedirectRes.headers
+        .getSetCookie()
+        .filter((h) => h.startsWith('feed-me-maybe-csrf='));
+      expect(formCsrfHeaders).toHaveLength(1);
+      expect(formCsrfHeaders[0]).not.toContain('pre-form-csrf');
+
+      // 3. POST /api/logout with missing CSRF cookie stages a fresh CSRF cookie on 403, then clears both cookies on retry
+      const logoutUrl = new URL('http://localhost/api/logout');
+      const logoutCookiesMissingCsrf = createMockCookies({
+        [getSessionCookieName()]: issuedSession!,
+      });
+      const firstLogoutRes = await handle({
+        event: {
+          cookies: logoutCookiesMissingCsrf,
+          locals: {},
+          request: new Request(logoutUrl, { method: 'POST' }),
+          url: logoutUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: vi.fn(),
+      });
+      expect(firstLogoutRes.status).toBe(403);
+      const recoveredCsrf = firstLogoutRes.headers
+        .getSetCookie()
+        .find((h) => h.startsWith('feed-me-maybe-csrf='))
+        ?.split(';')[0]
+        ?.split('=')[1];
+      expect(recoveredCsrf).toBeTruthy();
+
+      const retryLogoutCookies = createMockCookies({
+        [getSessionCookieName()]: issuedSession!,
+        'feed-me-maybe-csrf': recoveredCsrf!,
+      });
+      const retryLogoutReq = new Request(logoutUrl, {
+        method: 'POST',
+        headers: { 'x-csrf-token': recoveredCsrf! },
+      });
+      const retryLogoutEvent = {
+        cookies: retryLogoutCookies,
+        locals: {},
+        request: retryLogoutReq,
+        url: logoutUrl,
+      };
+      const secondLogoutRes = await handle({
+        event: retryLogoutEvent as unknown as Parameters<
+          typeof handle
+        >[0]['event'],
+        resolve: async () =>
+          apiLogout(
+            retryLogoutEvent as unknown as Parameters<typeof apiLogout>[0],
+          ),
+      });
+      expect(secondLogoutRes.status).toBe(200);
+      expect(secondLogoutRes.headers.get('Cache-Control')).toBe('no-store');
+      const logoutSetCookies = secondLogoutRes.headers.getSetCookie();
+      expect(
+        logoutSetCookies.some(
+          (h) =>
+            h.startsWith('feed-me-maybe-session=;') && h.includes('Max-Age=0'),
+        ),
+      ).toBe(true);
+      expect(
+        logoutSetCookies.some(
+          (h) =>
+            h.startsWith('feed-me-maybe-csrf=;') &&
+            h.includes('Max-Age=0') &&
+            h.includes('SameSite=Strict'),
+        ),
+      ).toBe(true);
+    } finally {
+      if (previousPassword === undefined) delete process.env.APP_PASSWORD;
+      else process.env.APP_PASSWORD = previousPassword;
+    }
+  });
 });

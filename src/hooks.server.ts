@@ -19,10 +19,11 @@ import { recordAppError } from '#lib/server/logging.ts';
 import { closeRealtimeClients } from '#lib/server/realtime.ts';
 import {
   CSRF_COOKIE_NAME,
-  CSRF_MAX_AGE_SECONDS,
   createCsrfToken,
+  getCsrfCookieOptions,
   isCsrfProtectedMutation,
   isValidMutationCsrf,
+  setCsrfCookie,
 } from '#lib/server/auth/csrf.ts';
 
 if (!building) {
@@ -103,18 +104,23 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   };
 
+  const csrfCookieOptions = getCsrfCookieOptions(event);
   const existingCsrfCookie = event.cookies.get(CSRF_COOKIE_NAME);
-  const csrfToken = existingCsrfCookie || createCsrfToken();
+  let csrfToken = existingCsrfCookie || createCsrfToken();
+  const issueCsrfCookie = (
+    token: string,
+    persistOnEvent = event.url.pathname !== '/api/login' &&
+      event.url.pathname !== '/api/logout',
+  ) => {
+    if (persistOnEvent) {
+      event.cookies.set(CSRF_COOKIE_NAME, token, csrfCookieOptions);
+    }
+    if (event.url.pathname !== '/api/login') {
+      stageCookieHeader(CSRF_COOKIE_NAME, token, csrfCookieOptions);
+    }
+  };
   if (!existingCsrfCookie) {
-    const csrfCookieOptions = {
-      path: '/',
-      httpOnly: false,
-      sameSite: 'strict' as const,
-      secure: secureCookie,
-      maxAge: CSRF_MAX_AGE_SECONDS,
-    };
-    event.cookies.set(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions);
-    stageCookieHeader(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions);
+    issueCsrfCookie(csrfToken);
   }
 
   // Session validation
@@ -141,6 +147,10 @@ export const handle: Handle = async ({ event, resolve }) => {
         ...clearSessionOptions,
         maxAge: 0,
       });
+      if (existingCsrfCookie) {
+        csrfToken = createCsrfToken();
+        issueCsrfCookie(csrfToken);
+      }
     }
   }
 
@@ -198,7 +208,29 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   }
 
-  return resolve(event);
+  const response = await resolve(event);
+  if (
+    existingCsrfCookie &&
+    event.url.pathname === '/login' &&
+    event.request.method === 'POST' &&
+    response.status >= 300 &&
+    response.status < 400
+  ) {
+    const rotatedCsrf = setCsrfCookie(createCsrfToken(), event);
+    try {
+      response.headers.append('Set-Cookie', rotatedCsrf);
+      return response;
+    } catch {
+      const headers = new Headers(response.headers);
+      headers.append('Set-Cookie', rotatedCsrf);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+  }
+  return response;
 };
 
 export const handleError: HandleServerError = ({ kind, error, event }) => {

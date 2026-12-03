@@ -139,4 +139,61 @@ describe('fetchWithCsrf', () => {
     expect(await res.text()).toBe('Forbidden 2');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('clones Request inputs with body and headers for a single stale-cookie recovery retry', async () => {
+    cookieHeader = 'feed-me-maybe-csrf=stale-token';
+    const seenAttempts: Array<{
+      contentType: string | null;
+      csrf: string | null;
+      body: string;
+    }> = [];
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (input, init) => {
+        const merged = new Request(input, init);
+        seenAttempts.push({
+          contentType: merged.headers.get('content-type'),
+          csrf: merged.headers.get('x-csrf-token'),
+          body: await merged.text(),
+        });
+        cookieHeader = 'feed-me-maybe-csrf=rotated-token';
+        return new Response(
+          JSON.stringify({ error: 'CSRF validation failed' }),
+          { status: 403 },
+        );
+      })
+      .mockImplementationOnce(async (input, init) => {
+        const merged = new Request(input, init);
+        seenAttempts.push({
+          contentType: merged.headers.get('content-type'),
+          csrf: merged.headers.get('x-csrf-token'),
+          body: await merged.text(),
+        });
+        return Response.json({ ok: true }, { status: 200 });
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const request = new Request('http://localhost/api/feeds/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/rss.xml' }),
+    });
+
+    const response = await fetchWithCsrf(request);
+
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(seenAttempts).toEqual([
+      {
+        contentType: 'application/json',
+        csrf: 'stale-token',
+        body: '{"url":"https://example.com/rss.xml"}',
+      },
+      {
+        contentType: 'application/json',
+        csrf: 'rotated-token',
+        body: '{"url":"https://example.com/rss.xml"}',
+      },
+    ]);
+  });
 });

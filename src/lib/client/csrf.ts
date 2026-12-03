@@ -42,9 +42,14 @@ export async function fetchWithCsrf(
     typeof Request !== 'undefined' && input instanceof Request && !init.body
       ? input.clone()
       : input;
+  const baseHeaders =
+    init.headers ??
+    (typeof Request !== 'undefined' && input instanceof Request
+      ? input.headers
+      : undefined);
   const createAttemptInit = (): RequestInit => ({
     ...init,
-    headers: csrfHeaders(init.headers),
+    headers: csrfHeaders(baseHeaders),
     signal: init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
   });
 

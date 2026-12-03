@@ -69,6 +69,8 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
   // not leave the previous account's articles available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
     await clearOfflineStores();
+    clearReaderWebStorage();
+    await clearPrivateCacheStorage();
   }
 
   if (previousScope !== scope) {
@@ -1070,6 +1072,7 @@ export async function applyMutationToCachedArticle(
 
 export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT =
   'feed-me-maybe:private-data-cleared';
+export const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'] as const;
 const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
@@ -1122,10 +1125,27 @@ export function clearReaderWebStorage(): void {
   }
 }
 
+export async function clearPrivateCacheStorage(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  try {
+    const cacheNames = await caches.keys();
+    await Promise.all(
+      cacheNames
+        .filter((name) =>
+          (PRIVATE_CACHE_NAMES as readonly string[]).includes(name),
+        )
+        .map((name) => caches.delete(name)),
+    );
+  } catch {
+    // Ignore Cache Storage access errors in restricted or insecure contexts.
+  }
+}
+
 export async function clearOfflinePrivateData(): Promise<void> {
   return serialize(async () => {
     await clearOfflineStores();
     clearReaderWebStorage();
+    await clearPrivateCacheStorage();
 
     if (
       typeof navigator !== 'undefined' &&

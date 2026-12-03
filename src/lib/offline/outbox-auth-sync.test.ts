@@ -70,7 +70,10 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
+  isOfflineQueueDrained,
+  replayMutationBatch,
   replayOfflineMutations,
+  requestOfflineBackgroundSync,
 } from './outbox';
 import { installOfflineSync } from './sync';
 import { POST as postInteraction } from '../../routes/api/interactions/+server';
@@ -293,6 +296,236 @@ describe('outbox mid-session 401 FIFO pause and auth resume', () => {
       });
       expect(replayedResults.at(-1)).toEqual({ synced: 2, conflicts: 0 });
       dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('halts mid-batch when auth is lost after syncing an earlier item, cancels worker retry timers, and resumes remaining items in FIFO order', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_000;
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'article-3',
+      'feed-1',
+      'https://example.com/article-3',
+      'Title article-3',
+      now,
+      now,
+      now,
+    );
+
+    const m1 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'read',
+      queuedAt: 4_000,
+    });
+    const m2 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-2',
+      type: 'save',
+      queuedAt: 4_100,
+    });
+    const m3 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-3',
+      type: 'hide',
+      queuedAt: 4_200,
+    });
+
+    // Session is valid for m1, then expires right before m2!
+    let sessionActive = true;
+    let interactionCalls = 0;
+    const seenKeys: string[] = [];
+
+    const midLossFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      interactionCalls += 1;
+      if (interactionCalls === 2) {
+        sessionActive = false;
+      }
+      seenKeys.push(
+        `${JSON.parse(String(init?.body || '{}')).articleId}:${new Headers(init?.headers).get('X-Offline-Idempotency-Key')}`,
+      );
+      const request = new Request(`http://localhost${url}`, init);
+      return postInteraction({
+        request,
+        locals: sessionActive ? { sessionId: 'sess-active' } : {},
+      } as unknown as Parameters<typeof postInteraction>[0]);
+    };
+
+    const midLossResult = await replayOfflineMutations('admin', {
+      fetchImpl: midLossFetch,
+      now: 4_500,
+    });
+
+    expect(midLossResult).toMatchObject({
+      state: 'blocked',
+      synced: 1,
+      blocked: 1,
+      conflicts: 0,
+      remaining: 2,
+      nextAttemptAt: null,
+    });
+    expect(isOfflineQueueDrained(midLossResult)).toBe(false);
+    // m3 was never sent after m2 hit 401
+    expect(seenKeys).toEqual([
+      `article-1:${m1.idempotencyKey}`,
+      `article-2:${m2.idempotencyKey}`,
+    ]);
+
+    const afterMidLoss = await getOfflineMutations('admin');
+    expect(afterMidLoss.map((m) => [m.id, m.state, m.attempts])).toEqual([
+      [m2.id, 'blocked', 0],
+      [m3.id, 'pending', 0],
+    ]);
+
+    // Verify worker FEED_ME_MAYBE_OUTBOX_RESULT clears any scheduled window retry timer when auth loss occurs
+    const swListeners = new Set<EventListener>();
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: {
+        ready: new Promise(() => {}),
+        addEventListener(type: string, listener: EventListener) {
+          if (type === 'message') swListeners.add(listener);
+        },
+        removeEventListener(type: string, listener: EventListener) {
+          if (type === 'message') swListeners.delete(listener);
+        },
+      },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    });
+    const fetchSpy = vi.fn<typeof fetch>(
+      async () =>
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      const workerResults: unknown[] = [];
+      const dispose = installOfflineSync('admin', {
+        onReplay: (res) => workerResults.push(res),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      fetchSpy.mockClear();
+      workerResults.length = 0;
+
+      // Seed a scheduled retry timer via a transient worker result, then cancel it via an auth-blocked worker result
+      for (const listener of swListeners) {
+        listener(
+          new MessageEvent('message', {
+            data: {
+              type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
+              scope: 'admin',
+              result: {
+                state: 'retrying',
+                synced: 0,
+                retried: 1,
+                blocked: 0,
+                conflicts: 0,
+                remaining: 2,
+                nextAttemptAt: Date.now() + 2_000,
+                lastError: 'Temporary failure',
+              },
+            },
+          }),
+        );
+        listener(
+          new MessageEvent('message', {
+            data: {
+              type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
+              scope: 'admin',
+              result: midLossResult,
+            },
+          }),
+        );
+      }
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      // Auth-blocked result cleared the retry timer so no background /api/interactions calls fired
+      expect(
+        fetchSpy.mock.calls.filter(([url]) => url === '/api/interactions'),
+      ).toHaveLength(0);
+      expect(workerResults).toHaveLength(2);
+      dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+
+    // Re-authenticate and resume: m2 then m3 replay in FIFO order without resending m1
+    sessionActive = true;
+    const resumed = await replayOfflineMutations('admin', {
+      fetchImpl: midLossFetch,
+      now: 5_000,
+      resumeUnauthorized: true,
+    });
+    expect(resumed).toMatchObject({
+      state: 'idle',
+      synced: 2,
+      blocked: 0,
+      conflicts: 0,
+      remaining: 0,
+      nextAttemptAt: null,
+    });
+    expect(isOfflineQueueDrained(resumed)).toBe(true);
+    expect(seenKeys.slice(2)).toEqual([
+      `article-2:${m2.idempotencyKey}`,
+      `article-3:${m3.idempotencyKey}`,
+    ]);
+  });
+
+  it('enforces head-of-line FIFO halting on backed-off mutations and skips worker postMessage while offline', async () => {
+    const firstBackedOff = await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'save',
+      queuedAt: 10_000,
+    });
+    const secondReady = await enqueueOfflineMutation('admin', {
+      articleId: 'article-2',
+      type: 'read',
+      queuedAt: 2_000,
+    });
+
+    const sent: string[] = [];
+    const batch = await replayMutationBatch(
+      [
+        { ...firstBackedOff, nextAttemptAt: 10_000 },
+        { ...secondReady, nextAttemptAt: 2_000 },
+      ],
+      async (m) => {
+        sent.push(m.id);
+        return { ok: true, status: 200 };
+      },
+      { now: 5_000 },
+    );
+
+    expect(sent).toEqual([]);
+    expect(batch.stopped).toBe(true);
+
+    const postMessage = vi.fn();
+    vi.stubGlobal('navigator', {
+      onLine: false,
+      serviceWorker: {
+        ready: Promise.resolve({ active: { postMessage } }),
+      },
+    });
+    try {
+      await expect(requestOfflineBackgroundSync('admin')).resolves.toBe(false);
+      expect(postMessage).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }

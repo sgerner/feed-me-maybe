@@ -98,6 +98,7 @@ export function installOfflineSync(
       message.result
     ) {
       options.onReplay?.(message.result);
+      scheduleRetry(message.result);
       return;
     }
     if (

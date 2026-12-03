@@ -2,6 +2,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { fly } from 'svelte/transition';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
@@ -121,7 +122,7 @@
 
   async function refreshAddedFeedsFromServer() {
     try {
-      const response = await fetch('/api/feeds');
+      const response = await fetch('/api/feeds', { cache: 'no-store' });
       if (!response.ok) return;
       const payload = (await response.json()) as {
         feeds?: Array<Record<string, unknown>>;
@@ -187,6 +188,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ key: 'setup_complete', value: 'true' }),
       });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!response.ok) throw new Error('Setup could not be saved');
       await goto(destination, { refreshAll: true });
     } catch {

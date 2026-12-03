@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  activateOfflineUser,
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
@@ -383,9 +384,23 @@ describe('offline article cache', () => {
       }) as Storage;
 
     const dispatchEvent = vi.fn();
+    const postMessage = vi.fn();
+    const cacheSet = new Set<string>([
+      'feed-me-maybe-article-images-v1',
+      'feed-me-maybe-precache-v2-http://localhost/',
+      'feed-me-maybe-immutable-chunks-v1',
+    ]);
+    const mockCaches = {
+      keys: vi.fn(async () => [...cacheSet]),
+      delete: vi.fn(async (name: string) => cacheSet.delete(name)),
+    };
     vi.stubGlobal('window', { dispatchEvent });
     vi.stubGlobal('localStorage', makeStorage(localMap));
     vi.stubGlobal('sessionStorage', makeStorage(sessionMap));
+    vi.stubGlobal('caches', mockCaches);
+    vi.stubGlobal('navigator', {
+      serviceWorker: { controller: { postMessage } },
+    });
 
     try {
       await clearOfflinePrivateData();
@@ -400,7 +415,28 @@ describe('offline article cache', () => {
         sessionMap.has('feed-me-maybe:article-list-scroll:/saved?sort=newest'),
       ).toBe(false);
       expect(sessionMap.get('unrelated-session-key')).toBe('keep');
+      expect(cacheSet.has('feed-me-maybe-article-images-v1')).toBe(false);
+      expect(cacheSet.has('feed-me-maybe-precache-v2-http://localhost/')).toBe(
+        true,
+      );
+      expect(cacheSet.has('feed-me-maybe-immutable-chunks-v1')).toBe(true);
+      expect(postMessage).toHaveBeenCalledWith({
+        type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
+      });
       expect(dispatchEvent).toHaveBeenCalledOnce();
+
+      // Also purges private Cache Storage even when no serviceWorker.controller is active and across account switches
+      cacheSet.add('feed-me-maybe-article-images-v1');
+      localMap.set('feed-me-maybe:reading-progress', '{"a2":{"ratio":0.8}}');
+      vi.stubGlobal('navigator', { serviceWorker: { controller: null } });
+
+      await activateOfflineUser('reader');
+      await activateOfflineUser('second-reader');
+
+      expect(cacheSet.has('feed-me-maybe-article-images-v1')).toBe(false);
+      expect(cacheSet.has('feed-me-maybe-immutable-chunks-v1')).toBe(true);
+      expect(localMap.has('feed-me-maybe:reading-progress')).toBe(false);
+      expect(localMap.get('theme')).toBe('mint');
     } finally {
       vi.unstubAllGlobals();
     }

@@ -48,6 +48,7 @@
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
+    isOfflineQueueDrained,
     OFFLINE_OUTBOX_CHANGED_EVENT,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
@@ -307,9 +308,11 @@
       const result = await retryBlockedOfflineMutations(scope);
       applyOfflineStatus(
         result.remaining,
-        result.blocked > 0 || result.conflicts > 0,
+        result.state === 'blocked' ||
+          result.blocked > 0 ||
+          result.conflicts > 0,
       );
-      if (result.synced > 0) {
+      if (result.synced > 0 && isOfflineQueueDrained(result)) {
         void refreshAll();
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -375,23 +378,39 @@
   }
 
   function startLayoutOfflineSync(scope: string): () => void {
+    let pendingSyncedCount = 0;
+    let notifiedBlocked = false;
     return installOfflineSync(scope, {
       onReplay: (result) => {
-        applyOfflineStatus(
-          result.remaining,
-          result.blocked > 0 || result.conflicts > 0,
-        );
+        const hasAttentionItems =
+          result.state === 'blocked' ||
+          result.blocked > 0 ||
+          result.conflicts > 0;
+        applyOfflineStatus(result.remaining, hasAttentionItems);
+        pendingSyncedCount += result.synced;
         if (result.synced > 0) {
           void refreshOfflineStatus(scope);
+        }
+        if (pendingSyncedCount > 0 && isOfflineQueueDrained(result)) {
+          const syncedCount = pendingSyncedCount;
+          pendingSyncedCount = 0;
           void refreshAll();
           addToast(
-            `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
+            `${syncedCount} offline action${syncedCount === 1 ? '' : 's'} synced`,
             'success',
           );
         }
-        if (result.blocked > 0 || result.conflicts > 0) {
+        if (hasAttentionItems) {
           void refreshOfflineStatus(scope);
-          addToast('An offline action needs your attention', 'error');
+          if (
+            (result.blocked > 0 || result.conflicts > 0) &&
+            !notifiedBlocked
+          ) {
+            notifiedBlocked = true;
+            addToast('An offline action needs your attention', 'error');
+          }
+        } else {
+          notifiedBlocked = false;
         }
       },
     });
