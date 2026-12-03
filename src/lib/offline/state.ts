@@ -1,4 +1,8 @@
-import type { OfflineArticle, OfflineMutationType } from './types';
+import type {
+  OfflineArticle,
+  OfflineMutationType,
+  OfflineStateOptions,
+} from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
@@ -69,14 +73,16 @@ export function supersedesMutationType(
 export function applyMutationToArticle(
   article: OfflineArticle,
   type: OfflineMutationType,
-  options?: { hideOnOpen?: boolean },
+  options?: OfflineStateOptions,
 ): OfflineArticle {
   switch (type) {
     case 'open':
       return {
         ...article,
         read: true,
-        ...(options?.hideOnOpen && !article.saved ? { hidden: true } : {}),
+        ...(options?.hideOnOpen && !article.saved && !article.hidden
+          ? { hidden: true }
+          : {}),
       };
     case 'read':
       return { ...article, read: true };

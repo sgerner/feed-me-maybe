@@ -68,12 +68,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       typeof body.queuedAt === 'number' && Number.isFinite(body.queuedAt)
         ? body.queuedAt
         : undefined;
+    const action = actionFromBody(body);
+    const hideOnOpen =
+      typeof body.hideOnOpen === 'boolean' ? body.hideOnOpen : undefined;
     const result = applyArticleState({
       articleIds: articleIds(body),
-      action: actionFromBody(body),
+      action,
       visibleArticleIds: body.visibleArticleIds,
       idempotencyKey: typeof key === 'string' ? key : undefined,
       queuedAt,
+      ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
     });
     return Response.json(result);
   } catch (error: unknown) {

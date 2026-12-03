@@ -40,6 +40,8 @@ export type OfflineJsonValue =
 export interface OfflineArticle {
   id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
@@ -86,6 +88,10 @@ export interface CachedDigest extends OfflineDigest {
   updatedAt: number;
 }
 
+export interface OfflineStateOptions {
+  hideOnOpen?: boolean;
+}
+
 export interface OfflineMutation {
   id: string;
   idempotencyKey: string;
@@ -93,6 +99,7 @@ export interface OfflineMutation {
   articleId: string;
   type: OfflineMutationType;
   visibleArticleIds?: string[];
+  hideOnOpen?: boolean;
   dedupeKey: string;
   sequence: number;
   queuedAt: number;

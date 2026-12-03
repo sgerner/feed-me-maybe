@@ -14,7 +14,7 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
-import { recordInteraction } from '#lib/server/interactions.ts';
+import { applyArticleState } from '#lib/server/article-state.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -137,7 +137,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     wakePoller();
   }
 
-  // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
+  // Resolve stream-aware neighbors BEFORE applyArticleState mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   const { neighbors, returnPath } = resolveStreamNeighbors(
     db,
@@ -151,7 +151,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   );
 
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
-    recordInteraction(params.id, 'open');
+    applyArticleState({ articleIds: [params.id], action: 'open' });
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
@@ -167,7 +167,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
     );

@@ -151,13 +151,18 @@ describe('interaction API freshness context', () => {
     },
   );
 
-  it('replays offline open idempotently with queuedAt guard and records open once', async () => {
+  it('routes online and offline open through the shared applyArticleState open action without calling recordInteraction', async () => {
     applyArticleStateMock.mockReturnValueOnce({
       updatedCount: 1,
       idempotent: false,
     } as unknown as { updatedCount: number });
     const first = await post(
-      { articleId: 'article-open-1', type: 'open', queuedAt: 54321 },
+      {
+        articleId: 'article-open-1',
+        type: 'open',
+        queuedAt: 54321,
+        hideOnOpen: true,
+      },
       'session-1',
       {
         'x-offline-idempotency-key': 'key-open-1',
@@ -167,16 +172,14 @@ describe('interaction API freshness context', () => {
     expect(first.status).toBe(200);
     expect(applyArticleStateMock).toHaveBeenCalledWith({
       articleIds: ['article-open-1'],
-      action: 'read',
+      action: 'open',
       idempotencyKey: 'offline:key-open-1',
       queuedAt: 54321,
+      hideOnOpen: true,
     });
-    expect(recordInteractionMock).toHaveBeenCalledWith(
-      'article-open-1',
-      'open',
-    );
+    expect(recordInteractionMock).not.toHaveBeenCalled();
 
-    recordInteractionMock.mockClear();
+    applyArticleStateMock.mockClear();
     applyArticleStateMock.mockReturnValueOnce({
       updatedCount: 0,
       idempotent: true,
@@ -190,28 +193,44 @@ describe('interaction API freshness context', () => {
       },
     );
     expect(duplicate.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-open-1'],
+      action: 'open',
+      idempotencyKey: 'offline:key-open-1',
+      queuedAt: 54321,
+    });
     expect(recordInteractionMock).not.toHaveBeenCalled();
 
     applyArticleStateMock.mockClear();
-    recordInteractionMock.mockClear();
     applyArticleStateMock.mockReturnValueOnce({
       updatedCount: 1,
       idempotent: false,
     } as unknown as { updatedCount: number });
     const onlineOpen = await post(
-      { articleId: 'article-open-2', type: 'open' },
+      { articleId: 'article-open-2', type: 'open', hideOnOpen: false },
       'session-1',
       { 'Idempotency-Key': 'tab-open-key-1' },
     );
     expect(onlineOpen.status).toBe(200);
     expect(applyArticleStateMock).toHaveBeenCalledWith({
       articleIds: ['article-open-2'],
-      action: 'read',
+      action: 'open',
       idempotencyKey: 'open:tab-open-key-1',
+      hideOnOpen: false,
     });
-    expect(recordInteractionMock).toHaveBeenCalledWith(
-      'article-open-2',
-      'open',
-    );
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+
+    // Bare online open without Idempotency-Key still uses applyArticleState({ action: 'open' })
+    applyArticleStateMock.mockClear();
+    const bareOnlineOpen = await post({
+      articleId: 'article-open-3',
+      type: 'open',
+    });
+    expect(bareOnlineOpen.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-open-3'],
+      action: 'open',
+    });
+    expect(recordInteractionMock).not.toHaveBeenCalled();
   });
 });

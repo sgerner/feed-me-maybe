@@ -108,21 +108,30 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     request.headers.get('idempotency-key') ??
     request.headers.get('x-idempotency-key') ??
     (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null);
+  const trimmedOnlineKey =
+    typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (!hasOfflineProtocol && type === 'open' && trimmedOnlineKey.length > 195) {
+    return Response.json(
+      { error: 'idempotencyKey must be at most 195 characters' },
+      { status: 400 },
+    );
+  }
   const onlineOpenIdempotencyKey =
-    type === 'open' &&
-    typeof rawIdempotencyKey === 'string' &&
-    rawIdempotencyKey.trim().length > 0 &&
-    rawIdempotencyKey.trim().length <= 180
-      ? `open:${rawIdempotencyKey.trim()}`
+    type === 'open' && trimmedOnlineKey.length > 0
+      ? trimmedOnlineKey.startsWith('open:')
+        ? trimmedOnlineKey
+        : `open:${trimmedOnlineKey}`
       : undefined;
+  const hideOnOpen =
+    typeof body.hideOnOpen === 'boolean' ? body.hideOnOpen : undefined;
 
   // The service worker replays mutations through this compatibility endpoint
   // so older clients and the installed PWA share one queue contract. Route
-  // those requests (plus idempotent online `open` intents) through the
-  // versioned state API for exactly-once behavior.
-  if ((hasOfflineProtocol && offlineKey) || onlineOpenIdempotencyKey) {
+  // those requests (plus all `open` intents) through the versioned state API
+  // for shared idempotent open behavior across online and offline channels.
+  if ((hasOfflineProtocol && offlineKey) || type === 'open') {
     const actions: Partial<Record<string, ArticleStateAction>> = {
-      open: 'read',
+      open: 'open',
       read: 'read',
       unread: 'unread',
       save: 'save',
@@ -145,22 +154,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const resolvedIdempotencyKey =
       hasOfflineProtocol && offlineKey
         ? `offline:${offlineKey}`
-        : onlineOpenIdempotencyKey!;
+        : onlineOpenIdempotencyKey;
     try {
       const result = applyArticleState({
         articleIds: [articleId],
         action,
-        idempotencyKey: resolvedIdempotencyKey,
+        ...(resolvedIdempotencyKey
+          ? { idempotencyKey: resolvedIdempotencyKey }
+          : {}),
         ...(hasOfflineProtocol && queuedAt !== undefined ? { queuedAt } : {}),
         ...(type === 'thumbs_down' || type === 'thumbs_up' || type === 'boost'
           ? visibleArticleIds.length
             ? { visibleArticleIds }
             : {}
           : {}),
+        ...(action === 'open' && hideOnOpen !== undefined
+          ? { hideOnOpen }
+          : {}),
       });
-      if (type === 'open' && !result.idempotent) {
-        recordInteraction(articleId, 'open');
-      }
       return Response.json({ success: true, ...result });
     } catch (caught) {
       const message =

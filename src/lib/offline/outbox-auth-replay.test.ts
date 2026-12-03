@@ -227,4 +227,68 @@ describe('offline outbox 401 re-authentication replay', () => {
       remaining: 0,
     });
   });
+
+  it('preserves shared idempotencyKey, queuedAt, and hideOnOpen on 401-blocked open mutations through FIFO re-auth replay', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-open-auth',
+      type: 'open',
+      idempotencyKey: 'article-open-auth:shared-key-77',
+      queuedAt: 1_500,
+      hideOnOpen: true,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-open-auth',
+      type: 'save',
+      queuedAt: 2_000,
+    });
+
+    await replayOfflineMutations('admin', {
+      now: 2_500,
+      fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
+    });
+
+    const seenReplays: Array<{
+      idempotencyHeader: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+    const resumed = await replayOfflineMutations('admin', {
+      now: 3_500,
+      retryUnauthorized: true,
+      fetchImpl: async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        seenReplays.push({
+          idempotencyHeader: headers.get('X-Offline-Idempotency-Key'),
+          body: JSON.parse(String(init?.body || '{}')) as Record<
+            string,
+            unknown
+          >,
+        });
+        return Response.json({ success: true });
+      },
+    });
+
+    expect(resumed).toMatchObject({
+      state: 'idle',
+      synced: 2,
+      remaining: 0,
+    });
+    expect(seenReplays).toEqual([
+      {
+        idempotencyHeader: 'article-open-auth:shared-key-77',
+        body: {
+          articleId: 'article-open-auth',
+          type: 'open',
+          queuedAt: 1_500,
+          hideOnOpen: true,
+        },
+      },
+      expect.objectContaining({
+        body: {
+          articleId: 'article-open-auth',
+          type: 'save',
+          queuedAt: 2_000,
+        },
+      }),
+    ]);
+  });
 });
