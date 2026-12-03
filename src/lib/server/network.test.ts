@@ -491,15 +491,16 @@ describe('safe server-side networking', () => {
 
     // Public origins cannot redirect into any loopback form (localhost, IPv4, IPv6, IPv4-mapped IPv6),
     // and loopback -> public -> loopback bounce chains are also blocked even when allowLoopback: true.
-    for (const redirectTarget of [
-      `http://localhost:${server.port}/v1`,
-      `http://127.0.0.1:${server.port}/v1`,
-      `http://[::1]:${server.port}/v1`,
-      `http://[::ffff:127.0.0.1]:${server.port}/v1`,
-    ]) {
+    for (const [status, redirectTarget] of [
+      [301, `http://localhost:${server.port}/v1`],
+      [302, `http://127.0.0.1:${server.port}/v1`],
+      [303, `http://[0:0:0:0:0:ffff:127.0.0.1]:${server.port}/v1`],
+      [307, `http://[::1]:${server.port}/v1`],
+      [308, `http://[::ffff:127.0.0.1]:${server.port}/v1`],
+    ] as const) {
       const redirectFetchMock = vi.fn().mockResolvedValueOnce(
         new Response(null, {
-          status: 302,
+          status,
           headers: { location: redirectTarget },
         }),
       );
