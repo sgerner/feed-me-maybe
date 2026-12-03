@@ -5,6 +5,7 @@ import {
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
+  BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
   assertPublicNetworkUrl,
   fetchSafe,
@@ -30,9 +31,6 @@ const SNAPSHOT_CONCURRENCY = 3;
 const MAX_SNAPSHOTS_PER_MIRROR = 5;
 const JINA_TIMEOUT_MS = 5_000;
 
-const ARCHIVE_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-
 export type ArchivedArticle = {
   archiveUrl: string;
   title: string;
@@ -42,7 +40,7 @@ export type ArchivedArticle = {
 
 function buildHeaders(): HeadersInit {
   return {
-    'User-Agent': ARCHIVE_USER_AGENT,
+    'User-Agent': BROWSER_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
@@ -1272,8 +1270,12 @@ export function validateCssSelector(
   return syntaxResult;
 }
 
-function normalizeContent(html: string, baseUrl: string): string {
-  return sanitizeContent(html, baseUrl);
+function normalizeContent(
+  html: string,
+  baseUrl: string,
+  originalUrl?: string,
+): string {
+  return sanitizeContent(html, baseUrl, originalUrl);
 }
 
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
@@ -1298,6 +1300,7 @@ function extractFromDocumentWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
+  originalUrl?: string,
 ): { title: string; content: string } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -1321,7 +1324,7 @@ function extractFromDocumentWithCssSelector(
       return null;
     }
 
-    const content = normalizeContent(combinedHtml, pageUrl);
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
     if (!content.trim() || isGarbageContent(content)) {
       return null;
     }
@@ -1361,6 +1364,7 @@ export function extractWithCssSelector(
 function extractFromDocumentWithReadability(
   document: ParsedDocument,
   pageUrl: string,
+  originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
     const reader = new Readability(document);
@@ -1368,7 +1372,7 @@ function extractFromDocumentWithReadability(
     if (!article || !article.content) return null;
     return {
       title: article.title || '',
-      content: normalizeContent(article.content, pageUrl),
+      content: normalizeContent(article.content, pageUrl, originalUrl),
     };
   } catch {
     return null;
@@ -1425,11 +1429,12 @@ function extractWithFallback(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
   const title = extractTitleFromHtml(html, fallbackTitle);
   const imageUrl = extractImageFromHtml(html, pageUrl);
   const extractedHtml = extractCandidateHtml(html);
-  const content = normalizeContent(extractedHtml, pageUrl);
+  const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
   return { title, content, imageUrl };
 }
@@ -1468,6 +1473,7 @@ function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
   useHtmlTitleFallback = true,
   cssSelector?: string | null,
 ): ArchivedArticle | null {
@@ -1493,6 +1499,7 @@ function extractFromSnapshotPage(
       pageUrl,
       trimmedSelector,
       () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      originalUrl,
     );
     if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
       return {
@@ -1506,7 +1513,7 @@ function extractFromSnapshotPage(
 
   // Try Readability first for clean extraction
   const readability = document
-    ? extractFromDocumentWithReadability(document, pageUrl)
+    ? extractFromDocumentWithReadability(document, pageUrl, originalUrl)
     : null;
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
@@ -1518,7 +1525,12 @@ function extractFromSnapshotPage(
   }
 
   // Fallback to regex extraction
-  const fallback = extractWithFallback(html, pageUrl, fallbackTitle);
+  const fallback = extractWithFallback(
+    html,
+    pageUrl,
+    fallbackTitle,
+    originalUrl,
+  );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1561,6 +1573,7 @@ async function tryArchiveMirror(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
+      originalUrl,
     );
     if (result) {
       callbacks.onFound(result);
@@ -1627,6 +1640,7 @@ async function tryArchiveMirror(
             snapshotPage.html,
             snapshotPage.url,
             fallbackTitle,
+            originalUrl,
           );
           if (result) {
             foundArticle ??= result;
@@ -1718,7 +1732,7 @@ async function tryJinaAi(
       jinaUrl,
       {
         headers: {
-          'User-Agent': ARCHIVE_USER_AGENT,
+          'User-Agent': BROWSER_USER_AGENT,
         },
         signal: AbortSignal.timeout(JINA_TIMEOUT_MS),
       },
@@ -1814,6 +1828,7 @@ export async function fetchArchivedArticle(
       originalPage.html,
       originalPage.url,
       fallbackTitle,
+      originalUrl,
       false,
       cssSelector,
     );

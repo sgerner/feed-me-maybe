@@ -41,7 +41,13 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
-function hasStoredFullText(article: Record<string, unknown>): boolean {
+const MIN_PUBLISHER_FULL_TEXT_FOR_ARCHIVE_REUSE_CHARS = 500;
+
+function hasStoredFullText(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): boolean {
   const contentHtml = String(article.content || '');
   const contentText = stripHtmlToText(contentHtml);
   if (!contentText || isGarbageContent(contentHtml)) {
@@ -52,7 +58,34 @@ function hasStoredFullText(article: Record<string, unknown>): boolean {
     summary: typeof article.summary === 'string' ? article.summary : null,
     content: contentHtml,
   });
-  return origin === 'crawled' || origin === 'full';
+  if (origin !== 'crawled' && origin !== 'full') {
+    return false;
+  }
+  if (contentText.length >= MIN_PUBLISHER_FULL_TEXT_FOR_ARCHIVE_REUSE_CHARS) {
+    return true;
+  }
+  const latestCompleted = db
+    .prepare(
+      `
+        SELECT result FROM jobs
+        WHERE type = 'article_crawl'
+          AND status = 'completed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(articleId) as { result: string | null } | undefined;
+  if (!latestCompleted?.result) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(latestCompleted.result) as { source?: unknown };
+    return parsed.source === 'archive_open';
+  } catch {
+    return true;
+  }
 }
 
 function shouldExtractImmediatelyInAppMode(
@@ -270,14 +303,17 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   let archiveFailed = false;
-  if (effectiveMode === 'archive' && !hasStoredFullText(article)) {
+  if (
+    effectiveMode === 'archive' &&
+    !hasStoredFullText(db, article, params.id)
+  ) {
     const cssSelector =
       typeof article.feed_css_selector === 'string' &&
       article.feed_css_selector.trim()
         ? article.feed_css_selector.trim()
         : undefined;
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      String(article.external_url || '').trim() || String(article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
       ...(cssSelector ? [cssSelector] : []),
@@ -298,6 +334,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         const outcome = applyArticleContentUpgrade(params.id, {
           content: archived.content,
           imageUrl: archived.imageUrl,
+          archiveUrl: archived.archiveUrl,
           source: 'archive',
           allowFootnoteIdRepair: true,
         });

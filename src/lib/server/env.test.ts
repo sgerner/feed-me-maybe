@@ -129,30 +129,44 @@ describe('private environment configuration and guarded loader', () => {
       REDDIT_USER_AGENT: 'dotenv-agent/2.0',
     }));
 
-    const { isPasswordSet, verifyPassword } =
-      await import('./auth/password.ts');
-    const { getConfiguredProxyBaseUrl } = await import('./proxy.ts');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { verifyPassword } = await import('./auth/password.ts');
+    const { getConfiguredProxyBaseUrl, hasConfiguredProxy } =
+      await import('./proxy.ts');
 
-    expect(isPasswordSet()).toBe(true);
     expect(verifyPassword('dotenv-password')).toBe(true);
+    expect(verifyPassword('wrong-password')).toBe(false);
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://dotenv-proxy.example.workers.dev/',
     );
+    expect(hasConfiguredProxy()).toBe(true);
 
     touchEnv('APP_PASSWORD', 'rotated-runtime-password');
     expect(verifyPassword('dotenv-password')).toBe(false);
     expect(verifyPassword('rotated-runtime-password')).toBe(true);
 
     touchEnv('APP_PASSWORD', '');
-    expect(isPasswordSet()).toBe(false);
+    expect(verifyPassword('rotated-runtime-password')).toBe(false);
+    expect(verifyPassword('')).toBe(false);
+    expect(errorSpy).toHaveBeenCalled();
 
     touchEnv('PROXY_BASE_URL', 'https://runtime-proxy.example.workers.dev');
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://runtime-proxy.example.workers.dev/',
     );
+    expect(hasConfiguredProxy()).toBe(true);
+
+    touchEnv('PROXY_BASE_URL', 'ftp://unsupported-scheme.example.com');
+    touchEnv('REDDIT_BASE_URL', 'https://reddit-fallback.example.workers.dev');
+    expect(getConfiguredProxyBaseUrl()).toBe(
+      'https://reddit-fallback.example.workers.dev/',
+    );
+    expect(hasConfiguredProxy()).toBe(true);
 
     touchEnv('PROXY_BASE_URL', '');
+    touchEnv('REDDIT_BASE_URL', 'not-a-valid-url');
     expect(getConfiguredProxyBaseUrl()).toBeUndefined();
+    expect(hasConfiguredProxy()).toBe(false);
   });
 
   it('uses REDDIT_USER_AGENT from $app/env/private in Reddit source and comments fetches', async () => {

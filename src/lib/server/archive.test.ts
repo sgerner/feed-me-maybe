@@ -1383,6 +1383,101 @@ describe('archive fetching safety and challenge detection', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('rewrites same-article #fragment links to local #user-content-* anchors in publisher and archive extraction', async () => {
+    const publisherUrl = 'https://93.184.216.34/essays/deep-dive';
+    const essayHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Deep Dive Essay</title></head>
+        <body>
+          <article>
+            <h1>Deep Dive Essay</h1>
+            <p>Long editorial lead paragraph providing enough prose for Readability extraction. See <sup id="fnref2"><a href="/essays/deep-dive#fn2">[2]</a></sup> and <a href="https://93.184.216.34/essays/deep-dive#fn3">[3]</a> and <a href="#fn1">[1]</a>.</p>
+            <p>Cross-page references such as <a href="/essays/other-story#fn2">other post</a>, <a href="/essays/deep-dive?page=2#fn2">page two</a>, and <a href="https://external.example.org/essays/deep-dive#fn2">external site</a> remain external links.</p>
+            <ol>
+              <li id="fn1">First note.</li>
+              <li id="fn2">Second note <a href="https://93.184.216.34/essays/deep-dive#fnref2">↩</a></li>
+              <li id="fn3">Third note.</li>
+            </ol>
+          </article>
+        </body>
+      </html>`;
+
+    const cssExtracted = extractWithCssSelector(
+      essayHtml,
+      publisherUrl,
+      'article',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn2">[2]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn3">[3]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn1">[1]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fnref2">↩</a>',
+    );
+    expect(cssExtracted?.content).toContain('<li id="user-content-fn2">');
+    expect(cssExtracted?.content).not.toContain(
+      'href="https://93.184.216.34/essays/deep-dive#fn2"',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://93.184.216.34/essays/other-story#fn2" target="_blank" rel="noopener noreferrer">other post</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://93.184.216.34/essays/deep-dive?page=2#fn2" target="_blank" rel="noopener noreferrer">page two</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://external.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer">external site</a>',
+    );
+
+    const snapshotHtml = essayHtml.replace(
+      '/essays/deep-dive#fn2',
+      '/AbCdEf#fn2',
+    );
+    const searchHtml =
+      '<!doctype html><html style="background-color:#FFFAE1"><body><a href="https://archive.is/AbCdEf">Snapshot</a></body></html>';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://archive.is/AbCdEf') {
+        return new Response(snapshotHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.is/')) {
+        return new Response(searchHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.')) {
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response(essayHtml, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const published = await fetchPublisherArticle(publisherUrl);
+    expect(published?.content).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(published?.content).toContain('<a href="#user-content-fn3">[3]</a>');
+
+    const archived = await fetchArchivedArticle(
+      publisherUrl,
+      'Deep Dive Essay',
+    );
+    expect(archived?.content).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(archived?.content).toContain('<a href="#user-content-fn3">[3]</a>');
+  });
+
   it('reuses cached probe document in validateCssSelector without reparsing HTML', () => {
     linkedomTracker.parseHtmlCalls = 0;
 

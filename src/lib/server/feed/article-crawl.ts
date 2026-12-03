@@ -298,6 +298,7 @@ export function applyArticleContentUpgrade(
   options: {
     content: string;
     imageUrl?: string | null;
+    archiveUrl?: string | null;
     source: ContentUpgradeSource;
     expectedCurrentContent?: string | null;
     allowFootnoteIdRepair?: boolean;
@@ -345,7 +346,11 @@ export function applyArticleContentUpgrade(
       }
 
       const baseUrl = getArticlePublisherTargetUrl(fresh) || '';
-      const sanitizedContent = sanitizeHtml(options.content || '', baseUrl);
+      const sanitizedContent = sanitizeHtml(
+        options.content || '',
+        baseUrl,
+        options.archiveUrl ?? undefined,
+      );
       const extractedPlainLength = interactive
         ? stripHtmlToText(sanitizedContent).length
         : stripHtml(sanitizedContent).length;
