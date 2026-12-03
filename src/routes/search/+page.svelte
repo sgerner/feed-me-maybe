@@ -411,7 +411,6 @@
       if (httpErrorMessage === null) {
         const cached = await getCachedArticles(
           String(pageStore.data.userId || 'admin'),
-          { limit: 150 },
         ).catch(() => []);
         if (sequence !== searchSequence) return;
         const { category: offlineCategory, remainingQuery } =
@@ -447,7 +446,7 @@
               (searchFilter === 'read' && article.read === true) ||
               (searchFilter === 'hidden' && article.hidden === true) ||
               (searchFilter === 'rejected' &&
-                (article.thumbs_down === true || article.rejected === true)));
+                (article.rejected === true || article.thumbs_down === true)));
           if (!stateMatches) return false;
           if (!term) return true;
           return `${article.title} ${article.summary || ''} ${article.content || ''} ${article.feed_title || ''}`

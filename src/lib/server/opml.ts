@@ -10,6 +10,7 @@ import {
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -1239,6 +1240,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         shouldWakePoller = true;
       } else if (sawDisableTransition.has(addedId)) {
         cancelQueuedArticleWorkForFeeds([addedId], db);
+        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1294,6 +1296,7 @@ export function importOpml(xml: string): OpmlImportSummary {
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
         cancelQueuedArticleWorkForFeeds([feedId], db);
+        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       }

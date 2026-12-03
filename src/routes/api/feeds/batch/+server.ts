@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
@@ -253,6 +254,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `UPDATE feeds SET enabled = 0, updated_at = ? WHERE id IN (${placeholders})`,
           )
           .run(now, ...feedIds).changes;
+        cancelActiveFetchLogsForFeeds(feedIds, now, db);
         cancelQueuedArticleWorkForFeeds(feedIds, db);
         return changes;
       }

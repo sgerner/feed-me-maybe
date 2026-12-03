@@ -696,10 +696,15 @@
     else if (type === 'unread') article.read = false;
     else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
-    else if (type === 'hide') article.hidden = true;
-    else if (type === 'restore') {
+    else if (type === 'hide') {
+      article.hidden = true;
+      article.hide_reason =
+        article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
+    } else if (type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
+      article.rejected = false;
+      article.hide_reason = null;
     }
     article.updatedAt = Date.now();
   }
@@ -831,7 +836,9 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const isHidden = Boolean(article.hidden || article.thumbs_down);
+    const isHidden = Boolean(
+      article.hidden || article.thumbs_down || article.rejected,
+    );
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = isHidden ? 'restore' : 'hide';
@@ -893,7 +900,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1372,7 +1379,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,

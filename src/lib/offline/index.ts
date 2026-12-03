@@ -9,6 +9,7 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -39,7 +40,9 @@ export {
   type OfflineVisibilityOptions,
 } from './state';
 export type {
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
   OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,

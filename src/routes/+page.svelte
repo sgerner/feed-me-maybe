@@ -125,10 +125,10 @@
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
