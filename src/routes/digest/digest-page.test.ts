@@ -1034,10 +1034,12 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
           ...options.pageData,
         },
       },
-      goto: vi.fn(async (targetHref: string) => {
-        const updated = new URL(targetHref, 'http://localhost');
-        mocks.page.url.pathname = updated.pathname;
-        mocks.page.url.search = updated.search;
+      goto: vi.fn(async (targetHref: string, opts?: { shallow?: boolean }) => {
+        if (!opts?.shallow) {
+          const updated = new URL(targetHref, 'http://localhost');
+          mocks.page.url.pathname = updated.pathname;
+          mocks.page.url.search = updated.search;
+        }
       }),
       afterNavigate: vi.fn(),
       invalidate: vi.fn(async () => undefined),
@@ -1118,6 +1120,41 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
   it('displays "Past 7 days" immediately on mount, supports custom windows, scoped briefing & history snapshots, and handles signatureUnavailable SSR', async () => {
     let resolveInitial!: (res: Response) => void;
     const requestedUrls: string[] = [];
+    const sharedHistory = [
+      {
+        generatedAt: 1_700_000_000_000,
+        windowDays: 7,
+        headline: 'Briefing for 7d',
+        totalArticles: 3,
+        deduplicatedArticles: 2,
+        signature: 'sig-7',
+      },
+      {
+        generatedAt: 1_699_990_000_000,
+        windowDays: 1,
+        headline: 'Empty 1d run',
+        totalArticles: 0,
+        deduplicatedArticles: 0,
+        signature: 'sig-0',
+      },
+      {
+        generatedAt: 1_699_980_000_000,
+        windowDays: 5,
+        headline: 'Custom five-day digest',
+        totalArticles: 9,
+        deduplicatedArticles: 7,
+        signature: 'sig-5',
+      },
+      {
+        generatedAt: 1_699_970_000_000,
+        windowDays: 3,
+        headline: 'Pre-upgrade 3-day entry',
+        totalArticles: 4,
+        deduplicatedArticles: 3,
+        signature: 'deadbeef01234567',
+        hasSnapshot: false,
+      },
+    ];
 
     const ctx = await mountDigestPage({
       awaitInitialLoad: false,
@@ -1138,6 +1175,7 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
             category: category ?? null,
             signature: signature ?? `sig-${days}`,
             isHistorical: Boolean(signature),
+            history: sharedHistory,
             headline: signature
               ? `Archived ${days}-day snapshot`
               : category
@@ -1164,32 +1202,7 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
         makeBriefingFixture({
           windowDays: 7,
           signature: 'sig-7',
-          history: [
-            {
-              generatedAt: 1_700_000_000_000,
-              windowDays: 7,
-              headline: 'Briefing for 7d',
-              totalArticles: 3,
-              deduplicatedArticles: 2,
-              signature: 'sig-7',
-            },
-            {
-              generatedAt: 1_699_990_000_000,
-              windowDays: 1,
-              headline: 'Empty 1d run',
-              totalArticles: 0,
-              deduplicatedArticles: 0,
-              signature: 'sig-0',
-            },
-            {
-              generatedAt: 1_699_980_000_000,
-              windowDays: 5,
-              headline: 'Custom five-day digest',
-              totalArticles: 9,
-              deduplicatedArticles: 7,
-              signature: 'sig-5',
-            },
-          ],
+          history: sharedHistory,
         }),
       ),
     );
@@ -1203,10 +1216,11 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
     ];
     expect(
       historyButtons.map((btn) => btn.getAttribute('data-history-window')),
-    ).toEqual(['7', '5']);
+    ).toEqual(['7', '5', '3']);
     expect(ctx.target.textContent).not.toContain('Empty 1d run');
 
     // Clicking the 5-day history entry opens the saved snapshot (?days=5&signature=sig-5) and injects "Past 5 days"
+    // without overwriting/populating the live briefing-5 offline cache slot
     const fiveDayHistoryBtn = ctx.target.querySelector(
       'button[data-history-window="5"]',
     ) as HTMLButtonElement;
@@ -1230,6 +1244,30 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
       'Archived 5-day snapshot',
     );
     expect(ctx.target.textContent).toContain('Saved snapshot');
+    const cachedAfterSnapshot = (await ctx.mod.getCachedDigests(
+      'user-digest-test',
+      12,
+    )) as Array<{ id: string }>;
+    expect(cachedAfterSnapshot.map((item) => item.id)).toEqual(['briefing-7']);
+
+    // Clicking a pre-upgrade metadata-only history row (hasSnapshot === false) switches timeframe cleanly without ?signature=
+    const threeDayHistoryBtn = ctx.target.querySelector(
+      'button[data-history-window="3"]',
+    ) as HTMLButtonElement;
+    ctx.activateButton(threeDayHistoryBtn);
+    await ctx.flushUi();
+    expect(requestedUrls.at(-1)).toBe('?days=3');
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Custom 3-day briefing',
+    );
+
+    // Re-open 5-day snapshot and click "Return to live briefing" to verify live 5-day briefing caches cleanly
+    ctx.activateButton(
+      ctx.target.querySelector(
+        'button[data-history-window="5"]',
+      ) as HTMLButtonElement,
+    );
+    await ctx.flushUi();
 
     // Clicking "Return to live briefing" clears signature and loads live 5-day briefing
     const returnLiveBtn = ctx.findButtonByText('Return to live briefing');
@@ -1238,6 +1276,13 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
     expect(requestedUrls.at(-1)).toBe('?days=5');
     expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
       'Custom 5-day briefing',
+    );
+    const cachedAfterLiveReturn = (await ctx.mod.getCachedDigests(
+      'user-digest-test',
+      12,
+    )) as Array<{ id: string }>;
+    expect(cachedAfterLiveReturn.some((item) => item.id === 'briefing-5')).toBe(
+      true,
     );
 
     // Selecting category scope ("Work") updates URL and renders "All feeds — reset briefing scope"
@@ -1259,6 +1304,35 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
     ctx.activateButton(resetScopeBtn);
     await ctx.flushUi();
     expect(requestedUrls.at(-1)).toBe('?days=5');
+    const fiveDayPrimaryHref =
+      ctx.target
+        .querySelector('[data-digest-primary-link]')
+        ?.getAttribute('href') || '';
+    expect(fiveDayPrimaryHref).toContain(
+      `from=${encodeURIComponent('/digest?days=5')}`,
+    );
+
+    // Switching back to the default 7-day window syncs shallowly back to /digest even when pageStore.url stayed at /digest
+    windowSelect.value = '7';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+    expect(requestedUrls.at(-1)).toBe('?days=7');
+    expect(ctx.mocks.goto).toHaveBeenLastCalledWith(
+      '/digest',
+      expect.objectContaining({
+        replace: true,
+        shallow: true,
+        reset: false,
+      }),
+    );
+    const sevenDayPrimaryHref =
+      ctx.target
+        .querySelector('[data-digest-primary-link]')
+        ?.getAttribute('href') || '';
+    expect(sevenDayPrimaryHref).toContain(
+      `from=${encodeURIComponent('/digest')}`,
+    );
+    expect(sevenDayPrimaryHref).not.toContain('days%3D5');
 
     await ctx.unmountPage();
 

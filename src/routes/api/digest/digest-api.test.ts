@@ -566,7 +566,7 @@ describe('digest API query and timeout handling', () => {
     expect(pageSnapshot.allArticles.map((a) => a.id)).toEqual(['a-work']);
     expect(aiSpy).not.toHaveBeenCalled();
 
-    // Unknown signature returns HTTP 404 on /api/digest and signatureUnavailable on /digest SSR with zero AI calls
+    // Unknown signature returns HTTP 404 SNAPSHOT_NOT_FOUND on /api/digest (even with refresh=1) and signatureUnavailable on /digest SSR with zero AI calls
     const missingSigUrl = new URL(
       'http://localhost/api/digest?signature=unknown-expired-sig',
     );
@@ -576,6 +576,18 @@ describe('digest API query and timeout handling', () => {
       request: new Request(missingSigUrl),
     } as unknown as Parameters<typeof GET>[0]);
     expect(missingRes.status).toBe(404);
+    expect(await missingRes.json()).toMatchObject({
+      code: 'SNAPSHOT_NOT_FOUND',
+    });
+    const missingRefreshUrl = new URL(
+      'http://localhost/api/digest?signature=unknown-expired-sig&refresh=1',
+    );
+    const missingRefreshRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: missingRefreshUrl,
+      request: new Request(missingRefreshUrl),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(missingRefreshRes.status).toBe(404);
     expect(aiSpy).not.toHaveBeenCalled();
 
     const missingPage = (await loadDigestPage({

@@ -3374,11 +3374,18 @@ describe('weekly digest', () => {
         thumbs_down: 1,
       });
 
-      // Unknown/expired historical signature throws DigestSnapshotNotFoundError and returns signatureUnavailable on SSR with 0 AI calls.
+      // Unknown historical signature (with or without forceRefresh) throws DigestSnapshotNotFoundError and returns signatureUnavailable on SSR with 0 AI calls.
       await expect(
         getWeeklyDigestArticles({
           now: now + 3_000,
           signature: 'expired-unknown-signature',
+        }),
+      ).rejects.toBeInstanceOf(DigestSnapshotNotFoundError);
+      await expect(
+        getWeeklyDigestArticles({
+          now: now + 3_000,
+          signature: 'expired-unknown-signature',
+          forceRefresh: true,
         }),
       ).rejects.toBeInstanceOf(DigestSnapshotNotFoundError);
       const ssrMissing = await getInitialDigestPageData(
@@ -3393,6 +3400,79 @@ describe('weekly digest', () => {
         requestedSignature: 'expired-unknown-signature',
         category: 'Work',
       });
+      expect(aiSpy).not.toHaveBeenCalled();
+
+      // Generate 12 newer Work issues so savedIssue.signature is genuinely evicted/expired from the 12-entry history and overwritten in cache.
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 4_000);
+      for (let idx = 1; idx <= 12; idx += 1) {
+        insertStory(
+          `mem-roll-${idx}`,
+          `Rolling Work story ${idx}`,
+          90,
+          100 + idx,
+        );
+        await getWeeklyDigestArticles({
+          now: now + 4_000 + idx * 1_000,
+          windowDays: 7,
+          category: 'Work',
+          forceRefresh: true,
+        });
+      }
+
+      // Inject a pre-upgrade metadata-only history row (real hex signature, no raw snapshot) to verify hasSnapshot=false projection.
+      const historyRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+        )
+        .get() as { value: string };
+      const parsedHistory = JSON.parse(historyRow.value) as Array<
+        Record<string, unknown>
+      >;
+      parsedHistory[parsedHistory.length - 1] = {
+        generatedAt: now - 50_000,
+        windowDays: 3,
+        headline: 'Pre-upgrade metadata-only briefing',
+        totalArticles: 4,
+        deduplicatedArticles: 4,
+        signature: 'deadbeef0123456789abcdef',
+      };
+      db.prepare(
+        "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
+      ).run(JSON.stringify(parsedHistory));
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 20_000);
+      aiSpy.mockClear();
+
+      // Expired (evicted) savedIssue.signature now rejects with DigestSnapshotNotFoundError and returns signatureUnavailable on SSR with 0 AI calls.
+      await expect(
+        getWeeklyDigestArticles({
+          now: now + 21_000,
+          category: 'Work',
+          signature: savedIssue.signature,
+        }),
+      ).rejects.toBeInstanceOf(DigestSnapshotNotFoundError);
+      const ssrExpired = getInitialDigestPageData(
+        parseDigestQuery(
+          new URL(
+            `http://localhost/digest?category=Work&signature=${encodeURIComponent(savedIssue.signature ?? '')}`,
+          ),
+        ),
+      ) as {
+        signatureUnavailable?: boolean;
+        requestedSignature?: string;
+        history?: Array<{ signature: string; hasSnapshot?: boolean }>;
+      };
+      expect(ssrExpired.signatureUnavailable).toBe(true);
+      expect(ssrExpired.requestedSignature).toBe(savedIssue.signature);
+      expect(
+        ssrExpired.history?.find(
+          (entry) => entry.signature === 'deadbeef0123456789abcdef',
+        )?.hasSnapshot,
+      ).toBe(false);
       expect(aiSpy).not.toHaveBeenCalled();
     } finally {
       aiSpy.mockRestore();

@@ -107,12 +107,12 @@ describe('GET /api/offline/articles', () => {
         now,
       });
 
-      // Read-unsaved story featured in the briefing with oversized >30,000-char body
+      // Read-unsaved story featured in the briefing with oversized >30,000-char body and ready AI summary overriding stub RSS summary
       insertTestArticle(db, {
         id: 'briefing-read-oversized',
         feedId,
         title: 'Read Briefing Story',
-        summary: 'Stored summary for offline reading.',
+        summary: '<p>Comments</p>',
         content: 'x'.repeat(30_500),
         heuristicScore: 95,
         read: 1,
@@ -125,6 +125,10 @@ describe('GET /api/offline/articles', () => {
         'Ada Lovelace',
         'briefing-read-oversized',
       );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-briefing-read', 'briefing-read-oversized', 'Stored summary for offline reading.', 'ready', ?, ?)`,
+      ).run(now, now);
 
       // Seed 155 unread articles to verify total `articles` stays capped at DEFAULT_OFFLINE_LIMITS.articles (150)
       for (let i = 1; i <= 155; i += 1) {

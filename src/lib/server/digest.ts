@@ -2498,15 +2498,61 @@ export function projectDigestResponse(
       uncertainty: digest.briefing.uncertainty,
     },
     inclusionCounts: digest.inclusionCounts,
-    history: digest.history.map(
-      ({ raw: _raw, articleIds: _articleIds, ...entry }) => entry,
-    ),
+    history: projectHistoryEntries(digest.history),
     deduplicatedArticles: digest.deduplicatedArticles,
     category: digest.category,
     feedId: digest.feedId,
     signature: digest.signature,
     isHistorical: digest.isHistorical,
   };
+}
+
+function getCachedSignatureSet(db: ReturnType<typeof getDb>): Set<string> {
+  const signatures = new Set<string>();
+  const rows = db
+    .prepare(
+      "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%'",
+    )
+    .all() as Array<{ value: string }>;
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.value) as DigestCachePayload;
+      if (
+        typeof parsed?.signature === 'string' &&
+        parsed.signature &&
+        normalizeStoredDigestRaw(parsed.raw)
+      ) {
+        signatures.add(parsed.signature);
+      }
+    } catch {
+      // Ignore malformed cache entries.
+    }
+  }
+  return signatures;
+}
+
+function projectHistoryEntries(
+  history: DigestHistoryEntry[],
+): DigestHistoryEntry[] {
+  let cachedSignatures: Set<string> | null = null;
+  return history.map(({ raw, articleIds: _articleIds, ...entry }) => {
+    if (raw || entry.hasSnapshot === true) {
+      return entry;
+    }
+    if (entry.hasSnapshot === false) {
+      return { ...entry, hasSnapshot: false };
+    }
+    if (!cachedSignatures) {
+      try {
+        cachedSignatures = getCachedSignatureSet(getDb());
+      } catch {
+        cachedSignatures = new Set();
+      }
+    }
+    return cachedSignatures.has(entry.signature)
+      ? entry
+      : { ...entry, hasSnapshot: false };
+  });
 }
 
 function resolveFeedTitle(
@@ -2750,9 +2796,7 @@ export function getInitialDigestPageData(
     windowDays: query.windowDays,
     category: query.category ?? null,
     feedId: query.feedId ?? null,
-    history: history.map(
-      ({ raw: _raw, articleIds: _articleIds, ...entry }) => entry,
-    ),
+    history: projectHistoryEntries(history),
   };
 }
 
@@ -2776,7 +2820,7 @@ export async function getWeeklyDigestArticles(
   const db = getDb();
   const history = loadHistory(db);
 
-  if (requestedSignature && !forceRefresh) {
+  if (requestedSignature) {
     const snapshot = findSnapshotBySignature(db, requestedSignature, history);
     if (!snapshot) {
       throw new DigestSnapshotNotFoundError();

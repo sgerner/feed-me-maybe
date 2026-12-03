@@ -101,6 +101,7 @@ export type DigestHistoryEntry = {
   deduplicatedArticles: number;
   signature: string;
   source?: 'ai' | 'empty' | 'fallback';
+  hasSnapshot?: boolean;
   articleIds?: string[];
   raw?: WeeklyDigestRaw;
 };

@@ -343,9 +343,19 @@
         : null,
   );
 
+  let lastSyncedHref = untrack(
+    () => `${pageStore.url.pathname}${pageStore.url.search}`,
+  );
+
   const digestSource = $derived(
-    validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/digest',
+    validateStreamOrigin(
+      buildDigestHref({
+        days: selectedDays,
+        category: selectedCategory,
+        feedId: selectedFeedId,
+        signature: selectedSignature,
+      }),
+    ) ?? '/digest',
   );
 
   function buildDigestHref(params: DigestQueryParams): string {
@@ -362,8 +372,8 @@
 
   function syncDigestUrl(params: DigestQueryParams): void {
     const target = buildDigestHref(params);
-    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
-    if (target !== current) {
+    if (target !== lastSyncedHref) {
+      lastSyncedHref = target;
       void goto(target, { replace: true, shallow: true, reset: false }).catch(
         () => undefined,
       );
@@ -430,11 +440,20 @@
   }): Promise<OfflineArticle> {
     const cached = await getCachedArticles(offlineScope()).catch(() => []);
     const found = cached.find((item) => item.id === article.id);
-    if (found) return found;
     const fromDigest = findDigestArticle(digest, article.id);
-    const feedId = article.feed_id ?? fromDigest?.feed_id ?? undefined;
-    const author = article.author ?? fromDigest?.author ?? null;
     const summary = article.summary ?? fromDigest?.summary ?? null;
+    const author = article.author ?? fromDigest?.author ?? null;
+    if (found) {
+      if ((!found.content || !found.content.trim()) && summary) {
+        return {
+          ...found,
+          summary,
+          ...(found.author || !author ? {} : { author }),
+        };
+      }
+      return found;
+    }
+    const feedId = article.feed_id ?? fromDigest?.feed_id ?? undefined;
     return {
       id: article.id,
       ...(feedId ? { feed_id: feedId } : {}),
@@ -1373,6 +1392,7 @@
           : { ...loaded, windowDays: nextDays };
 
       if (
+        !normalizedData.isHistorical &&
         normalizedData.synthesisStatus !== 'empty' &&
         normalizedData.totalArticles > 0
       ) {
@@ -1645,13 +1665,15 @@
     trigger?: HTMLButtonElement | null,
   ) {
     const focusGuard = trigger ? createFocusGuard(trigger) : null;
-    const isLegacySignature =
-      !entry.signature || entry.signature.startsWith('legacy-');
+    const lacksSnapshot =
+      !entry.signature ||
+      entry.signature.startsWith('legacy-') ||
+      entry.hasSnapshot === false;
     await applyQueryTransition({
       days: entry.windowDays || selectedDays,
       category: entry.category ?? null,
       feedId: entry.feedId ?? null,
-      signature: isLegacySignature ? null : entry.signature,
+      signature: lacksSnapshot ? null : entry.signature,
     });
     await tick();
     focusGuard?.restore([() => windowSelectEl, () => refreshButtonEl]);
@@ -1676,9 +1698,11 @@
     return Boolean(digest.signature && entry.signature === digest.signature);
   }
 
-  afterNavigate(({ type }) => {
+  afterNavigate(({ type, to }) => {
     if (type === 'goto') return;
-    const urlQuery = parseQueryFromUrl(pageStore.url);
+    const navUrl = to?.url ?? pageStore.url;
+    lastSyncedHref = `${navUrl.pathname}${navUrl.search}`;
+    const urlQuery = parseQueryFromUrl(navUrl);
     const urlKey = buildQueryKey(urlQuery);
     if (urlKey !== lastLoadedQueryKey) {
       resetIncludedPagination();
