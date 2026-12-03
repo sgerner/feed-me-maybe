@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -23,7 +23,12 @@
     getCachedArticles,
     matchesOfflineVisibility,
   } from '#lib/offline/index.ts';
-  import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    readDismissedQueueIds,
+    READER_QUEUE_STORAGE_KEY,
+    validateStreamOrigin,
+    type ReaderQueuePagination,
+  } from '#lib/reader-queue.ts';
   import {
     applyMatchCountDelta,
     buildSearchQuery as composeSearchQuery,
@@ -78,6 +83,150 @@
     nextCursor?: string | null;
     sort?: SearchSort;
   };
+
+  const SEARCH_SNAPSHOT_STORAGE_KEY = 'feed-me-maybe:search-snapshot';
+  const MAX_SNAPSHOT_ITEMS = 250;
+
+  type SearchSnapshot = {
+    origin: string;
+    query: string;
+    activeFilter: SearchStateFilter;
+    sort: SearchSort;
+    activeSearchQuery: string;
+    activeSearchSort: SearchSort;
+    articles: Article[];
+    total: number;
+    nextCursor: string | null;
+    scrollTop: number;
+    savedAt: number;
+  };
+
+  function buildSearchOrigin(rawQuery: string, searchSort: SearchSort): string {
+    const params = new SvelteURLSearchParams();
+    if (rawQuery) params.set('q', rawQuery);
+    if (searchSort === 'recent') params.set('sort', 'recent');
+    return (
+      validateStreamOrigin(`/search${params.toString() ? `?${params}` : ''}`) ??
+      '/search'
+    );
+  }
+
+  function writeSearchSnapshot(): void {
+    if (
+      typeof window === 'undefined' ||
+      !searched ||
+      loading ||
+      errorMessage ||
+      articles.length > MAX_SNAPSHOT_ITEMS
+    ) {
+      return;
+    }
+    try {
+      const main = document.querySelector<HTMLElement>('#main-content, main');
+      const snapshot: SearchSnapshot = {
+        origin: activeSearchOrigin,
+        query,
+        activeFilter,
+        sort,
+        activeSearchQuery,
+        activeSearchSort,
+        articles,
+        total,
+        nextCursor,
+        scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
+        savedAt: Date.now(),
+      };
+      sessionStorage.setItem(
+        SEARCH_SNAPSHOT_STORAGE_KEY,
+        JSON.stringify(snapshot),
+      );
+    } catch {
+      // Snapshot persistence is best-effort.
+    }
+  }
+
+  function tryRestoreSearchSnapshot(
+    expectedQuery: string,
+    expectedSort: SearchSort,
+  ): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const expectedOrigin = buildSearchOrigin(expectedQuery, expectedSort);
+      const raw = sessionStorage.getItem(SEARCH_SNAPSHOT_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Partial<SearchSnapshot> | null;
+      if (
+        !parsed ||
+        parsed.origin !== expectedOrigin ||
+        !Array.isArray(parsed.articles) ||
+        parsed.articles.length > MAX_SNAPSHOT_ITEMS
+      ) {
+        return false;
+      }
+      const dismissedSet = new Set(
+        readDismissedQueueIds(
+          sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+          expectedOrigin,
+        ),
+      );
+      const snapshotArticles = parsed.articles;
+      const remaining =
+        dismissedSet.size > 0
+          ? snapshotArticles.filter((item) => !dismissedSet.has(item.id))
+          : snapshotArticles;
+      const removedCount = snapshotArticles.length - remaining.length;
+
+      const split = splitPrimaryStateFilter(expectedQuery);
+      query = split.textQuery;
+      activeFilter = split.primaryFilter;
+      preferredSort = expectedSort;
+      sort =
+        parsed.sort === 'recent' || parsed.sort === 'relevance'
+          ? parsed.sort
+          : expectedSort;
+      activeSearchQuery = expectedQuery;
+      activeSearchSort = sort;
+      articles = remaining;
+      total = applyMatchCountDelta(
+        typeof parsed.total === 'number'
+          ? parsed.total
+          : snapshotArticles.length,
+        -removedCount,
+      );
+      nextCursor =
+        typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+          ? parsed.nextCursor.trim()
+          : null;
+      searched = true;
+      showFilters = split.primaryFilter !== 'all' || showFilters;
+      loading = false;
+      loadingMore = false;
+      errorMessage = '';
+      loadMoreError = '';
+      statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
+      const targetScroll =
+        typeof parsed.scrollTop === 'number' && parsed.scrollTop > 0
+          ? parsed.scrollTop
+          : 0;
+      if (targetScroll > 0) {
+        void tick().then(() => {
+          const main = document.querySelector<HTMLElement>(
+            '#main-content, main',
+          );
+          if (main) main.scrollTop = targetScroll;
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  beforeNavigate(({ to }) => {
+    if (to?.url.pathname.startsWith('/articles/')) {
+      writeSearchSnapshot();
+    }
+  });
 
   const FILTERS = SEARCH_STATE_FILTERS;
 
@@ -904,6 +1053,9 @@
       urlSort === preferredSort &&
       searched
     ) {
+      return;
+    }
+    if (tryRestoreSearchSnapshot(initialQuery, urlSort)) {
       return;
     }
     query = nextQuery;

@@ -23,6 +23,10 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  clearOnlineSaves,
+  getProtectedOnlineSaveKeys,
+} from '#lib/offline/online-saves.ts';
+import {
   executeArticleTriage,
   shareArticleLink,
   toOfflineMutationType,
@@ -33,6 +37,7 @@ import {
 describe('shared client triage helper', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearOnlineSaves();
     vi.stubGlobal('navigator', { onLine: true });
   });
 
@@ -186,5 +191,73 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+
+  it('records serverTimestamp from savedAt on online save, caches snapshot body, and clears protection on Undo', async () => {
+    const onUndo = vi.fn();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-save-1',
+          changes: [
+            {
+              changed: true,
+              createdAt: 90_000,
+              after: {
+                read: true,
+                saved: true,
+                savedAt: 90_100,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ restoredArticleIds: ['a-save'], conflicts: [] }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'a-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'a-save',
+        url: 'https://example.com/a-save',
+        title: 'Saved Story',
+        content: '<p>Reader body</p>',
+        saved: true,
+      },
+      onUndo,
+    });
+
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
+      expect.objectContaining({
+        id: 'a-save',
+        content: '<p>Reader body</p>',
+        saved: true,
+      }),
+    ]);
+    expect(
+      getProtectedOnlineSaveKeys('user-1', { snapshotAt: 90_050 }).has(
+        'user-1\u0000a-save',
+      ),
+    ).toBe(true);
+    expect(
+      getProtectedOnlineSaveKeys('user-1', { snapshotAt: 90_200 }).has(
+        'user-1\u0000a-save',
+      ),
+    ).toBe(false);
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect(onUndo).toHaveBeenCalledOnce();
+    expect(
+      getProtectedOnlineSaveKeys('user-1', { snapshotAt: 80_000 }).size,
+    ).toBe(0);
   });
 });

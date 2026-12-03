@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, invalidate } from '$app/navigation';
+  import { beforeNavigate, goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -26,9 +26,13 @@
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    normalizeReaderQueue,
+    readDismissedQueueIds,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
   } from '#lib/reader-queue.ts';
 
   type HideReason =
@@ -70,6 +74,18 @@
 
   const MAX_BATCH_RESTORE = 500;
   const PAGE_LIMIT = 50;
+  const RECOVERY_SNAPSHOT_STORAGE_KEY = 'feed-me-maybe:recovery-snapshot';
+  const MAX_SNAPSHOT_ITEMS = 250;
+
+  type RecoverySnapshot = {
+    origin: string;
+    articles: Array<Omit<RecoveryArticle, 'cached'>>;
+    reasonCounts: RecoveryReasonCounts;
+    feeds: RecoveryFeedOption[];
+    nextCursor: string | null;
+    scrollTop: number;
+    savedAt: number;
+  };
 
   const REASON_OPTIONS: ReadonlyArray<{
     value: RecoveryReasonFilter;
@@ -161,13 +177,19 @@
       '/recovery',
   );
 
-  function recoveryArticleHref(articleId: string): string {
-    return buildReaderArticleHref(articleId, { from: recoverySource });
+  function recoveryArticleHref(
+    articleId: string,
+    options: { queued?: boolean } = {},
+  ): string {
+    return buildReaderArticleHref(articleId, {
+      from: recoverySource,
+      queued: options.queued,
+    });
   }
 
-  function writeRecoveryReaderQueue(): void {
+  function writeRecoveryReaderQueue(): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: articles.map((item) => item.id),
         source: recoverySource,
         pagination:
@@ -182,11 +204,14 @@
               }
             : null,
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 
@@ -739,8 +764,9 @@
     event: MouseEvent,
     article: RecoveryArticle,
   ) {
-    writeRecoveryReaderQueue();
+    const writtenQueue = writeRecoveryReaderQueue();
     if (
+      event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
@@ -769,7 +795,14 @@
           thumbs_down: article.thumbsDown,
         },
       );
+      return;
     }
+    event.preventDefault();
+    await goto(
+      recoveryArticleHref(article.id, {
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
   }
 
   async function removeArticlesAndRefocus(
@@ -1073,9 +1106,115 @@
     return `${days} days ago`;
   }
 
+  function writeRecoverySnapshot(): void {
+    if (typeof window === 'undefined' || loading || errorMessage) return;
+    if (articles.length > MAX_SNAPSHOT_ITEMS) return;
+    try {
+      const main = document.querySelector<HTMLElement>('#main-content, main');
+      const snapshot: RecoverySnapshot = {
+        origin: recoverySource,
+        articles: articles.map(({ cached: _cached, ...rest }) => {
+          void _cached;
+          return rest;
+        }),
+        reasonCounts: { ...reasonCounts },
+        feeds: feeds.map((feed) => ({ ...feed })),
+        nextCursor,
+        scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
+        savedAt: Date.now(),
+      };
+      sessionStorage.setItem(
+        RECOVERY_SNAPSHOT_STORAGE_KEY,
+        JSON.stringify(snapshot),
+      );
+    } catch {
+      // Snapshot persistence is best-effort.
+    }
+  }
+
+  function tryRestoreRecoveryFromSnapshot(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const raw = sessionStorage.getItem(RECOVERY_SNAPSHOT_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Partial<RecoverySnapshot> | null;
+      if (
+        !parsed ||
+        parsed.origin !== recoverySource ||
+        !Array.isArray(parsed.articles) ||
+        parsed.articles.length > MAX_SNAPSHOT_ITEMS
+      ) {
+        return false;
+      }
+      const dismissedSet = new Set(
+        readDismissedQueueIds(
+          sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+          recoverySource,
+        ),
+      );
+      const snapshotArticles = parsed.articles as RecoveryArticle[];
+      const pruned = snapshotArticles.filter((item) =>
+        dismissedSet.has(item.id),
+      );
+      const remaining =
+        pruned.length > 0
+          ? snapshotArticles.filter((item) => !dismissedSet.has(item.id))
+          : snapshotArticles;
+
+      articles = remaining;
+      if (parsed.reasonCounts) {
+        reasonCounts = {
+          actionable: Number(parsed.reasonCounts.actionable || 0),
+          all: Number(parsed.reasonCounts.all || 0),
+          preference_model: Number(parsed.reasonCounts.preference_model || 0),
+          manual_hide: Number(parsed.reasonCounts.manual_hide || 0),
+          rejected: Number(parsed.reasonCounts.rejected || 0),
+          hide_on_open: Number(parsed.reasonCounts.hide_on_open || 0),
+        };
+      }
+      if (Array.isArray(parsed.feeds)) {
+        feeds = parsed.feeds;
+      }
+      if (pruned.length > 0) {
+        adjustLocalCounts(pruned, -1);
+      }
+      nextCursor =
+        typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+          ? parsed.nextCursor.trim()
+          : null;
+      offlineFallback = false;
+      loading = false;
+      errorMessage = '';
+      statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
+      const targetScroll =
+        typeof parsed.scrollTop === 'number' && parsed.scrollTop > 0
+          ? parsed.scrollTop
+          : 0;
+      if (targetScroll > 0) {
+        void tick().then(() => {
+          const main = document.querySelector<HTMLElement>(
+            '#main-content, main',
+          );
+          if (main) main.scrollTop = targetScroll;
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  beforeNavigate(({ to }) => {
+    if (to?.url.pathname.startsWith('/articles/')) {
+      writeRecoverySnapshot();
+    }
+  });
+
   onMount(() => {
     parseInitialFiltersFromUrl();
-    void loadRecovery();
+    if (!tryRestoreRecoveryFromSnapshot()) {
+      void loadRecovery();
+    }
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;

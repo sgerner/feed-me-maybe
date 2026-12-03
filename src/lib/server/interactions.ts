@@ -97,22 +97,43 @@ export function recordInteraction(
     .transaction(() => {
       let firstOpen = true;
 
+      const current = db
+        .prepare(
+          'SELECT read, thumbs_up, thumbs_down, rejected, hidden, heuristic_score, combined_score FROM articles WHERE id = ?',
+        )
+        .get(articleId) as
+        | {
+            read: number;
+            thumbs_up: number;
+            thumbs_down: number;
+            rejected: number;
+            hidden: number;
+            heuristic_score: number | null;
+            combined_score: number | null;
+          }
+        | undefined;
+      const priorSnapshot = current
+        ? {
+            prior_read: Number(current.read || 0),
+            prior_hidden: Number(current.hidden || 0),
+            prior_thumbs_down: Number(
+              current.thumbs_down || current.rejected || 0,
+            ),
+            prior_heuristic_score:
+              current.heuristic_score == null
+                ? null
+                : Number(current.heuristic_score),
+            prior_combined_score:
+              current.combined_score == null
+                ? null
+                : Number(current.combined_score),
+          }
+        : {};
+
       // Repeated clicks on an already active reaction should not multiply
       // preference evidence. A different reaction still replaces the current
       // state through the normal path below.
       if (type === 'thumbs_up' || type === 'thumbs_down' || type === 'boost') {
-        const current = db
-          .prepare(
-            'SELECT thumbs_up, thumbs_down, rejected, hidden FROM articles WHERE id = ?',
-          )
-          .get(articleId) as
-          | {
-              thumbs_up: number;
-              thumbs_down: number;
-              rejected: number;
-              hidden: number;
-            }
-          | undefined;
         if (
           (type === 'thumbs_up' &&
             current?.thumbs_up === 1 &&
@@ -278,7 +299,11 @@ export function recordInteraction(
                 articleId,
                 'hide',
                 now,
-                '{"auto":true,"reason":"hide_on_open"}',
+                JSON.stringify({
+                  auto: true,
+                  reason: 'hide_on_open',
+                  ...priorSnapshot,
+                }),
               );
             }
           }
@@ -316,6 +341,20 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
+        if (current) {
+          db.prepare(
+            `UPDATE user_interactions
+             SET metadata = json_patch(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               ?
+             )
+             WHERE id = (
+               SELECT id FROM user_interactions
+               WHERE article_id = ? AND interaction_type = ? AND timestamp = ?
+               ORDER BY rowid DESC LIMIT 1
+             )`,
+          ).run(JSON.stringify(priorSnapshot), articleId, type, now);
+        }
         return { skipped: false as const };
       }
 
@@ -332,7 +371,10 @@ export function recordInteraction(
         db.prepare(
           'UPDATE user_interactions SET metadata = ? WHERE id = ?',
         ).run(
-          JSON.stringify({ preference_deltas: preferenceDeltas }),
+          JSON.stringify({
+            preference_deltas: preferenceDeltas,
+            ...priorSnapshot,
+          }),
           recordedOpenId,
         );
       } else if (type !== 'open') {
@@ -341,7 +383,10 @@ export function recordInteraction(
           articleId,
           type,
           now,
-          JSON.stringify({ preference_deltas: preferenceDeltas }),
+          JSON.stringify({
+            preference_deltas: preferenceDeltas,
+            ...priorSnapshot,
+          }),
         );
       }
 

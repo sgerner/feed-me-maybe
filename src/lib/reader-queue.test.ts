@@ -3,12 +3,15 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  canSkipServerNeighbors,
   extendReaderQueue,
   getPaginationAttemptKey,
+  getQueueDismissalChange,
   isActiveArticleReaderPage,
   isArticleDismissedFromStream,
   isSavedStreamOrigin,
   parseStoredReaderQueue,
+  readDismissedQueueIds,
   resolveReaderReturnPath,
   serializeReaderQueue,
   shouldPrefetchReaderQueue,
@@ -627,5 +630,224 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         disliked: false,
       }),
     ).toBe(true);
+  });
+
+  it('persists dismissedIds durably, prunes them via readDismissedQueueIds, and enforces strict interior bounds in canSkipServerNeighbors', () => {
+    const queue: ReaderQueue = {
+      ids: ['q-1', 'q-2', 'q-3', 'q-4'],
+      dismissedIds: ['q-2'],
+      source: '/recovery?reason=preference_model',
+      pagination: {
+        kind: 'recovery',
+        nextCursor: 'rec-cur-2',
+        reason: 'preference_model',
+      },
+    };
+
+    const raw = serializeReaderQueue(queue);
+    expect(
+      readDismissedQueueIds(raw, '/recovery?reason=preference_model'),
+    ).toEqual(['q-2']);
+    expect(readDismissedQueueIds(raw, '/recovery')).toEqual([]);
+
+    // Reloading on dismissed anchor `q-2` retains queue membership & exit neighbors
+    const parsedOnDismissed = parseStoredReaderQueue(raw, {
+      articleId: 'q-2',
+      rawFrom: '/recovery?reason=preference_model',
+    });
+    expect(parsedOnDismissed?.ids).toEqual(['q-1', 'q-2', 'q-3', 'q-4']);
+    expect(parsedOnDismissed?.dismissedIds).toEqual(['q-2']);
+
+    // Interior item `q-3` has non-dismissed previous (`q-1`) and next (`q-4`) -> safe to skip server neighbors
+    expect(canSkipServerNeighbors(queue, 'q-3')).toBe(true);
+    // First item `q-1` has no prior server pages -> safe to skip
+    expect(canSkipServerNeighbors(queue, 'q-1')).toBe(true);
+    // Last item `q-4` has `nextCursor` (`queueCanLoadMore === true`) -> NOT safe to skip!
+    expect(canSkipServerNeighbors(queue, 'q-4')).toBe(false);
+    // Dismissed item `q-2` -> NOT safe to skip!
+    expect(canSkipServerNeighbors(queue, 'q-2')).toBe(false);
+
+    // First item when `initialPage > 1` -> NOT safe to skip because prior server page exists
+    const page2Queue: ReaderQueue = {
+      ids: ['p2-1', 'p2-2'],
+      source: '/?page=2',
+      pagination: {
+        kind: 'articles',
+        nextCursor: null,
+        initialPage: 2,
+      },
+    };
+    expect(canSkipServerNeighbors(page2Queue, 'p2-1')).toBe(false);
+    expect(canSkipServerNeighbors(page2Queue, 'p2-2')).toBe(true);
+
+    // Action-specific dismissal rules across stream filters
+    expect(
+      getQueueDismissalChange('/recovery?reason=preference_model', 'hide'),
+    ).toBe(true);
+    expect(getQueueDismissalChange('/feeds/feed-1?showHidden=1', 'hide')).toBe(
+      true,
+    );
+    expect(
+      getQueueDismissalChange('/search?q=sqlite+is%3Asaved', 'unsave'),
+    ).toBe(true);
+    expect(getQueueDismissalChange('/search?q=sqlite+is%3Asaved', 'save')).toBe(
+      false,
+    );
+    expect(
+      getQueueDismissalChange('/search?q=sqlite+is%3Ahidden', 'restore'),
+    ).toBe(true);
+  });
+
+  it('steps cleanly through a 225-item /inbox stream via snapshot nextCursor without gaps or duplicates even as items are opened', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const handle = createTestDb('feed-me-maybe-queue-225-');
+    try {
+      const { load: inboxLoad } = await import('../routes/inbox/+page.server');
+      const { GET } = await import('../routes/api/articles/+server');
+      const { recordInteraction } = await import('#lib/server/interactions.ts');
+      const db = handle.db;
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('f-a', 'https://a.example/rss', 'Feed A', now, now);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('f-b', 'https://b.example/rss', 'Feed B', now, now);
+
+      const insertStmt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, read, hidden, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+      );
+      const seedAll = db.transaction(() => {
+        for (let i = 1; i <= 225; i += 1) {
+          const ts = now - i * 1_000;
+          insertStmt.run(
+            `inb-${String(i).padStart(3, '0')}`,
+            i % 2 === 0 ? 'f-b' : 'f-a',
+            `https://example.com/inb/${i}`,
+            `Inbox Story ${i}`,
+            90 - (i % 40),
+            ts,
+            ts,
+            now,
+            now,
+          );
+        }
+      });
+      seedAll();
+
+      const firstPage = (await inboxLoad({
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/inbox'),
+      } as never)) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+
+      let queue: ReaderQueue = {
+        ids: firstPage.articles.map((a) => a.id),
+        source: '/inbox',
+        pagination: {
+          kind: 'articles',
+          nextCursor: firstPage.nextCursor,
+          limit: 25,
+          params: { unread: '1', sort: 'ranked' },
+        },
+      };
+
+      let index = 0;
+      while (index < queue.ids.length) {
+        const currentId = queue.ids[index]!;
+        // Simulate opening items along the way (marking read in SQLite)
+        if (index % 15 === 0) {
+          recordInteraction(currentId, 'open');
+        }
+        if (shouldPrefetchReaderQueue(queue, currentId)) {
+          const reqUrl = buildQueueNextPageRequest(queue);
+          expect(reqUrl).toBeTruthy();
+          const parsedUrl = new URL(reqUrl!, 'http://localhost');
+          expect(parsedUrl.searchParams.has('cursor')).toBe(true);
+          expect(parsedUrl.searchParams.has('excludeIds')).toBe(false);
+          const res = await GET({
+            locals: { sessionId: 'sess' },
+            url: parsedUrl,
+          } as never);
+          expect(res.status).toBe(200);
+          queue = applyQueuePageResponse(queue, await res.json());
+        }
+        index += 1;
+      }
+
+      expect(queue.ids).toHaveLength(225);
+      expect(new Set(queue.ids).size).toBe(225);
+      expect(queue.pagination).toMatchObject({
+        kind: 'articles',
+        nextCursor: null,
+      });
+    } finally {
+      handle.cleanup();
+    }
+  });
+
+  it('handles rank drops between cursor pages without duplicates and restores dismissed items on Undo', () => {
+    const initialQueue: ReaderQueue = {
+      ids: ['r-1', 'r-2', 'r-3', 'r-4'],
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'cursor-p2',
+        limit: 4,
+        params: { unread: '1', sort: 'ranked' },
+      },
+    };
+
+    // Suppose `r-2` and `r-3` drop in score below `cursor-p2` before Page 2 is prefetched:
+    // Page 2 returns `[r-2, r-3, r-5, r-6]` with `nextCursor: 'cursor-p3'`.
+    const afterPage2 = applyQueuePageResponse(initialQueue, {
+      articles: [{ id: 'r-2' }, { id: 'r-3' }, { id: 'r-5' }, { id: 'r-6' }],
+      nextCursor: 'cursor-p3',
+    });
+    expect(afterPage2.ids).toEqual(['r-1', 'r-2', 'r-3', 'r-4', 'r-5', 'r-6']);
+    expect(afterPage2.pagination).toMatchObject({
+      kind: 'articles',
+      nextCursor: 'cursor-p3',
+    });
+
+    // Dismissing `r-2` via explicit hide marks it dismissed so active queue skips `r-1` -> `r-3`
+    expect(getQueueDismissalChange('/inbox', 'hide')).toBe(true);
+    const dismissedQueue: ReaderQueue = {
+      ...afterPage2,
+      dismissedIds: ['r-2'],
+    };
+    const serializedDismissed = serializeReaderQueue(dismissedQueue);
+    expect(readDismissedQueueIds(serializedDismissed, '/inbox')).toEqual([
+      'r-2',
+    ]);
+    expect(canSkipServerNeighbors(dismissedQueue, 'r-2')).toBe(false);
+
+    // Undo (`unhide` / `restore`) clears `r-2` from `dismissedIds`, restoring `r-1 <-> r-2 <-> r-3`
+    expect(getQueueDismissalChange('/inbox', 'unhide')).toBe(false);
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: false,
+        hidden: false,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(false);
+    const restoredQueue: ReaderQueue = {
+      ...dismissedQueue,
+      dismissedIds: [],
+    };
+    const serializedRestored = serializeReaderQueue(restoredQueue);
+    expect(readDismissedQueueIds(serializedRestored, '/inbox')).toEqual([]);
+    expect(
+      parseStoredReaderQueue(serializedRestored, {
+        articleId: 'r-2',
+        rawFrom: '/inbox',
+      })?.ids,
+    ).toEqual(['r-1', 'r-2', 'r-3', 'r-4', 'r-5', 'r-6']);
+    expect(canSkipServerNeighbors(restoredQueue, 'r-2')).toBe(true);
   });
 });

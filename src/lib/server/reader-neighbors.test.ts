@@ -949,4 +949,247 @@ describe('stream-aware reader server neighbors', () => {
     expect(loaded.article).not.toHaveProperty('content_type');
     expect(loaded.article).not.toHaveProperty('explanation');
   });
+
+  it('skips server neighbor SQL on SvelteKit data requests with queued=1 while resolving SSR and boundary requests normally', async () => {
+    const neighborModule = await import('#lib/server/reader-neighbors.ts');
+    const resolveSpy = vi.spyOn(neighborModule, 'resolveStreamNeighbors');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'q-skip-feed', now });
+
+    for (const [idx, id] of ['qs-1', 'qs-2', 'qs-3'].entries()) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Queued Story ${idx + 1}`,
+        publishedAt: now - (idx + 1) * 1_000,
+        fetchedAt: now - (idx + 1) * 1_000,
+        now,
+      });
+    }
+
+    try {
+      // Client `/__data.json` transition with `queued=1`: skips `resolveStreamNeighbors`, preserves `returnPath`, still marks read
+      const queuedDataRes = (await load({
+        params: { id: 'qs-2' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: true,
+        url: new URL('http://localhost/articles/qs-2?from=%2Finbox&queued=1'),
+      } as never)) as {
+        article: { read: number };
+        neighbors: { previous: string | null; next: string | null };
+        returnPath: string;
+      };
+      expect(resolveSpy).not.toHaveBeenCalled();
+      expect(queuedDataRes.neighbors).toEqual({ previous: null, next: null });
+      expect(queuedDataRes.returnPath).toBe('/inbox');
+      expect(queuedDataRes.article.read).toBe(1);
+
+      // Direct SSR reload (`isDataRequest: false`) EVEN if `queued=1` is in URL: still resolves server neighbors
+      const ssrRes = (await load({
+        params: { id: 'qs-2' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: false,
+        url: new URL('http://localhost/articles/qs-2?from=%2Finbox&queued=1'),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(ssrRes.neighbors).toEqual({ previous: 'qs-1', next: 'qs-3' });
+    } finally {
+      resolveSpy.mockRestore();
+    }
+  });
+
+  it('returns { previous: null, next: null } for never-member out-of-filter articles while preserving reload-after-triage exit anchors on /digest and /search', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+
+    const feedTech = insertTestFeed(db, {
+      id: 'f-tech',
+      title: 'Tech Feed',
+      category: 'Tech',
+      now,
+    });
+    const feedCooking = insertTestFeed(db, {
+      id: 'f-cook',
+      title: 'Cooking Feed',
+      category: 'Food',
+      now,
+    });
+
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    const setDigestAiScore = (id: string, score: number) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (
+          article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, 'ready', ?, ?, ?, ?)`,
+      ).run(id, score, score, score, now);
+      refreshCombinedScore(id);
+    };
+
+    insertTestArticle(db, {
+      id: 'tech-1',
+      feedId: feedTech,
+      title: 'Rust Async Runtime',
+      content: 'Tokio async rust systems guide',
+      saved: 1,
+      heuristicScore: 60,
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      now,
+    });
+    setDigestAiScore('tech-1', 1.0);
+    insertTestArticle(db, {
+      id: 'tech-2',
+      feedId: feedTech,
+      title: 'Rust Memory Layout',
+      content: 'Borrow checker rust compiler internals',
+      saved: 1,
+      heuristicScore: 60,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      now,
+    });
+    setDigestAiScore('tech-2', 0.65);
+    insertTestArticle(db, {
+      id: 'tech-3',
+      feedId: feedTech,
+      title: 'Rust WebAssembly Notes',
+      content: 'Wasm component model rust tooling',
+      saved: 1,
+      heuristicScore: 60,
+      publishedAt: now - 15_000,
+      fetchedAt: now - 15_000,
+      now,
+    });
+    setDigestAiScore('tech-3', 0.45);
+    insertTestArticle(db, {
+      id: 'cook-never-member',
+      feedId: feedCooking,
+      title: 'Sourdough Starter Guide',
+      content: 'Flour water salt fermentation',
+      saved: 0,
+      hidden: 0,
+      heuristicScore: 80,
+      publishedAt: now - 8_000,
+      fetchedAt: now - 8_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'never-eligible-digest',
+      feedId: feedTech,
+      title: 'Initially Hidden Unread Story',
+      content: 'Hidden before digest cache and never eligible',
+      read: 0,
+      hidden: 1,
+      heuristicScore: 92,
+      publishedAt: now - 7_000,
+      fetchedAt: now - 7_000,
+      now,
+    });
+
+    await getWeeklyDigestArticles({ now, windowDays: 7 });
+
+    // Out-of-filter checks: `cook-never-member` was never in `f-tech`, `category=Tech`, `/saved`, `/recovery`, or `/search?q=rust`
+    for (const origin of [
+      '/feeds/f-tech',
+      '/?category=Tech',
+      '/saved',
+      '/recovery',
+      '/search?q=rust',
+      '/digest?feedId=f-tech&all=1',
+    ]) {
+      const outOfFilter = (await load({
+        params: { id: 'cook-never-member' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/cook-never-member?from=${encodeURIComponent(origin)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(outOfFilter.neighbors, `origin=${origin}`).toEqual({
+        previous: null,
+        next: null,
+      });
+    }
+
+    // `never-eligible-digest` was hidden+unread from birth without prior eligibility -> { previous: null, next: null }
+    const neverEligibleDigest = (await load({
+      params: { id: 'never-eligible-digest' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/never-eligible-digest?from=%2Fdigest%3Fall%3D1',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(neverEligibleDigest.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+
+    // Reload-after-triage on `/search?q=rust+is%3Asaved` after unsaving `tech-2` retains `tech-1` and `tech-3`
+    applyArticleState({ articleIds: ['tech-2'], action: 'unsave' });
+    const searchReloadAfterUnsave = (await load({
+      params: { id: 'tech-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/tech-2?from=${encodeURIComponent('/search?q=rust is:saved&sort=recent')}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(searchReloadAfterUnsave.neighbors).toEqual({
+      previous: 'tech-1',
+      next: 'tech-3',
+    });
+
+    // Reload-after-triage on `/digest?feedId=f-tech&q=rust&all=1` after rejecting `tech-2` retains `tech-1` and `tech-3`
+    applyArticleState({ articleIds: ['tech-2'], action: 'reject' });
+    const digestReloadAfterReject = (await load({
+      params: { id: 'tech-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/tech-2?from=${encodeURIComponent('/digest?feedId=f-tech&q=rust&all=1')}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(digestReloadAfterReject.neighbors).toEqual({
+      previous: 'tech-1',
+      next: 'tech-3',
+    });
+
+    // Verify SQLite keyset query plans avoid TEMP B-TREE sorting on saved and recovery keyset seeks
+    const savedKeysetPlan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE a.saved = 1 AND (
+           COALESCE(a.saved_at, a.updated_at, a.fetched_at) < ?
+           OR (COALESCE(a.saved_at, a.updated_at, a.fetched_at) = ? AND a.id < ?)
+         )
+         ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+         LIMIT 1`,
+      )
+      .all(now, now, 'tech-2') as Array<{ detail: string }>;
+    expect(
+      savedKeysetPlan.some((row) =>
+        row.detail.includes('idx_articles_saved_order'),
+      ),
+    ).toBe(true);
+    expect(
+      savedKeysetPlan.some((row) => row.detail.includes('USE TEMP B-TREE')),
+    ).toBe(false);
+  });
 });

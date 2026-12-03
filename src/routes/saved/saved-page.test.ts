@@ -319,4 +319,97 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       'bm-01',
     ]);
   });
+
+  it('paginates /saved and GET /api/articles?saved=1 via snapshot nextCursor across unsave mutations and rejects bad cursors with 400', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-cur',
+      'https://example.com/cur.xml',
+      'Cursor Feed',
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, saved, saved_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-cur', ?, ?, 1, ?, ?, ?, ?, ?)
+    `);
+    for (let i = 1; i <= 30; i += 1) {
+      const id = `cur-${String(i).padStart(2, '0')}`;
+      const savedAt = baseTime + i * 1_000;
+      insertArticle.run(
+        id,
+        `https://example.com/${id}`,
+        `Cursor Bookmark ${i}`,
+        savedAt,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const initialLoad = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      initialHasMore: boolean;
+    };
+
+    expect(initialLoad.articles).toHaveLength(25);
+    expect(initialLoad.initialHasMore).toBe(true);
+    expect(initialLoad.nextCursor).toBeTruthy();
+
+    // Unsave two items from page 1 and bookmark a new item after snapshotAt
+    db.prepare(
+      'UPDATE articles SET saved = 0, saved_at = NULL WHERE id IN (?, ?)',
+    ).run('cur-30', 'cur-06');
+    insertArticle.run(
+      'cur-after',
+      'https://example.com/cur-after',
+      'Saved After Cursor',
+      Date.now() + 5_000,
+      baseTime,
+      baseTime,
+      baseTime,
+      Date.now() + 5_000,
+    );
+
+    const cursorRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&limit=25&cursor=${encodeURIComponent(initialLoad.nextCursor!)}`,
+      ),
+    } as never);
+    expect(cursorRes.status).toBe(200);
+    const cursorPage2 = (await cursorRes.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(cursorPage2.articles.map((a) => a.id)).toEqual([
+      'cur-05',
+      'cur-04',
+      'cur-03',
+      'cur-02',
+      'cur-01',
+    ]);
+    expect(cursorPage2.nextCursor).toBeNull();
+
+    const badCursorRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/api/articles?saved=1&cursor=not-a-valid-cursor',
+      ),
+    } as never);
+    expect(badCursorRes.status).toBe(400);
+  });
 });

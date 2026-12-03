@@ -10,8 +10,11 @@
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
   import { buildUnreadSearchQuery } from '#lib/search-query.ts';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    type ArticleSort,
+  } from '#lib/constants/article-sort.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
@@ -29,12 +32,6 @@
     thumbs_down?: boolean | null;
   };
 
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
-
   let {
     data,
   }: {
@@ -42,6 +39,8 @@
       articles: Article[];
       totalPages: number;
       totalArticles: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
@@ -192,7 +191,7 @@
   />
   <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
-      {#each SORT_OPTIONS as option (option.value)}
+      {#each ARTICLE_SORT_OPTIONS as option (option.value)}
         <button
           type="button"
           class="feed-sort-tab"
@@ -213,6 +212,8 @@
     <ArticleList
       bind:articles
       totalPages={data.totalPages}
+      initialHasMore={data.initialHasMore}
+      initialNextCursor={data.nextCursor}
       liveUpdates
       onLiveArticlesAdded={addLiveUnreadArticles}
       onLiveArticleVisibilityChanged={updateLiveUnreadVisibility}

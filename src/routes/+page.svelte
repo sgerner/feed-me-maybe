@@ -5,9 +5,12 @@
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    type ArticleSort,
+  } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
@@ -15,18 +18,13 @@
     feed_open_mode?: string | null;
   };
 
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
-
   let { data: pageData } = $props<{
     data: {
       category?: string;
       sort?: ArticleSort;
       articles: Article[];
       initialHasMore: boolean;
+      nextCursor?: string | null;
       page: number;
       snapshotAt: number;
     };
@@ -88,7 +86,7 @@
   />
   <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
-      {#each SORT_OPTIONS as option (option.value)}
+      {#each ARTICLE_SORT_OPTIONS as option (option.value)}
         <button
           type="button"
           class="feed-sort-tab"
@@ -103,6 +101,7 @@
     <ArticleList
       bind:articles
       initialHasMore={pageData.initialHasMore}
+      initialNextCursor={pageData.nextCursor}
       initialPage={pageData.page}
       liveUpdates
       {loadMoreSearchParams}

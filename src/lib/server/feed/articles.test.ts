@@ -388,4 +388,95 @@ describe('feed article queries', () => {
     };
     expect(excluded.articles.map((a) => a.id)).toEqual(['f1-old-unread']);
   });
+
+  it('paginates single-feed and global /api/articles via snapshot nextCursor across ranked, newest, and oldest sorts and returns 400 on invalid cursor', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedArticles } = await import('./articles');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-cur', 'https://example.com/cur', 'Cursor Feed', now, now);
+
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    for (let i = 1; i <= 6; i += 1) {
+      const id = `fc-${i}`;
+      const ts = now - i * 2_000;
+      const aiScore = Number((1 - i * 0.1).toFixed(2));
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, read, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-cur', ?, ?, 0, 50, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/fc/${i}`,
+        `Feed Cursor ${i}`,
+        ts,
+        ts,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (
+          article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, 'ready', ?, ?, ?, ?)`,
+      ).run(id, aiScore, aiScore, aiScore, now);
+      refreshCombinedScore(id);
+    }
+
+    for (const sort of ['ranked', 'newest', 'oldest'] as const) {
+      db.prepare(
+        "UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL WHERE feed_id = 'feed-cur'",
+      ).run();
+      db.prepare(
+        "DELETE FROM user_interactions WHERE article_id LIKE 'fc-%'",
+      ).run();
+      for (let i = 1; i <= 6; i += 1) {
+        refreshCombinedScore(`fc-${i}`);
+      }
+
+      const firstPage = getFeedArticles({
+        feedId: 'feed-cur',
+        sort,
+        unreadOnly: true,
+        limit: 4,
+      });
+      expect(firstPage.articles).toHaveLength(4);
+      expect(firstPage.hasMore).toBe(true);
+      expect(firstPage.nextCursor).toBeTruthy();
+
+      // Mark first item read mid-session: snapshot cursor must still yield exact remaining 2 items
+      recordInteraction(firstPage.articles[0]!.id, 'open');
+
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/api/articles?feedId=feed-cur&unread=1&sort=${sort}&limit=4&cursor=${encodeURIComponent(firstPage.nextCursor!)}`,
+        ),
+      } as never);
+      expect(res.status).toBe(200);
+      const secondPage = (await res.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      expect(secondPage.articles).toHaveLength(2);
+      expect(secondPage.nextCursor).toBeNull();
+
+      const combined = [
+        ...firstPage.articles.map((a) => a.id),
+        ...secondPage.articles.map((a) => a.id),
+      ];
+      expect(new Set(combined).size).toBe(6);
+    }
+
+    const mismatchRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=feed-cur&sort=oldest&cursor=malformed',
+      ),
+    } as never);
+    expect(mismatchRes.status).toBe(400);
+  });
 });

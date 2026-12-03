@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  activateOfflineUser,
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
@@ -59,6 +60,12 @@ import {
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
+import {
+  beginOnlineSave,
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+  getProtectedOnlineSaveKeys,
+} from './online-saves';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
@@ -76,7 +83,10 @@ function cachedArticle(id: string, updatedAt: number): CachedArticle {
 }
 
 describe('offline article cache', () => {
-  beforeEach(() => memory.reset());
+  beforeEach(() => {
+    memory.reset();
+    clearOnlineSaves();
+  });
 
   it('normalizes SQLite flags and preserves full cached bodies during snapshot refresh', async () => {
     const existing = cachedArticle('saved-body', 10);
@@ -632,5 +642,129 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('protects in-flight and post-snapshot online saves and reader bodies in the server timestamp domain', async () => {
+    vi.useFakeTimers();
+    try {
+      // Simulate client clock lagging behind server clock (client = 10_000, server snapshot = 50_000)
+      vi.setSystemTime(10_000);
+      await cacheArticles('reader', [
+        {
+          id: 'online-saved-story',
+          url: 'https://example.com/online-saved-story',
+          title: 'Online Saved Story',
+          content: '<p>Full cached reader body</p>',
+          saved: true,
+        },
+      ]);
+
+      const finishSave = beginOnlineSave('reader', 'online-saved-story');
+
+      // Stale /saved snapshot arrives while save is in flight and savedArticles quota is 1
+      await cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'older-bookmark',
+            url: 'https://example.com/older-bookmark',
+            title: 'Older Bookmark',
+            saved: true,
+          },
+        ],
+        { savedArticles: 1, snapshotAt: 50_000 },
+      );
+
+      expect(await getCachedSavedArticles('reader')).toMatchObject([
+        expect.objectContaining({
+          id: 'online-saved-story',
+          saved: true,
+          content: '<p>Full cached reader body</p>',
+        }),
+      ]);
+
+      // Settle save with serverTimestamp = 50_500 (> snapshotAt 50_000) despite skewed client clock (10_000)
+      finishSave({ committed: true, serverTimestamp: 50_500 });
+
+      await cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'older-bookmark',
+            url: 'https://example.com/older-bookmark',
+            title: 'Older Bookmark',
+            saved: true,
+          },
+        ],
+        { savedArticles: 1, snapshotAt: 50_000 },
+      );
+
+      expect(
+        (await getCachedSavedArticles('reader')).map((item) => item.id),
+      ).toContain('online-saved-story');
+
+      // Newer /saved snapshot (snapshotAt = 60_000 > serverTimestamp 50_500) omitting it cleanly evicts it
+      await cacheSavedArticles('reader', [], { snapshotAt: 60_000 });
+      expect(await getCachedSavedArticles('reader')).toEqual([]);
+
+      // Undo / clearSettledOnlineSave releases protection immediately
+      await cacheArticles('reader', [
+        {
+          id: 'undone-save',
+          url: 'https://example.com/undone-save',
+          title: 'Undone Save',
+          saved: true,
+        },
+      ]);
+      const finishUndone = beginOnlineSave('reader', 'undone-save');
+      finishUndone({ committed: true, serverTimestamp: 70_000 });
+      clearSettledOnlineSave('reader', 'undone-save');
+      await cacheSavedArticles('reader', [], { snapshotAt: 65_000 });
+      expect(await getCachedSavedArticles('reader')).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('isolates queued offline mutations and online saves across user scopes and clears them on scope switch', async () => {
+    await activateOfflineUser('reader-a');
+    await cacheArticles('reader-a', [
+      {
+        id: 'shared-story',
+        url: 'https://example.com/shared',
+        title: 'Shared Story',
+        saved: true,
+      },
+    ]);
+
+    const pendingMutation: OfflineMutation = {
+      id: 'mut-a-1',
+      idempotencyKey: 'idem-a-1',
+      scope: 'reader-a',
+      articleId: 'shared-story',
+      type: 'save',
+      dedupeKey: 'reader-a:shared-story:save',
+      sequence: 1,
+      queuedAt: 1_000,
+      attempts: 0,
+      nextAttemptAt: 1_000,
+      state: 'pending',
+    };
+    memory.stores.get('outbox')!.set(pendingMutation.id, pendingMutation);
+
+    const finishSaveA = beginOnlineSave('reader-a', 'shared-story');
+    finishSaveA({ committed: true, serverTimestamp: 90_000 });
+
+    // Before switching scopes, reader-b sees zero protected keys from reader-a
+    expect(getProtectedOnlineSaveKeys('reader-a').size).toBe(1);
+    expect(getProtectedOnlineSaveKeys('reader-b').size).toBe(0);
+
+    // Switching active user scope to reader-b purges reader-a's cached articles, outbox queue, and online-save guards
+    await activateOfflineUser('reader-b');
+    expect(getProtectedOnlineSaveKeys('reader-a').size).toBe(0);
+    expect(memory.stores.get('outbox')!.size).toBe(0);
+    expect(await getCachedArticles('reader-a')).toEqual([]);
+    expect(await getCachedSavedArticles('reader-a')).toEqual([]);
+    expect(await getCachedSavedArticles('reader-b')).toEqual([]);
   });
 });

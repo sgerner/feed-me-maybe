@@ -1512,52 +1512,42 @@ export function reconcileAutoHiddenArticles(): number {
 }
 
 export function getExplicitlyHiddenArticleIds(
-  articleIds: string[],
+  articleIds: readonly string[],
 ): Set<string> {
-  const result = new Set<string>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return result;
-  const db = getDb();
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return new Set();
 
-  for (
-    let offset = 0;
-    offset < uniqueIds.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
-    const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
-    const rows = db
-      .prepare(
-        `
-        SELECT article_id, interaction_type
-        FROM (
-          SELECT article_id, interaction_type,
-                 ROW_NUMBER() OVER (
-                   PARTITION BY article_id
-                   ORDER BY timestamp DESC, rowid DESC
-                 ) AS rn
-          FROM user_interactions
-          WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-            AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
-            AND (interaction_type != 'hide' OR COALESCE(json_extract(
-              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-              '$.auto'
-            ), 0) = 0)
-            AND COALESCE(json_extract(
-              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-              '$.undone_at'
-            ), 0) = 0
-        )
-        WHERE rn = 1
-      `,
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `
+      WITH latest_visibility AS (
+        SELECT ui.article_id,
+               ui.interaction_type,
+               ROW_NUMBER() OVER (
+                 PARTITION BY ui.article_id
+                 ORDER BY ui.timestamp DESC, ui.rowid DESC
+               ) AS rn
+        FROM user_interactions ui
+        WHERE ui.article_id IN (SELECT value FROM json_each(?))
+          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.auto'
+          ), 0) = 0)
+          AND COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.undone_at'
+          ), 0) = 0
       )
-      .all(...chunk) as Array<{ article_id: string; interaction_type: string }>;
-    for (const row of rows) {
-      if (row.interaction_type === 'hide') {
-        result.add(row.article_id);
-      }
-    }
-  }
-  return result;
+      SELECT article_id
+      FROM latest_visibility
+      WHERE rn = 1 AND interaction_type = 'hide'
+    `,
+    )
+    .all(JSON.stringify(uniqueIds)) as Array<{ article_id: string }>;
+
+  return new Set(rows.map((row) => row.article_id));
 }
 
 export function hasExplicitHide(articleId: string): boolean {

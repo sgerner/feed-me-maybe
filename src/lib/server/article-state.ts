@@ -104,6 +104,8 @@ type RawArticleState = {
   rejected: number;
   rejected_at: number | null;
   state_version: number;
+  heuristic_score?: number | null;
+  combined_score?: number | null;
 };
 
 type HistoryRow = {
@@ -441,7 +443,13 @@ function toState(row: RawArticleState): ArticleState {
   };
 }
 
-function getStatesMap(articleIds: string[]): Map<string, ArticleState> {
+function getStatesMap(
+  articleIds: string[],
+  priorScoresOut?: Map<
+    string,
+    { heuristicScore: number | null; combinedScore: number | null }
+  >,
+): Map<string, ArticleState> {
   const result = new Map<string, ArticleState>();
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return result;
@@ -456,13 +464,20 @@ function getStatesMap(articleIds: string[]): Map<string, ArticleState> {
       .prepare(
         `
         SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
-               thumbs_up, thumbs_down, rejected, rejected_at, state_version
+               thumbs_up, thumbs_down, rejected, rejected_at, state_version,
+               heuristic_score, combined_score
         FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})
       `,
       )
       .all(...chunk) as RawArticleState[];
     for (const row of rows) {
       result.set(row.id, toState(row));
+      priorScoresOut?.set(row.id, {
+        heuristicScore:
+          row.heuristic_score == null ? null : Number(row.heuristic_score),
+        combinedScore:
+          row.combined_score == null ? null : Number(row.combined_score),
+      });
     }
   }
   return result;
@@ -1024,7 +1039,11 @@ export function applyArticleState(
       : now;
   let shouldWakePoller = false;
   const changes = db.transaction(() => {
-    const beforeStates = getStatesMap(articleIds);
+    const beforeScores = new Map<
+      string,
+      { heuristicScore: number | null; combinedScore: number | null }
+    >();
+    const beforeStates = getStatesMap(articleIds, beforeScores);
     for (const articleId of articleIds) {
       const before = beforeStates.get(articleId);
       if (!before) {
@@ -1105,13 +1124,18 @@ export function applyArticleState(
       const after = item.changed
         ? (afterStates.get(item.articleId) ?? item.next)
         : item.before;
+      const priorScores = beforeScores.get(item.articleId);
       historyRows.push({
         id: crypto.randomUUID(),
         operationId,
         idempotencyKey,
         articleId: item.articleId,
         action: input.action,
-        beforeState: JSON.stringify(item.before),
+        beforeState: JSON.stringify({
+          ...item.before,
+          heuristicScore: priorScores?.heuristicScore ?? null,
+          combinedScore: priorScores?.combinedScore ?? null,
+        }),
         afterState: JSON.stringify(after),
         createdAt: now,
       });
@@ -1874,184 +1898,56 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
 export function buildRecoveryHideReasonExpression(alias: string): string {
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const metaFor = (uAlias: string) =>
+    `CASE WHEN json_valid(${uAlias}.metadata) THEN ${uAlias}.metadata ELSE '{}' END`;
+  const manualOrReversalPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND (
+      ${uAlias}.interaction_type != 'hide'
+      OR COALESCE(json_extract(${metaFor(uAlias)}, '$.auto'), 0) = 0
+    )
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const anyVisibilityPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const safeUiMeta = metaFor('ui');
   return `
     CASE
       WHEN ${alias}.rejected = 1 OR ${alias}.thumbs_down = 1 THEN 'rejected'
       WHEN COALESCE((
         SELECT ui.interaction_type
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND (
-            ui.interaction_type != 'hide'
-            OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        WHERE ${manualOrReversalPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${manualOrReversalPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
           )
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
         LIMIT 1
       ), '') = 'hide' THEN 'manual_hide'
       ELSE COALESCE((
         SELECT CASE
           WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
-          WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
+          WHEN json_extract(${safeUiMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
           ELSE 'hide_on_open'
         END
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
+        WHERE ${anyVisibilityPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${anyVisibilityPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
+          )
         LIMIT 1
       ), 'manual_hide')
     END
   `;
-}
-
-export type RecoverySearchSqlParts = {
-  emptyMatch: boolean;
-  searchJoin: string;
-  searchWhereParts: string[];
-  searchParams: Array<string | number>;
-};
-
-export function resolveEffectiveRecoveryReason(options: {
-  reason?: string | null;
-  kind?: string | null;
-}): {
-  effectiveReason: RecoveryReasonFilter | null;
-  effectiveKind: RecoveryKind | undefined;
-} {
-  const rawReason = options.reason?.trim().toLowerCase();
-  const validReason =
-    rawReason &&
-    RECOVERY_REASON_FILTERS.includes(rawReason as RecoveryReasonFilter)
-      ? (rawReason as RecoveryReasonFilter)
-      : undefined;
-  const rawKind = options.kind?.trim().toLowerCase();
-  const validKind =
-    rawKind === 'all' || rawKind === 'hidden' || rawKind === 'rejected'
-      ? (rawKind as RecoveryKind)
-      : undefined;
-  const effectiveReason: RecoveryReasonFilter | null =
-    validReason ?? (validKind ? null : 'actionable');
-  return { effectiveReason, effectiveKind: validKind };
-}
-
-export function buildRecoverySearchSqlParts(
-  rawQuery: string | undefined,
-  options: { strict?: boolean } = {},
-): RecoverySearchSqlParts {
-  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
-  if (rawQuery !== undefined) {
-    try {
-      normalizedSearch = normalizeFtsSearchQuery(rawQuery);
-    } catch (error: unknown) {
-      if (!options.strict) {
-        return {
-          emptyMatch: true,
-          searchJoin: '',
-          searchWhereParts: [],
-          searchParams: [],
-        };
-      }
-      if (error instanceof SearchQueryError) {
-        throw new ArticleStateError(error.message, 400);
-      }
-      throw error;
-    }
-  }
-
-  if (normalizedSearch?.emptyMatch) {
-    return {
-      emptyMatch: true,
-      searchJoin: '',
-      searchWhereParts: [],
-      searchParams: [],
-    };
-  }
-
-  const hasPositiveFts = Boolean(
-    normalizedSearch &&
-    normalizedSearch.ftsQuery &&
-    !normalizedSearch.standaloneNegation,
-  );
-  const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
-    : '';
-  const searchWhereParts: string[] = [];
-  const searchParams: Array<string | number> = [];
-
-  if (hasPositiveFts && normalizedSearch) {
-    searchWhereParts.push('article_search MATCH ?');
-    searchParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    searchWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    searchParams.push(normalizedSearch.standaloneNegation);
-  }
-
-  return {
-    emptyMatch: false,
-    searchJoin,
-    searchWhereParts,
-    searchParams,
-  };
-}
-
-export function buildRecoveryFilterSqlClause(options: {
-  effectiveReason: RecoveryReasonFilter | null;
-  effectiveKind?: RecoveryKind;
-  anchorArticleId?: string;
-}): { clause: string | null; params: Array<string | number> } {
-  const { effectiveReason, effectiveKind, anchorArticleId } = options;
-  if (effectiveReason === 'actionable') {
-    return anchorArticleId
-      ? {
-          clause: "(hide_reason != 'hide_on_open' OR id = ?)",
-          params: [anchorArticleId],
-        }
-      : {
-          clause: "hide_reason != 'hide_on_open'",
-          params: [],
-        };
-  }
-  if (effectiveReason && effectiveReason !== 'all') {
-    return anchorArticleId
-      ? {
-          clause: '(hide_reason = ? OR id = ?)',
-          params: [effectiveReason, anchorArticleId],
-        }
-      : {
-          clause: 'hide_reason = ?',
-          params: [effectiveReason],
-        };
-  }
-  if (!effectiveReason && effectiveKind === 'hidden') {
-    return anchorArticleId
-      ? {
-          clause: '(hidden = 1 OR id = ?)',
-          params: [anchorArticleId],
-        }
-      : {
-          clause: 'hidden = 1',
-          params: [],
-        };
-  }
-  if (!effectiveReason && effectiveKind === 'rejected') {
-    return anchorArticleId
-      ? {
-          clause: '(rejected = 1 OR thumbs_down = 1 OR id = ?)',
-          params: [anchorArticleId],
-        }
-      : {
-          clause: '(rejected = 1 OR thumbs_down = 1)',
-          params: [],
-        };
-  }
-  return { clause: null, params: [] };
 }
 
 export function listRecoveryArticles(
@@ -2080,11 +1976,20 @@ export function listRecoveryArticles(
     throw new ArticleStateError('kind must be all, hidden, or rejected');
   }
 
-  const searchSql = buildRecoverySearchSqlParts(options.q, { strict: true });
-  const { effectiveReason } = resolveEffectiveRecoveryReason({
-    reason: options.reason,
-    kind: options.kind,
-  });
+  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
+  if (options.q !== undefined) {
+    try {
+      normalizedSearch = normalizeFtsSearchQuery(options.q);
+    } catch (error: unknown) {
+      if (error instanceof SearchQueryError) {
+        throw new ArticleStateError(error.message, 400);
+      }
+      throw error;
+    }
+  }
+
+  const effectiveReason: RecoveryReasonFilter | null =
+    options.reason ?? (options.kind ? null : 'actionable');
 
   const feedId = options.feedId?.trim() || undefined;
   const cursor = options.cursor
@@ -2139,7 +2044,7 @@ export function listRecoveryArticles(
     count: Number(row.item_count || 0),
   }));
 
-  if (searchSql.emptyMatch) {
+  if (normalizedSearch?.emptyMatch) {
     return {
       articles: [],
       nextCursor: null,
@@ -2155,6 +2060,14 @@ export function listRecoveryArticles(
     };
   }
 
+  const hasPositiveFts = Boolean(
+    normalizedSearch &&
+    normalizedSearch.ftsQuery &&
+    !normalizedSearch.standaloneNegation,
+  );
+  const searchJoin = hasPositiveFts
+    ? 'JOIN article_search ON article_search.rowid = a.rowid'
+    : '';
   const baseWhereParts = [
     'a.cleared_at IS NULL',
     '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
@@ -2165,8 +2078,15 @@ export function listRecoveryArticles(
     baseWhereParts.push('a.feed_id = ?');
     baseParams.push(feedId);
   }
-  baseWhereParts.push(...searchSql.searchWhereParts);
-  baseParams.push(...searchSql.searchParams);
+  if (hasPositiveFts && normalizedSearch) {
+    baseWhereParts.push('article_search MATCH ?');
+    baseParams.push(normalizedSearch.ftsQuery);
+  } else if (normalizedSearch?.standaloneNegation) {
+    baseWhereParts.push(
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+    );
+    baseParams.push(normalizedSearch.standaloneNegation);
+  }
 
   const classifiedCte = `
     WITH classified AS (
@@ -2177,7 +2097,7 @@ export function listRecoveryArticles(
              ${buildRecoveryHideReasonExpression('a')} AS hide_reason
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
-      ${searchSql.searchJoin}
+      ${searchJoin}
       WHERE ${baseWhereParts.join(' AND ')}
     )
   `;
@@ -2217,13 +2137,15 @@ export function listRecoveryArticles(
   const filterWhereParts: string[] = [];
   const filterParams: Array<string | number> = [];
 
-  const reasonFilterClause = buildRecoveryFilterSqlClause({
-    effectiveReason,
-    effectiveKind: options.kind,
-  });
-  if (reasonFilterClause.clause) {
-    filterWhereParts.push(reasonFilterClause.clause);
-    filterParams.push(...reasonFilterClause.params);
+  if (effectiveReason === 'actionable') {
+    filterWhereParts.push("hide_reason != 'hide_on_open'");
+  } else if (effectiveReason && effectiveReason !== 'all') {
+    filterWhereParts.push('hide_reason = ?');
+    filterParams.push(effectiveReason);
+  } else if (!effectiveReason && options.kind === 'hidden') {
+    filterWhereParts.push('hidden = 1');
+  } else if (!effectiveReason && options.kind === 'rejected') {
+    filterWhereParts.push('(rejected = 1 OR thumbs_down = 1)');
   }
 
   if (cursor) {
