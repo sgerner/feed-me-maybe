@@ -61,10 +61,11 @@
     openUrlInBackgroundTab,
     resolveCardBodyClickAction,
     resolveCardLinkClickAction,
-    resolveOverflowMenuPlacement,
+    resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
     shouldStartCardSwipe,
+    type OverflowMenuLayout,
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
@@ -92,6 +93,7 @@
     type CardSwipeDirection,
   } from '#lib/utils/article-card-ui.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -306,6 +308,29 @@
     return '';
   }
 
+  function stripQuotedSearchSegments(rawQuery: string): string {
+    return rawQuery.replace(/"[^"]*"/g, ' ');
+  }
+
+  function streamAllowsHiddenArticles(): boolean {
+    if (savedOnly || isBoostReview) return true;
+    if (
+      pageStore.url.pathname.startsWith('/feeds/') &&
+      pageStore.url.searchParams.get('showHidden') === '1'
+    ) {
+      return true;
+    }
+    if (pageStore.url.pathname === '/search') {
+      const rawSearch =
+        pageStore.url.searchParams.get('q') ||
+        pageStore.url.searchParams.get('query') ||
+        '';
+      const unquoted = stripQuotedSearchSegments(rawSearch);
+      return /(?:^|\s)is:(?:hidden|rejected)(?=\s|$)/i.test(unquoted);
+    }
+    return false;
+  }
+
   async function recordExternalArticleOpen(article: Article): Promise<void> {
     if (
       article.hidden ||
@@ -319,14 +344,19 @@
     const offline = navigator.onLine === false;
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const willHideOnOpen =
-      !offline && hideOnOpen && !article.saved && !isBoostReview;
+      !offline &&
+      hideOnOpen &&
+      !savedOnly &&
+      !article.saved &&
+      !article.hidden &&
+      !streamAllowsHiddenArticles();
     const shouldRemoveOpened =
       !savedOnly && (willHideOnOpen || isUnreadOnlyView);
-    const articleIndex = shouldRemoveOpened
-      ? articles.findIndex((a: Article) => a.id === article.id)
-      : -1;
-    const previousArticle =
-      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
+    let countedServerRemoval = false;
 
     if (shouldRemoveOpened && previousArticle) {
       const card = document.getElementById(`article-${article.id}`);
@@ -350,14 +380,22 @@
       } else {
         if (!offline) {
           removedFromPage++;
+          countedServerRemoval = true;
         }
         onSnapshotCountDelta?.(-1);
       }
       void tick().then(maybeLoadMore);
-    } else if (!article.read) {
+    } else if (previousArticle && !previousArticle.read) {
       articles = articles.map((item: Article) =>
         item.id === article.id ? { ...item, read: true } : item,
       );
+      if (savedOnly) {
+        void applyMutationToCachedArticle(
+          offlineScope(),
+          article.id,
+          'read',
+        ).catch(() => undefined);
+      }
     }
 
     if (offline) {
@@ -379,6 +417,9 @@
       void invalidate('app:reader-counts');
     } catch (err) {
       console.error('Failed to record open interaction', err);
+      if (countedServerRemoval) {
+        removedFromPage = Math.max(0, removedFromPage - 1);
+      }
       await enqueueOfflineMutation(offlineScope(), {
         articleId: article.id,
         type: 'read',
@@ -935,9 +976,11 @@
     const focusWasInside = Boolean(active && menu.contains(active));
     closeDisclosureMenu(menu, { focusSummary: false });
     overflowDismissalGuard.reset();
+    lastOverflowFocusGuardAt = null;
     if (openOverflowArticleId !== null) {
       openOverflowArticleId = null;
       overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
     }
     if (focusWasInside) {
       menu
@@ -1219,9 +1262,37 @@
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
   );
+  let overflowMenuMaxHeights = $state<Record<string, number>>({});
   let lastMenuPointerDownScrollTop: number | null = null;
   let lastMenuPointerDownAt = 0;
+  let lastOverflowFocusGuardAt: number | null = null;
   const overflowDismissalGuard = createOverflowMenuDismissalGuard();
+
+  function armOverflowFocusScrollGuard(): void {
+    lastOverflowFocusGuardAt = performance.now();
+  }
+
+  function clearClosedOverflowMenuState(articleId?: string): void {
+    if (articleId === undefined) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
+      return;
+    }
+    if (openOverflowArticleId === articleId) {
+      openOverflowArticleId = null;
+    }
+    if (overflowMenuPlacements[articleId] !== undefined) {
+      const { [articleId]: _removedPlacement, ...restPlacements } =
+        overflowMenuPlacements;
+      overflowMenuPlacements = restPlacements;
+    }
+    if (overflowMenuMaxHeights[articleId] !== undefined) {
+      const { [articleId]: _removedMaxHeight, ...restMaxHeights } =
+        overflowMenuMaxHeights;
+      overflowMenuMaxHeights = restMaxHeights;
+    }
+  }
 
   function markThumbnailBroken(
     articleId: string,
@@ -1260,10 +1331,10 @@
     return Math.max(0, effectiveBottom - rect.top);
   }
 
-  function computeOverflowPlacementForDetails(
+  function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
     includeReaderLink = false,
-  ): OverflowMenuPlacement {
+  ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
     const mainContent =
@@ -1276,14 +1347,18 @@
       isDesktop: window.innerWidth >= 768,
       includeReaderLink,
     });
-    const menuHeight =
-      menu?.getBoundingClientRect().height ||
-      menu?.offsetHeight ||
-      fallbackMenuHeight;
+    const measuredMenuHeight = menu
+      ? Math.max(
+          menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
+          menu.getBoundingClientRect().height,
+          menu.offsetHeight,
+        )
+      : 0;
+    const menuHeight = measuredMenuHeight || fallbackMenuHeight;
     const mainRect = mainContent?.getBoundingClientRect();
     const containerBottom = mainRect?.bottom ?? window.innerHeight;
 
-    return resolveOverflowMenuPlacement({
+    return resolveOverflowMenuLayout({
       triggerTop: triggerRect.top,
       triggerBottom: triggerRect.bottom,
       menuHeight,
@@ -1294,6 +1369,24 @@
     });
   }
 
+  function applyOverflowMenuLayout(
+    articleId: string,
+    layout: OverflowMenuLayout,
+  ): void {
+    if (overflowMenuPlacements[articleId] !== layout.placement) {
+      overflowMenuPlacements = {
+        ...overflowMenuPlacements,
+        [articleId]: layout.placement,
+      };
+    }
+    if (overflowMenuMaxHeights[articleId] !== layout.maxHeight) {
+      overflowMenuMaxHeights = {
+        ...overflowMenuMaxHeights,
+        [articleId]: layout.maxHeight,
+      };
+    }
+  }
+
   function prepareOverflowPointerDown(
     event: PointerEvent,
     article: Article,
@@ -1302,16 +1395,14 @@
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
-    const placement = computeOverflowPlacementForDetails(
-      details,
-      articleMode(article) === 'tab',
+    applyOverflowMenuLayout(
+      article.id,
+      computeOverflowLayoutForDetails(details, articleMode(article) === 'tab'),
     );
-    if (overflowMenuPlacements[article.id] !== placement) {
-      overflowMenuPlacements = {
-        ...overflowMenuPlacements,
-        [article.id]: placement,
-      };
-    }
+  }
+
+  function handleOverflowFocusIn(): void {
+    armOverflowFocusScrollGuard();
   }
 
   function handleOverflowToggle(event: Event, article: Article): void {
@@ -1319,17 +1410,15 @@
     if (!details) return;
 
     if (!details.open) {
-      if (openOverflowArticleId === article.id) {
-        openOverflowArticleId = null;
-      }
-      if (overflowMenuPlacements[article.id] !== undefined) {
-        const { [article.id]: _removed, ...rest } = overflowMenuPlacements;
-        overflowMenuPlacements = rest;
-      }
+      clearClosedOverflowMenuState(article.id);
       return;
     }
 
-    closeOpenOverflowMenus(document, { except: details });
+    armOverflowFocusScrollGuard();
+    closeOpenOverflowMenus(document, {
+      except: details,
+      restoreFocusSummary: false,
+    });
     document
       .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
       .forEach((other) => {
@@ -1339,15 +1428,10 @@
       });
 
     openOverflowArticleId = article.id;
-    const placement = computeOverflowPlacementForDetails(
-      details,
-      articleMode(article) === 'tab',
+    applyOverflowMenuLayout(
+      article.id,
+      computeOverflowLayoutForDetails(details, articleMode(article) === 'tab'),
     );
-
-    overflowMenuPlacements = {
-      ...overflowMenuPlacements,
-      [article.id]: placement,
-    };
   }
 
   function buildArticlesUrl(options: {
@@ -1555,6 +1639,13 @@
           !isRestoringScroll &&
           previousScrollTop > 0
         ) {
+          if (
+            document
+              .querySelector('[data-article-overflow][open]')
+              ?.contains(document.activeElement)
+          ) {
+            armOverflowFocusScrollGuard();
+          }
           scrollContainerEl.scrollTop =
             previousScrollTop +
             (scrollContainerEl.scrollHeight - previousScrollHeight);
@@ -1668,11 +1759,11 @@
         openMenus,
       );
       if (dismissed) {
+        lastOverflowFocusGuardAt = null;
         for (const menu of openMenus) {
           closeDisclosureMenu(menu, { focusSummary: false });
         }
-        openOverflowArticleId = null;
-        overflowMenuPlacements = {};
+        clearClosedOverflowMenuState();
       }
     };
     const onWindowPointerUp = () => {
@@ -1718,6 +1809,13 @@
     window.addEventListener('pagehide', onPageHide);
 
     let scrollRaf = 0;
+    const onManualScrollIntent = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[data-article-overflow] [role="group"]')) {
+        return;
+      }
+      lastOverflowFocusGuardAt = null;
+    };
     const onScroll = () => {
       if (isRestoringScroll) return;
       const isStalePreTapScroll =
@@ -1726,10 +1824,16 @@
         scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
       if (!isStalePreTapScroll) {
         lastMenuPointerDownScrollTop = null;
-        closeOpenOverflowMenus(document, { isRestoringScroll });
-        if (openOverflowArticleId !== null) {
-          openOverflowArticleId = null;
-          overflowMenuPlacements = {};
+        closeOpenOverflowMenus(document, {
+          isRestoringScroll,
+          focusScrollGuardArmedAt: lastOverflowFocusGuardAt,
+          now: performance.now(),
+        });
+        if (
+          openOverflowArticleId !== null &&
+          !document.querySelector('[data-article-overflow][open]')
+        ) {
+          clearClosedOverflowMenuState();
         }
       }
       if (scrollRaf) return;
@@ -1751,6 +1855,12 @@
     );
 
     if (scrollContainerEl) {
+      scrollContainerEl.addEventListener('wheel', onManualScrollIntent, {
+        passive: true,
+      });
+      scrollContainerEl.addEventListener('touchmove', onManualScrollIntent, {
+        passive: true,
+      });
       scrollContainerEl.addEventListener('scroll', onScroll, { passive: true });
     }
 
@@ -1839,6 +1949,11 @@
       window.removeEventListener('click', onWindowClickCapture, true);
       window.removeEventListener('auxclick', onWindowClickCapture, true);
       if (scrollContainerEl) {
+        scrollContainerEl.removeEventListener('wheel', onManualScrollIntent);
+        scrollContainerEl.removeEventListener(
+          'touchmove',
+          onManualScrollIntent,
+        );
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
@@ -2062,10 +2177,11 @@
         highlightedSummary ||
         (article.summary ? getFormattedSummary(article) : '')}
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
+      {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
-        class:z-30={isOverflowOpen}
+        class:z-[35]={isOverflowOpen}
         class:overflow-visible={isOverflowOpen}
       >
         <!-- Swipe Action Indicators -->
@@ -2476,12 +2592,13 @@
                   class="relative"
                   data-article-overflow
                   onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
+                  onfocusin={handleOverflowFocusIn}
                   ontoggle={(e) => handleOverflowToggle(e, article)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
-                      if (!open && openOverflowArticleId === article.id) {
-                        openOverflowArticleId = null;
+                      if (!open) {
+                        clearClosedOverflowMenuState(article.id);
                       }
                     },
                   }}
@@ -2505,13 +2622,15 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
                     'down'
                       ? 'top-full mt-1.5'
                       : 'bottom-full mb-1.5'}"
                     role="group"
                     aria-label="Article actions"
-                    style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    style="{overflowMaxHeight !== null
+                      ? `max-height: ${overflowMaxHeight}px; `
+                      : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
                     {#if articleMode(article) === 'tab'}
                       <a
@@ -2520,18 +2639,25 @@
                         aria-label="Open in reader {article.title}"
                         onauxclick={(e) => {
                           if (e.button === 1 && !e.altKey) {
-                            closeDisclosureMenu(e.currentTarget);
+                            closeDisclosureMenu(e.currentTarget, {
+                              preventScroll: true,
+                            });
                             writeReaderQueue();
                           }
                         }}
                         onclick={(e) => {
                           if (e.button !== 0 || e.altKey) return;
-                          closeDisclosureMenu(e.currentTarget);
                           if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                            closeDisclosureMenu(e.currentTarget, {
+                              preventScroll: true,
+                            });
                             writeReaderQueue();
                             return;
                           }
                           e.preventDefault();
+                          closeDisclosureMenu(e.currentTarget, {
+                            focusSummary: false,
+                          });
                           void openArticle(article, { modeOverride: 'app' });
                         }}
                       >
@@ -2753,6 +2879,7 @@
 
   .article-menu-item {
     display: flex;
+    flex-shrink: 0;
     min-height: 2.75rem;
     width: 100%;
     align-items: center;

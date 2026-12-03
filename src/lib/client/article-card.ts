@@ -8,6 +8,7 @@ export const DEFAULT_SWIPE_COOLDOWN_MS = 300;
 export const DEFAULT_DISMISS_SUPPRESS_TIMEOUT_MS = 500;
 export const DEFAULT_POST_POINTER_UP_WINDOW_MS = 100;
 export const DEFAULT_OVERFLOW_MENU_GAP_PX = 8;
+export const MIN_OVERFLOW_MENU_MAX_HEIGHT_PX = 58;
 
 type ElementLike = {
   closest?: (selector: string) => unknown;
@@ -71,6 +72,11 @@ export type BackgroundTabOpenResult =
   'synthetic-click' | 'window-open' | 'ignored';
 
 export type OverflowMenuPlacement = 'up' | 'down';
+
+export type OverflowMenuLayout = {
+  placement: OverflowMenuPlacement;
+  maxHeight: number;
+};
 
 export type OverflowMenuPlacementMetrics = {
   triggerTop: number;
@@ -560,7 +566,9 @@ export function getOverflowFallbackMenuHeight(
 /**
  * Computes whether an article card overflow menu should open upward
  * (`bottom-full`) or flip downward (`top-full`) based on `#main-content`
- * clipping bounds and fixed `.mobile-core-nav` bottom clearance.
+ * clipping bounds and fixed `.mobile-core-nav` bottom clearance, falling back
+ * to full `<main>` bounds when unobstructed clearances are tight since open
+ * card wrappers (`z-index: 35`) stack above `.mobile-core-nav` (`z-index: 30`).
  */
 export function resolveOverflowMenuPlacement(
   metrics: OverflowMenuPlacementMetrics,
@@ -577,16 +585,64 @@ export function resolveOverflowMenuPlacement(
   } = metrics;
 
   const visibleTop = Math.max(0, containerTop);
-  const visibleBottom =
-    Math.min(viewportHeight, containerBottom) - Math.max(0, mobileNavHeight);
+  const fullBottom = Math.min(viewportHeight, containerBottom);
+  const unobstructedBottom = fullBottom - Math.max(0, mobileNavHeight);
 
   const topClearance = triggerTop - visibleTop;
-  const bottomClearance = visibleBottom - triggerBottom;
+  const unobstructedBottomClearance = unobstructedBottom - triggerBottom;
+  const fullBottomClearance = fullBottom - triggerBottom;
   const requiredClearance = Math.max(0, menuHeight) + Math.max(0, gap);
 
   if (topClearance >= requiredClearance) return 'up';
-  if (bottomClearance >= requiredClearance) return 'down';
-  return bottomClearance > topClearance ? 'down' : 'up';
+  if (unobstructedBottomClearance >= requiredClearance) return 'down';
+  if (fullBottomClearance >= requiredClearance) return 'down';
+
+  const isTightContainer =
+    unobstructedBottom - visibleTop < requiredClearance * 2;
+  return (isTightContainer
+    ? fullBottomClearance
+    : unobstructedBottomClearance) > topClearance
+    ? 'down'
+    : 'up';
+}
+
+/**
+ * Computes a bounded `max-height` (in pixels) for an open card overflow menu
+ * inside `#main-content` so 44px menu buttons stay unclipped and internally
+ * scrollable on short landscape viewports.
+ */
+export function resolveOverflowMenuMaxHeight(
+  metrics: OverflowMenuPlacementMetrics,
+  placement: OverflowMenuPlacement = resolveOverflowMenuPlacement(metrics),
+): number {
+  const {
+    triggerTop,
+    triggerBottom,
+    viewportHeight,
+    containerTop = 0,
+    containerBottom = viewportHeight,
+    gap = DEFAULT_OVERFLOW_MENU_GAP_PX,
+  } = metrics;
+
+  const visibleTop = Math.max(0, containerTop);
+  const fullBottom = Math.min(viewportHeight, containerBottom);
+  const resolvedGap = Math.max(0, gap);
+  const availableSpace =
+    placement === 'down'
+      ? fullBottom - triggerBottom - resolvedGap
+      : triggerTop - visibleTop - resolvedGap;
+
+  return Math.max(MIN_OVERFLOW_MENU_MAX_HEIGHT_PX, Math.floor(availableSpace));
+}
+
+export function resolveOverflowMenuLayout(
+  metrics: OverflowMenuPlacementMetrics,
+): OverflowMenuLayout {
+  const placement = resolveOverflowMenuPlacement(metrics);
+  return {
+    placement,
+    maxHeight: resolveOverflowMenuMaxHeight(metrics, placement),
+  };
 }
 
 /**
