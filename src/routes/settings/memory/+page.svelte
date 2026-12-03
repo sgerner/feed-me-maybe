@@ -22,6 +22,7 @@
     displayType?: string;
     strength: number;
     evidence_count: number;
+    opposing_evidence_count?: number;
     last_reinforced?: number;
     explanation?: string;
   };
@@ -31,6 +32,7 @@
     archive_reason: 'user_deleted' | 'reset_training';
     archived_at?: number;
   };
+
   function formatReinforcedAgo(timestamp?: number): string {
     if (!timestamp || !Number.isFinite(timestamp)) return '';
     const days = Math.max(
@@ -141,7 +143,15 @@
       if (!response.ok) throw new Error('Preference update failed');
       const now = Date.now();
       if (id) {
-        preferences = preferences.filter((preference) => preference.id !== id);
+        preferences = preferences.filter(
+          (preference) =>
+            preference.id !== id &&
+            !(
+              removedItem &&
+              preference.type === removedItem.type &&
+              preference.label === removedItem.label
+            ),
+        );
         if (removedItem) {
           archivedPreferences = [
             {
@@ -547,12 +557,20 @@
           ></div>
         </div>
         <span>
-          {(p.strength * 100).toFixed(0)}% decayed strength · {p.evidence_count}
-          {p.evidence_count === 1
-            ? 'interaction'
-            : 'interactions'}{reinforcedAgo
-            ? ` · reinforced ${reinforcedAgo}`
-            : ''}
+          {#if p.opposing_evidence_count && p.opposing_evidence_count > 0}
+            {(p.strength * 100).toFixed(0)}% net strength · {p.evidence_count}
+            {p.polarity === 'positive' ? 'positive' : 'negative'} · {p.opposing_evidence_count}
+            {p.polarity === 'positive' ? 'negative' : 'positive'}{reinforcedAgo
+              ? ` · reinforced ${reinforcedAgo}`
+              : ''}
+          {:else}
+            {(p.strength * 100).toFixed(0)}% decayed strength · {p.evidence_count}
+            {p.evidence_count === 1
+              ? 'interaction'
+              : 'interactions'}{reinforcedAgo
+              ? ` · reinforced ${reinforcedAgo}`
+              : ''}
+          {/if}
         </span>
       </div>
     </div>

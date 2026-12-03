@@ -12,11 +12,45 @@ export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const hideReasonExpr = `CASE
+    WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 'rejected'
+    WHEN COALESCE(a.hidden, 0) = 0 THEN NULL
+    WHEN COALESCE((
+      SELECT ui.interaction_type
+      FROM user_interactions ui
+      WHERE ui.article_id = a.id
+        AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          ui.interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    ), '') = 'hide' THEN 'manual_hide'
+    WHEN a.cleared_at IS NOT NULL THEN 'cleared'
+    ELSE COALESCE((
+      SELECT CASE
+        WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
+        WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
+        ELSE 'hide_on_open'
+      END
+      FROM user_interactions ui
+      WHERE ui.article_id = a.id
+        AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    ), 'manual_hide')
+  END`;
   const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.hidden, (${hideReasonExpr}) AS hide_reason,
+                   a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,

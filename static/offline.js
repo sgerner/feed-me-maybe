@@ -693,19 +693,29 @@
    */
   function applyActionToRecord(article, type) {
     if (type === 'read') article.read = true;
-    else if (type === 'unread') article.read = false;
-    else if (type === 'save') article.saved = true;
+    else if (type === 'unread') {
+      article.read = false;
+      if (
+        article.hidden &&
+        !article.thumbs_down &&
+        !article.rejected &&
+        article.cleared_at == null &&
+        article.hide_reason === 'hide_on_open'
+      ) {
+        article.hidden = false;
+        article.hide_reason = null;
+      }
+    } else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
     else if (type === 'hide') {
       article.hidden = true;
-      if (article.hide_reason !== undefined) {
-        article.hide_reason = 'manual_hide';
-      }
+      article.hide_reason = 'manual_hide';
     } else if (type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
-      if (article.hide_reason !== undefined) {
-        article.hide_reason = null;
+      article.hide_reason = null;
+      if (article.rejected !== undefined) {
+        article.rejected = false;
       }
     }
     article.updatedAt = Date.now();
@@ -838,10 +848,14 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const isHidden = Boolean(article.hidden || article.thumbs_down);
-    hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
+    const canRestore = Boolean(
+      article.thumbs_down ||
+      article.rejected ||
+      (article.hidden && article.hide_reason !== 'hide_on_open'),
+    );
+    hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
-      const nextType = isHidden ? 'restore' : 'hide';
+      const nextType = canRestore ? 'restore' : 'hide';
       queueOfflineAction(database, scope, article, nextType).then(() => {
         if (status) {
           status.textContent = 'Action queued for sync when online.';
@@ -900,7 +914,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1135,7 +1149,13 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (autoRead && !article.read) {
+    if (
+      autoRead &&
+      !article.read &&
+      !article.hidden &&
+      !article.rejected &&
+      !article.thumbs_down
+    ) {
       if (scope) {
         article.read = true;
       }
@@ -1188,11 +1208,25 @@
   }
 
   /**
+   * @param {CachedDigest} item
+   * @returns {boolean}
+   */
+  function isAiDigestRecord(item) {
+    const payload = item && item.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return false;
+    }
+    return payload.aiGenerated === true || payload.synthesisStatus === 'ai';
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
+    const rawPayload = [...digests].sort(
+      (left, right) =>
+        Number(isAiDigestRecord(right)) - Number(isAiDigestRecord(left)) ||
+        right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
@@ -1318,7 +1352,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,

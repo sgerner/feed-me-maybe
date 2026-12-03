@@ -6,14 +6,16 @@ import {
   isRankingProvider,
 } from '#lib/server/ranking-provider.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
-import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
-  applyPreferenceModelToArticle,
+  applyPreferenceModelToArticles,
   getUnclampedDecayedStrength,
-  reconcileAutoHiddenArticles,
+  reconcileAutoHiddenArticlesWithDetails,
 } from '#lib/server/preferences.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   getRankingFeedbackRevision,
+  queueActiveWindowRankingRefresh,
   refreshRankingAfterGlobalProfileMutation,
 } from '#lib/server/ranking-freshness.ts';
 
@@ -71,10 +73,10 @@ function restoreArchivedRows(
 ): number {
   const db = getDb();
   const findMatching = db.prepare(
-    `SELECT id, strength, evidence_count, last_reinforced, explanation
+    `SELECT id, strength, raw_mass, evidence_count, last_reinforced, explanation
      FROM user_preference_memory
      WHERE type = ? AND label = ? AND polarity = ?
-     ORDER BY strength DESC
+     ORDER BY COALESCE(raw_mass, strength) DESC
      LIMIT 1`,
   );
   const idExists = db.prepare(
@@ -82,13 +84,13 @@ function restoreArchivedRows(
   );
   const updateExisting = db.prepare(
     `UPDATE user_preference_memory
-     SET strength = ?, evidence_count = ?, last_reinforced = ?, explanation = ?
+     SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ?, explanation = ?
      WHERE id = ?`,
   );
   const insertRestored = db.prepare(
     `INSERT INTO user_preference_memory
-       (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const deleteArchived = db.prepare(
     'DELETE FROM user_preference_memory_archive WHERE original_id = ?',
@@ -101,6 +103,7 @@ function restoreArchivedRows(
       | {
           id: string;
           strength: number;
+          raw_mass: number | null;
           evidence_count: number;
           last_reinforced: number;
           explanation: string | null;
@@ -108,10 +111,11 @@ function restoreArchivedRows(
       | undefined;
 
     if (existing) {
-      const combinedStrength = Math.max(
+      const existingMass = Number(existing.raw_mass ?? existing.strength ?? 0);
+      const combinedMass = Math.max(
         0.02,
         getUnclampedDecayedStrength(
-          Number(existing.strength || 0),
+          existingMass,
           Number(existing.last_reinforced || 0),
         ) +
           getUnclampedDecayedStrength(
@@ -119,6 +123,7 @@ function restoreArchivedRows(
             Number(row.last_reinforced || 0),
           ),
       );
+      const boundedStrength = Math.min(1, combinedMass);
       const combinedEvidence = Math.max(
         1,
         Math.max(0, Number(existing.evidence_count || 0)) +
@@ -127,7 +132,8 @@ function restoreArchivedRows(
       const explanation =
         (existing.explanation || '').trim() || (row.explanation || '').trim();
       updateExisting.run(
-        combinedStrength,
+        boundedStrength,
+        combinedMass,
         combinedEvidence,
         now,
         explanation,
@@ -137,12 +143,14 @@ function restoreArchivedRows(
       const targetId = idExists.get(row.original_id)
         ? crypto.randomUUID()
         : row.original_id;
+      const restoredMass = Math.max(0.02, Number(row.strength || 0));
       insertRestored.run(
         targetId,
         row.label,
         row.type,
         row.polarity,
-        Math.max(0.02, Number(row.strength || 0)),
+        Math.min(1, restoredMass),
+        restoredMass,
         Math.max(1, Number(row.evidence_count || 1)),
         Number(row.last_reinforced || now),
         row.explanation ?? '',
@@ -156,6 +164,23 @@ function restoreArchivedRows(
   return restoredCount;
 }
 
+function applyRestoredNegativePreferencesToVisibleArticles(): void {
+  const db = getDb();
+  const visibleCandidates = db
+    .prepare(
+      `SELECT a.id FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND a.hidden = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0`,
+    )
+    .all() as Array<{ id: string }>;
+  if (visibleCandidates.length > 0) {
+    applyPreferenceModelToArticles(visibleCandidates.map((row) => row.id));
+  }
+}
 function updateRankingProvider(value: string): {
   success: boolean;
   message?: string;
@@ -188,34 +213,28 @@ function updateRankingProvider(value: string): {
       ).run();
 
       // The legacy jev_score column stores whichever selected provider is
-      // active. Clear it before recomputing the fallback ranking so a score
-      // from the old model is never reused under the new selection.
-      db.prepare(
-        `UPDATE articles
-         SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''`,
-      ).run();
+      // active. Clear it and recompute fallback combined scores in one pass so
+      // old provider scores are never reused under the new selection.
+      clearProviderScoresAndRefreshCombinedScores();
       db.prepare('DELETE FROM ranking_refresh_queue').run();
       db.prepare(
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
       ).run();
 
       const revision = getRankingFeedbackRevision();
-      const articleIds = db.prepare('SELECT id FROM articles').all() as Array<{
-        id: string;
-      }>;
-      const queueRefresh = db.prepare(
-        `INSERT INTO ranking_refresh_queue
-           (article_id, requested_revision, heuristic_revision, not_before, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      );
-      for (const { id } of articleIds) {
-        queueRefresh.run(id, revision, revision, now, now);
-        refreshCombinedScore(id);
-      }
+      queueActiveWindowRankingRefresh({
+        now,
+        revision,
+        respectRateLimit: false,
+      });
 
       return true;
     })
     .immediate();
+
+  if (changed) {
+    wakePoller();
+  }
 
   return {
     success: true,
@@ -249,12 +268,14 @@ export function applySettingsMutation(
         `INSERT OR REPLACE INTO user_preference_memory_archive
          (original_id, label, type, polarity, strength, evidence_count,
           last_reinforced, explanation, created_at, archive_reason, archived_at)
-         SELECT id, label, type, polarity, strength, evidence_count,
+         SELECT id, label, type, polarity, COALESCE(raw_mass, strength), evidence_count,
                 last_reinforced, explanation, created_at, 'reset_training', ?
          FROM user_preference_memory`,
       ).run(now);
       db.prepare('DELETE FROM user_preference_memory').run();
-      reconcileAutoHiddenArticles();
+      const { unhiddenArticleIds } = reconcileAutoHiddenArticlesWithDetails({
+        updateScores: false,
+      });
       db.prepare(
         `DELETE FROM user_interactions
          WHERE id NOT IN (
@@ -317,7 +338,10 @@ export function applySettingsMutation(
            '$.preference_deltas'
          )`,
       ).run(now);
-      refreshRankingAfterGlobalProfileMutation();
+      refreshRankingAfterGlobalProfileMutation({
+        interactionsCleared: true,
+        unhiddenArticleIds,
+      });
     }).immediate();
     return { success: true, message: 'Training data reset' };
   }
@@ -327,20 +351,43 @@ export function applySettingsMutation(
     if (!prefId) return { success: false, message: 'Preference id missing' };
     const now = Date.now();
     db.transaction(() => {
-      db.prepare(
-        `INSERT OR REPLACE INTO user_preference_memory_archive
-         (original_id, label, type, polarity, strength, evidence_count,
-          last_reinforced, explanation, created_at, archive_reason, archived_at)
-         SELECT id, label, type, polarity, strength, evidence_count,
-                last_reinforced, explanation, created_at, 'user_deleted', ?
-         FROM user_preference_memory
-         WHERE id = ?`,
-      ).run(now, prefId);
-      const deleted = db
-        .prepare('DELETE FROM user_preference_memory WHERE id = ?')
-        .run(prefId);
-      if (deleted.changes > 0) {
-        reconcileAutoHiddenArticles();
+      const target = db
+        .prepare('SELECT type, label FROM user_preference_memory WHERE id = ?')
+        .get(prefId) as { type: string; label: string } | undefined;
+      if (!target) return;
+
+      let deletedChanges: number;
+      if (target.type && target.label) {
+        db.prepare(
+          `INSERT OR REPLACE INTO user_preference_memory_archive
+           (original_id, label, type, polarity, strength, evidence_count,
+            last_reinforced, explanation, created_at, archive_reason, archived_at)
+           SELECT id, label, type, polarity, COALESCE(raw_mass, strength), evidence_count,
+                  last_reinforced, explanation, created_at, 'user_deleted', ?
+           FROM user_preference_memory
+           WHERE type = ? AND label = ?`,
+        ).run(now, target.type, target.label);
+        deletedChanges = db
+          .prepare(
+            'DELETE FROM user_preference_memory WHERE type = ? AND label = ?',
+          )
+          .run(target.type, target.label).changes;
+      } else {
+        db.prepare(
+          `INSERT OR REPLACE INTO user_preference_memory_archive
+           (original_id, label, type, polarity, strength, evidence_count,
+            last_reinforced, explanation, created_at, archive_reason, archived_at)
+           SELECT id, label, type, polarity, COALESCE(raw_mass, strength), evidence_count,
+                  last_reinforced, explanation, created_at, 'user_deleted', ?
+           FROM user_preference_memory
+           WHERE id = ?`,
+        ).run(now, prefId);
+        deletedChanges = db
+          .prepare('DELETE FROM user_preference_memory WHERE id = ?')
+          .run(prefId).changes;
+      }
+
+      if (deletedChanges > 0) {
         refreshRankingAfterGlobalProfileMutation();
       }
     }).immediate();
@@ -364,23 +411,9 @@ export function applySettingsMutation(
           .all(prefId) as ArchivedPreferenceRow[];
         const count = restoreArchivedRows(rows, now);
         if (count > 0) {
-          reconcileAutoHiddenArticles();
           refreshRankingAfterGlobalProfileMutation();
           if (rows.some((row) => row.polarity === 'negative')) {
-            const visibleCandidates = db
-              .prepare(
-                `SELECT a.id FROM articles a
-                 JOIN feeds f ON f.id = a.feed_id
-                 WHERE f.enabled = 1
-                   AND a.cleared_at IS NULL
-                   AND a.hidden = 0
-                   AND COALESCE(a.rejected, 0) = 0
-                   AND COALESCE(a.thumbs_down, 0) = 0`,
-              )
-              .all() as Array<{ id: string }>;
-            for (const { id } of visibleCandidates) {
-              applyPreferenceModelToArticle(id);
-            }
+            applyRestoredNegativePreferencesToVisibleArticles();
           }
         }
         return count;
@@ -410,23 +443,9 @@ export function applySettingsMutation(
           .all() as ArchivedPreferenceRow[];
         const count = restoreArchivedRows(rows, now);
         if (count > 0) {
-          reconcileAutoHiddenArticles();
           refreshRankingAfterGlobalProfileMutation();
           if (rows.some((row) => row.polarity === 'negative')) {
-            const visibleCandidates = db
-              .prepare(
-                `SELECT a.id FROM articles a
-                 JOIN feeds f ON f.id = a.feed_id
-                 WHERE f.enabled = 1
-                   AND a.cleared_at IS NULL
-                   AND a.hidden = 0
-                   AND COALESCE(a.rejected, 0) = 0
-                   AND COALESCE(a.thumbs_down, 0) = 0`,
-              )
-              .all() as Array<{ id: string }>;
-            for (const { id } of visibleCandidates) {
-              applyPreferenceModelToArticle(id);
-            }
+            applyRestoredNegativePreferencesToVisibleArticles();
           }
         }
         return count;
@@ -440,10 +459,7 @@ export function applySettingsMutation(
     }
     return {
       success: true,
-      message:
-        restored === 1
-          ? '1 preference restored'
-          : `${restored} preferences restored`,
+      message: `Restored ${restored} archived preference${restored === 1 ? '' : 's'}`,
     };
   }
 

@@ -24,6 +24,7 @@ export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

@@ -343,6 +343,61 @@ describe('offline article cache', () => {
     replaceSpy.mockRestore();
   });
 
+  it('persists hide_reason and boosted on cached articles and clears hide_on_open when marked unread offline', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'open-hidden-cached',
+        url: 'https://example.com/open-hidden',
+        title: 'Open Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        boosted: false,
+        hide_reason: 'hide_on_open',
+      },
+      {
+        id: 'model-hidden-cached',
+        url: 'https://example.com/model-hidden',
+        title: 'Model Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        boosted: false,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'open-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle(
+      'reader',
+      'model-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle('reader', 'open-hidden-cached', 'boost');
+
+    const cached = await getCachedArticles('reader');
+    const openItem = cached.find((item) => item.id === 'open-hidden-cached');
+    const modelItem = cached.find((item) => item.id === 'model-hidden-cached');
+
+    expect(openItem).toMatchObject({
+      read: false,
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      hide_reason: null,
+    });
+    expect(modelItem).toMatchObject({
+      read: false,
+      hidden: true,
+      boosted: false,
+      hide_reason: 'preference_model',
+    });
+  });
+
   it('reverts IndexedDB visibility and hide_reason when undoing /recovery restores without changing OFFLINE_CACHE_VERSION', async () => {
     expect(OFFLINE_CACHE_VERSION).toBe('v1');
 
