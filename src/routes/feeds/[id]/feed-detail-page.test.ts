@@ -296,11 +296,17 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const categoryModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/category.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
     const focusTrapModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
+    ).href;
+    const sidebarStateModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/sidebar-state.ts'),
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
@@ -387,6 +393,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/category\.ts['"]/g,
+          `from ${JSON.stringify(categoryModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/constants\/article-open-modes\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -413,6 +423,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/utils\/focus-trap\.ts['"]/g,
           `from ${JSON.stringify(focusTrapModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/sidebar-state\.ts['"]/g,
+          `from ${JSON.stringify(sidebarStateModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,

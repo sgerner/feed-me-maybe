@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
@@ -157,7 +158,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       return Response.json({ error: 'category must be text' }, { status: 400 });
     }
     updates.push('category = ?');
-    values.push(body.category.trim());
+    values.push(normalizeCategory(body.category));
   }
 
   if (body.enabled !== undefined) {
