@@ -206,10 +206,11 @@ describe('GET /api/offline/articles', () => {
     }
   });
 
-  it('preserves cached issue story IDs and order during offline hydration after visibility changes and later arrivals', async () => {
+  it('preserves cached issue story IDs and order during offline hydration after visibility/score changes and later arrivals, matching #217 snapshot hydration', async () => {
     const runtimeModule = await import('#lib/server/ai/runtime.ts');
     const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
-    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { getWeeklyDigestArticles, projectDigestResponse } =
+      await import('#lib/server/digest.ts');
     const { getCachedDigests, refreshOfflineArticleBodies } =
       await import('#lib/offline/store.ts');
     const { GET } = await import('./+server');
@@ -228,36 +229,56 @@ describe('GET /api/offline/articles', () => {
         now,
       });
 
-      insertTestArticle(db, {
-        id: 'orig-lead',
-        feedId: primaryFeed,
-        title: 'Original Lead Story',
-        summary: 'Lead story at generation time.',
-        heuristicScore: 96,
-        publishedAt: now - 2 * 86_400_000,
-        fetchedAt: now - 2 * 86_400_000,
-        now,
-      });
-      insertTestArticle(db, {
-        id: 'orig-second-paused-feed',
-        feedId: pausedLaterFeed,
-        title: 'Original Second Story',
-        summary: 'Second story whose feed is later paused.',
-        heuristicScore: 84,
-        publishedAt: now - 3 * 86_400_000,
-        fetchedAt: now - 3 * 86_400_000,
-        now,
-      });
-      insertTestArticle(db, {
-        id: 'orig-third-aged',
-        feedId: primaryFeed,
-        title: 'Original Third Story',
-        summary: 'Third story that later ages out of a 7-day window.',
-        heuristicScore: 72,
-        publishedAt: now - 6 * 86_400_000,
-        fetchedAt: now - 6 * 86_400_000,
-        now,
-      });
+      const nouns = [
+        'reactor',
+        'compiler',
+        'satellite',
+        'turbine',
+        'ledger',
+        'harbor',
+        'corridor',
+        'foundry',
+        'beacon',
+        'archive',
+      ];
+      const verbs = [
+        'launches',
+        'audits',
+        'revises',
+        'benchmarks',
+        'expands',
+        'stabilizes',
+        'migrates',
+      ];
+
+      // Seed 65 distinct stories (> 60 bounded limit) in descending score order at generation time
+      for (let idx = 1; idx <= 65; idx += 1) {
+        const id =
+          idx === 1
+            ? 'orig-lead'
+            : idx === 2
+              ? 'orig-second-paused-feed'
+              : idx === 3
+                ? 'orig-third-aged'
+                : idx === 4
+                  ? 'orig-fourth-cleared-rejected'
+                  : `orig-${String(idx).padStart(2, '0')}`;
+        const feedId = idx === 2 ? pausedLaterFeed : primaryFeed;
+        const noun = nouns[(idx - 1) % nouns.length];
+        const verb = verbs[Math.floor((idx - 1) / nouns.length) % verbs.length];
+        const publishedAt = now - idx * 3_600_000;
+        const score = 100 - idx;
+        insertTestArticle(db, {
+          id,
+          feedId,
+          title: `Distinct ${noun} ${verb} report ${idx}`,
+          summary: `Summary for ${id} at generation time.`,
+          heuristicScore: score,
+          publishedAt,
+          fetchedAt: publishedAt,
+          now,
+        });
+      }
 
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
@@ -266,19 +287,32 @@ describe('GET /api/offline/articles', () => {
         now,
         windowDays: 7,
       });
-      expect(generatedIssue.allArticles.map((a) => a.id)).toEqual([
+      const generatedIds = generatedIssue.allArticles.map((a) => a.id);
+      expect(generatedIds).toHaveLength(65);
+      expect(generatedIds.slice(0, 4)).toEqual([
         'orig-lead',
         'orig-second-paused-feed',
         'orig-third-aged',
+        'orig-fourth-cleared-rejected',
       ]);
+      const expectedTopSignalIds = generatedIssue.briefing.topSignal.map(
+        (s) => s.article.id,
+      );
+      const expectedWorthIds = generatedIssue.briefing.worthYourTime.map(
+        (s) => s.article.id,
+      );
+      const expectedChangedIds = generatedIssue.briefing.whatChanged.map(
+        (s) => s.article.id,
+      );
 
-      // Mutate visibility on original stories AND insert a newer higher-ranked arrival without regenerating the cached issue:
-      // - orig-lead becomes explicitly hidden + read + saved
-      // - pausedLaterFeed is disabled (enabled = 0)
-      // - orig-third-aged has published_at pushed to 20 days ago + thumbs_down
-      // - late-arrival is inserted with score 99 inside the live 7-day window
+      // Mutate visibility & scores on original stories AND insert newer higher-ranked arrivals without regenerating the cached issue:
+      // - orig-lead: explicitly hidden + read + saved, AND heuristic_score dropped to 1 (below orig-65!)
+      // - pausedLaterFeed: disabled (enabled = 0) and orig-second-paused-feed boosted to score 999 (would jump ahead of orig-lead if re-sorted!)
+      // - orig-third-aged: published_at pushed to 20 days ago + thumbs_down + score dropped to 2
+      // - orig-fourth-cleared-rejected: rejected = 1 + cleared_at set + thumbs_up = 1
+      // - late-arrival-unprompted: inserted with score 999 inside the live 7-day window
       db.prepare(
-        'UPDATE articles SET read = 1, saved = 1, hidden = 1 WHERE id = ?',
+        'UPDATE articles SET read = 1, saved = 1, hidden = 1, heuristic_score = 1, combined_score = 1 WHERE id = ?',
       ).run('orig-lead');
       db.prepare(
         "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp) VALUES ('ui-hide', 'orig-lead', 'hide', ?), ('ui-down', 'orig-third-aged', 'thumbs_down', ?)",
@@ -287,14 +321,20 @@ describe('GET /api/offline/articles', () => {
         pausedLaterFeed,
       );
       db.prepare(
-        'UPDATE articles SET published_at = ?, fetched_at = ?, thumbs_down = 1 WHERE id = ?',
+        'UPDATE articles SET heuristic_score = 999, combined_score = 999 WHERE id = ?',
+      ).run('orig-second-paused-feed');
+      db.prepare(
+        'UPDATE articles SET published_at = ?, fetched_at = ?, thumbs_down = 1, heuristic_score = 2, combined_score = 2 WHERE id = ?',
       ).run(now - 20 * 86_400_000, now - 20 * 86_400_000, 'orig-third-aged');
+      db.prepare(
+        'UPDATE articles SET rejected = 1, cleared_at = ?, thumbs_up = 1 WHERE id = ?',
+      ).run(now + 1_500, 'orig-fourth-cleared-rejected');
       insertTestArticle(db, {
         id: 'late-arrival-unprompted',
         feedId: primaryFeed,
         title: 'Unprompted Later Arrival',
         summary: 'Arrived after the cached issue was generated.',
-        heuristicScore: 99,
+        heuristicScore: 999,
         publishedAt: now - 60_000,
         fetchedAt: now - 60_000,
         now: now + 2_000,
@@ -309,6 +349,56 @@ describe('GET /api/offline/articles', () => {
       expect(res.status).toBe(200);
       expect(aiSpy).not.toHaveBeenCalled();
 
+      const serverBody = (await res.clone().json()) as {
+        digests: Array<{
+          id: string;
+          payload: {
+            signature: string;
+            totalArticles: number;
+            briefing: {
+              topSignal: Array<{ article: { id: string } }>;
+              worthYourTime: Array<{ article: { id: string } }>;
+              whatChanged: Array<{ article: { id: string } }>;
+            };
+            allArticles: Array<{ id: string }>;
+          };
+        }>;
+      };
+      const serverHydrated = serverBody.digests.find(
+        (d) => d.id === 'briefing-7',
+      )!.payload;
+
+      // Verify shared #217 ?signature= snapshot hydration produces the exact same membership and order
+      const historicalSnapshot = projectDigestResponse(
+        await getWeeklyDigestArticles({
+          now: now + 3_000,
+          signature: generatedIssue.signature,
+        }),
+      );
+      expect(aiSpy).not.toHaveBeenCalled();
+      expect(serverHydrated.allArticles.map((a) => a.id)).toEqual(generatedIds);
+      expect(historicalSnapshot.allArticles.map((a) => a.id)).toEqual(
+        generatedIds,
+      );
+      expect(
+        serverHydrated.briefing.topSignal.map((s) => s.article.id),
+      ).toEqual(expectedTopSignalIds);
+      expect(
+        historicalSnapshot.briefing.topSignal.map((s) => s.article.id),
+      ).toEqual(expectedTopSignalIds);
+      expect(
+        serverHydrated.briefing.worthYourTime.map((s) => s.article.id),
+      ).toEqual(expectedWorthIds);
+      expect(
+        historicalSnapshot.briefing.worthYourTime.map((s) => s.article.id),
+      ).toEqual(expectedWorthIds);
+      expect(
+        serverHydrated.briefing.whatChanged.map((s) => s.article.id),
+      ).toEqual(expectedChangedIds);
+      expect(
+        historicalSnapshot.briefing.whatChanged.map((s) => s.article.id),
+      ).toEqual(expectedChangedIds);
+
       const ok = await refreshOfflineArticleBodies('reader', async () =>
         res.clone(),
       );
@@ -318,31 +408,50 @@ describe('GET /api/offline/articles', () => {
       const payload = hydratedDigest.payload as {
         signature: string;
         totalArticles: number;
+        briefing: {
+          topSignal: Array<{ article: { id: string } }>;
+          worthYourTime: Array<{ article: { id: string } }>;
+          whatChanged: Array<{ article: { id: string } }>;
+        };
         allArticles: Array<{
           id: string;
           read: number;
           saved: number;
           hidden: number;
+          thumbs_up?: number;
           thumbs_down?: number;
         }>;
       };
 
       expect(payload.signature).toBe(generatedIssue.signature);
-      expect(payload.totalArticles).toBe(3);
-      expect(payload.allArticles.map((a) => a.id)).toEqual([
-        'orig-lead',
-        'orig-second-paused-feed',
-        'orig-third-aged',
-      ]);
+      expect(payload.totalArticles).toBe(65);
+      // Bounded IndexedDB cache retains the exact first 60 generatedIds in generation order (never dropping orig-lead/orig-third-aged or inserting late-arrival-unprompted!)
+      expect(payload.allArticles.map((a) => a.id)).toEqual(
+        generatedIds.slice(0, 60),
+      );
+      expect(payload.briefing.topSignal.map((s) => s.article.id)).toEqual(
+        expectedTopSignalIds,
+      );
+      expect(payload.briefing.worthYourTime.map((s) => s.article.id)).toEqual(
+        expectedWorthIds,
+      );
+      expect(payload.briefing.whatChanged.map((s) => s.article.id)).toEqual(
+        expectedChangedIds,
+      );
       expect(payload.allArticles[0]).toMatchObject({
         id: 'orig-lead',
         read: 1,
         saved: 1,
         hidden: 1,
       });
+      expect(payload.allArticles[1]?.id).toBe('orig-second-paused-feed');
       expect(payload.allArticles[2]).toMatchObject({
         id: 'orig-third-aged',
         thumbs_down: 1,
+      });
+      expect(payload.allArticles[3]).toMatchObject({
+        id: 'orig-fourth-cleared-rejected',
+        thumbs_up: 1,
       });
     } finally {
       aiSpy.mockRestore();

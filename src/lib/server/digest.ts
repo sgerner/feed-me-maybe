@@ -2579,7 +2579,7 @@ function hydrateSnapshotDigest(
       if (!trimmed || seen.has(trimmed)) continue;
       seen.add(trimmed);
       uniqueIds.push(trimmed);
-      if (uniqueIds.length >= 500) break;
+      if (uniqueIds.length >= 5000) break;
     }
 
     if (uniqueIds.length === 0) {
@@ -2587,14 +2587,19 @@ function hydrateSnapshotDigest(
       allArticles = [];
       explicitlyHiddenIds = new Set();
     } else {
-      const placeholders = uniqueIds.map(() => '?').join(', ');
-      const rows = (
-        db
-          .prepare(
-            `${buildFeedArticleSelect()} WHERE a.id IN (${placeholders})`,
-          )
-          .all(...uniqueIds) as DigestQueryArticleRow[]
-      ).map(normalizeDigestArticleRow);
+      const rows: DigestArticleRow[] = [];
+      for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+        const chunk = uniqueIds.slice(offset, offset + 500);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const chunkRows = (
+          db
+            .prepare(
+              `${buildFeedArticleSelect()} WHERE a.id IN (${placeholders})`,
+            )
+            .all(...chunk) as DigestQueryArticleRow[]
+        ).map(normalizeDigestArticleRow);
+        rows.push(...chunkRows);
+      }
       const orderIndex = new Map(uniqueIds.map((id, idx) => [id, idx]));
       allArticles = rows.sort(
         (a, b) =>
@@ -2921,6 +2926,50 @@ export async function getWeeklyDigestArticles(
     );
     const articleIds = allArticles.map((article) => article.id);
     const feedTitle = resolveFeedTitle(db, feedId, allArticles);
+    const latestHistory = loadHistory(db);
+    const generatedResult = buildDigestResult(
+      raw,
+      allArticles,
+      windowStart,
+      windowEnd,
+      now,
+      windowDays,
+      false,
+      now,
+      aiState.enabled,
+      source === 'ai',
+      inclusionCounts,
+      clusters,
+      latestHistory,
+      {
+        category,
+        feedId,
+        signature,
+        isHistorical: false,
+      },
+    );
+    const toRawStories = (
+      stories: WeeklyDigestStory[],
+    ): WeeklyDigestRawStory[] =>
+      stories.map((story) => ({
+        articleId: story.article.id,
+        reason: story.reason,
+        ...(story.status ? { status: story.status } : {}),
+        ...(story.uncertainty ? { uncertainty: story.uncertainty } : {}),
+      }));
+    const persistedRaw: WeeklyDigestRaw = {
+      ...raw,
+      themes: generatedResult.themes.map((theme) => ({
+        name: theme.name,
+        summary: theme.summary,
+        articleIds: theme.articles.map((article) => article.id),
+      })),
+      topStories: toRawStories(generatedResult.topStories),
+      missedStories: toRawStories(generatedResult.missedStories),
+      topSignal: toRawStories(generatedResult.briefing.topSignal),
+      worthYourTime: toRawStories(generatedResult.briefing.worthYourTime),
+      whatChanged: toRawStories(generatedResult.briefing.whatChanged),
+    };
 
     if (configStillCurrent) {
       saveCache(
@@ -2933,7 +2982,7 @@ export async function getWeeklyDigestArticles(
           ...(category ? { category } : {}),
           ...(feedId ? { feedId } : {}),
           articleIds,
-          raw,
+          raw: persistedRaw,
           source,
           aiAttempted: aiState.enabled,
           ...(aiState.enabled && source === 'fallback'
@@ -2944,7 +2993,6 @@ export async function getWeeklyDigestArticles(
       );
     }
 
-    const latestHistory = loadHistory(db);
     const shouldSkipFallbackHistory =
       !configStillCurrent ||
       preservesExistingAiBriefing ||
@@ -2958,7 +3006,7 @@ export async function getWeeklyDigestArticles(
           {
             generatedAt: now,
             windowDays,
-            headline: raw.headline || 'A calm look at your reading',
+            headline: persistedRaw.headline || 'A calm look at your reading',
             totalArticles: allArticles.length,
             deduplicatedArticles: representatives.length,
             signature,
@@ -2967,32 +3015,15 @@ export async function getWeeklyDigestArticles(
             ...(feedTitle ? { feedTitle } : {}),
             source,
             articleIds,
-            raw,
+            raw: persistedRaw,
           },
           { forceRefresh },
         );
 
-    return buildDigestResult(
-      raw,
-      allArticles,
-      windowStart,
-      windowEnd,
-      now,
-      windowDays,
-      false,
-      now,
-      aiState.enabled,
-      source === 'ai',
-      inclusionCounts,
-      clusters,
-      nextHistory,
-      {
-        category,
-        feedId,
-        signature,
-        isHistorical: false,
-      },
-    );
+    return {
+      ...generatedResult,
+      history: nextHistory,
+    };
   };
 
   let flight = inFlightDigests.get(flightKey);
