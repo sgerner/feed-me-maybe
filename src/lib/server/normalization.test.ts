@@ -5,6 +5,7 @@ import {
   normalizeTextArray,
   parseJsonTextArray,
   stripHtml,
+  truncateSummary,
 } from './normalization';
 
 describe('provider value normalization', () => {
@@ -57,35 +58,44 @@ describe('provider value normalization', () => {
     expect(coerceText({ x: 'ignored', count: 42 })).toBe('');
   });
 
-  it('strips raw comments, scripts, styles, and tags before decoding HTML entities once', async () => {
-    const { stripHtml } = await import('./normalization');
+  it('strips raw comments, processing instructions, quote-aware tags, scripts, and styles before decoding HTML entities once', async () => {
+    const { stripHtml: strip } = await import('./normalization');
     expect(
-      stripHtml(
+      strip(
+        '<?xml version="1.0"?><![CDATA[<script data-expr="a > b">alert("bad")</script><style media="(width > 600px)">.a > .b { color: red; }</style><!-- hidden <p>comment</p> --><div title="x > y">Hello &amp; Co.</div>]]>',
+      ),
+    ).toBe('Hello & Co.');
+    expect(
+      strip(
         '<script>alert(1)</script><style>.x{color:red}</style><img src=x><p>Use <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code> when <code>a &lt; b &amp;&amp; c &gt; d</code></p>',
       ),
     ).toBe('Use Vec<String> & <Button /> when a < b && c > d');
     expect(
-      stripHtml(
+      strip(
         '&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src=x&gt;Hello &amp;amp; Co.',
       ),
     ).toBe('<script>alert(1)</script><img src=x>Hello &amp; Co.');
-    expect(stripHtml('&lt;img src="https://example.com/a.png"&gt;')).toBe(
+    expect(strip('&lt;img src="https://example.com/a.png"&gt;')).toBe(
       '<img src="https://example.com/a.png">',
     );
     expect(
-      stripHtml(
+      strip(
         '<!--<script>-->Keep commented script prose<!--</script>--><script>dropMe()</script>',
       ),
     ).toBe('Keep commented script prose');
     expect(
-      stripHtml(
+      strip(
         '<script src="/bundle.js" /><style href="/theme.css" /><p>Later prose after self-closing tags</p><iframe src="https://example.com"><p>More prose</p>',
       ),
     ).toBe('Later prose after self-closing tags More prose');
+    expect(
+      strip(
+        '<p>Numeric &#60;T&#62; and &#x3c;div&#x3e; &amp;lt;raw&amp;gt;</p>',
+      ),
+    ).toBe('Numeric <T> and <div> &lt;raw&gt;');
   });
 
-  it('escapes plain-text summaries and drops incomplete trailing entities within 500 chars', async () => {
-    const { truncateSummary } = await import('./normalization');
+  it('escapes plain-text summaries and drops incomplete trailing entities or lone high surrogates within 500 chars', () => {
     expect(
       truncateSummary(
         '<p>Compare <code>Vec&lt;String&gt;</code> &amp; <code>a &lt; b &gt; c</code></p>',
@@ -104,6 +114,10 @@ describe('provider value normalization', () => {
 
     const exactBoundaryLt = `<p>${'x'.repeat(496)}&lt;T&gt;</p>`;
     expect(truncateSummary(exactBoundaryLt)).toBe(`${'x'.repeat(496)}&lt;`);
+
+    const surrogateBoundary = `<p>${'x'.repeat(499)}🚀tail</p>`;
+    expect(truncateSummary(surrogateBoundary)).toBe('x'.repeat(499));
+    expect(truncateSummary('<p>ignored</p>', 0)).toBe('');
   });
 
   it('preserves single-pass entity decoding, valid HTML behavior, and literal angle brackets', () => {
@@ -149,6 +163,9 @@ describe('provider value normalization', () => {
     expect(stripHtml('Visible <div class="unclosed" data-x="1"')).toBe(
       'Visible',
     );
+    expect(stripHtml('Visible <div title="unclosed > trailing')).toBe(
+      'Visible',
+    );
     expect(stripHtml('Visible &lt;div class="unclosed"')).toBe(
       'Visible <div class="unclosed"',
     );
@@ -173,7 +190,7 @@ describe('provider value normalization', () => {
       const samples: number[] = [];
       for (let trial = 0; trial < 5; trial++) {
         const start = performance.now();
-        for (let i = 0; i < 200; i++) {
+        for (let i = 0; i < 64; i++) {
           if (stripHtml(input) !== marker) {
             throw new Error('Unexpected stripHtml output');
           }
@@ -188,7 +205,13 @@ describe('provider value normalization', () => {
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
-    for (const token of ['<script>', '<style>', '<div a=1 ', '<script a=1 ']) {
+    for (const token of [
+      '<script>',
+      '<style>',
+      '<div a=1 ',
+      '<script a=1 ',
+      '<div title="unclosed ',
+    ]) {
       const payload = `${marker} ${token.repeat(12000)}`;
       const start = performance.now();
       expect(stripHtml(payload)).toBe(marker);

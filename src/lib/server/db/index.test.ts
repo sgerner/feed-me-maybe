@@ -307,7 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+      expect(versions).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -362,7 +362,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+      ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
       expect(
         db
           .prepare(
@@ -523,8 +523,10 @@ describe('Database initialization', () => {
       const stripped = memoryDb
         .prepare('SELECT strip_html(?) AS plain')
         .pluck()
-        .get('<p class="secret-attr">Hello &amp; <strong>world</strong></p>');
-      expect(stripped).toBe('Hello & world');
+        .get(
+          '<p class="secret-attr" title="a > b">Hello &amp; <strong>world</strong> <code>Vec&lt;String&gt;</code></p>',
+        );
+      expect(stripped).toBe('Hello & world Vec<String>');
     } finally {
       memoryDb.close();
     }
@@ -644,55 +646,6 @@ describe('Database initialization', () => {
         id: 'v15-regular-post',
         comments_url: '',
       },
-    ]);
-  });
-
-  it('backfills body_origin from completed upgraded crawls and text lengths during migration 17', () => {
-    const db = getDb();
-    const now = Date.now();
-    db.prepare(
-      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(
-      'v17-backfill-feed',
-      'https://example.com/v17.xml',
-      'Migration 17 Feed',
-      now,
-      now,
-    );
-
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
-       VALUES
-         ('v17-crawled', 'v17-backfill-feed', 'https://example.com/crawled', 'Crawled Post', 'Short teaser', '<p>Extracted publisher body</p>', '', ?, ?, ?),
-         ('v17-summary', 'v17-backfill-feed', 'https://example.com/summary', 'Summary Post', 'Same teaser text', '<p>Same teaser text</p>', '', ?, ?, ?),
-         ('v17-full', 'v17-backfill-feed', 'https://example.com/full', 'Full Post', 'Brief summary', '<p>Brief summary plus full inline article body.</p>', '', ?, ?, ?),
-         ('v17-empty', 'v17-backfill-feed', 'https://example.com/empty', 'Empty Post', '', '', '', ?, ?, ?)`,
-    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
-
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
-       VALUES ('v17-crawl-job', 'article_crawl', 'completed', ?, ?, ?, ?)`,
-    ).run(
-      JSON.stringify({ articleId: 'v17-crawled', feedId: 'v17-backfill-feed' }),
-      JSON.stringify({ status: 'upgraded', upgraded: true }),
-      now,
-      now,
-    );
-
-    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
-    initializeDatabase();
-
-    expect(
-      db
-        .prepare(
-          "SELECT id, body_origin FROM articles WHERE feed_id = 'v17-backfill-feed' ORDER BY id",
-        )
-        .all(),
-    ).toEqual([
-      { id: 'v17-crawled', body_origin: 'crawled' },
-      { id: 'v17-empty', body_origin: 'empty' },
-      { id: 'v17-full', body_origin: 'full' },
-      { id: 'v17-summary', body_origin: 'summary' },
     ]);
   });
 });

@@ -820,6 +820,27 @@ describe('Feed Fetcher', () => {
       ),
     ).toBe('https://cdn.example.com/after-unclosed.jpg');
 
+    // Falls through unusable/placeholder/non-http duplicate src attributes to the first valid src
+    expect(
+      extractFirstImgSrc(
+        '<img src="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" src="javascript:alert(1)" src="../media/recovered.jpg" src="../media/later.jpg">',
+        'https://publisher.example/posts/story-1',
+      ),
+    ).toBe('../media/recovered.jpg');
+
+    // Strips closed and incomplete DOCTYPE subsets (including quoted > and <!--) and preserves quote sync
+    expect(
+      extractFirstImgSrc(
+        '<!DOCTYPE html [ <!ENTITY hero \'<img src="https://cdn.example.com/doctype-spoof.jpg">\'> <!ENTITY cmt "<!--"> ]>' +
+          '<img data-cmp="2 > 1\n3 < 4=" data-x=1"2 3" src="https://cdn.example.com/post-doctype.jpg">',
+      ),
+    ).toBe('https://cdn.example.com/post-doctype.jpg');
+    expect(
+      extractFirstImgSrc(
+        '<!DOCTYPE html [ <!ENTITY broken "a > b"> <img src="https://cdn.example.com/unclosed-doctype.jpg">',
+      ),
+    ).toBe('');
+
     // End-to-end RSS, Atom, and JSON Feed fallback resolution and explicit media precedence
     const rss = `<?xml version="1.0"?>
       <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">
@@ -835,6 +856,16 @@ describe('Feed Fetcher', () => {
             <link>https://publisher.example/posts/story-2</link>
             <media:thumbnail url="https://publisher.example/explicit.jpg"/>
             <description><![CDATA[<img src="https://publisher.example/fallback.jpg">]]></description>
+          </item>
+          <item>
+            <title>Doctype Subset And Duplicate Src Fallthrough</title>
+            <link>https://publisher.example/posts/story-3</link>
+            <content:encoded><![CDATA[<!DOCTYPE html [ <!ENTITY hero "<img src='https://publisher.example/doctype.jpg'>"> ]><img src="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" src="../media/recovered-rss.jpg" src="../media/ignored-rss.jpg">]]></content:encoded>
+          </item>
+          <item>
+            <title>Incomplete Doctype Subset</title>
+            <link>https://publisher.example/posts/story-4</link>
+            <content:encoded><![CDATA[<!DOCTYPE html [ <!ENTITY broken "a > b"> <img src="https://publisher.example/unclosed-doctype.jpg">]]></content:encoded>
           </item>
         </channel>
       </rss>`;
@@ -898,6 +929,10 @@ describe('Feed Fetcher', () => {
     expect(rssResult.items[1]?.imageUrl).toBe(
       'https://publisher.example/explicit.jpg',
     );
+    expect(rssResult.items[2]?.imageUrl).toBe(
+      'https://publisher.example/media/recovered-rss.jpg',
+    );
+    expect(rssResult.items[3]?.imageUrl).toBeUndefined();
 
     const atomResult = await fetchFeed('https://publisher.example/feed.atom');
     expect(atomResult.success).toBe(true);
@@ -1237,36 +1272,6 @@ describe('Feed Fetcher', () => {
     );
   });
 
-  it('keeps external_url alongside url and derives summary in JSON Feed', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        Response.json({
-          version: 'https://jsonfeed.org/version/1.1',
-          title: 'JSON Feed',
-          items: [
-            {
-              id: 'jf-1',
-              url: 'https://example.com/posts/1',
-              external_url: 'https://upstream.example/story',
-              title: 'Link Post',
-              content_html: '<p>Body <a href="sub/ref">ref</a></p>',
-            },
-          ],
-        }),
-      ),
-    );
-    const { fetchFeed } = await import('./fetcher');
-    const result = await fetchFeed('https://example.com/feed.json');
-    expect(result.items[0]).toMatchObject({
-      guid: 'jf-1',
-      url: 'https://example.com/posts/1',
-      externalUrl: 'https://upstream.example/story',
-      summary:
-        '<p>Body <a href="https://example.com/posts/sub/ref" target="_blank" rel="noopener noreferrer">ref</a></p>',
-    });
-  });
-
   it('preserves escaped generics, JSX, and comparisons in >500-char summaries without trailing partial entities', async () => {
     const padding = 'x'.repeat(435);
     const rss = `<?xml version="1.0"?>
@@ -1299,6 +1304,36 @@ describe('Feed Fetcher', () => {
     expect(summary).toContain('a &lt; b');
     expect(summary.length).toBeLessThanOrEqual(500);
     expect(summary).not.toMatch(/&[^;]*$/);
+  });
+
+  it('keeps external_url alongside url and derives summary in JSON Feed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        Response.json({
+          version: 'https://jsonfeed.org/version/1.1',
+          title: 'JSON Feed',
+          items: [
+            {
+              id: 'jf-1',
+              url: 'https://example.com/posts/1',
+              external_url: 'https://upstream.example/story',
+              title: 'Link Post',
+              content_html: '<p>Body <a href="sub/ref">ref</a></p>',
+            },
+          ],
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/feed.json');
+    expect(result.items[0]).toMatchObject({
+      guid: 'jf-1',
+      url: 'https://example.com/posts/1',
+      externalUrl: 'https://upstream.example/story',
+      summary:
+        '<p>Body <a href="https://example.com/posts/sub/ref" target="_blank" rel="noopener noreferrer">ref</a></p>',
+    });
   });
 
   it('discovers a valid 4th feed after 3 broken links and caps alternate link scanning at 12', async () => {
@@ -2123,116 +2158,5 @@ describe('Feed Fetcher', () => {
       commentsUrl: 'https://news.ycombinator.com/item?id=999',
     });
     expect(rssResult.items[1]?.commentsUrl).toBeUndefined();
-  });
-
-  it('tags bodyOrigin across RSS, Atom, and JSON Feed items including >500-char description teasers', async () => {
-    const longTeaser =
-      'Detailed publisher excerpt exceeding five hundred characters without full content:encoded. '.repeat(
-        8,
-      );
-    expect(longTeaser.length).toBeGreaterThan(500);
-
-    const rss = `<?xml version="1.0" encoding="UTF-8"?>
-      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
-        <channel>
-          <title>Provenance RSS</title>
-          <item>
-            <guid>rss-long-teaser</guid>
-            <title>Long Teaser Only</title>
-            <link>https://publisher.example/long-teaser</link>
-            <description><![CDATA[<p>${longTeaser}</p>]]></description>
-          </item>
-          <item>
-            <guid>rss-full</guid>
-            <title>Full Content Encoded</title>
-            <link>https://publisher.example/full</link>
-            <description>Short summary.</description>
-            <content:encoded><![CDATA[<p>Short summary. Full article body paragraph.</p>]]></content:encoded>
-          </item>
-          <item>
-            <guid>rss-empty</guid>
-            <title>Headline Only</title>
-            <link>https://publisher.example/empty</link>
-          </item>
-        </channel>
-      </rss>`;
-
-    const atom = `<?xml version="1.0" encoding="UTF-8"?>
-      <feed xmlns="http://www.w3.org/2005/Atom">
-        <title>Provenance Atom</title>
-        <entry>
-          <id>atom-summary</id>
-          <title>Atom Summary Entry</title>
-          <link href="https://publisher.example/atom-summary" />
-          <summary>${longTeaser}</summary>
-        </entry>
-        <entry>
-          <id>atom-full</id>
-          <title>Atom Content Entry</title>
-          <link href="https://publisher.example/atom-full" />
-          <summary>Brief</summary>
-          <content type="html">&lt;p&gt;Full Atom entry body text.&lt;/p&gt;</content>
-        </entry>
-      </feed>`;
-
-    const jsonFeed = JSON.stringify({
-      version: 'https://jsonfeed.org/version/1.1',
-      title: 'Provenance JSON',
-      items: [
-        {
-          id: 'json-summary',
-          url: 'https://publisher.example/json-summary',
-          title: 'JSON Summary Only',
-          summary: longTeaser,
-        },
-        {
-          id: 'json-full',
-          url: 'https://publisher.example/json-full',
-          title: 'JSON Full HTML',
-          summary: 'Short',
-          content_html: '<p>Complete JSON Feed article body.</p>',
-        },
-      ],
-    });
-
-    vi.stubGlobal(
-      'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(rss, {
-            headers: { 'content-type': 'application/rss+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(atom, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(jsonFeed, {
-            headers: { 'content-type': 'application/feed+json' },
-          }),
-        ),
-    );
-
-    const { fetchFeed } = await import('./fetcher');
-    const rssParsed = await fetchFeed('https://example.com/prov-rss.xml');
-    const atomParsed = await fetchFeed('https://example.com/prov-atom.xml');
-    const jsonParsed = await fetchFeed('https://example.com/prov.json');
-
-    expect(rssParsed.items.map((i) => [i.guid, i.bodyOrigin])).toEqual([
-      ['rss-long-teaser', 'summary'],
-      ['rss-full', 'full'],
-      ['rss-empty', 'empty'],
-    ]);
-    expect(atomParsed.items.map((i) => [i.guid, i.bodyOrigin])).toEqual([
-      ['atom-summary', 'summary'],
-      ['atom-full', 'full'],
-    ]);
-    expect(jsonParsed.items.map((i) => [i.guid, i.bodyOrigin])).toEqual([
-      ['json-summary', 'summary'],
-      ['json-full', 'full'],
-    ]);
   });
 });

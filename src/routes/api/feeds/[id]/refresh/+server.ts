@@ -5,12 +5,11 @@ import {
   getLatestFeedFetchJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
-  dispatchFeedCrawlRetry,
   dispatchFeedRefresh,
   getFeedExists,
   getFeedHealth,
   getLatestFeedFetchLog,
-  parseRefreshOptions,
+  parseRefreshForceFlag,
 } from '#lib/server/feed-management.ts';
 
 export const GET: RequestHandler = async ({ params, locals, url }) => {
@@ -62,15 +61,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
 
-  const { force, retryCrawls } = await parseRefreshOptions(request);
-  if (retryCrawls) {
-    return Response.json(
-      dispatchFeedCrawlRetry(feed.id, {
-        path: `/api/feeds/${feed.id}/refresh`,
-      }),
-      { status: 202 },
-    );
-  }
+  const force = await parseRefreshForceFlag(request);
   return Response.json(
     dispatchFeedRefresh(feed.id, {
       force,

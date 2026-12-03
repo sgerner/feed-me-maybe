@@ -382,13 +382,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
 
     // Saved feed remains a success: candidate selection and form inputs are cleared, no add-failure alert
     expect(
-      env.container.querySelectorAll('input[id^="modal-feed-candidate-"]'),
+      env.container.querySelectorAll('input[type="checkbox"]'),
     ).toHaveLength(0);
-    const resetFullTextCheckbox = env.document.getElementById(
-      'modal-feed-fetch-full-text',
-    ) as HTMLInputElement;
-    expect(resetFullTextCheckbox).toBeTruthy();
-    expect(resetFullTextCheckbox.checked).toBe(false);
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.querySelector('[role="alert"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');

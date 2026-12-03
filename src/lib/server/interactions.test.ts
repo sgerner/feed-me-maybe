@@ -386,18 +386,13 @@ describe('interaction side effects', () => {
     ).toEqual({ evidence_count: 1 });
   });
 
-  it('returns stored teaser immediately with pending crawl status on open and upgrades via background queue', async () => {
+  it('immediately extracts and saves full text when opening a pending article in app mode', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
-    const pollerMod = await import('#lib/server/poller.ts');
-    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
     const db = getDb();
     const now = Date.now();
 
-    db.prepare(
-      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
-    ).run(now);
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
     ).run(
@@ -434,15 +429,12 @@ describe('interaction side effects', () => {
       now,
     );
 
-    const wakeSpy = vi
-      .spyOn(pollerMod, 'wakePoller')
-      .mockImplementation(() => undefined);
     const spy = vi
       .spyOn(archiveMod, 'fetchPublisherArticle')
       .mockResolvedValueOnce({
         title: 'Pending Story',
         content:
-          '<p>Background queue extracted full article body with rich details saved directly to SQLite.</p>',
+          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
         imageUrl: 'https://example.com/story-cover.jpg',
       });
 
@@ -452,35 +444,28 @@ describe('interaction side effects', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/article-pending-app?mode=app'),
       } as never)) as {
-        article: {
-          content: string;
-          image_url: string | null;
-          read: number;
-          hidden: number;
-        };
-        crawlStatus: string;
+        article: { content: string; image_url: string; read: number };
       };
-
-      expect(spy).not.toHaveBeenCalled();
-      expect(wakeSpy).toHaveBeenCalled();
-      expect(loaded.crawlStatus).toBe('pending');
-      expect(loaded.article.content).toBe('<p>Short RSS teaser.</p>');
-      expect(loaded.article.hidden).toBe(1);
-
-      await runDueJobs({ now: Date.now() + 10, maxJobs: 4 });
 
       expect(spy).toHaveBeenCalledWith(
         'https://example.com/pending-story',
         undefined,
         '.story-content',
       );
+      expect(loaded.article.content).toContain(
+        'Immediate app mode extracted full article body',
+      );
+      expect(loaded.article.image_url).toBe(
+        'https://example.com/story-cover.jpg',
+      );
+
       expect(
         db
           .prepare('SELECT content, image_url FROM articles WHERE id = ?')
           .get('article-pending-app'),
       ).toEqual({
         content:
-          '<p>Background queue extracted full article body with rich details saved directly to SQLite.</p>',
+          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
         image_url: 'https://example.com/story-cover.jpg',
       });
       expect(
@@ -489,63 +474,7 @@ describe('interaction side effects', () => {
           .get(),
       ).toEqual({ status: 'completed' });
     } finally {
-      db.prepare("DELETE FROM app_settings WHERE key = 'hide_on_open'").run();
-      wakeSpy.mockRestore();
       spy.mockRestore();
     }
-  });
-
-  it('reports failed crawlStatus when opening a teaser article whose background crawl failed', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { load } = await import('../../routes/articles/[id]/+page.server');
-    const db = getDb();
-    const now = Date.now();
-
-    db.prepare(
-      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
-    ).run(
-      'feed-app-failed',
-      'https://example.com/app-failed.xml',
-      'App Failed Feed',
-      'app',
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-    ).run(
-      'article-failed-app',
-      'feed-app-failed',
-      'https://example.com/failed-story',
-      'Failed Story',
-      'Short RSS teaser.',
-      '<p>Short RSS teaser.</p>',
-      now,
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('failed-crawl-job', 'article_crawl', 'failed', ?, 2, 2, ?)`,
-    ).run(
-      JSON.stringify({
-        articleId: 'article-failed-app',
-        feedId: 'feed-app-failed',
-      }),
-      now,
-    );
-
-    const loaded = (await load({
-      params: { id: 'article-failed-app' },
-      locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/articles/article-failed-app?mode=app'),
-    } as never)) as {
-      crawlStatus: string;
-      article: { content: string };
-    };
-
-    expect(loaded.crawlStatus).toBe('failed');
-    expect(loaded.article.content).toBe('<p>Short RSS teaser.</p>');
   });
 });

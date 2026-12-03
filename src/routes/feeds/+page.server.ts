@@ -11,8 +11,8 @@ export const load: PageServerLoad = async ({ locals }) => {
     .prepare(
       `
       SELECT f.id, f.url, f.title, f.category, f.icon_url,
-             f.enabled, f.fetch_full_text, f.error_count, f.last_fetch_status,
-             f.last_fetch_at, f.last_error,
+             f.enabled, f.error_count, f.last_fetch_status, f.last_fetch_at,
+             f.last_error,
              COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
              COUNT(CASE WHEN COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
              COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count
@@ -30,7 +30,6 @@ export const load: PageServerLoad = async ({ locals }) => {
     category: string | null;
     icon_url: string | null;
     enabled: number;
-    fetch_full_text: number;
     error_count: number;
     last_fetch_status: string | null;
     last_fetch_at: number | null;
@@ -51,9 +50,6 @@ export const load: PageServerLoad = async ({ locals }) => {
         ...feed,
         health_status: health?.status ?? 'never',
         health_stale: health?.stale ?? false,
-        crawl_failure_count: health?.crawlFailureCount ?? 0,
-        crawl_pending_count: health?.crawlPendingCount ?? 0,
-        last_crawl_error: health?.lastCrawlError ?? '',
       };
     }),
   };

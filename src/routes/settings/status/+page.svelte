@@ -1,9 +1,8 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
-  import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
+  import { syncFeed } from '#lib/feeds.ts';
   type RecentJob = {
-    id?: string;
     status: string;
     created_at: number;
     articles_found?: number | null;
@@ -11,30 +10,12 @@
   };
 
   type RecentError = {
-    id?: string;
     source: string;
     message: string;
     path?: string | null;
     method?: string | null;
     details?: Record<string, unknown>;
     created_at: number;
-  };
-
-  type CrawlFailureItem = {
-    id: string;
-    status: string;
-    articleId: string;
-    articleTitle: string;
-    feedId: string;
-    feedTitle: string;
-    attempts: number;
-    maxAttempts: number;
-    errorMessage: string;
-    httpStatus: number | null;
-    retryable: boolean;
-    cooldownUntil: number | null;
-    scheduledAt: number | null;
-    failedAt: number;
   };
 
   let { data: pageData } = $props<{
@@ -75,42 +56,19 @@
         last_error: string;
         error_count: number;
       }>;
-      crawl?: {
-        jobs: Array<{ status: string; count: number }>;
-        counts: {
-          queued: number;
-          processing: number;
-          completed: number;
-          failed: number;
-        };
-        retryableFailedCount: number;
-        recentFailures: CrawlFailureItem[];
-      };
       recentErrors?: RecentError[];
     };
   }>();
 
   let refreshing = $state<string | null>(null);
-  let retryingCrawls = $state(false);
   async function retryFeed(id: string) {
-    if (refreshing || retryingCrawls) return;
+    if (refreshing) return;
     refreshing = id;
     try {
       const result = await syncFeed(id);
       if (result) await refreshAll();
     } finally {
       refreshing = null;
-    }
-  }
-
-  async function handleRetryFailedCrawls() {
-    if (retryingCrawls || refreshing !== null) return;
-    retryingCrawls = true;
-    try {
-      const result = await retryFailedCrawls();
-      if (result) await refreshAll();
-    } finally {
-      retryingCrawls = false;
     }
   }
 </script>
@@ -179,85 +137,6 @@
       </li>
     {/each}
   </ul>
-{/if}
-
-{#if pageData.crawl}
-  <h3 class="mb-3 mt-8 text-sm font-semibold">Full-Text Crawling</h3>
-  <div class="glass-card space-y-2 p-3 text-xs">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <p>
-        <span class="mr-3">{pageData.crawl.counts.queued} queued</span>
-        <span class="mr-3">{pageData.crawl.counts.processing} processing</span>
-        <span class="mr-3">{pageData.crawl.counts.completed} completed</span>
-        <span>{pageData.crawl.counts.failed} failed</span>
-      </p>
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 btn-sm"
-        disabled={retryingCrawls ||
-          refreshing !== null ||
-          pageData.crawl.retryableFailedCount === 0}
-        onclick={handleRetryFailedCrawls}
-      >
-        {retryingCrawls ? 'Queuing…' : 'Retry failed crawls'}
-      </button>
-    </div>
-    <p style="color: var(--color-surface-300);">
-      Transient rate limits and server errors retry automatically with backoff.
-      Manual retries queue up to 25 failed articles on active full-text feeds.
-    </p>
-    {#if pageData.crawl.recentFailures.length > 0}
-      <div class="space-y-2 border-t border-white/10 pt-2">
-        <p class="font-medium">Recent crawl failures</p>
-        {#each pageData.crawl.recentFailures as item (item.id)}
-          <div
-            class="space-y-0.5 border-t border-white/5 pt-2 first:border-t-0 first:pt-0"
-          >
-            <p>
-              {#if item.articleId}
-                <a class="underline" href="/articles/{item.articleId}"
-                  >{item.articleTitle || item.articleId}</a
-                >
-              {:else}
-                <span>{item.articleTitle || 'Unknown article'}</span>
-              {/if}
-              {#if item.feedId}
-                · <a
-                  class="underline"
-                  style="color: var(--color-surface-300);"
-                  href="/feeds/{item.feedId}">{item.feedTitle || item.feedId}</a
-                >
-              {/if}
-            </p>
-            <p style="color: var(--color-surface-300);">
-              {[
-                item.status,
-                `attempt ${item.attempts}/${item.maxAttempts}`,
-                ...(item.httpStatus !== null
-                  ? [`HTTP ${item.httpStatus}`]
-                  : []),
-                item.retryable ? 'transient' : 'permanent',
-                ...(item.status === 'queued' && item.scheduledAt
-                  ? [
-                      `next retry ${new Date(item.scheduledAt).toLocaleString()}`,
-                    ]
-                  : item.status === 'failed' &&
-                      item.retryable &&
-                      item.cooldownUntil
-                    ? [
-                        `cooldown until ${new Date(item.cooldownUntil).toLocaleString()}`,
-                      ]
-                    : []),
-              ].join(' · ')}
-            </p>
-            {#if item.errorMessage}
-              <p class="text-error-300">{item.errorMessage}</p>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </div>
 {/if}
 
 {#if pageData.jev}
@@ -371,7 +250,9 @@
           class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
           style={job.status === 'success'
             ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300); border-radius: 2px;'
-            : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+            : job.status === 'canceled'
+              ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--color-surface-300); border-radius: 2px;'
+              : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
         >
           {#if job.status === 'success'}
             <svg
@@ -382,6 +263,22 @@
               fill="none"
               stroke="currentColor"
               stroke-width="3"><path d="M20 6 9 17l-5-5" /></svg
+            >
+          {:else if job.status === 'canceled'}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="10"
+              height="10"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              ><circle cx="12" cy="12" r="10" /><line
+                x1="8"
+                y1="12"
+                x2="16"
+                y2="12"
+              /></svg
             >
           {:else}
             <svg

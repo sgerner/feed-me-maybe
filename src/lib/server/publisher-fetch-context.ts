@@ -1,5 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+export type PublisherFetchFailureReason =
+  | 'http_error'
+  | 'timeout'
+  | 'dns_failure'
+  | 'network_error'
+  | 'challenge'
+  | 'empty_extraction'
+  | 'blocked_fetch';
+
 export type PublisherFetchFailure = {
   error: string;
   retryable: boolean;
@@ -7,14 +16,20 @@ export type PublisherFetchFailure = {
   httpStatus?: number;
   retryAt?: number;
   ssrfBlocked?: boolean;
-  reason:
-    | 'http_error'
-    | 'timeout'
-    | 'dns_failure'
-    | 'network_error'
-    | 'challenge'
-    | 'empty_extraction'
-    | 'blocked_fetch';
+  cause?: unknown;
+  reason?: PublisherFetchFailureReason;
+};
+
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+  retryable?: boolean;
+  retryAt?: number;
+  httpStatus?: number;
+  ssrfBlocked?: boolean;
+  error?: string;
 };
 
 export class PublisherFetchError extends Error {
