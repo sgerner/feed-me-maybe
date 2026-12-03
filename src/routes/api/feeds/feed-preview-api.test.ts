@@ -698,8 +698,9 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     ).not.toBeNull();
   });
 
-  it('enforces the hooks.server CSRF contract with bounded single-retry recovery across #265 preview and multi-stream subscription requests', async () => {
+  it('enforces the hooks.server CSRF contract with bounded single-retry recovery across #265 preview, multi-stream subscription, and OPML import requests', async () => {
     const { handle } = await import('../../../hooks.server');
+    const { POST: importOpmlPost } = await import('../opml/import/+server');
     const { fetchWithCsrf } = await import('#lib/client/csrf.ts');
     const { createSession, getSessionCookieName } =
       await import('#lib/server/auth/session.ts');
@@ -813,6 +814,13 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
                 >[0],
               );
             }
+            if (resolvedEvent.url.pathname === '/api/opml/import') {
+              return importOpmlPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof importOpmlPost
+                >[0],
+              );
+            }
             return new Response('Not found', { status: 404 });
           },
         });
@@ -877,6 +885,20 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       expect(createRes.status).toBe(201);
       expect(networkCalls).toBe(1);
       expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 2b. POST /api/opml/import with expired CSRF cookie recovers in 1 retry
+      jar.delete('feed-me-maybe-csrf');
+      documentCookie = 'feed-me-maybe-csrf=stale-opml-csrf';
+      networkCalls = 0;
+      const opmlRes = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opml: '<?xml version="1.0"?><opml version="2.0"><body><outline text="OPML Feed" xmlUrl="https://opml.example.com/rss.xml"/></body></opml>',
+        }),
+      });
+      expect(opmlRes.status).toBe(200);
+      expect(networkCalls).toBe(2);
 
       // 3. Persistent 403 responses are strictly bounded to 1 retry (2 network calls max)
       networkCalls = 0;

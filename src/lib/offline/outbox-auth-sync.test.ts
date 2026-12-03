@@ -530,4 +530,132 @@ describe('outbox mid-session 401 FIFO pause and auth resume', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('queues an auth-resuming follow-up replay when visibilitychange fires during an in-flight non-resuming worker replay', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'save',
+      queuedAt: 6_000,
+      blockedStatus: 401,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-2',
+      type: 'read',
+      queuedAt: 6_100,
+    });
+
+    const swListeners = new Set<EventListener>();
+    const docListeners = new Map<string, Set<EventListener>>();
+    let visibilityState: DocumentVisibilityState = 'visible';
+
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: {
+        ready: new Promise(() => {}),
+        addEventListener(type: string, listener: EventListener) {
+          if (type === 'message') swListeners.add(listener);
+        },
+        removeEventListener(type: string, listener: EventListener) {
+          if (type === 'message') swListeners.delete(listener);
+        },
+      },
+    });
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener(type: string, listener: EventListener) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        docListeners.get(type)?.delete(listener);
+      },
+    });
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    });
+
+    let sessionActive = false;
+    const snapshotCalls: number[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/offline/articles') {
+          snapshotCalls.push(Date.now());
+          return Response.json({ articles: [], savedArticles: [] });
+        }
+        const request = new Request(`http://localhost${url}`, init);
+        return postInteraction({
+          request,
+          locals: sessionActive ? { sessionId: 'sess-active' } : {},
+        } as unknown as Parameters<typeof postInteraction>[0]);
+      },
+    );
+
+    try {
+      const results: Array<{
+        state: string;
+        synced: number;
+        remaining: number;
+      }> = [];
+      const dispose = installOfflineSync('admin', {
+        onReplay: (res) =>
+          results.push({
+            state: res.state,
+            synced: res.synced,
+            remaining: res.remaining,
+          }),
+      });
+
+      // Initial mount attempts auth-resume while sessionActive === false -> blocked, 0 snapshot refreshes!
+      await vi.waitFor(() => expect(results).toHaveLength(1));
+      expect(results[0]).toEqual({ state: 'blocked', synced: 0, remaining: 2 });
+      expect(snapshotCalls).toHaveLength(0);
+
+      // Seed a pending item + 401-blocked item and fire visibilitychange while a non-resuming worker replay is in-flight.
+      memory.stores.get('outbox')!.clear();
+      await enqueueOfflineMutation('admin', {
+        articleId: 'article-1',
+        type: 'read',
+        queuedAt: 7_000,
+      });
+      await enqueueOfflineMutation('admin', {
+        articleId: 'article-2',
+        type: 'save',
+        queuedAt: 7_100,
+        blockedStatus: 401,
+      });
+
+      sessionActive = true;
+      for (const listener of swListeners) {
+        listener(
+          new MessageEvent('message', {
+            data: { type: 'FEED_ME_MAYBE_REPLAY_OUTBOX', scope: 'admin' },
+          }),
+        );
+      }
+      visibilityState = 'visible';
+      for (const fn of docListeners.get('visibilitychange') ?? []) {
+        fn(new Event('visibilitychange'));
+      }
+
+      await vi.waitFor(async () => {
+        expect(await getOfflineMutations('admin')).toEqual([]);
+      });
+      expect(results.at(-1)).toEqual({
+        state: 'idle',
+        synced: 2,
+        remaining: 0,
+      });
+      expect(snapshotCalls.length).toBeGreaterThanOrEqual(1);
+      dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

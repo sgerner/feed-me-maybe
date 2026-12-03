@@ -258,7 +258,7 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       expect(issuedCsrf).toBeTruthy();
       expect(issuedCsrf).not.toBe('pre-login-csrf');
 
-      // 2. POST /login form redirect rotates pre-existing CSRF cookie
+      // 2. POST /login form redirect rotates pre-existing CSRF cookie (and issues one when absent)
       const formLoginUrl = new URL('http://localhost/login');
       const formLoginCookies = createMockCookies({
         'feed-me-maybe-csrf': 'pre-form-csrf',
@@ -282,6 +282,26 @@ describe('hooks.server handle auth and CSRF cookies', () => {
         .filter((h) => h.startsWith('feed-me-maybe-csrf='));
       expect(formCsrfHeaders).toHaveLength(1);
       expect(formCsrfHeaders[0]).not.toContain('pre-form-csrf');
+
+      const freshFormCookies = createMockCookies();
+      const freshFormRedirectRes = await handle({
+        event: {
+          cookies: freshFormCookies,
+          locals: {},
+          request: new Request(formLoginUrl, { method: 'POST' }),
+          url: formLoginUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          new Response(null, {
+            status: 303,
+            headers: { Location: '/saved' },
+          }),
+      });
+      expect(
+        freshFormRedirectRes.headers
+          .getSetCookie()
+          .filter((h) => h.startsWith('feed-me-maybe-csrf=')),
+      ).toHaveLength(1);
 
       // 3. POST /api/logout with missing CSRF cookie stages a fresh CSRF cookie on 403, then clears both cookies on retry
       const logoutUrl = new URL('http://localhost/api/logout');

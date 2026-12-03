@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { OfflineReplayResult } from '#lib/offline/types.ts';
 
 const mocks = vi.hoisted(() => ({
   goto: vi.fn(async () => undefined),
@@ -6,16 +7,18 @@ const mocks = vi.hoisted(() => ({
   addToast: vi.fn(),
   clearOfflinePrivateData: vi.fn(async () => undefined),
   getOfflineMutations: vi.fn(async () => []),
-  replayOfflineMutations: vi.fn(async () => ({
-    state: 'idle' as const,
-    synced: 0,
-    retried: 0,
-    blocked: 0,
-    conflicts: 0,
-    remaining: 0,
-    nextAttemptAt: null,
-    lastError: null,
-  })),
+  replayOfflineMutations: vi.fn<() => Promise<OfflineReplayResult>>(
+    async () => ({
+      state: 'idle',
+      synced: 0,
+      retried: 0,
+      blocked: 0,
+      conflicts: 0,
+      remaining: 0,
+      nextAttemptAt: null,
+      lastError: null,
+    }),
+  ),
 }));
 
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
@@ -147,6 +150,71 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
     const completed = await performLogout({ scope: 'admin' });
 
     expect(completed).toBe(true);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith('/api/logout', {
+      method: 'POST',
+    });
+    expect(mocks.clearOfflinePrivateData).toHaveBeenCalledOnce();
+  });
+
+  it('guards mid-flush 401 auth loss during performLogout so remaining blocked mutations are preserved unless confirmed', async () => {
+    const m1 = { id: 'm-1', state: 'pending' };
+    const m2Blocked = { id: 'm-2', state: 'blocked', blockedStatus: 401 };
+    const m3Pending = { id: 'm-3', state: 'pending' };
+    const onAborted = vi.fn();
+
+    mocks.getOfflineMutations
+      .mockResolvedValueOnce([m1 as never, m3Pending as never])
+      .mockResolvedValueOnce([m2Blocked as never, m3Pending as never]);
+    mocks.replayOfflineMutations.mockResolvedValueOnce({
+      state: 'blocked',
+      synced: 1,
+      retried: 0,
+      blocked: 1,
+      conflicts: 0,
+      remaining: 2,
+      nextAttemptAt: null,
+      lastError: 'Unauthorized',
+    });
+
+    const confirmAbort = vi.fn(() => false);
+    const aborted = await performLogout({
+      scope: 'admin',
+      confirmUnsynced: confirmAbort,
+      onAborted,
+    });
+
+    expect(aborted).toBe(false);
+    expect(mocks.replayOfflineMutations).toHaveBeenCalledWith('admin');
+    expect(confirmAbort).toHaveBeenCalledWith(2);
+    expect(onAborted).toHaveBeenCalledOnce();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.clearOfflinePrivateData).not.toHaveBeenCalled();
+
+    mocks.getOfflineMutations
+      .mockResolvedValueOnce([m2Blocked as never, m3Pending as never])
+      .mockResolvedValueOnce([m2Blocked as never, m3Pending as never]);
+    mocks.replayOfflineMutations.mockResolvedValueOnce({
+      state: 'blocked',
+      synced: 0,
+      retried: 0,
+      blocked: 1,
+      conflicts: 0,
+      remaining: 2,
+      nextAttemptAt: null,
+      lastError: 'Unauthorized',
+    });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true }, { status: 200 }),
+    );
+    const confirmProceed = vi.fn(() => true);
+
+    const forceLoggedOut = await performLogout({
+      scope: 'admin',
+      confirmUnsynced: confirmProceed,
+    });
+
+    expect(forceLoggedOut).toBe(true);
+    expect(confirmProceed).toHaveBeenCalledWith(2);
     expect(mocks.fetchWithCsrf).toHaveBeenCalledWith('/api/logout', {
       method: 'POST',
     });

@@ -210,13 +210,18 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   const response = await resolve(event);
   if (
-    existingCsrfCookie &&
     event.url.pathname === '/login' &&
     event.request.method === 'POST' &&
     response.status >= 300 &&
-    response.status < 400
+    response.status < 400 &&
+    !response.headers
+      .getSetCookie()
+      .some((header) => header.startsWith(`${CSRF_COOKIE_NAME}=`))
   ) {
-    const rotatedCsrf = setCsrfCookie(createCsrfToken(), event);
+    const rotatedCsrf = setCsrfCookie(
+      existingCsrfCookie ? createCsrfToken() : csrfToken,
+      event,
+    );
     try {
       response.headers.append('Set-Cookie', rotatedCsrf);
       return response;

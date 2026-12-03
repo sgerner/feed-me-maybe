@@ -1,4 +1,8 @@
-import { replayOfflineMutations, requestOfflineBackgroundSync } from './outbox';
+import {
+  isOfflineQueueDrained,
+  replayOfflineMutations,
+  requestOfflineBackgroundSync,
+} from './outbox';
 import { refreshOfflineArticleBodies } from './store';
 import type { OfflineReplayResult } from './types';
 
@@ -8,13 +12,16 @@ export function installOfflineSync(
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
 
+  let disposed = false;
   let replaying = false;
+  let queuedReplay: { forceSnapshot: boolean; resumeAuth: boolean } | undefined;
+  let pendingSnapshotForce = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSnapshotRefreshAt = 0;
   let snapshotRefresh: Promise<boolean> | undefined;
 
   const refreshSnapshot = (force = false) => {
-    if (navigator.onLine === false || snapshotRefresh) return;
+    if (disposed || navigator.onLine === false || snapshotRefresh) return;
     const now = Date.now();
     if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) return;
     lastSnapshotRefreshAt = now;
@@ -32,6 +39,7 @@ export function installOfflineSync(
   const scheduleRetry = (result: OfflineReplayResult) => {
     clearRetryTimer();
     if (
+      disposed ||
       !result.nextAttemptAt ||
       navigator.onLine === false ||
       document.visibilityState === 'hidden'
@@ -49,13 +57,21 @@ export function installOfflineSync(
   ) => {
     const { forceSnapshot = false, resumeAuth = false } = replayOptions;
     if (
-      replaying ||
+      disposed ||
       navigator.onLine === false ||
       document.visibilityState === 'hidden'
     ) {
       return;
     }
+    if (replaying) {
+      queuedReplay = {
+        forceSnapshot: Boolean(queuedReplay?.forceSnapshot || forceSnapshot),
+        resumeAuth: Boolean(queuedReplay?.resumeAuth || resumeAuth),
+      };
+      return;
+    }
     replaying = true;
+    pendingSnapshotForce = pendingSnapshotForce || forceSnapshot;
     clearRetryTimer();
     void (async () => {
       try {
@@ -63,13 +79,22 @@ export function installOfflineSync(
         const result = await replayOfflineMutations(userScope, {
           resumeUnauthorized: resumeAuth,
         });
+        if (disposed) return;
         options.onReplay?.(result);
         scheduleRetry(result);
-        if (result.state !== 'blocked') {
-          refreshSnapshot(forceSnapshot || result.synced > 0);
+        if (isOfflineQueueDrained(result)) {
+          const forceRefresh =
+            pendingSnapshotForce || result.synced > 0 || result.conflicts > 0;
+          pendingSnapshotForce = false;
+          refreshSnapshot(forceRefresh);
         }
       } finally {
         replaying = false;
+        if (!disposed && queuedReplay) {
+          const nextReplay = queuedReplay;
+          queuedReplay = undefined;
+          replay(nextReplay);
+        }
       }
     })().catch(() => {
       replaying = false;
@@ -99,6 +124,12 @@ export function installOfflineSync(
     ) {
       options.onReplay?.(message.result);
       scheduleRetry(message.result);
+      if (
+        isOfflineQueueDrained(message.result) &&
+        (message.result.synced > 0 || message.result.conflicts > 0)
+      ) {
+        refreshSnapshot(true);
+      }
       return;
     }
     if (
@@ -116,6 +147,8 @@ export function installOfflineSync(
   void requestOfflineBackgroundSync(userScope);
 
   return () => {
+    disposed = true;
+    queuedReplay = undefined;
     window.removeEventListener('online', handleOnline);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
