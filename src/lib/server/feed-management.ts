@@ -1,4 +1,7 @@
-import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  normalizeFeedInputUrl,
+  normalizeFeedSourceUrl,
+} from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
@@ -25,7 +28,7 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
-const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
+export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
@@ -91,6 +94,8 @@ function parsePollInterval(
     Math.max(MIN_POLL_INTERVAL_MINS, Math.floor(parsed)),
   );
 }
+
+export { normalizeFeedInputUrl };
 
 export function normalizeFeedUrl(value: string): string {
   return normalizeFeedSourceUrl(value);
@@ -280,34 +285,45 @@ export function cancelActiveFetchLogsForFeeds(
   db = getDb(),
 ): number {
   if (feedIds.length === 0) return 0;
-  const placeholders = feedIds.map(() => '?').join(', ');
+  const serializedFeedIds = JSON.stringify(feedIds);
   const canceled = db
     .prepare(
       `
         UPDATE feed_fetch_logs
         SET status = 'canceled',
             completed_at = COALESCE(completed_at, ?)
-        WHERE feed_id IN (${placeholders})
+        WHERE feed_id IN (SELECT value FROM json_each(?))
           AND status IN ('pending', 'fetching')
       `,
     )
-    .run(now, ...feedIds).changes;
+    .run(now, serializedFeedIds).changes;
   db.prepare(
     `
       UPDATE feeds
       SET last_fetch_status = CASE
             WHEN COALESCE(error_count, 0) > 0 THEN 'error'
-            WHEN EXISTS (
-              SELECT 1 FROM feed_fetch_logs l
-              WHERE l.feed_id = feeds.id AND l.status = 'success'
-            ) OR last_fetch_at IS NOT NULL THEN 'success'
-            ELSE 'never'
+            ELSE COALESCE(
+              (
+                SELECT l.status FROM feed_fetch_logs l
+                WHERE l.feed_id = feeds.id
+                  AND l.status IN ('success', 'error')
+                ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
+                LIMIT 1
+              ),
+              CASE
+                WHEN last_fetch_at IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM feed_fetch_logs l_any
+                  WHERE l_any.feed_id = feeds.id
+                ) THEN 'success'
+                ELSE 'never'
+              END
+            )
           END,
           updated_at = ?
-      WHERE id IN (${placeholders})
-        AND last_fetch_status = 'fetching'
+      WHERE id IN (SELECT value FROM json_each(?))
+        AND last_fetch_status IN ('pending', 'fetching')
     `,
-  ).run(now, ...feedIds);
+  ).run(now, serializedFeedIds);
   return canceled;
 }
 
@@ -583,23 +599,48 @@ export type DiscoveredFeedCandidate = {
   mimeType?: string;
   siteUrl?: string;
   description?: string;
+  useProxy: boolean;
+  autoEnabledProxy: boolean;
+  hasStreamTitle: boolean;
   fetchResult: FetchResult;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
   /^(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json(?:\s*feed)?|xml|feed)$/i;
 
+export function isGenericFeedFormatLabel(value: string): boolean {
+  return GENERIC_FEED_FORMAT_LABEL.test(value.trim());
+}
+
 function resolveDiscoveredCandidateTitle(
   linkTitle: unknown,
   feedTitle: unknown,
   fallbackUrl: string,
-): string {
+): { title: string; hasStreamTitle: boolean } {
   const trimmedLinkTitle = coerceText(linkTitle);
   const trimmedFeedTitle = coerceText(feedTitle);
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
-    return trimmedLinkTitle;
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: trimmedLinkTitle !== trimmedFeedTitle,
+    };
   }
-  return trimmedFeedTitle || trimmedLinkTitle || fallbackUrl;
+  if (trimmedFeedTitle) {
+    return {
+      title: trimmedFeedTitle,
+      hasStreamTitle: false,
+    };
+  }
+  if (trimmedLinkTitle) {
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: false,
+    };
+  }
+  return {
+    title: fallbackUrl,
+    hasStreamTitle: false,
+  };
 }
 
 export type DiscoveredFeedSource =
@@ -628,12 +669,14 @@ export async function discoverAndValidateFeedSource(input: {
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
+  discover?: boolean;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
+    discover = true,
   } = input;
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
@@ -702,13 +745,16 @@ export async function discoverAndValidateFeedSource(input: {
     !useProxy && allowProxyFallback && proxyBaseUrl,
   );
   let result = await fetchFeed(url, {
-    discover: true,
+    discover,
     proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
-    deadline: canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    fallbackProxyBaseUrl:
+      discover && canFallbackToProxy ? proxyBaseUrl : undefined,
+    deadline:
+      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
-      discover: true,
+      discover,
       proxyBaseUrl,
       deadline: nextAttemptDeadline(),
     });
@@ -736,18 +782,22 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const resolvedTitle = resolveDiscoveredCandidateTitle(
+        entry.linkTitle,
+        entry.fetchResult.title,
+        candidateUrl,
+      );
       candidates.push({
         url: candidateUrl,
-        title: resolveDiscoveredCandidateTitle(
-          entry.linkTitle,
-          entry.fetchResult.title,
-          candidateUrl,
-        ),
+        title: resolvedTitle.title,
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
         description: coerceText(entry.fetchResult.description) || undefined,
+        useProxy: Boolean(useProxy || entry.useProxy),
+        autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
+        hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
       });
     }
@@ -763,6 +813,9 @@ export async function discoverAndValidateFeedSource(input: {
         type: format,
         siteUrl: result.link,
         description: coerceText(result.description) || undefined,
+        useProxy,
+        autoEnabledProxy,
+        hasStreamTitle: false,
         fetchResult: result,
       },
     ];
@@ -775,11 +828,13 @@ export async function discoverAndValidateFeedSource(input: {
     sourceType: 'rss',
     normalizedUrl: primary.url,
     sourceMetadata: '{}',
-    useProxy,
-    autoEnabledProxy,
+    useProxy: primary.useProxy,
+    autoEnabledProxy: primary.autoEnabledProxy,
     fetchResult: primary.fetchResult,
-    defaultTitle:
-      primaryFeedTitle || (primary.title !== primary.url ? primary.title : ''),
+    defaultTitle: primary.hasStreamTitle
+      ? primary.title
+      : primaryFeedTitle ||
+        (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
   };

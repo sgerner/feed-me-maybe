@@ -112,7 +112,7 @@ export function pruneOperationalHistory(now: number): void {
                )
                AND EXISTS (
                  SELECT 1 FROM articles a
-                 WHERE a.id = CASE
+                 WHERE +a.id = CASE
                    WHEN json_valid(jobs.payload) = 1
                    THEN json_extract(jobs.payload, '$.articleId')
                  END
