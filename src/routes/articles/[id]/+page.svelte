@@ -1625,7 +1625,7 @@
     const buttons: HTMLButtonElement[] = [];
 
     for (const image of content.querySelectorAll('img')) {
-      const anchor = image.closest('a');
+      const anchor = image.closest<HTMLAnchorElement>('a[href]');
       const index = findArticleImageIndex(
         images,
         image,
@@ -1640,7 +1640,7 @@
       }
 
       const wrapperTarget = picture ?? image;
-      if (wrapperTarget.closest('a, button') || index < 0) continue;
+      if (wrapperTarget.closest('a[href], button') || index < 0) continue;
 
       const button = document.createElement('button');
       button.type = 'button';
@@ -1664,7 +1664,7 @@
     const onResize = () => {
       for (const image of content.querySelectorAll('picture img')) {
         if (!(image instanceof HTMLImageElement)) continue;
-        const anchor = image.closest('a');
+        const anchor = image.closest<HTMLAnchorElement>('a[href]');
         const index = findArticleImageIndex(
           images,
           image,
@@ -2187,7 +2187,7 @@
         return;
       }
       const target = event.target instanceof Element ? event.target : null;
-      const anchor = target?.closest('a');
+      const anchor = target?.closest<HTMLAnchorElement>('a[href]');
       if (!anchor || anchor.closest('[aria-label="Table of contents"]')) return;
 
       if (anchor.getAttribute('data-image-link') === 'true') {

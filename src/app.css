@@ -51,7 +51,16 @@ body {
   background: color-mix(in oklch, var(--color-primary-300) 80%, transparent);
 }
 
-:where(a, button, summary, input, select, textarea, [tabindex]):focus-visible {
+:where(
+  a,
+  button,
+  summary,
+  input,
+  select,
+  textarea,
+  [tabindex],
+  [aria-disabled='true']
+):focus-visible {
   outline: 2px solid var(--fmm-focus-ring);
   outline-offset: 3px;
 }
@@ -75,8 +84,51 @@ body {
   transform: translateY(0);
 }
 
-:where(button, input, select, textarea):is(:disabled, [aria-disabled='true']) {
+:where(button, input, select, textarea):disabled,
+:where(
+  a,
+  button,
+  input,
+  select,
+  textarea,
+  [role='button']
+)[aria-disabled='true'] {
   cursor: not-allowed;
+  box-shadow: none;
+}
+
+:where(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    [role='button']
+  )[aria-disabled='true']:hover {
+  filter: none;
+}
+
+:where(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    [role='button']
+  )[aria-disabled='true']:not(:focus-visible):not(:has(.opacity-65)) {
+  opacity: 0.65;
+}
+
+:where(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    [role='button']
+  )[aria-disabled='true']:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: 3px;
 }
 
 .btn[aria-disabled='true']:hover {
@@ -331,6 +383,10 @@ body {
 
 .card-action-btn:is(:disabled, [aria-disabled='true']) {
   cursor: not-allowed;
+}
+
+.card-action-btn:disabled,
+.card-action-btn[aria-disabled='true']:not(:focus-visible) {
   opacity: 0.45;
 }
 
@@ -438,14 +494,14 @@ body {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .nav-item:hover {
+  .nav-item:hover:not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-surface-100) 6%, transparent);
     color: var(--color-surface-50);
     transform: translate3d(2px, 0, 0);
   }
 }
 
-.nav-item:active {
+.nav-item:active:not([aria-disabled='true']) {
   transform: scale(0.985);
 }
 
@@ -727,6 +783,10 @@ body:has(.reader-action-bar-tts) {
 
 .reader-bar-btn:is(:disabled, [aria-disabled='true']) {
   cursor: not-allowed;
+}
+
+.reader-bar-btn:disabled,
+.reader-bar-btn[aria-disabled='true']:not(:focus-visible) {
   opacity: 0.45;
 }
 
@@ -1153,6 +1213,10 @@ main {
       transparent
     )
     transparent;
+}
+
+main:focus-visible {
+  outline-offset: -2px;
 }
 
 /* ── Gradient Text ── */

@@ -22,7 +22,7 @@ import {
 } from './types';
 import {
   activateOfflineUser,
-  applyMutationToCachedArticle,
+  applyMutationsToCachedArticles,
   getOfflineGlobalSettings,
   refreshOfflineArticleBodies,
 } from './store';
@@ -511,47 +511,71 @@ export function buildInteractionRequest(
   };
 }
 
-export async function enqueueOfflineMutation(
+export interface OfflineMutationInput {
+  articleId: string;
+  type: OfflineMutationType;
+  idempotencyKey?: string;
+  queuedAt?: number;
+  visibleArticleIds?: string[];
+  hideOnOpen?: boolean;
+  articleSnapshot?: OfflineArticle;
+}
+
+export async function enqueueOfflineMutations(
   userScope: string,
-  input: {
-    articleId: string;
-    type: OfflineMutationType;
-    idempotencyKey?: string;
-    queuedAt?: number;
-    visibleArticleIds?: string[];
-    hideOnOpen?: boolean;
-    articleSnapshot?: OfflineArticle;
-  },
-): Promise<OfflineMutation> {
+  inputs: ReadonlyArray<OfflineMutationInput>,
+): Promise<OfflineMutation[]> {
+  if (inputs.length === 0) return [];
   const normalizedScope = normalizeOfflineScope(userScope);
   return withOutboxLock(normalizedScope, async () => {
     const scope = await activateOfflineUser(userScope);
-    const articleId = input.articleId.trim();
-    if (!articleId) throw new Error('An article id is required');
+    const needsDefaultHideOnOpen = inputs.some(
+      (input) => input.type === 'open' && input.hideOnOpen === undefined,
+    );
+    const defaultHideOnOpen = needsDefaultHideOnOpen
+      ? (await getOfflineGlobalSettings(scope)).hideOnOpen
+      : undefined;
 
-    const effectiveHideOnOpen =
-      input.type === 'open'
-        ? (input.hideOnOpen ??
-          (await getOfflineGlobalSettings(scope)).hideOnOpen)
-        : input.hideOnOpen;
+    const normalizedInputs = inputs.map((input) => {
+      const articleId = input.articleId.trim();
+      if (!articleId) throw new Error('An article id is required');
+      const effectiveHideOnOpen =
+        input.type === 'open'
+          ? (input.hideOnOpen ?? defaultHideOnOpen)
+          : input.hideOnOpen;
+      return {
+        articleId,
+        type: input.type,
+        idempotencyKey: input.idempotencyKey,
+        queuedAt: input.queuedAt ?? Date.now(),
+        visibleArticleIds: normalizeVisibleArticleIds(input.visibleArticleIds),
+        hideOnOpen: effectiveHideOnOpen,
+        articleSnapshot: input.articleSnapshot,
+      };
+    });
 
     const existing = await getScopedMutations(scope);
-    const nextSequence =
-      Math.max(
-        Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
-        ...existing.map((mutation) => mutation.sequence),
-      ) + 1;
-    const mutation = buildMutation(
-      scope,
-      articleId,
-      input.type,
-      nextSequence,
-      input.queuedAt ?? Date.now(),
-      normalizeVisibleArticleIds(input.visibleArticleIds),
-      effectiveHideOnOpen,
-      input.idempotencyKey,
+    let nextSequence = Math.max(
+      Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+      ...existing.map((mutation) => mutation.sequence),
     );
-    const next = coalesceMutations([...existing, mutation]);
+    const built: OfflineMutation[] = [];
+    for (const item of normalizedInputs) {
+      nextSequence += 1;
+      built.push(
+        buildMutation(
+          scope,
+          item.articleId,
+          item.type,
+          nextSequence,
+          item.queuedAt,
+          item.visibleArticleIds,
+          item.hideOnOpen,
+          item.idempotencyKey,
+        ),
+      );
+    }
+    const next = coalesceMutations([...existing, ...built]);
     const nextKeys = new Set(next.map((item) => item.id));
     const removed = existing
       .filter((item) => !nextKeys.has(item.id))
@@ -559,14 +583,29 @@ export async function enqueueOfflineMutation(
 
     await replaceRecords('outbox', next, removed);
     await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
-    await applyMutationToCachedArticle(scope, articleId, input.type, {
-      hideOnOpen: effectiveHideOnOpen,
-      fallbackArticle: input.articleSnapshot,
-    });
+    await applyMutationsToCachedArticles(
+      scope,
+      normalizedInputs.map(
+        ({ articleId, type, hideOnOpen, articleSnapshot }) => ({
+          articleId,
+          type,
+          hideOnOpen,
+          fallbackArticle: articleSnapshot,
+        }),
+      ),
+    );
     emitOutboxChange(scope, next);
     void requestOfflineBackgroundSync(scope);
-    return mutation;
+    return built;
   });
+}
+
+export async function enqueueOfflineMutation(
+  userScope: string,
+  input: OfflineMutationInput,
+): Promise<OfflineMutation> {
+  const [mutation] = await enqueueOfflineMutations(userScope, [input]);
+  return mutation;
 }
 
 export async function clearSupersededOfflineMutations(
@@ -870,18 +909,16 @@ export async function retryBlockedOfflineMutations(
     );
     if (requeued.length > 0) {
       await putRecords('outbox', requeued);
-      for (const mutation of requeued) {
-        await applyMutationToCachedArticle(
-          scope,
-          mutation.articleId,
-          mutation.type,
-          {
-            ...(typeof mutation.hideOnOpen === 'boolean'
-              ? { hideOnOpen: mutation.hideOnOpen }
-              : {}),
-          },
-        );
-      }
+      await applyMutationsToCachedArticles(
+        scope,
+        requeued.map((mutation) => ({
+          articleId: mutation.articleId,
+          type: mutation.type,
+          ...(typeof mutation.hideOnOpen === 'boolean'
+            ? { hideOnOpen: mutation.hideOnOpen }
+            : {}),
+        })),
+      );
       emitOutboxChange(scope, nextMutations);
     }
     return replayScopedMutations(scope, { ...options, now });
