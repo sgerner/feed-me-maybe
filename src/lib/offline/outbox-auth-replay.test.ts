@@ -291,4 +291,118 @@ describe('offline outbox 401 re-authentication replay', () => {
       }),
     ]);
   });
+
+  it('retries rotated CSRF 403 once and preserves strict FIFO across 401 auth failure and sign-in in installOfflineSync', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'csrf-auth-1',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+    await enqueueOfflineMutation('admin', {
+      articleId: 'csrf-auth-2',
+      type: 'read',
+      queuedAt: 2_000,
+    });
+
+    const docListeners = new Map<string, Set<EventListener>>();
+    let cookieJar = 'feed-me-maybe-csrf=old-csrf';
+    let visibilityState: 'visible' | 'hidden' = 'visible';
+    let authenticated = false;
+    const seen: string[] = [];
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('document', {
+      get cookie() {
+        return cookieJar;
+      },
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: (type: string, cb: EventListener) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: EventListener) => {
+        docListeners.get(type)?.delete(cb);
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('/api/offline/articles')) {
+          return Response.json({ articles: [], savedArticles: [] });
+        }
+        const headers = new Headers(init?.headers);
+        const csrf = headers.get('x-csrf-token');
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+        };
+        seen.push(`${body.articleId}:${csrf}`);
+        if (!authenticated) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (csrf === 'old-csrf') {
+          cookieJar = 'feed-me-maybe-csrf=fresh-csrf';
+          return new Response('CSRF mismatch', { status: 403 });
+        }
+        return Response.json({ success: true });
+      }),
+    );
+
+    const replayResults: Array<{
+      state: string;
+      synced: number;
+      remaining: number;
+    }> = [];
+    const stop = installOfflineSync('admin', {
+      onReplay: (result) => {
+        replayResults.push({
+          state: result.state,
+          synced: result.synced,
+          remaining: result.remaining,
+        });
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(replayResults).toHaveLength(1);
+    });
+    expect(replayResults[0]).toEqual({
+      state: 'blocked',
+      synced: 0,
+      remaining: 2,
+    });
+    expect(seen).toEqual(['csrf-auth-1:old-csrf']);
+
+    // Simulate signing in and returning to the tab
+    authenticated = true;
+    visibilityState = 'hidden';
+    for (const cb of docListeners.get('visibilitychange') ?? []) {
+      cb(new Event('visibilitychange'));
+    }
+    visibilityState = 'visible';
+    for (const cb of docListeners.get('visibilitychange') ?? []) {
+      cb(new Event('visibilitychange'));
+    }
+
+    await vi.waitFor(() => {
+      expect(replayResults).toHaveLength(2);
+    });
+    expect(replayResults[1]).toEqual({
+      state: 'idle',
+      synced: 2,
+      remaining: 0,
+    });
+    expect(seen).toEqual([
+      'csrf-auth-1:old-csrf',
+      'csrf-auth-1:old-csrf',
+      'csrf-auth-1:fresh-csrf',
+      'csrf-auth-2:fresh-csrf',
+    ]);
+    stop();
+  });
 });

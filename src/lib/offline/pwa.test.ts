@@ -760,6 +760,7 @@ describe('offline PWA contract', () => {
       origin?: string;
       onLine?: boolean;
       scope?: string | null;
+      cookie?: string;
       articles?: Array<Record<string, unknown>>;
       fetchImpl?: typeof fetch;
     }
@@ -840,6 +841,20 @@ describe('offline PWA contract', () => {
           }
           return document.body;
         },
+      });
+
+      let cookieJar = options.cookie ?? '';
+      let visibilityState: 'visible' | 'hidden' = 'visible';
+      Object.defineProperty(document, 'cookie', {
+        configurable: true,
+        get: () => cookieJar,
+        set: (value: string) => {
+          cookieJar = value;
+        },
+      });
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => visibilityState,
       });
 
       const metaStore = new Map<string, Record<string, unknown>>();
@@ -1065,6 +1080,13 @@ describe('offline PWA contract', () => {
         articleStore,
         outboxStore,
         flush,
+        setCookie: (next: string) => {
+          cookieJar = next;
+        },
+        setVisibilityState: (next: 'visible' | 'hidden') => {
+          visibilityState = next;
+          document.dispatchEvent(new LinkedomEvent('visibilitychange'));
+        },
         getLastFocusOptions: () => lastFocusOptions,
       };
     }
@@ -1704,6 +1726,131 @@ describe('offline PWA contract', () => {
           /^offline-idempotency-\d+-[a-z0-9]+$/,
         );
       }
+    });
+
+    it('attaches CSRF header, retries once on 403 CSRF rotation, halts FIFO on head-of-line 401, and replays after sign-in', async () => {
+      let signedIn = false;
+      const seenCalls: Array<{
+        articleId: string;
+        type: string;
+        csrfHeader: string | null;
+        idempotencyKey: string | null;
+      }> = [];
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        cookie: 'feed-me-maybe-csrf=stale-csrf-token',
+        articles: [
+          { id: 'fifo-1', title: 'First Queued', offline_rank_score: 30 },
+          { id: 'fifo-2', title: 'Second Queued', offline_rank_score: 20 },
+          { id: 'fifo-3', title: 'Third Queued', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (_input, init) => {
+          const headers =
+            init?.headers && typeof init.headers === 'object'
+              ? (init.headers as Record<string, string>)
+              : {};
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+          };
+          const csrfHeader = headers['x-csrf-token'] ?? null;
+          seenCalls.push({
+            articleId: body.articleId,
+            type: body.type,
+            csrfHeader,
+            idempotencyKey: headers['X-Offline-Idempotency-Key'] ?? null,
+          });
+          if (!signedIn) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          if (csrfHeader === 'stale-csrf-token') {
+            env.setCookie('feed-me-maybe-csrf=rotated-csrf-token');
+            return new Response('CSRF token mismatch', { status: 403 });
+          }
+          return Response.json({ success: true });
+        },
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      (
+        cards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      expect(env.outboxStore.size).toBe(2);
+
+      // 1. Reconnect while session is expired: head-of-line 401 halts FIFO immediately without sending fifo-2
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls.map((call) => call.articleId)).toEqual(['fifo-1']);
+      expect(seenCalls[0]?.csrfHeader).toBe('stale-csrf-token');
+      const blockedOutbox = Array.from(env.outboxStore.values()).sort(
+        (a, b) => Number(a.sequence) - Number(b.sequence),
+      );
+      expect(blockedOutbox).toMatchObject([
+        {
+          articleId: 'fifo-1',
+          type: 'read',
+          state: 'blocked',
+          blockedStatus: 401,
+        },
+        {
+          articleId: 'fifo-2',
+          type: 'save',
+          state: 'pending',
+        },
+      ]);
+      expect(env.document.getElementById('status')?.textContent).toBe(
+        'Some offline actions need attention. Reload online to review.',
+      );
+
+      // Queuing a third action while 401-blocked does not bypass head-of-line fifo-1
+      (
+        cards[2].querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      await env.flush();
+      expect(seenCalls.map((call) => call.articleId)).toEqual(['fifo-1']);
+      expect(env.outboxStore.size).toBe(3);
+
+      // 2. User signs in on another tab and returns (visibilitychange -> visible):
+      // fifo-1 encounters 403 CSRF rotation, retries once with rotated token, and fifo-1..fifo-3 drain in strict FIFO order
+      signedIn = true;
+      env.setVisibilityState('hidden');
+      env.setVisibilityState('visible');
+      await env.flush();
+      await env.flush();
+      await env.flush();
+
+      expect(
+        seenCalls.map((call) => `${call.articleId}:${call.csrfHeader}`),
+      ).toEqual([
+        'fifo-1:stale-csrf-token',
+        'fifo-1:stale-csrf-token',
+        'fifo-1:rotated-csrf-token',
+        'fifo-2:rotated-csrf-token',
+        'fifo-3:rotated-csrf-token',
+      ]);
+      expect(seenCalls[1]?.idempotencyKey).toBe(seenCalls[0]?.idempotencyKey);
+      expect(seenCalls[2]?.idempotencyKey).toBe(seenCalls[0]?.idempotencyKey);
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.document.getElementById('status')?.textContent).toContain(
+        '3 offline actions synced.',
+      );
     });
   });
 });

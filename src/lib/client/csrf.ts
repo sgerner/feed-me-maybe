@@ -7,7 +7,9 @@ const CSRF_HEADER_NAME = 'x-csrf-token';
  * and installed PWAs consistent when Origin is omitted.
  */
 export function getCsrfToken(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
+    return null;
+  }
 
   const prefix = `${CSRF_COOKIE_NAME}=`;
   const cookie = document.cookie

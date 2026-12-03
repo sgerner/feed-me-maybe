@@ -31,6 +31,19 @@
   /** @type {string | null} */
   let activeScope = null;
   let syncedSinceOnline = 0;
+  let retryExpiredSession = true;
+  let sawBlockedReplay = false;
+  /** @type {Promise<OfflineReplayResult>} */
+  let directReplayQueue = Promise.resolve({
+    state: 'idle',
+    synced: 0,
+    retried: 0,
+    blocked: 0,
+    conflicts: 0,
+    remaining: 0,
+    nextAttemptAt: null,
+    lastError: null,
+  });
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let retryTimer;
 
@@ -38,6 +51,29 @@
     if (retryTimer !== undefined) clearTimeout(retryTimer);
     retryTimer = undefined;
   };
+
+  /**
+   * @returns {string | null}
+   */
+  function getCsrfToken() {
+    if (
+      typeof document === 'undefined' ||
+      typeof document.cookie !== 'string'
+    ) {
+      return null;
+    }
+    const prefix = 'feed-me-maybe-csrf=';
+    const cookie = document.cookie
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(prefix));
+    if (!cookie) return null;
+    try {
+      return decodeURIComponent(cookie.slice(prefix.length));
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * @param {Element | null | undefined} activeElement
@@ -233,9 +269,14 @@
   /**
    * @param {IDBDatabase | null} database
    * @param {string | null} scope
+   * @param {boolean} [retryUnauthorized]
    * @returns {Promise<number>}
    */
-  function prepareOutboxForOnlineReplay(database, scope) {
+  function prepareOutboxForOnlineReplay(
+    database,
+    scope,
+    retryUnauthorized = false,
+  ) {
     return new Promise((resolve) => {
       if (
         !database ||
@@ -254,6 +295,21 @@
         for (const item of req.result || []) {
           if (item.scope !== scope) continue;
           if (
+            retryUnauthorized &&
+            item.state === 'blocked' &&
+            item.blockedStatus === 401
+          ) {
+            pendingCount += 1;
+            store.put({
+              ...item,
+              attempts: 0,
+              state: 'pending',
+              processingAt: undefined,
+              nextAttemptAt: now,
+              lastError: undefined,
+              blockedStatus: undefined,
+            });
+          } else if (
             item.state === 'processing' &&
             (item.processingAt || 0) + processingLeaseMs <= now
           ) {
@@ -300,6 +356,53 @@
   }
 
   /**
+   * @param {OfflineMutation} mutation
+   * @returns {Promise<Response>}
+   */
+  async function postInteractionWithCsrf(mutation) {
+    const body = JSON.stringify({
+      articleId: mutation.articleId,
+      type: mutation.type,
+      queuedAt: mutation.queuedAt,
+      ...(Array.isArray(mutation.visibleArticleIds) &&
+      mutation.visibleArticleIds.length
+        ? { visibleArticleIds: mutation.visibleArticleIds }
+        : {}),
+      ...(mutation.type === 'open' && typeof mutation.hideOnOpen === 'boolean'
+        ? { hideOnOpen: mutation.hideOnOpen }
+        : {}),
+    });
+    const sendAttempt = (/** @type {string | null} */ csrfToken) =>
+      fetch('/api/interactions', {
+        method: 'POST',
+        credentials: 'include',
+        ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? { signal: AbortSignal.timeout(15_000) }
+          : {}),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Offline-Mutation-Id': mutation.id,
+          'X-Offline-Idempotency-Key': mutation.idempotencyKey,
+          'X-Offline-Protocol': cacheVersion,
+          'X-Offline-Queued-At': String(mutation.queuedAt),
+          ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
+        },
+        body,
+      });
+
+    const initialToken = getCsrfToken();
+    const response = await sendAttempt(initialToken);
+    if (response.status !== 403) {
+      return response;
+    }
+    const refreshedToken = getCsrfToken();
+    if (!refreshedToken || refreshedToken === initialToken) {
+      return response;
+    }
+    return sendAttempt(refreshedToken);
+  }
+
+  /**
    * @param {IDBDatabase | null} database
    * @param {string | null} scope
    * @returns {Promise<OfflineReplayResult>}
@@ -324,175 +427,181 @@
         };
         return emptyResult;
       }
-      const all = /** @type {OfflineMutation[]} */ (
-        await new Promise((resolve) => {
-          const tx = database.transaction('outbox', 'readonly');
-          const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
-            tx.objectStore('outbox').getAll()
-          );
-          tx.oncomplete = () =>
-            resolve(
-              (req.result || [])
-                .filter((item) => item.scope === scope)
-                .sort(compareMutations),
-            );
-          tx.onerror = () => resolve([]);
-        })
-      );
 
-      const now = Date.now();
-      /** @type {OfflineMutation[]} */
-      const ready = [];
-      for (const item of all) {
-        if (item.state === 'processing') break;
-        if (
-          item.state === 'blocked' &&
-          (item.blockedStatus === 401 || item.blockedStatus === 403)
-        ) {
-          break;
-        }
-        if (item.state !== 'pending') continue;
-        if (item.nextAttemptAt > now) break;
-        ready.push(item);
-      }
-
-      /** @type {string[]} */
-      const removedIds = [];
-      /** @type {OfflineMutation[]} */
-      const updated = [];
       let synced = 0;
       let retried = 0;
       let blocked = 0;
       let conflicts = 0;
       /** @type {string | null} */
       let lastError = null;
+      /** @type {OfflineMutation[]} */
+      let remaining;
 
-      for (const mutation of ready) {
-        /** @type {number} */
-        let statusCode;
-        /** @type {boolean} */
-        let ok;
-        let errorText = '';
-        try {
-          const response = await fetch('/api/interactions', {
-            method: 'POST',
-            credentials: 'include',
-            ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-              ? { signal: AbortSignal.timeout(15_000) }
-              : {}),
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Offline-Mutation-Id': mutation.id,
-              'X-Offline-Idempotency-Key': mutation.idempotencyKey,
-              'X-Offline-Protocol': cacheVersion,
-              'X-Offline-Queued-At': String(mutation.queuedAt),
-            },
-            body: JSON.stringify({
-              articleId: mutation.articleId,
-              type: mutation.type,
-              queuedAt: mutation.queuedAt,
-              ...(Array.isArray(mutation.visibleArticleIds) &&
-              mutation.visibleArticleIds.length
-                ? { visibleArticleIds: mutation.visibleArticleIds }
-                : {}),
-              ...(mutation.type === 'open' &&
-              typeof mutation.hideOnOpen === 'boolean'
-                ? { hideOnOpen: mutation.hideOnOpen }
-                : {}),
-            }),
-          });
-          ok = response.ok;
-          statusCode = response.status;
-          if (!ok) {
-            errorText = await response.text().catch(() => '');
+      while (true) {
+        const all = /** @type {OfflineMutation[]} */ (
+          await new Promise((resolve) => {
+            const tx = database.transaction('outbox', 'readonly');
+            const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+              tx.objectStore('outbox').getAll()
+            );
+            tx.oncomplete = () =>
+              resolve(
+                (req.result || [])
+                  .filter((item) => item.scope === scope)
+                  .sort(compareMutations),
+              );
+            tx.onerror = () => resolve([]);
+          })
+        );
+
+        const now = Date.now();
+        /** @type {OfflineMutation[]} */
+        const ready = [];
+        let haltedBeforeReady = false;
+        for (const item of all) {
+          if (item.state === 'processing') {
+            haltedBeforeReady = true;
+            break;
           }
-        } catch (err) {
-          ok = false;
-          statusCode = 0;
-          errorText =
-            err instanceof Error ? err.message : 'Network request failed';
+          if (
+            item.state === 'blocked' &&
+            (item.blockedStatus === 401 || item.blockedStatus === 403)
+          ) {
+            haltedBeforeReady = true;
+            break;
+          }
+          if (item.state !== 'pending') continue;
+          if (item.nextAttemptAt > now) {
+            haltedBeforeReady = true;
+            break;
+          }
+          ready.push(item);
         }
 
-        if (
-          ok ||
-          (statusCode >= 200 && statusCode < 300) ||
-          statusCode === 404
-        ) {
-          removedIds.push(mutation.id);
-          if (statusCode !== 404) synced += 1;
-          continue;
+        if (ready.length === 0) {
+          remaining = all;
+          break;
         }
 
-        const message = errorText || `Sync failed with HTTP ${statusCode}`;
-        lastError = message;
-        if (statusCode === 409 || statusCode === 412) {
+        /** @type {string[]} */
+        const removedIds = [];
+        /** @type {OfflineMutation[]} */
+        const updated = [];
+        let batchSynced = 0;
+        let stopped = haltedBeforeReady;
+
+        for (const mutation of ready) {
+          /** @type {number} */
+          let statusCode;
+          /** @type {boolean} */
+          let ok;
+          let errorText = '';
+          try {
+            const response = await postInteractionWithCsrf(mutation);
+            ok = response.ok;
+            statusCode = response.status;
+            if (!ok) {
+              errorText = await response.text().catch(() => '');
+            }
+          } catch (err) {
+            ok = false;
+            statusCode = 0;
+            errorText =
+              err instanceof Error ? err.message : 'Network request failed';
+          }
+
+          if (
+            ok ||
+            (statusCode >= 200 && statusCode < 300) ||
+            statusCode === 404
+          ) {
+            removedIds.push(mutation.id);
+            if (statusCode !== 404) batchSynced += 1;
+            continue;
+          }
+
+          const message = errorText || `Sync failed with HTTP ${statusCode}`;
+          lastError = message;
+          if (statusCode === 409 || statusCode === 412) {
+            updated.push({
+              ...mutation,
+              state: 'conflict',
+              processingAt: undefined,
+              lastError: message,
+              blockedStatus: statusCode,
+            });
+            conflicts += 1;
+            continue;
+          }
+
+          if (
+            statusCode === 0 ||
+            statusCode === 408 ||
+            statusCode === 425 ||
+            statusCode === 429 ||
+            statusCode >= 500
+          ) {
+            const attempts = (mutation.attempts || 0) + 1;
+            updated.push({
+              ...mutation,
+              attempts,
+              state: 'pending',
+              processingAt: undefined,
+              nextAttemptAt: Date.now() + retryDelayForAttempt(attempts),
+              lastError: message,
+            });
+            retried += 1;
+            stopped = true;
+            break;
+          }
+
           updated.push({
             ...mutation,
-            state: 'conflict',
+            state: 'blocked',
             processingAt: undefined,
             lastError: message,
             blockedStatus: statusCode,
           });
-          conflicts += 1;
-          continue;
+          blocked += 1;
+          if (statusCode === 401 || statusCode === 403) {
+            stopped = true;
+            break;
+          }
         }
 
-        if (
-          statusCode === 0 ||
-          statusCode === 408 ||
-          statusCode === 425 ||
-          statusCode === 429 ||
-          statusCode >= 500
-        ) {
-          const attempts = (mutation.attempts || 0) + 1;
-          updated.push({
-            ...mutation,
-            attempts,
-            state: 'pending',
-            processingAt: undefined,
-            nextAttemptAt: Date.now() + retryDelayForAttempt(attempts),
-            lastError: message,
-          });
-          retried += 1;
+        synced += batchSynced;
+        remaining = /** @type {OfflineMutation[]} */ (
+          await new Promise((resolve) => {
+            const stores = database.objectStoreNames.contains('meta')
+              ? ['outbox', 'meta']
+              : ['outbox'];
+            const tx = database.transaction(stores, 'readwrite');
+            const outboxStore = tx.objectStore('outbox');
+            for (const id of removedIds) outboxStore.delete(id);
+            for (const item of updated) outboxStore.put(item);
+            if (batchSynced > 0 && database.objectStoreNames.contains('meta')) {
+              tx.objectStore('meta').put({
+                key: `outbox-last-synced:${scope}`,
+                value: Date.now(),
+              });
+            }
+            const allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+              outboxStore.getAll()
+            );
+            tx.oncomplete = () =>
+              resolve(
+                (allReq.result || [])
+                  .filter((item) => item.scope === scope)
+                  .sort(compareMutations),
+              );
+            tx.onerror = () => resolve([]);
+          })
+        );
+
+        if (stopped || removedIds.length + updated.length === 0) {
           break;
         }
-
-        updated.push({
-          ...mutation,
-          state: 'blocked',
-          processingAt: undefined,
-          lastError: message,
-          blockedStatus: statusCode,
-        });
-        blocked += 1;
-        if (statusCode === 401 || statusCode === 403) break;
       }
-
-      const remaining = /** @type {OfflineMutation[]} */ (
-        await new Promise((resolve) => {
-          const stores = database.objectStoreNames.contains('meta')
-            ? ['outbox', 'meta']
-            : ['outbox'];
-          const tx = database.transaction(stores, 'readwrite');
-          const outboxStore = tx.objectStore('outbox');
-          for (const id of removedIds) outboxStore.delete(id);
-          for (const item of updated) outboxStore.put(item);
-          if (synced > 0 && database.objectStoreNames.contains('meta')) {
-            tx.objectStore('meta').put({
-              key: `outbox-last-synced:${scope}`,
-              value: Date.now(),
-            });
-          }
-          const allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-            outboxStore.getAll()
-          );
-          tx.oncomplete = () =>
-            resolve(
-              (allReq.result || []).filter((item) => item.scope === scope),
-            );
-          tx.onerror = () => resolve([]);
-        })
-      );
 
       const pending = remaining.filter((item) => item.state === 'pending');
       const hasAuthBlock = remaining.some(
@@ -527,13 +636,18 @@
       };
     };
 
-    if (typeof navigator !== 'undefined' && navigator.locks) {
-      return navigator.locks.request(
-        `feed-me-maybe-outbox:${scope}`,
-        runReplay,
-      );
-    }
-    return runReplay();
+    const runLocked = () => {
+      if (typeof navigator !== 'undefined' && navigator.locks) {
+        return navigator.locks.request(
+          `feed-me-maybe-outbox:${scope}`,
+          runReplay,
+        );
+      }
+      return runReplay();
+    };
+    const next = directReplayQueue.then(runLocked, runLocked);
+    directReplayQueue = next;
+    return next;
   }
 
   /**
@@ -542,8 +656,15 @@
   function applyReplayResultStatus(result) {
     if (!result) return;
     syncedSinceOnline += Number(result.synced) || 0;
+    sawBlockedReplay = Boolean(
+      result.state === 'blocked' || (result.blocked || 0) > 0,
+    );
     clearRetryTimer();
-    if ((result.blocked || 0) > 0 || (result.conflicts || 0) > 0) {
+    if (
+      result.state === 'blocked' ||
+      (result.blocked || 0) > 0 ||
+      (result.conflicts || 0) > 0
+    ) {
       if (status) {
         status.textContent =
           'Some offline actions need attention. Reload online to review.';
@@ -602,8 +723,16 @@
       activeScope = scope;
     }
     if (!scope) return;
+    const shouldRetryUnauthorized = resetTimers && retryExpiredSession;
+    if (resetTimers) {
+      retryExpiredSession = false;
+    }
     const pendingCount = resetTimers
-      ? await prepareOutboxForOnlineReplay(database, scope)
+      ? await prepareOutboxForOnlineReplay(
+          database,
+          scope,
+          shouldRetryUnauthorized,
+        )
       : 1;
     if (pendingCount > 0) {
       if (status) {
@@ -622,6 +751,9 @@
   const handleOnline = () => {
     syncedSinceOnline = 0;
     clearRetryTimer();
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+    }
     updateConnection();
     void syncOnReconnect(true, true);
   };
@@ -631,6 +763,17 @@
     if (status) {
       status.textContent =
         'Showing cached content. Reconnect to refresh your feeds.';
+    }
+  };
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      clearRetryTimer();
+      return;
+    }
+    if (navigator.onLine === false) return;
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+      void syncOnReconnect(true, false);
     }
   };
   if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
@@ -654,6 +797,9 @@
   }
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
   updateConnection();
 
   /**

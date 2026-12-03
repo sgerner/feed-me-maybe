@@ -1,3 +1,4 @@
+import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { normalizeOfflineScope } from './db';
 import {
   getOfflineSyncStatus,
@@ -21,6 +22,14 @@ export function installOfflineSync(
   if (typeof window === 'undefined') return () => undefined;
 
   const normalizedScope = normalizeOfflineScope(userScope);
+  const defaultBrowserFetch: typeof fetch = (input, init) => {
+    const method = init?.method?.toUpperCase() ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      return fetch(input, init);
+    }
+    return fetchWithCsrf(input, { ...init, timeoutMs: null });
+  };
+  const fetchImpl = options.fetchImpl ?? defaultBrowserFetch;
   let replaying = false;
   let queuedReplay: {
     forceSnapshot: boolean;
@@ -34,7 +43,7 @@ export function installOfflineSync(
   const refreshSnapshot = (force = false) => {
     void refreshCachedSnapshot(normalizedScope, {
       force,
-      fetchImpl: options.fetchImpl,
+      fetchImpl,
     });
   };
 
@@ -78,7 +87,7 @@ export function installOfflineSync(
         const shouldRetryUnauthorized = retryExpiredSession;
         retryExpiredSession = false;
         const result = await replayOfflineMutations(normalizedScope, {
-          fetchImpl: options.fetchImpl,
+          fetchImpl,
           retryUnauthorized: shouldRetryUnauthorized,
         });
         sawBlockedReplay = result.blocked > 0 || result.state === 'blocked';
