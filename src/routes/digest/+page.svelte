@@ -1723,12 +1723,12 @@
       (pageStore.url.searchParams.get('refresh') || '').trim().toLowerCase(),
     );
 
-    if (!hasLoaded || initialRefresh) {
+    if (!hasLoaded || (initialRefresh && !selectedSignature)) {
       const mountQuery: DigestQueryParams = {
         days: selectedDays,
         category: selectedCategory,
         feedId: selectedFeedId,
-        signature: initialRefresh ? null : selectedSignature,
+        signature: selectedSignature,
       };
       syncDigestUrl(mountQuery);
       void loadDigest({ force: initialRefresh, query: mountQuery });

@@ -2594,7 +2594,7 @@ function loadSavedIssueArticles(
           (id): id is string => typeof id === 'string' && id.length > 0,
         ),
       ),
-    ].slice(0, 500);
+    ];
     if (uniqueIds.length === 0) {
       return {
         windowArticles: [],
@@ -2602,14 +2602,19 @@ function loadSavedIssueArticles(
         explicitlyHiddenIds: new Set(),
       };
     }
-    const placeholders = uniqueIds.map(() => '?').join(', ');
-    const rows = (
-      db
+    const rows: DigestArticleRow[] = [];
+    for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+      const batch = uniqueIds.slice(offset, offset + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      const batchRows = db
         .prepare(
           `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id IN (${placeholders})`,
         )
-        .all(...uniqueIds) as DigestQueryArticleRow[]
-    ).map(normalizeDigestArticleRow);
+        .all(...batch) as DigestQueryArticleRow[];
+      for (const row of batchRows) {
+        rows.push(normalizeDigestArticleRow(row));
+      }
+    }
     const orderIndex = new Map(uniqueIds.map((id, idx) => [id, idx]));
     const orderedWindowArticles = rows.sort(
       (a, b) =>

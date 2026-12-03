@@ -210,10 +210,12 @@ describe('GET /api/offline/articles', () => {
     }
   });
 
-  it('preserves exact cached briefing articleIds and order across changed visibility and later backdated arrivals', async () => {
+  it('preserves exact cached briefing articleIds and order across changed visibility, inverted scores, and later backdated arrivals through IndexedDB hydration', async () => {
     const runtimeModule = await import('#lib/server/ai/runtime.ts');
     const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
     const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { getCachedDigests, refreshOfflineArticleBodies } =
+      await import('#lib/offline/store.ts');
     const { GET } = await import('./+server');
     const db = testDb.db;
     const now = Date.now();
@@ -225,69 +227,56 @@ describe('GET /api/offline/articles', () => {
         now,
       });
 
-      insertTestArticle(db, {
-        id: 'art-order-1',
-        feedId,
-        title: 'Lead briefing story',
-        summary: 'First story summary.',
-        heuristicScore: 90,
-        read: 0,
-        saved: 0,
-        publishedAt: now - 2 * 3_600_000,
-        fetchedAt: now - 2 * 3_600_000,
-        now,
-      });
-      insertTestArticle(db, {
-        id: 'art-order-2',
-        feedId,
-        title: 'Second briefing story',
-        summary: 'Second story summary.',
-        heuristicScore: 80,
-        read: 0,
-        saved: 0,
-        publishedAt: now - 3 * 3_600_000,
-        fetchedAt: now - 3 * 3_600_000,
-        now,
-      });
-      insertTestArticle(db, {
-        id: 'art-order-3',
-        feedId,
-        title: 'Third briefing story',
-        summary: 'Third story summary.',
-        heuristicScore: 70,
-        read: 0,
-        saved: 0,
-        publishedAt: now - 4 * 3_600_000,
-        fetchedAt: now - 4 * 3_600_000,
-        now,
-      });
+      const expectedGeneratedOrder: string[] = [];
+      for (let i = 1; i <= 65; i += 1) {
+        const id = `art-order-${i}`;
+        expectedGeneratedOrder.push(id);
+        insertTestArticle(db, {
+          id,
+          feedId,
+          title: `Topic${i} alpha${i * 97} omega${i * 31}`,
+          summary: `Story ${i} summary.`,
+          heuristicScore: 100 - i,
+          read: 0,
+          saved: 0,
+          publishedAt: now - (i + 1) * 3_600_000,
+          fetchedAt: now - (i + 1) * 3_600_000,
+          now,
+        });
+      }
 
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
       ).run(now);
       const generated = await getWeeklyDigestArticles({ now, windowDays: 7 });
-      expect(generated.allArticles.map((a) => a.id)).toEqual([
-        'art-order-1',
-        'art-order-2',
-        'art-order-3',
-      ]);
+      expect(generated.allArticles.map((a) => a.id)).toEqual(
+        expectedGeneratedOrder,
+      );
 
-      // Mutate visibility/triage after generation:
+      // Mutate visibility, triage, and scores after generation:
       // 1) art-order-1 is marked read, saved, and thumbs_up
-      // 2) art-order-2 is hidden and disliked (would be excluded from a fresh query!)
-      // 3) art-backdated-arrival arrives later with a backdated published_at inside the 7d window and higher score
+      // 2) art-order-2 is hidden, disliked, rejected, and cleared (would be excluded from a fresh query!)
+      // 3) art-order-65 (outside top 60 at generation time) jumps to score 999 while art-order-3 jumps above art-order-1 —
+      //    both HTTP offline hydration and IndexedDB snapshot bounding must preserve generation-time order and top-60 slice!
+      // 4) art-backdated-arrival arrives later with a backdated published_at inside the 7d window and higher score
       db.prepare(
         'UPDATE articles SET read = 1, saved = 1, thumbs_up = 1 WHERE id = ?',
       ).run('art-order-1');
       db.prepare(
-        'UPDATE articles SET hidden = 1, thumbs_down = 1 WHERE id = ?',
-      ).run('art-order-2');
+        'UPDATE articles SET hidden = 1, thumbs_down = 1, rejected = 1, cleared_at = ? WHERE id = ?',
+      ).run(now + 5_000, 'art-order-2');
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 995, combined_score = 995 WHERE id = ?',
+      ).run('art-order-3');
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 999, combined_score = 999 WHERE id = ?',
+      ).run('art-order-65');
       insertTestArticle(db, {
         id: 'art-backdated-arrival',
         feedId,
         title: 'Backdated arrival story',
         summary: 'Arrived after cache was generated.',
-        heuristicScore: 99,
+        heuristicScore: 1000,
         read: 0,
         saved: 0,
         publishedAt: now - 3_600_000,
@@ -300,7 +289,7 @@ describe('GET /api/offline/articles', () => {
       expect(res.status).toBe(200);
       expect(aiSpy).not.toHaveBeenCalled();
 
-      const body = (await res.json()) as {
+      const body = (await res.clone().json()) as {
         digests: Array<{
           id: string;
           payload: {
@@ -318,12 +307,10 @@ describe('GET /api/offline/articles', () => {
       };
       const hydrated = body.digests.find((d) => d.id === 'briefing-7');
       expect(hydrated).toBeDefined();
-      expect(hydrated?.payload.totalArticles).toBe(3);
-      expect(hydrated?.payload.allArticles.map((a) => a.id)).toEqual([
-        'art-order-1',
-        'art-order-2',
-        'art-order-3',
-      ]);
+      expect(hydrated?.payload.totalArticles).toBe(65);
+      expect(hydrated?.payload.allArticles.map((a) => a.id)).toEqual(
+        expectedGeneratedOrder,
+      );
       expect(hydrated?.payload.allArticles[0]).toMatchObject({
         id: 'art-order-1',
         read: 1,
@@ -335,6 +322,55 @@ describe('GET /api/offline/articles', () => {
         hidden: 1,
         thumbs_down: 1,
       });
+
+      // Hydrate into IndexedDB via refreshOfflineArticleBodies and verify top-60 saved order & triage overlay remain intact!
+      const synced = await refreshOfflineArticleBodies('reader', async () =>
+        res.clone(),
+      );
+      expect(synced).toBe(true);
+      const [idbCached] = await getCachedDigests('reader');
+      const idbPayload = idbCached.payload as {
+        totalArticles: number;
+        allArticles: Array<{
+          id: string;
+          read: number;
+          saved: number;
+          hidden: number;
+          thumbs_up?: number;
+          thumbs_down?: number;
+        }>;
+      };
+      expect(idbPayload.totalArticles).toBe(65);
+      expect(idbPayload.allArticles.slice(0, 60).map((a) => a.id)).toEqual(
+        expectedGeneratedOrder.slice(0, 60),
+      );
+      expect(
+        idbPayload.allArticles.some((a) => a.id === 'art-backdated-arrival'),
+      ).toBe(false);
+      expect(idbPayload.allArticles.some((a) => a.id === 'art-order-65')).toBe(
+        false,
+      );
+      expect(idbPayload.allArticles[0]).toMatchObject({
+        id: 'art-order-1',
+        read: 1,
+        saved: 1,
+        thumbs_up: 1,
+      });
+      expect(idbPayload.allArticles[1]).toMatchObject({
+        id: 'art-order-2',
+        hidden: 1,
+        thumbs_down: 1,
+      });
+
+      // Matches #217 ?signature= snapshot reopening membership & order contract
+      const reopened = await getWeeklyDigestArticles({
+        now: now + 20_000,
+        signature: generated.signature,
+      });
+      expect(aiSpy).not.toHaveBeenCalled();
+      expect(reopened.allArticles.map((a) => a.id)).toEqual(
+        expectedGeneratedOrder,
+      );
     } finally {
       aiSpy.mockRestore();
     }

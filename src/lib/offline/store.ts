@@ -662,6 +662,7 @@ function boundThemeArray(
 
 function boundOfflineDigestPayload(
   rawPayload: OfflineJsonValue,
+  options: { preserveArticleOrder?: boolean } = {},
 ): OfflineJsonValue {
   const rawRecord = asObjectRecord(rawPayload);
   if (!rawRecord) return cloneOfflineJsonValue(rawPayload);
@@ -753,18 +754,22 @@ function boundOfflineDigestPayload(
           entry.article !== null,
       );
 
-    const ranked = [...indexed].sort((a, b) => {
-      const aScore = getDigestArticleScore(a.article);
-      const bScore = getDigestArticleScore(b.article);
-      if (aScore !== null && bScore !== null) {
-        if (bScore !== aScore) return bScore - aScore;
-      } else if (aScore !== null) {
-        return -1;
-      } else if (bScore !== null) {
-        return 1;
-      }
-      return a.index - b.index;
-    });
+    const preserveOrder =
+      options.preserveArticleOrder === true || rawRecord.isHistorical === true;
+    const ranked = preserveOrder
+      ? indexed
+      : [...indexed].sort((a, b) => {
+          const aScore = getDigestArticleScore(a.article);
+          const bScore = getDigestArticleScore(b.article);
+          if (aScore !== null && bScore !== null) {
+            if (bScore !== aScore) return bScore - aScore;
+          } else if (aScore !== null) {
+            return -1;
+          } else if (bScore !== null) {
+            return 1;
+          }
+          return a.index - b.index;
+        });
 
     const keptIds = new Set<string>();
     for (const entry of ranked.slice(0, WEEKLY_DIGEST_LIMIT)) {
@@ -1020,6 +1025,7 @@ export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
   limits: OfflineStorageLimits = {},
+  options: { preserveArticleOrder?: boolean } = {},
 ): Promise<void> {
   return serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
@@ -1032,7 +1038,7 @@ export async function cacheDigest(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
-    const boundedPayload = boundOfflineDigestPayload(digest.payload);
+    const boundedPayload = boundOfflineDigestPayload(digest.payload, options);
     const incomingIsFallback = isFallbackDigestPayload(boundedPayload);
     const incomingSlotKey = getDigestSlotKey({
       id: digest.id,
@@ -1244,7 +1250,9 @@ export async function cacheOfflineSnapshot(
   });
 
   for (const digest of snapshot.digests ?? []) {
-    await cacheDigest(userScope, digest, limits);
+    await cacheDigest(userScope, digest, limits, {
+      preserveArticleOrder: true,
+    });
   }
 }
 

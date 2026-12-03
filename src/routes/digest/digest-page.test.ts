@@ -1336,9 +1336,10 @@ describe('/digest briefing series controls, cancellation, offline coherence, sco
 
     await ctx.unmountPage();
 
-    // Mounting with SSR signatureUnavailable renders the unavailable alert without calling /api/digest
+    // Mounting with SSR signatureUnavailable (even with &refresh=1) renders the unavailable alert without calling /api/digest
     const unavailableCtx = await mountDigestPage({
-      initialUrl: 'http://localhost/digest?days=7&signature=expired-sig',
+      initialUrl:
+        'http://localhost/digest?days=7&signature=expired-sig&refresh=1',
       propsData: {
         signatureUnavailable: true,
         requestedSignature: 'expired-sig',
