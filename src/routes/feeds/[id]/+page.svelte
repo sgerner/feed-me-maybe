@@ -20,6 +20,7 @@
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { syncOfflineFeedAction } from '#lib/offline/index.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
 
   type FeedArticle = {
     id: string;
@@ -92,6 +93,8 @@
   let clearing = $state(false);
   let saveSuccess = $state(false);
   let confirmingAction = $state<'delete' | 'clear' | null>(null);
+  let confirmDialogEl = $state<HTMLDivElement | null>(null);
+  let saveButtonEl = $state<HTMLButtonElement | null>(null);
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
 
@@ -267,6 +270,7 @@
   }
 
   async function saveSettings() {
+    const focusGuard = createFocusGuard(saveButtonEl);
     saving = true;
     saveSuccess = false;
     saveError = '';
@@ -359,6 +363,13 @@
         // Isolate post-mutation UI refresh errors from save status.
       }
     }
+
+    try {
+      await tick();
+      focusGuard.restore([() => saveButtonEl]);
+    } catch {
+      // Ignore focus restoration errors.
+    }
   }
 
   function requestDeleteFeed() {
@@ -388,8 +399,11 @@
     }
   }
 
-  async function confirmDeleteFeed() {
+  async function confirmDeleteFeed(triggerEl?: HTMLButtonElement | null) {
     if (deleting || clearing) return;
+    const focusGuard = createFocusGuard(
+      confirmDialogEl ?? triggerEl ?? deleteButtonEl,
+    );
     confirmingAction = null;
     deleting = true;
     let deleted = false;
@@ -424,15 +438,18 @@
     } else if (deleteFailed) {
       try {
         await tick();
-        deleteButtonEl?.focus();
+        focusGuard.restore([() => deleteButtonEl]);
       } catch {
         // Ignore focus restoration errors.
       }
     }
   }
 
-  async function confirmClearFeedItems() {
+  async function confirmClearFeedItems(triggerEl?: HTMLButtonElement | null) {
     if (clearing || deleting) return;
+    const focusGuard = createFocusGuard(
+      confirmDialogEl ?? triggerEl ?? clearButtonEl,
+    );
     confirmingAction = null;
     clearing = true;
     let clearedOk = false;
@@ -469,7 +486,7 @@
     }
     try {
       await tick();
-      clearButtonEl?.focus();
+      focusGuard.restore([() => clearButtonEl]);
     } catch {
       // Ignore focus restoration errors.
     }
@@ -828,6 +845,7 @@
         <div class="flex flex-wrap items-center gap-4">
           <button
             class="btn preset-filled-primary-500"
+            bind:this={saveButtonEl}
             onclick={saveSettings}
             disabled={saving}
             aria-busy={saving}
@@ -866,6 +884,7 @@
 
       {#if confirmingAction === 'delete'}
         <FeedConfirmDialog
+          bind:element={confirmDialogEl}
           idPrefix="confirm-feed-delete"
           tone="danger"
           class="mt-6 mb-0"
@@ -880,6 +899,7 @@
         />
       {:else if confirmingAction === 'clear'}
         <FeedConfirmDialog
+          bind:element={confirmDialogEl}
           idPrefix="confirm-feed-clear"
           tone="warning"
           class="mt-6 mb-0"

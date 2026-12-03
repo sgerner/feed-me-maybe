@@ -295,6 +295,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const focusModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
@@ -397,6 +400,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+          `from ${JSON.stringify(focusModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
@@ -730,6 +737,35 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'error',
     );
     expect(document.activeElement).toBe(clearBtn);
+
+    // Preserves user focus navigation if user moves focus to Title input during in-flight Clear Items
+    clearBtn.click();
+    await flushUi();
+    const secondClearDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    let resolveClear!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveClear = resolve;
+        }),
+    );
+    findButtonByText(secondClearDialog, 'Confirm clear').click();
+    await flushUi();
+
+    const titleInput = target.querySelector(
+      'input[type="text"]',
+    ) as HTMLInputElement;
+    titleInput.focus();
+    expect(document.activeElement).toBe(titleInput);
+
+    resolveClear({
+      ok: true,
+      json: async () => ({ cleared: 3, preservedSaved: 2 }),
+    });
+    await flushUi();
+    expect(document.activeElement).toBe(titleInput);
   });
 
   it('mounts role="alert" only when saveError is non-empty, populates Category datalist, and triggers resumed offline sync when re-enabling a paused feed', async () => {
