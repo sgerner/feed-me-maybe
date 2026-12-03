@@ -58,56 +58,71 @@ docker start feed-me-maybe
 
 Use the SQLite backup API through the app's installed `better-sqlite3` package
 to perform an online backup without stopping the container. The runtime image
-does not include the `sqlite3` command-line program. Clearing leftover `/tmp`
-staging files prevents corrupt partial files from blocking `db.backup()`, and
-switching the staged copy to `journal_mode = DELETE` rewrites the WAL header so
-standalone snapshots can be verified from read-only (`0555`) directories.
+does not include the `sqlite3` command-line program. Each invocation uses its
+own staging directory. The staged copy switches to `journal_mode = DELETE`
+so the resulting standalone snapshot can be verified from a read-only mount.
 
-```bash
-# Clear stale staging files, create a rollback-mode snapshot, copy it out, and clean /tmp
-if docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*' &&
-  docker exec feed-me-maybe node --input-type=module -e "
-    import fs from 'node:fs';
-    import Database from 'better-sqlite3';
-    const target = '/tmp/feed-me-maybe.backup.db';
-    for (const name of fs.readdirSync('/tmp')) {
-      if (name.startsWith('feed-me-maybe.backup.db')) fs.rmSync('/tmp/' + name, { force: true });
-    }
-    const db = new Database('/app/data/feed-me-maybe.db', { readonly: true });
-    try {
-      await db.backup(target);
-    } finally {
-      db.close();
-    }
-    const staged = new Database(target);
-    try {
-      staged.pragma('journal_mode = DELETE');
-    } finally {
-      staged.close();
-    }
-  " &&
-  docker cp feed-me-maybe:/tmp/feed-me-maybe.backup.db "./feed-me-maybe-$(date +%Y%m%d).db"; then
-  docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*'
-else
-  status=$?
-  docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*'
-  (exit "$status")
+Save the following as `backup-feed-me-maybe.sh` and run
+`sh backup-feed-me-maybe.sh ./backups`. Set `CONTAINER` if your container has a
+different name.
+
+```sh
+#!/bin/sh
+set -eu
+
+container=${CONTAINER:-feed-me-maybe}
+backup_dir=${1:-.}
+mkdir -p "$backup_dir"
+destination="$backup_dir/feed-me-maybe-$(date +%Y%m%d-%H%M%S).db"
+local_stage=$(mktemp "$backup_dir/.feed-me-maybe.XXXXXXXX")
+remote_stage=''
+cleanup() {
+  rm -f -- "$local_stage"
+  if [ -n "$remote_stage" ]; then
+    docker exec "$container" rm -rf -- "$remote_stage"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+remote_stage=$(docker exec "$container" mktemp -d /tmp/feed-me-maybe-backup.XXXXXXXX)
+docker exec -i -e BACKUP_TARGET="$remote_stage/snapshot.db" "$container" \
+  node --input-type=module <<'JS'
+import Database from 'better-sqlite3';
+
+const target = process.env.BACKUP_TARGET;
+const source = new Database('/app/data/feed-me-maybe.db', { readonly: true });
+try {
+  await source.backup(target);
+} finally {
+  source.close();
+}
+const staged = new Database(target);
+try {
+  if (staged.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+    throw new Error('Could not set rollback journal mode on the backup');
+  }
+} finally {
+  staged.close();
+}
+JS
+docker cp "$container:$remote_stage/snapshot.db" "$local_stage"
+# Publish only a complete snapshot. A concurrent run keeps its own output.
+if ! ln "$local_stage" "$destination"; then
+  echo "Could not publish backup at $destination" >&2
+  exit 1
 fi
 ```
 
 ### Method 4: Automated Cron Backup
 
-Add a cron job to back up the database daily:
+Save the script above at `/usr/local/bin/backup-feed-me-maybe.sh` or adjust the
+path below. Add this line with `crontab -e` to back up daily at 2 AM and retain
+30 days of backups.
 
-```bash
-# Edit crontab
-crontab -e
-
-# Add this line (daily backup at 2 AM)
-0 2 * * * mkdir -p /backups && docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*' && if docker exec feed-me-maybe node --input-type=module -e "import fs from 'node:fs'; import Database from 'better-sqlite3'; const target = '/tmp/feed-me-maybe.backup.db'; for (const name of fs.readdirSync('/tmp')) { if (name.startsWith('feed-me-maybe.backup.db')) fs.rmSync('/tmp/' + name, { force: true }); } const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); try { await db.backup(target); } finally { db.close(); } const staged = new Database(target); try { staged.pragma('journal_mode = DELETE'); } finally { staged.close(); }" && docker cp feed-me-maybe:/tmp/feed-me-maybe.backup.db "/backups/feed-me-maybe-$(date +\%Y\%m\%d).db"; then docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*' && find /backups -name "feed-me-maybe-*.db" -mtime +30 -delete; else status=$?; docker exec feed-me-maybe sh -c 'rm -f /tmp/feed-me-maybe.backup.db*'; exit "$status"; fi
+```cron
+0 2 * * * /bin/sh /usr/local/bin/backup-feed-me-maybe.sh /backups && find /backups -name 'feed-me-maybe-*.db' -mtime +30 -delete
 ```
-
-This creates `/backups` if needed, removes container `/tmp/feed-me-maybe.backup.db*` staging files even when `docker cp` fails, keeps 30 days of backups, and deletes older ones automatically.
 
 ## Restore Procedure
 
