@@ -4462,4 +4462,284 @@ describe('feed job queue', () => {
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
   });
+
+  it('caps AI and ranking provider cooldowns at 1 hour while preserving multi-hour publisher Retry-After deadlines up to 24 hours', async () => {
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { reconcileResumedFeeds } = await import('./resume');
+    const {
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_LEASE_MS,
+      FEED_FETCH_LEASE_MS,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      enqueueAiProcess,
+      enqueueArticleCrawl,
+      enqueueFeedFetch,
+      enqueueJevProcess,
+      getJob,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+      setProviderCooldown,
+      settleArticleCrawlJob,
+      shouldExtractArticleCrawlInAppMode,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 300_000_000;
+    const sevenDaysLater = now + 7 * 24 * 60 * 60 * 1_000;
+    const sixHoursLater = now + 6 * 60 * 60 * 1_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-cooldown-cap', 'https://cooldown.example/rss', 'Cooldown Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-ai-7d', 'feed-cooldown-cap', 'https://cooldown.example/ai', 'AI 7d 429', 'Summary', '<p>Body</p>', ?, ?, ?),
+        ('art-jev-7d', 'feed-cooldown-cap', 'https://cooldown.example/jev', 'Jev 7d 429', 'Summary', '<p>Body</p>', ?, ?, ?),
+        ('art-crawl-6h', 'feed-cooldown-cap', 'https://cooldown.example/crawl', 'Crawl 6h 429', 'Summary', '<p>Summary</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES
+        ('done-crawl-ai', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+        ('done-crawl-jev', 'article_crawl', 'completed', ?, 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-ai-7d', feedId: 'feed-cooldown-cap' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-jev-7d', feedId: 'feed-cooldown-cap' }),
+      now,
+      now,
+    );
+
+    aiMocks.processArticle.mockRejectedValueOnce(
+      new ProviderHttpError('Upstream 429', 429, sevenDaysLater),
+    );
+    jevMocks.processJevArticle.mockRejectedValueOnce(
+      new ProviderHttpError('Ranking 429', 429, sevenDaysLater),
+    );
+    const aiJob = enqueueAiProcess('art-ai-7d', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+    const jevJob = enqueueJevProcess('art-jev-7d', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+
+    await runDueJobs({ now, maxJobs: 4 });
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getJob(aiJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+    expect(getJob(jevJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+
+    db.prepare(
+      "UPDATE app_settings SET value = ? WHERE key = 'provider_cooldown_ai_process'",
+    ).run(String(sevenDaysLater));
+    db.prepare('UPDATE jobs SET scheduled_at = ? WHERE id IN (?, ?)').run(
+      sevenDaysLater,
+      aiJob.id,
+      jevJob.id,
+    );
+    setProviderCooldown(JEV_PROCESS_JOB_TYPE, sevenDaysLater, now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+
+    const feedJob = enqueueFeedFetch('feed-cooldown-cap', { now });
+    db.prepare(
+      'UPDATE jobs SET attempts = 1, scheduled_at = ?, result = ? WHERE id = ?',
+    ).run(
+      sixHoursLater,
+      JSON.stringify({ retryAt: sixHoursLater }),
+      feedJob.id,
+    );
+
+    const crawlJob = enqueueArticleCrawl('art-crawl-6h', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+    db.prepare(
+      'UPDATE jobs SET attempts = 1, scheduled_at = ?, result = ? WHERE id = ?',
+    ).run(
+      sixHoursLater,
+      JSON.stringify({ retryAt: sixHoursLater }),
+      crawlJob.id,
+    );
+
+    expect(getNextQueuedJobAt(now)).toBe(sixHoursLater);
+    const manualWake = enqueueFeedFetch('feed-cooldown-cap', {
+      force: true,
+      now: now + 1_000,
+    });
+    expect(manualWake.scheduledAt).toBe(sixHoursLater);
+
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', started_at = ? WHERE id IN (?, ?)",
+    ).run(now + 2_000, feedJob.id, crawlJob.id);
+    reclaimInterruptedProcessingJobs(now + 3_000);
+    expect(getJob(feedJob.id)?.scheduledAt).toBe(sixHoursLater);
+    expect(getJob(crawlJob.id)?.scheduledAt).toBe(sixHoursLater);
+
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 1, started_at = ? WHERE id IN (?, ?)",
+    ).run(now + 4_000, feedJob.id, crawlJob.id);
+    recoverAbandonedJobs(
+      now +
+        4_000 +
+        Math.max(FEED_FETCH_LEASE_MS, ARTICLE_CRAWL_LEASE_MS) +
+        1_000,
+    );
+    expect(getJob(feedJob.id)?.scheduledAt).toBe(sixHoursLater);
+    expect(getJob(crawlJob.id)?.scheduledAt).toBe(sixHoursLater);
+
+    reconcileResumedFeeds(['feed-cooldown-cap'], { now: now + 10_000 });
+    expect(getJob(feedJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: sixHoursLater,
+      result: { retryAt: sixHoursLater },
+    });
+
+    db.prepare('DELETE FROM jobs WHERE id = ?').run(crawlJob.id);
+    settleArticleCrawlJob('art-crawl-6h', 'failed', {
+      feedId: 'feed-cooldown-cap',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: sixHoursLater,
+      recordIfMissing: true,
+      now,
+    });
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-crawl-6h', now + 2 * 3_600_000),
+    ).toBe('skip');
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-crawl-6h', sixHoursLater + 1),
+    ).toBe('extract_missing_or_cooled_down');
+  });
+
+  it('excludes SSRF-blocked failed crawls, preserves active Retry-After floors unless use_proxy changes, and indexes escaped code in crawled bodies', async () => {
+    const { getJob, retryFailedArticleCrawls, settleArticleCrawlJob } =
+      await import('./job-queue');
+    const { updateArticleExtractedContent } = await import('./article-crawl');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 400_000_000;
+    const retryAtFloor = now + 900_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, use_proxy, created_at, updated_at)
+       VALUES ('feed-ops-retry', 'https://ops-retry.example/rss', 'Ops Retry Feed', 1, 1, 0, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-floor-429', 'feed-ops-retry', 'https://ops-retry.example/429', 'Rate Limited Crawl', 'Teaser', '<p>Teaser</p>', 'summary', ?, ?, ?),
+        ('art-ssrf-deny', 'feed-ops-retry', 'http://127.0.0.1/private', 'SSRF Blocked Crawl', 'Teaser', '<p>Teaser</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    settleArticleCrawlJob('art-floor-429', 'failed', {
+      feedId: 'feed-ops-retry',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: retryAtFloor,
+      errorMessage: 'HTTP error 429',
+      recordIfMissing: true,
+      now,
+    });
+    settleArticleCrawlJob('art-ssrf-deny', 'failed', {
+      feedId: 'feed-ops-retry',
+      retryable: false,
+      result: { ssrfBlocked: true },
+      errorMessage: 'Blocked private IP address',
+      recordIfMissing: true,
+      now,
+    });
+
+    // 1. Operational retry skips ssrfBlocked=true and preserves active Retry-After floor when use_proxy is unchanged
+    const firstRetry = retryFailedArticleCrawls({ now: now + 5_000 });
+    expect(firstRetry).toEqual({ queued: 1, limit: 25 });
+
+    const ssrfJob = db
+      .prepare(
+        "SELECT status, result FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-ssrf-deny'",
+      )
+      .get() as { status: string; result: string };
+    expect(ssrfJob.status).toBe('failed');
+    expect(JSON.parse(ssrfJob.result)).toMatchObject({ ssrfBlocked: true });
+
+    const floorJobRow = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-floor-429'",
+      )
+      .get() as { id: string };
+    expect(getJob(floorJobRow.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: retryAtFloor,
+      result: { retryAt: retryAtFloor },
+    });
+
+    // 2. Enabling use_proxy on the feed clears the direct-fetch Retry-After floor on operational retry
+    db.prepare(
+      "UPDATE jobs SET status = 'failed', attempts = 3, max_attempts = 3, completed_at = ? WHERE id = ?",
+    ).run(now + 6_000, floorJobRow.id);
+    db.prepare(
+      "UPDATE feeds SET use_proxy = 1 WHERE id = 'feed-ops-retry'",
+    ).run();
+
+    const proxyRetry = retryFailedArticleCrawls({ now: now + 10_000 });
+    expect(proxyRetry).toEqual({ queued: 1, limit: 25 });
+    const proxyJobRow = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-floor-429'",
+      )
+      .get() as { id: string };
+    expect(getJob(proxyJobRow.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 10_000,
+      payload: expect.objectContaining({ useProxy: true }),
+    });
+    expect(getJob(proxyJobRow.id)?.result.retryAt).toBeUndefined();
+
+    // 3. Crawled article upgrade with escaped <script> and generic types indexes cleanly in FTS5
+    updateArticleExtractedContent('art-floor-429', {
+      content:
+        '<article><p>Crawled prose with <code>&lt;script&gt;crawlBootToken()&lt;/script&gt;</code> and <code>Option&lt;CrawledGenericType&gt;</code>.</p></article>',
+    });
+    expect(
+      searchArticles({
+        query: 'crawlBootToken CrawledGenericType',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-floor-429']);
+  });
 });

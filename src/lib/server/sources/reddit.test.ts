@@ -420,6 +420,76 @@ describe('parseRedditPost', () => {
     );
   });
 
+  it('unwraps one entity layer on selftext_html and body_html into sanitized HTML while stripping scripts and keeping double-escaped generics intact', async () => {
+    const { formatContent } = await import('#lib/utils/format.ts');
+
+    const selfPost = parseRedditPost({
+      id: 'html1',
+      title: 'Rust Generics on Reddit',
+      permalink: '/r/rust/comments/html1/rust_generics/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;fn main() {}&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+    });
+    expect(selfPost.bodyOrigin).toBe('full');
+    expect(selfPost.content).toContain(
+      '<p>Prefer <code>Vec&lt;String&gt;</code> &amp; check <code>a &lt; b</code></p>',
+    );
+    expect(selfPost.content).toContain(
+      '<pre tabindex="0"><code>fn main() {}</code></pre>',
+    );
+    expect(selfPost.content).not.toContain('script');
+    expect(selfPost.summary).toContain('Vec&lt;String&gt;');
+
+    const scriptOnlyPost = parseRedditPost({
+      id: 'html2',
+      title: 'Script Only',
+      permalink: '/r/test/comments/html2/script_only/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;script&gt;alert(1)&lt;/script&gt;',
+    });
+    expect(scriptOnlyPost.content).toBeUndefined();
+    expect(scriptOnlyPost.bodyOrigin).toBe('summary');
+
+    const unsafeImagePost = parseRedditPost({
+      id: 'html3',
+      title: 'Unsafe Image Attributes',
+      permalink: '/r/test/comments/html3/unsafe_image/',
+      is_self: true,
+      selftext: '',
+      selftext_html: '&lt;img src="javascript:alert(1)" onerror="alert(1)"&gt;',
+    });
+    expect(unsafeImagePost.content).not.toContain('javascript:');
+    expect(unsafeImagePost.content).not.toContain('onerror');
+
+    const longComment = parseRedditPost(
+      {
+        id: 'com_html1',
+        author: 'dave',
+        subreddit: 'typescript',
+        link_title: 'Type Helpers',
+        permalink: '/r/typescript/comments/abc/type_helpers/com_html1/',
+        body: '',
+        body_html:
+          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
+          'w'.repeat(560) +
+          '&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(longComment.bodyOrigin).toBe('full');
+    expect(longComment.content).toContain('<code>Promise&lt;Result&gt;</code>');
+    expect(longComment.content).not.toContain('script');
+    expect(longComment.summary).toContain('Promise&lt;Result&gt;');
+    expect(longComment.summary).not.toContain('<div');
+    expect(formatContent(longComment.summary)).toContain(
+      'Promise&lt;Result&gt;',
+    );
+  });
+
   it('populates commentsUrl on posts and omits externalUrl when URL matches thread permalink', () => {
     const linkPost = parseRedditPost({
       id: 'lp1',
@@ -682,6 +752,17 @@ describe('fetchRedditSource', () => {
                     created_utc: 1710000100,
                   },
                 },
+                {
+                  data: {
+                    id: 'c3',
+                    author: 'carol',
+                    body: '',
+                    body_html:
+                      '&lt;div class="md"&gt;&lt;p&gt;Use &lt;code&gt;Vec&amp;lt;u8&amp;gt;&lt;/code&gt; fallback&lt;/p&gt;&lt;/div&gt;',
+                    score: 3,
+                    created_utc: 1710000200,
+                  },
+                },
               ],
             },
           },
@@ -698,6 +779,7 @@ describe('fetchRedditSource', () => {
     expect(result.items.length).toBe(1);
     expect(result.items[0].summary).toContain('Top comments:');
     expect(result.items[0].summary).toContain('Nice post');
+    expect(result.items[0].summary).toContain('Use Vec&lt;u8&gt; fallback');
   });
 
   it('returns structured error on 429', async () => {

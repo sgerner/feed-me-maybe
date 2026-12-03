@@ -69,11 +69,30 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         };
 
   if (!result) {
+    if (failure?.retryable === true) {
+      settleArticleCrawlJob(params.id, 'failed', {
+        feedId: article.feed_id,
+        recordIfMissing: true,
+        now,
+        errorMessage:
+          failure.error ||
+          'The publisher did not return readable article text.',
+        retryable: true,
+        httpStatus: failure.httpStatus,
+        retryAt: failure.retryAt,
+        result: { upgraded: false, status: 'failed', source: 'manual' },
+      });
+    }
     return Response.json(
       {
         error:
           failure?.error ||
           'The publisher did not return readable article text.',
+        ...(failure?.retryable ? { retryable: true } : {}),
+        ...(failure?.httpStatus !== undefined
+          ? { httpStatus: failure.httpStatus }
+          : {}),
+        ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
       },
       { status: failure?.retryable ? 502 : 422 },
     );

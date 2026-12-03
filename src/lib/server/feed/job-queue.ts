@@ -979,9 +979,16 @@ function enqueueJob(
           explicitJevRefresh ||
           urgentCrawl)
       ) {
-        const rawRetryFloor = supersedeProcessing
-          ? undefined
-          : parseRetryAt(existingQueued.result.retryAt);
+        const proxyChanged =
+          Boolean(crawlPayload) &&
+          crawlPayload?.useProxy !== undefined &&
+          'useProxy' in existingQueued.payload &&
+          Boolean(existingQueued.payload.useProxy) !==
+            Boolean(crawlPayload.useProxy);
+        const rawRetryFloor =
+          supersedeProcessing || proxyChanged
+            ? undefined
+            : parseRetryAt(existingQueued.result.retryAt);
         const boundedRetryFloor =
           rawRetryFloor !== undefined
             ? capSchedule
@@ -1014,7 +1021,7 @@ function enqueueJob(
         const nextResult: Record<string, unknown> = {
           ...existingQueued.result,
         };
-        if (supersedeProcessing) {
+        if (supersedeProcessing || proxyChanged) {
           delete nextResult.retryAt;
         } else if (boundedRetryFloor !== undefined) {
           nextResult.retryAt = boundedRetryFloor;
@@ -1189,12 +1196,40 @@ export function enqueueArticleCrawl(
 
   return db
     .transaction(() => {
+      const effectiveNow = options.now ?? Date.now();
       const active = readActiveJob(
         ARTICLE_CRAWL_JOB_TYPE,
         'articleId',
         articleId,
       );
+      let activeRetryFloor: number | undefined;
       if (!active) {
+        const latestSettled = db
+          .prepare(
+            `
+              SELECT payload, result FROM jobs
+              WHERE type = ?
+                AND status IN ('completed', 'failed')
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END = ?
+              ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, id DESC
+              LIMIT 1
+            `,
+          )
+          .get(ARTICLE_CRAWL_JOB_TYPE, articleId) as
+          { payload: string | null; result: string | null } | undefined;
+        if (latestSettled) {
+          const settledPayload = parseJsonObject(latestSettled.payload);
+          const sameProxy =
+            !('useProxy' in settledPayload) ||
+            Boolean(settledPayload.useProxy) === settings.useProxy;
+          const settledRetryAt = sameProxy
+            ? parseRetryAt(parseJsonObject(latestSettled.result).retryAt)
+            : undefined;
+          if (settledRetryAt !== undefined && settledRetryAt > effectiveNow) {
+            activeRetryFloor = Math.round(settledRetryAt);
+          }
+        }
         db.prepare(
           `
             DELETE FROM jobs
@@ -1206,7 +1241,14 @@ export function enqueueArticleCrawl(
         ).run(ARTICLE_CRAWL_JOB_TYPE, articleId);
       }
 
-      return enqueueJob(
+      const baseScheduledAt =
+        options.scheduledAt === undefined ? effectiveNow : options.scheduledAt;
+      const effectiveScheduledAt =
+        baseScheduledAt !== null && activeRetryFloor !== undefined
+          ? Math.max(baseScheduledAt, activeRetryFloor)
+          : baseScheduledAt;
+
+      const queuedJob = enqueueJob(
         ARTICLE_CRAWL_JOB_TYPE,
         {
           articleId,
@@ -1219,11 +1261,26 @@ export function enqueueArticleCrawl(
         'articleId',
         articleId,
         {
-          now: options.now,
-          scheduledAt: options.scheduledAt,
+          now: effectiveNow,
+          scheduledAt: effectiveScheduledAt,
           maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
         },
       );
+      if (
+        !active &&
+        activeRetryFloor !== undefined &&
+        queuedJob.status === 'queued' &&
+        parseRetryAt(queuedJob.result.retryAt) === undefined
+      ) {
+        db.prepare(
+          `UPDATE jobs SET result = ? WHERE id = ? AND status = 'queued'`,
+        ).run(
+          JSON.stringify({ ...queuedJob.result, retryAt: activeRetryFloor }),
+          queuedJob.id,
+        );
+        return readJob(queuedJob.id) ?? queuedJob;
+      }
+      return queuedJob;
     })
     .immediate();
 }
@@ -2045,6 +2102,11 @@ export function retryFailedArticleCrawls(
           JOIN feeds f ON f.id = a.feed_id
           WHERE j.type = ?
             AND j.status = 'failed'
+            AND COALESCE(
+              CASE WHEN json_valid(j.result) = 1
+                   THEN json_extract(j.result, '$.ssrfBlocked') END,
+              0
+            ) != 1
             AND (? IS NULL OR a.feed_id = ?)
             AND f.enabled = 1
             AND f.fetch_full_text = 1

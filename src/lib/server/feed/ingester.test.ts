@@ -2008,8 +2008,9 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
-  it('applies GUID-matched publisher edits to feed-delivered bodies without overwriting crawled full text', async () => {
+  it('applies GUID-matched publisher edits and GUID rekeying in articles and FTS5 without overwriting crawled full text', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
+    const { searchArticles } = await import('#lib/server/search.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = Date.now();
@@ -2039,7 +2040,7 @@ describe('feed ingester identity and duplicate handling', () => {
             author: 'Alice',
             summary: 'Initial summary v1',
             content:
-              '<p>Initial longer draft body with redundant paragraph that the author later tightens in v2.</p>',
+              '<p>Initial longer draft body with obsoletev1token and redundant paragraph that the author later tightens in v2.</p>',
             bodyOrigin: 'full',
             categories: ['draft'],
           },
@@ -2057,9 +2058,14 @@ describe('feed ingester identity and duplicate handling', () => {
       },
     });
 
+    const originalFullId = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .pluck()
+      .get('guid-full-1') as string;
+
     // Simulate guid-crawled-2 having been upgraded by publisher full-text crawl
     const crawledBody =
-      '<article><p>Complete publisher-crawled article body with comprehensive investigation details that must survive subsequent RSS polls.</p></article>';
+      '<article><p>Complete publisher-crawled article body with crawledpreservedtoken and comprehensive investigation details that must survive subsequent RSS polls.</p></article>';
     db.prepare(
       `UPDATE articles
        SET content = ?, body_origin = 'crawled', updated_at = ?
@@ -2080,7 +2086,8 @@ describe('feed ingester identity and duplicate handling', () => {
             title: 'Published Title v2',
             author: 'Alice Chen',
             summary: 'Updated summary v2',
-            content: '<p>Tightened corrected v2 body.</p>',
+            content:
+              '<p>Tightened correctedv2token body with <code>Vec&lt;FinalType&gt;</code>.</p>',
             bodyOrigin: 'full',
             categories: ['published'],
           },
@@ -2107,7 +2114,8 @@ describe('feed ingester identity and duplicate handling', () => {
       title: 'Published Title v2',
       author: 'Alice Chen',
       summary: 'Updated summary v2',
-      content: '<p>Tightened corrected v2 body.</p>',
+      content:
+        '<p>Tightened correctedv2token body with <code>Vec&lt;FinalType&gt;</code>.</p>',
       body_origin: 'full',
       categories: '["published"]',
     });
@@ -2123,6 +2131,158 @@ describe('feed ingester identity and duplicate handling', () => {
       content: crawledBody,
       body_origin: 'crawled',
     });
+
+    // FTS5 reflects edited GUID tokens and preserves crawled full text
+    expect(
+      searchArticles({ query: 'obsoletev1token', sort: 'relevance' }).total,
+    ).toBe(0);
+    expect(
+      searchArticles({ query: 'correctedv2token FinalType', sort: 'relevance' })
+        .total,
+    ).toBe(1);
+    expect(
+      searchArticles({ query: 'crawledpreservedtoken', sort: 'relevance' })
+        .total,
+    ).toBe(1);
+
+    // 3. Publisher rekeys <guid> on same URL+title, then edits title+body under the new GUID
+    expect(
+      commitFetchedFeedResult({
+        feedId: 'feed-guid-edits',
+        startedAt: now + 2_000,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'guid-full-1-rekeyed',
+              url: 'https://guid-edits.example/posts/1',
+              title: 'Published Title v2',
+              author: 'Alice Chen',
+              summary: 'Updated summary v2',
+              content:
+                '<p>Tightened correctedv2token body with <code>Vec&lt;FinalType&gt;</code>.</p>',
+              bodyOrigin: 'full',
+              categories: ['published'],
+            },
+          ],
+        },
+      }).articlesNew,
+    ).toBe(0);
+
+    expect(
+      commitFetchedFeedResult({
+        feedId: 'feed-guid-edits',
+        startedAt: now + 3_000,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'guid-full-1-rekeyed',
+              url: 'https://guid-edits.example/posts/1',
+              title: 'Published Title v3 Post-Rekey',
+              author: 'Alice Chen',
+              summary: 'Post-rekey summary.',
+              content:
+                '<p>Updated after GUID rekey with rekeyedguidtoken and <code>Slice&lt;u8&gt;</code>.</p>',
+              bodyOrigin: 'full',
+              categories: ['published'],
+            },
+          ],
+        },
+      }).articlesNew,
+    ).toBe(0);
+
+    expect(
+      db
+        .prepare('SELECT id, guid, title FROM articles WHERE id = ?')
+        .get(originalFullId),
+    ).toEqual({
+      id: originalFullId,
+      guid: 'guid-full-1-rekeyed',
+      title: 'Published Title v3 Post-Rekey',
+    });
+    expect(
+      searchArticles({
+        query: 'rekeyedguidtoken Slice',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual([originalFullId]);
+    expect(
+      searchArticles({ query: 'correctedv2token', sort: 'relevance' }).total,
+    ).toBe(0);
+  });
+
+  it('upgrades truncated articles on re-ingest when full feed HTML contains escaped script blocks and generics', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-escaped-upgrade',
+      'https://escaped-upgrade.example/rss',
+      'Escaped Upgrade Feed',
+      now,
+      now,
+    );
+
+    commitFetchedFeedResult({
+      feedId: 'feed-escaped-upgrade',
+      startedAt: now,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-escaped-1',
+            url: 'https://escaped-upgrade.example/posts/1',
+            title: 'Frontend Hydration Deep Dive',
+            summary: 'Short teaser before full feed upgrade.',
+            content: '<p>Short teaser before full feed upgrade.</p>',
+            bodyOrigin: 'summary',
+            categories: ['web'],
+          },
+        ],
+      },
+    });
+
+    const upgradedBody =
+      '<p>First <code>&lt;script&gt;bootHydrationToken()&lt;/script&gt;</code> preserves middle prose and <code>Result&lt;HydratedNode, Error&gt;</code> before <code>&lt;script src="entry.js"&gt;&lt;/script&gt;</code>.</p>';
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-escaped-upgrade',
+      startedAt: now + 1_000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-escaped-1',
+            url: 'https://escaped-upgrade.example/posts/1',
+            title: 'Frontend Hydration Deep Dive',
+            summary: 'Short teaser before full feed upgrade.',
+            content: upgradedBody,
+            bodyOrigin: 'full',
+            categories: ['web'],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare('SELECT body_origin, content FROM articles WHERE guid = ?')
+        .get('guid-escaped-1'),
+    ).toEqual({
+      body_origin: 'full',
+      content: upgradedBody,
+    });
+    expect(
+      searchArticles({
+        query: 'bootHydrationToken HydratedNode',
+        sort: 'relevance',
+      }).total,
+    ).toBe(1);
   });
 
   it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {

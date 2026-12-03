@@ -162,6 +162,11 @@ export const load: PageServerLoad = async ({ locals }) => {
       JOIN feeds f ON f.id = a.feed_id
       WHERE j.type = 'article_crawl'
         AND j.status = 'failed'
+        AND COALESCE(
+          CASE WHEN json_valid(j.result) = 1
+               THEN json_extract(j.result, '$.ssrfBlocked') END,
+          0
+        ) != 1
         AND f.enabled = 1
         AND f.fetch_full_text = 1
         AND a.cleared_at IS NULL

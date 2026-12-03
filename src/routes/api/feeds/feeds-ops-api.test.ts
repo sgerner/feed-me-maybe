@@ -901,7 +901,8 @@ describe('feed settings, refresh, and batch APIs', () => {
               ('feed-retry-teaser', 'https://retry-teaser.example/rss', 'Teaser Only Feed', 1, 0, ?, ?)`,
     ).run(now, now, now, now, now, now);
 
-    // Seed 30 failed articles on active full-text feed + 2 ineligible failed articles
+    const retryAtFloor = Date.now() + 180_000;
+    // Seed 30 failed articles on active full-text feed (including one with an active Retry-After floor) + 3 ineligible failed articles (disabled, no-full-text, and SSRF-blocked)
     for (let i = 0; i < 30; i += 1) {
       const artId = `art-retry-${String(i).padStart(2, '0')}`;
       db.prepare(
@@ -917,10 +918,17 @@ describe('feed settings, refresh, and batch APIs', () => {
       );
       db.prepare(
         `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
-         VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP error 429', 3, 3, ?, ?)`,
+         VALUES (?, 'article_crawl', 'failed', ?, ?, 'HTTP error 429', 3, 3, ?, ?)`,
       ).run(
         `job-fail-${i}`,
         JSON.stringify({ articleId: artId, feedId: 'feed-retry-active' }),
+        i === 29
+          ? JSON.stringify({
+              retryable: true,
+              httpStatus: 429,
+              retryAt: retryAtFloor,
+            })
+          : '{"retryable":true,"httpStatus":429}',
         now + i,
         now + i,
       );
@@ -929,13 +937,15 @@ describe('feed settings, refresh, and batch APIs', () => {
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
        VALUES ('art-disabled', 'feed-retry-disabled', 'https://retry-disabled.example/1', 'Disabled', ?, ?, ?),
-              ('art-no-ft', 'feed-retry-teaser', 'https://retry-teaser.example/1', 'No FT', ?, ?, ?)`,
-    ).run(now, now, now, now, now, now);
+              ('art-no-ft', 'feed-retry-teaser', 'https://retry-teaser.example/1', 'No FT', ?, ?, ?),
+              ('art-ssrf', 'feed-retry-active', 'http://127.0.0.1/private', 'SSRF Blocked', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
     db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
-       VALUES ('job-fail-disabled', 'article_crawl', 'failed', '{"articleId":"art-disabled","feedId":"feed-retry-disabled"}', 'HTTP error 503', 3, 3, ?, ?),
-              ('job-fail-no-ft', 'article_crawl', 'failed', '{"articleId":"art-no-ft","feedId":"feed-retry-teaser"}', 'HTTP error 503', 3, 3, ?, ?)`,
-    ).run(now + 100, now + 100, now + 100, now + 100);
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-fail-disabled', 'article_crawl', 'failed', '{"articleId":"art-disabled","feedId":"feed-retry-disabled"}', '{}', 'HTTP error 503', 3, 3, ?, ?),
+              ('job-fail-no-ft', 'article_crawl', 'failed', '{"articleId":"art-no-ft","feedId":"feed-retry-teaser"}', '{}', 'HTTP error 503', 3, 3, ?, ?),
+              ('job-fail-ssrf', 'article_crawl', 'failed', '{"articleId":"art-ssrf","feedId":"feed-retry-active"}', '{"retryable":false,"ssrfBlocked":true}', 'Blocked private IP', 3, 3, ?, ?)`,
+    ).run(now + 100, now + 100, now + 100, now + 100, now + 100, now + 100);
 
     // Invoke via retryFailedCrawls() client helper to verify fetchWithCsrf header forwarding + endpoint cap
     const prevDoc = globalThis.document;
@@ -972,26 +982,40 @@ describe('feed settings, refresh, and batch APIs', () => {
 
       const queuedJobs = db
         .prepare(
-          "SELECT scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
+          "SELECT json_extract(payload, '$.articleId') AS article_id, scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
         )
-        .all() as Array<{ scheduled_at: number }>;
+        .all() as Array<{ article_id: string; scheduled_at: number }>;
       expect(queuedJobs).toHaveLength(25);
-      // Staggered in batches of 3 by 2_000ms -> 9th batch (index 24) is +16_000ms after batch 0
-      expect(queuedJobs[3].scheduled_at - queuedJobs[0].scheduled_at).toBe(
-        2_000,
+      const nonFlooredJobs = queuedJobs.filter(
+        (j) => j.article_id !== 'art-retry-29',
       );
-      expect(queuedJobs[24].scheduled_at - queuedJobs[0].scheduled_at).toBe(
-        16_000,
+      expect(nonFlooredJobs).toHaveLength(24);
+      // Batch 0 had art-retry-29 (floored) + 2 non-floored items; batch 1 starts at index 2 in nonFlooredJobs (+2_000ms)
+      expect(
+        nonFlooredJobs[2].scheduled_at - nonFlooredJobs[0].scheduled_at,
+      ).toBe(2_000);
+      expect(
+        nonFlooredJobs[23].scheduled_at - nonFlooredJobs[0].scheduled_at,
+      ).toBe(16_000);
+      const flooredJob = queuedJobs.find(
+        (j) => j.article_id === 'art-retry-29',
       );
+      expect(flooredJob?.scheduled_at).toBe(retryAtFloor);
 
-      // Remaining 5 active-feed failed jobs + 2 ineligible failed jobs stay untouched until next manual retry
+      // Remaining 5 active-feed failed jobs + 3 ineligible failed jobs (disabled, no-ft, ssrfBlocked) stay untouched
       const remainingFailed = db
         .prepare(
           "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'failed'",
         )
         .pluck()
         .get();
-      expect(remainingFailed).toBe(7);
+      expect(remainingFailed).toBe(8);
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'job-fail-ssrf'")
+          .pluck()
+          .get(),
+      ).toBe('failed');
     } finally {
       fetchSpy.mockRestore();
       Object.defineProperty(globalThis, 'document', {

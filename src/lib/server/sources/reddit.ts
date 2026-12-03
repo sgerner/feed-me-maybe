@@ -18,6 +18,7 @@ import {
 import { readPrivateEnv } from '#lib/server/env.ts';
 import {
   decodeHtmlEntities,
+  stripHtml,
   truncateSummary,
 } from '#lib/server/normalization.ts';
 import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
@@ -600,6 +601,17 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
   };
 }
 
+function stripHtmlOrDecode(html: string | null | undefined): string | null {
+  if (!html) return null;
+  const trimmed = html.trim();
+  if (!trimmed) return null;
+  // Reddit JSON feeds entity-encode selftext_html and body_html once unless raw_json=1 is used.
+  const decoded = /<(?:!--|\/?[a-zA-Z!])/.test(trimmed)
+    ? trimmed
+    : decodeHtmlEntities(trimmed).trim();
+  return decoded || null;
+}
+
 function extractCommentsPreview(commentsListing: any): any[] | undefined {
   if (!commentsListing?.data?.children) return undefined;
   return commentsListing.data.children
@@ -610,7 +622,10 @@ function extractCommentsPreview(commentsListing: any): any[] | undefined {
       return {
         id: c.id,
         author: c.author,
-        body: c.body,
+        body:
+          (typeof c.body === 'string' && c.body) ||
+          stripHtml(stripHtmlOrDecode(c.body_html) || '') ||
+          '',
         score: c.score,
         createdAt: c.created_utc
           ? new Date(c.created_utc * 1000).toISOString()

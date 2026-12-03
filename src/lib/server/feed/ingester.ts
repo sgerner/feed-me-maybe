@@ -918,9 +918,12 @@ export function commitFetchedFeedResult(options: {
         const maxPossibleLen = rawBodies
           ? candidateRaw.length + tagCount * (rawBodies.contentBase.length + 50)
           : candidateRaw.length;
+        const existingGuidNorm = normalizeGuid(existing.guid || undefined);
         const isGuidCandidate =
           Boolean(prepared.guid) &&
-          normalizeGuid(existing.guid || undefined) === prepared.guid &&
+          (existingGuidNorm === prepared.guid ||
+            !existingGuidNorm ||
+            !seenGuidsInFetch.has(existingGuidNorm)) &&
           existing.body_origin !== 'crawled' &&
           (prepared.item.bodyOrigin === 'full' || lowerLength < 600);
         if (
@@ -1002,17 +1005,7 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (!existingGuidBefore && guid) {
-        articleUpdates.push('guid = ?');
-        params.push(guid);
-        needsUpdate = true;
-        existing.guid = guid;
-        existingByGuid.set(guid, existing);
-        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
-        if (canonicalSuffix) {
-          existingCanonicalRedditSuffixes.add(canonicalSuffix);
-        }
-      } else if (
+      if (
         existingGuidBefore &&
         guid &&
         getRedditLegacyIdSuffix(existingGuidBefore) &&
@@ -1029,6 +1022,29 @@ export function commitFetchedFeedResult(options: {
         existing.guid = guid;
         existingByGuid.set(guid, existing);
         existingCanonicalRedditSuffixes.add(legacySuffix);
+      } else if (
+        guid &&
+        existingGuidBefore !== guid &&
+        !existingByGuid.has(guid) &&
+        !areRedditGuidAliases(existingGuidBefore, guid) &&
+        (!existingGuidBefore || !seenGuidsInFetch.has(existingGuidBefore))
+      ) {
+        articleUpdates.push('guid = ?');
+        params.push(guid);
+        needsUpdate = true;
+        if (existingGuidBefore) {
+          existingByGuid.delete(existingGuidBefore);
+          const oldLegacySuffix = getRedditLegacyIdSuffix(existingGuidBefore);
+          if (oldLegacySuffix) {
+            existingByRedditLegacySuffix.delete(oldLegacySuffix);
+          }
+        }
+        existing.guid = guid;
+        existingByGuid.set(guid, existing);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
       }
 
       const isPopulatedGuidMatch =

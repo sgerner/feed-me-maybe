@@ -1373,6 +1373,14 @@ function parseAtom(
     }
     return undefined;
   };
+  const entityOnlyHtmlTagRe =
+    /<!--[\s\S]*?-->|<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|h[1-6]|i|ins|kbd|mark|p|q|s|samp|script|small|span|strong|style|sub|sup|time|u|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlyHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlyHtmlTagRe.test(decoded);
+  };
   const atomPlainText = (index: ElementIndex, name: string) => {
     const element = index.atom.get(name)?.[0];
     if (!element) return undefined;
@@ -1384,9 +1392,23 @@ function parseAtom(
     const content = element.textContent?.trim() || '';
     if (!content) return undefined;
     if (type === 'html' || type === 'text/html') {
-      return stripHtml(content) || undefined;
+      const htmlContent = isEntityOnlyHtml(content)
+        ? decodeHtmlEntities(content)
+        : content;
+      return stripHtml(htmlContent) || undefined;
+    }
+    if (!type && isEntityOnlyHtml(content)) {
+      return stripHtml(decodeHtmlEntities(content)) || undefined;
     }
     return content;
+  };
+  const entityOnlySafeContainerRe =
+    /<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|article|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|figure|h[1-6]|i|ins|kbd|li|mark|ol|p|pre|q|s|samp|section|small|span|strong|sub|sup|table|time|u|ul|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlySafeHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlySafeContainerRe.test(decoded);
   };
   const atomText = (
     index: ElementIndex,
@@ -1408,7 +1430,9 @@ function parseAtom(
     return {
       value:
         type === 'html' || type === 'text/html'
-          ? content
+          ? isEntityOnlySafeHtml(content)
+            ? decodeHtmlEntities(content)
+            : content
           : escapeTextForHtml(content),
       base: declaredBase,
     };

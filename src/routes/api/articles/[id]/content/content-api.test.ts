@@ -9,9 +9,15 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', () => ({
-  fetchPublisherArticle: vi.fn(),
-}));
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    fetchPublisherArticle: vi.fn(),
+    withPublisherFetchDiagnostics: vi.fn(actual.withPublisherFetchDiagnostics),
+  };
+});
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -395,5 +401,134 @@ describe('POST /api/articles/[id]/content', () => {
         '<article class="clean-body"><p>Clean body paragraph with the actual reporting.</p></article>',
       body_origin: 'crawled',
     });
+
+    // Forced non-selector Readability re-crawl also replaces bloated content when cleaner body exceeds summary length and MIN_CSS_SELECTOR_TEXT_LENGTH
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-shorter-force',
+      'https://example.com/force-rss',
+      'Force Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+    ).run(
+      'art-shorter-force',
+      'feed-shorter-force',
+      'https://example.com/bloated-readability',
+      'Trimmed Readability Story',
+      'Short summary.',
+      `<article><p>${'Substantive reporting sentence that survives cleaner Readability extraction. '.repeat(3)}</p><aside>${'Cookie banner, newsletter signup, related links, and footer chrome noise. '.repeat(5)}</aside></article>`,
+      now,
+      now,
+      now,
+    );
+
+    const cleanerReadability = `<article><p>${'Substantive reporting sentence that survives cleaner Readability extraction. '.repeat(3)}</p></article>`;
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Trimmed Readability Story',
+      content: cleanerReadability,
+      selectorMatched: false,
+    });
+
+    const forcedNonSelectorRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-force' },
+      request: new Request(
+        'http://localhost/api/articles/art-shorter-force/content',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(forcedNonSelectorRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-shorter-force'),
+    ).toEqual({
+      content: cleanerReadability,
+      body_origin: 'crawled',
+    });
+  });
+
+  it('persists Retry-After cooldown on retryable manual crawl failures so immediate app-mode loads stay cooled down', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { withPublisherFetchDiagnostics } =
+      await import('#lib/server/archive.ts');
+    const { shouldExtractArticleCrawlInAppMode } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryAt = now + 4 * 3_600_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-manual-429',
+      'https://manual429.example/rss',
+      'Manual 429 Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'summary', ?, ?, ?)`,
+    ).run(
+      'art-manual-429',
+      'feed-manual-429',
+      'https://manual429.example/story',
+      'Rate Limited Manual Story',
+      'Brief teaser.',
+      '<p>Brief teaser.</p>',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(withPublisherFetchDiagnostics).mockResolvedValueOnce({
+      value: null,
+      failure: {
+        error: 'HTTP error 429',
+        retryable: true,
+        httpStatus: 429,
+        retryAt,
+        reason: 'http_error',
+      },
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-manual-429' },
+      request: new Request(
+        'http://localhost/api/articles/art-manual-429/content',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(502);
+    await expect(response.json()).resolves.toMatchObject({
+      error: 'HTTP error 429',
+      retryable: true,
+      httpStatus: 429,
+      retryAt,
+    });
+
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-manual-429', now + 60_000),
+    ).toBe('skip');
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-manual-429', retryAt + 1),
+    ).toBe('extract_missing_or_cooled_down');
   });
 });

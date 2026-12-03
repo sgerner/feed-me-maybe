@@ -205,7 +205,10 @@ describe('settings status page load', () => {
     mockGetDb.mockReturnValue({
       prepare: vi.fn((sql: string) => ({
         get: vi.fn(() => {
-          if (sql.includes('retryable_count')) return { retryable_count: 2 };
+          if (sql.includes('retryable_count')) {
+            expect(sql).toContain("json_extract(j.result, '$.ssrfBlocked')");
+            return { retryable_count: 2 };
+          }
           if (sql.includes('FROM feeds')) return { c: 2 };
           if (sql.includes('COUNT(jev_score)')) {
             return { total: 4, scored: 2, missing: 2 };
