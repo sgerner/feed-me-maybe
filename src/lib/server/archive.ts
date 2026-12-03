@@ -1335,6 +1335,29 @@ function extractFromDocumentWithCssSelector(
   }
 }
 
+export function extractWithCssSelector(
+  html: string,
+  pageUrl: string,
+  cssSelector: string,
+): { title: string; content: string } | null {
+  const validation = normalizeCssSelectorSyntax(cssSelector);
+  if (!validation.valid || !validation.normalized) {
+    return null;
+  }
+
+  try {
+    const { document } = parseHTML(html);
+    return extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      validation.normalized,
+      () => extractTitleFromHtml(html, ''),
+    );
+  } catch {
+    return null;
+  }
+}
+
 function extractFromDocumentWithReadability(
   document: ParsedDocument,
   pageUrl: string,

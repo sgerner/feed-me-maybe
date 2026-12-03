@@ -447,11 +447,20 @@ describe('settings API mutations', () => {
   it('archives deleted preferences and formats raw preference labels and types into human-readable display values', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
-    const { formatPreferenceLabel, formatPreferenceType } =
-      await import('#lib/utils/preference-format.ts');
-    const { load } = await import('../../settings/memory/+page.server');
+    const {
+      formatPreferenceLabel: sharedFormatPreferenceLabel,
+      formatPreferenceType: sharedFormatPreferenceType,
+    } = await import('#lib/utils/preference-format.ts');
+    const {
+      _formatPreferenceLabel: formatPreferenceLabel,
+      _formatPreferenceType: formatPreferenceType,
+      load,
+    } = await import('../../settings/memory/+page.server');
     const db = getDb();
     const now = Date.now();
+
+    expect(formatPreferenceLabel).toBe(sharedFormatPreferenceLabel);
+    expect(formatPreferenceType).toBe(sharedFormatPreferenceType);
 
     expect(formatPreferenceLabel('phrase:apps:fast:web', 'phrase')).toBe(
       'Apps · Fast · Web',

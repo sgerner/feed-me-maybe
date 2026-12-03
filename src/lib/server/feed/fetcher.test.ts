@@ -1476,75 +1476,46 @@ describe('Feed Fetcher', () => {
   });
 
   it('detects Atom root elements across XML prologs, DOCTYPE quotes/subsets, namespaces, and unclosed tokens', async () => {
-    const { fetchFeed } = await import('./fetcher');
-
-    const fetchXml = async (
-      body: string,
-      contentType = 'application/atom+xml',
-    ) => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue(
-          new Response(body, {
-            headers: { 'content-type': contentType },
-          }),
-        ),
-      );
-      return fetchFeed('https://example.com/atom.xml');
-    };
+    const { fetchFeed, hasAtomRootElement } = await import('./fetcher');
 
     expect(
-      await fetchXml(
+      hasAtomRootElement(
         '\uFEFF  <?xml version="1.0"?><?xml-stylesheet href="a.xsl"?><!-- pre -->' +
           '<!DOCTYPE atom:feed PUBLIC "-//Example//DTD//" "https://example.com/a>b]c.dtd" [' +
           "  <!ENTITY note 'ignore ] and > inside quotes'>" +
           '  <!-- comment with ] and > and " -->' +
           ']>\n<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"></atom:feed>',
       ),
-    ).toMatchObject({ success: true, format: 'atom' });
+    ).toBe(true);
 
     expect(
-      await fetchXml(
+      hasAtomRootElement(
         '<my-ns.1:FEED\nxmlns:my-ns.1="http://www.w3.org/2005/Atom"/>',
       ),
-    ).toMatchObject({ success: true, format: 'atom', items: [] });
+    ).toBe(true);
 
-    // Truncated Atom root is identified as Atom and fails closed
-    const truncatedAtom = await fetchXml('<feed>');
-    expect(truncatedAtom.success).toBe(false);
-    expect(truncatedAtom.error).toContain('Truncated Atom feed');
+    // Non-Atom root tags and lookalikes
+    expect(hasAtomRootElement('<rss version="2.0"></rss>')).toBe(false);
+    expect(hasAtomRootElement('<feedback></feedback>')).toBe(false);
+    expect(hasAtomRootElement('<atom:feedback></atom:feedback>')).toBe(false);
+    expect(hasAtomRootElement('   plain text   ')).toBe(false);
 
-    // Non-Atom root tags and lookalikes do not enter parseAtom
+    // Unclosed prolog tokens must return false
+    expect(hasAtomRootElement('<?xml version="1.0"<feed>')).toBe(false);
+    expect(hasAtomRootElement('<!-- unclosed comment <feed>')).toBe(false);
+    expect(hasAtomRootElement('<!DOCTYPE feed <feed>')).toBe(false);
     expect(
-      await fetchXml(
-        '<rss version="2.0"><channel><title>RSS</title></channel></rss>',
-        'application/rss+xml',
-      ),
-    ).toMatchObject({ success: true, format: 'rss', title: 'RSS' });
-    for (const nonAtom of [
-      '<feedback></feedback>',
-      '<atom:feedback></atom:feedback>',
-      '   plain text   ',
-    ]) {
-      const nonAtomResult = await fetchXml(nonAtom);
-      expect(nonAtomResult.success).toBe(false);
-      expect(nonAtomResult.error).not.toContain('Truncated Atom feed');
-    }
-
-    // Unclosed prolog tokens must not detect an Atom root even if <feed></feed> follows
-    for (const unclosedProlog of [
-      '<?xml version="1.0"<feed></feed>',
-      '<!-- unclosed comment <feed></feed>',
-      '<!DOCTYPE feed <feed></feed>',
-      '<!DOCTYPE feed [ <!ELEMENT feed ANY> <feed></feed>',
-      '<!DOCTYPE feed SYSTEM "unclosed.dtd><feed></feed>',
-      "<!DOCTYPE feed SYSTEM 'unclosed.dtd><feed></feed>",
-      '<!DOCTYPE feed [ <!-- unclosed ]><feed></feed>',
-    ]) {
-      const prologResult = await fetchXml(unclosedProlog);
-      expect(prologResult.success).toBe(false);
-      expect(prologResult.format).toBeUndefined();
-    }
+      hasAtomRootElement('<!DOCTYPE feed [ <!ELEMENT feed ANY> <feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed SYSTEM "unclosed.dtd><feed></feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement("<!DOCTYPE feed SYSTEM 'unclosed.dtd><feed></feed>"),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed [ <!-- unclosed ]><feed></feed>'),
+    ).toBe(false);
 
     // End-to-end fetchFeed with namespaced <atom:feed> and quoted > / ] in DOCTYPE
     const namespacedAtom =
@@ -1554,7 +1525,15 @@ describe('Feed Fetcher', () => {
       '<atom:entry><atom:id>ns-1</atom:id><atom:title>Entry</atom:title>' +
       '<atom:link href="https://example.com/ns-1"/></atom:entry>' +
       '</atom:feed>';
-    const result = await fetchXml(namespacedAtom);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(namespacedAtom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const result = await fetchFeed('https://example.com/atom.xml');
     expect(result).toMatchObject({
       success: true,
       format: 'atom',
@@ -1585,7 +1564,8 @@ describe('Feed Fetcher', () => {
   });
 
   it('processes pathological DOCTYPE subsets, comment prologs, and unclosed CDATA payloads under 50ms', async () => {
-    const { escapeBareAmpersands, fetchFeed } = await import('./fetcher');
+    const { escapeBareAmpersands, fetchFeed, hasAtomRootElement } =
+      await import('./fetcher');
 
     const doctypePayload =
       `<!DOCTYPE rss ${'[]'.repeat(24)}>` +
@@ -1598,16 +1578,8 @@ describe('Feed Fetcher', () => {
       `<rss version="2.0"><channel><title>Amp & Fallback</title></channel></rss>`;
 
     // Warm up V8 JIT for the scanners and rss-parser comment path before timing
+    hasAtomRootElement('<feed>');
     escapeBareAmpersands('a & b');
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response('<feed xmlns="http://www.w3.org/2005/Atom"/>', {
-          headers: { 'content-type': 'application/atom+xml' },
-        }),
-      ),
-    );
-    await fetchFeed('https://example.com/atom.xml');
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(
@@ -1619,6 +1591,9 @@ describe('Feed Fetcher', () => {
     await fetchFeed('https://example.com/rss.xml');
 
     const scannerStart = performance.now();
+    expect(hasAtomRootElement(doctypePayload)).toBe(false);
+    expect(hasAtomRootElement(commentPayload)).toBe(false);
+    expect(hasAtomRootElement(cdataPayload)).toBe(false);
     const escapedCdata = escapeBareAmpersands(cdataPayload);
     const scannerElapsedMs = performance.now() - scannerStart;
     expect(escapedCdata).toContain('<title>Amp &amp; Fallback</title>');

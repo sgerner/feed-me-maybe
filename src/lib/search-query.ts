@@ -109,6 +109,16 @@ export function buildPinnedSearchQuery(rawQuery: string): string {
   return buildSearchQuery(rawQuery, 'unread');
 }
 
+export function buildPinnedSearchHref(search: {
+  query: string;
+  sort: SearchSort;
+}): string {
+  const params = new URLSearchParams();
+  params.set('q', buildPinnedSearchQuery(search.query));
+  params.set('sort', search.sort);
+  return `/search?${params.toString()}`;
+}
+
 export function hasPositiveSearchTerms(rawQuery: string): boolean {
   const tokens = tokenizeSearchInput(rawQuery);
   const textTerms: string[] = [];

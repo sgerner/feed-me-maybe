@@ -6,6 +6,11 @@ import {
   formatPreferenceType,
 } from '#lib/utils/preference-format.ts';
 
+export {
+  formatPreferenceLabel as _formatPreferenceLabel,
+  formatPreferenceType as _formatPreferenceType,
+};
+
 type PreferenceMemoryRow = {
   id: string;
   label: string;
