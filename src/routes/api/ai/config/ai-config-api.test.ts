@@ -67,7 +67,7 @@ describe('AI configuration API', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'provider_cooldown_ai_process')",
+        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process')",
       )
       .run();
     const { getProvider } = await import('#lib/server/ai/models-dev.ts');
@@ -621,5 +621,42 @@ describe('AI configuration API', () => {
     expect(
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
+  });
+
+  it('advances non-secret ai_config_revision monotonically across save, credential rotation, toggle, and clear', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const db = getDb();
+
+    expect(getAiConfigRevision(db)).toBe(0);
+
+    const saved = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-initial-key' },
+    });
+    expect(saved.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(1);
+
+    const rotated = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-key' },
+    });
+    expect(rotated.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(2);
+
+    const paused = await post({ enabled: false });
+    expect(paused.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(3);
+
+    const resumed = await post({ enabled: true });
+    expect(resumed.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(4);
+
+    const cleared = await post({ clear: true });
+    expect(cleared.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(5);
   });
 });

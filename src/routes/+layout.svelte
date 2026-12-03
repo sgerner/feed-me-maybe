@@ -182,8 +182,15 @@
     if (cachedReader?.open && cachedArticle?.id === article.id && sessionId) {
       const matched = cached.find((entry) => entry.id === article.id);
       if (matched) {
+        const hasBody = Boolean(matched.content?.trim());
         cachedArticle = {
           ...matched,
+          author: matched.author || article.author || null,
+          summary: hasBody
+            ? matched.summary || article.summary || null
+            : article.summary || matched.summary || null,
+          feed_id: matched.feed_id || article.feed_id || null,
+          feed_title: matched.feed_title || article.feed_title || null,
           read: Boolean(article.read || matched.read),
         };
       }
@@ -728,8 +735,9 @@
   ): boolean {
     const path = page.url.pathname;
     if (
-      (href === '/' || href === '/inbox') &&
-      page.url.searchParams.has('category')
+      (href === '/' || href === '/inbox' || href === '/digest') &&
+      (page.url.searchParams.has('category') ||
+        (href === '/digest' && page.url.searchParams.has('feedId')))
     )
       return false;
     if (
@@ -1253,7 +1261,9 @@
               <details
                 class="nav-feed-group"
                 open={page.url.pathname.startsWith('/feeds/') ||
-                  page.url.searchParams.has('category')}
+                  page.url.searchParams.has('category') ||
+                  (page.url.pathname === '/digest' &&
+                    page.url.searchParams.has('feedId'))}
               >
                 <summary class="nav-feed-summary">
                   <span>Browse sources</span>
@@ -1266,7 +1276,10 @@
                     {#if category}
                       <details
                         open={feeds.some(
-                          (feed) => page.url.pathname === `/feeds/${feed.id}`,
+                          (feed) =>
+                            page.url.pathname === `/feeds/${feed.id}` ||
+                            (page.url.pathname === '/digest' &&
+                              page.url.searchParams.get('feedId') === feed.id),
                         ) || page.url.searchParams.get('category') === category}
                       >
                         <summary class="nav-feed-summary">
@@ -1293,6 +1306,19 @@
                           page.url.searchParams.get('category') === category
                             ? 'page'
                             : undefined}>Unread {category}</a
+                        >
+                        <a
+                          class={'nav-item nav-item-subtle' +
+                            (page.url.pathname === '/digest' &&
+                            page.url.searchParams.get('category') === category
+                              ? ' nav-item-active'
+                              : '')}
+                          href="/digest?category={encodeURIComponent(category)}"
+                          data-sveltekit-preload-data
+                          aria-current={page.url.pathname === '/digest' &&
+                          page.url.searchParams.get('category') === category
+                            ? 'page'
+                            : undefined}>{category} briefing</a
                         >
                         {#each feeds as feed (feed.id)}
                           {@render feedLink(feed)}
@@ -1781,16 +1807,25 @@
         >
       </form>
       {#if cachedArticle}
-        <h1 id="offline-article-title" class="mb-4 text-2xl font-semibold">
+        {@const offlineBody =
+          cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
+        {@const offlineByline = [cachedArticle.feed_title, cachedArticle.author]
+          .map((part) => part?.trim())
+          .filter(Boolean)
+          .join(' · ')}
+        <h1
+          id="offline-article-title"
+          class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
+        >
           {cachedArticle.title}
         </h1>
-        {#if cachedArticle.content || cachedArticle.summary}
+        {#if offlineByline}
+          <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+        {/if}
+        {#if offlineBody}
           <div class="prose-glass overflow-x-auto">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(
-              cachedArticle.content || cachedArticle.summary,
-              cachedArticle.url,
-            )}
+            {@html renderContent(offlineBody, cachedArticle.url)}
           </div>
         {:else}
           <p>This article’s text is unavailable offline.</p>

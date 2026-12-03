@@ -113,6 +113,7 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain('item.scope === scope');
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
@@ -457,6 +458,41 @@ describe('offline PWA contract', () => {
     expect(clickEvent.defaultPrevented).toBe(true);
     expect(body.querySelector('details')?.hasAttribute('open')).toBe(true);
     expect(scrolledTargets.at(-1)).toBe('user-content-fn1');
+  });
+
+  it('caches briefings per window/scope and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    const digestClient = readFileSync(
+      resolve(root, 'src/lib/client/digest.ts'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('`briefing-${windowDays}`');
+    expect(digestPage).toContain(
+      '`briefing-cat-${encodeURIComponent(category)}-${windowDays}`',
+    );
+    expect(digestPage).toContain(
+      '`briefing-feed-${encodeURIComponent(feedId)}-${windowDays}`',
+    );
+    expect(digestPage).not.toContain(
+      'id: `briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(digestClient).toContain(
+      "return status === 'ai' || status === 'heuristic';",
+    );
+    expect(digestPage).toContain(
+      'const summary = article.summary ?? fromDigest?.summary ?? null;',
+    );
+    expect(layoutPage).toContain('matched.summary || article.summary || null');
+    expect(layoutPage).toContain('article.summary || matched.summary || null');
   });
 
   describe('offline hidden controls and focus management', () => {

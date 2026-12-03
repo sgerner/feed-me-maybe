@@ -462,7 +462,7 @@ function boundDigestArticleRecord(
   return next;
 }
 
-function getDigestArticleScore(article: DigestPayloadRecord): number {
+function getDigestArticleScore(article: DigestPayloadRecord): number | null {
   for (const key of ['rank_score', 'offline_rank_score']) {
     const raw = article[key];
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
@@ -479,7 +479,7 @@ function getDigestArticleScore(article: DigestPayloadRecord): number {
   if (typeof heuristic === 'number' && Number.isFinite(heuristic)) {
     return heuristic;
   }
-  return -Infinity;
+  return null;
 }
 
 function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
@@ -505,17 +505,80 @@ function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
 function isAiDigestPayload(payload: OfflineJsonValue): boolean {
   const record = asObjectRecord(payload);
   if (!record) return false;
-  return record.aiGenerated === true || record.synthesisStatus === 'ai';
+  return (
+    record.aiGenerated === true ||
+    record.synthesisStatus === 'ai' ||
+    record.source === 'ai'
+  );
 }
 
 function isAiDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
   return isAiDigestPayload(item.payload);
 }
 
-function getDigestWindowDays(payload: OfflineJsonValue): number | null {
+function isFallbackDigestPayload(payload: OfflineJsonValue): boolean {
+  const record = asObjectRecord(payload);
+  if (!record || isAiDigestPayload(record)) return false;
+  if (record.synthesisStatus === 'fallback' || record.source === 'fallback') {
+    return true;
+  }
+  if (record.synthesisStatus === 'heuristic') return false;
+  if (record.aiEnabled === true) return true;
+  return record.aiGenerated === false && record.aiEnabled !== false;
+}
+
+function isFallbackDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
+  return isFallbackDigestPayload(item.payload);
+}
+
+function extractDigestPayload(
+  digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
+): OfflineJsonValue {
+  const maybeDigest = asObjectRecord(digestOrPayload);
+  return maybeDigest &&
+    'payload' in maybeDigest &&
+    typeof maybeDigest.id === 'string'
+    ? maybeDigest.payload
+    : (digestOrPayload as OfflineJsonValue);
+}
+
+function getDigestWindowDays(
+  digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
+): number | null {
+  const maybeDigest = asObjectRecord(digestOrPayload);
+  const payload = extractDigestPayload(digestOrPayload);
   const record = asObjectRecord(payload);
   const days = record?.windowDays;
-  return typeof days === 'number' && Number.isFinite(days) ? days : null;
+  if (typeof days === 'number' && Number.isFinite(days) && days >= 1) {
+    return days;
+  }
+  if (maybeDigest && typeof maybeDigest.id === 'string') {
+    const match = /^briefing-(\d+)(?:[-:].*)?$/.exec(maybeDigest.id);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed >= 1) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function getDigestSlotKey(
+  digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
+): string | null {
+  const windowDays = getDigestWindowDays(digestOrPayload);
+  if (windowDays === null) return null;
+  const record = asObjectRecord(extractDigestPayload(digestOrPayload));
+  const category =
+    typeof record?.category === 'string' && record.category.trim()
+      ? record.category.trim()
+      : '';
+  const feedId =
+    typeof record?.feedId === 'string' && record.feedId.trim()
+      ? record.feedId.trim()
+      : '';
+  return `${windowDays}\u0000${category}\u0000${feedId}`;
 }
 
 function boundStoryArray(
@@ -531,6 +594,13 @@ function boundStoryArray(
     for (const [key, value] of Object.entries(story)) {
       if (key === 'article') continue;
       nextStory[key] = cloneOfflineJsonValue(value);
+    }
+    if (Array.isArray(story.relatedArticleIds)) {
+      for (const rawId of story.relatedArticleIds) {
+        if (typeof rawId === 'string' && rawId) {
+          referencedIds.add(rawId);
+        }
+      }
     }
     const article = asObjectRecord(story.article);
     if (!article) {
@@ -684,9 +754,16 @@ function boundOfflineDigestPayload(
       );
 
     const ranked = [...indexed].sort((a, b) => {
-      const scoreDiff =
-        getDigestArticleScore(b.article) - getDigestArticleScore(a.article);
-      return scoreDiff !== 0 ? scoreDiff : a.index - b.index;
+      const aScore = getDigestArticleScore(a.article);
+      const bScore = getDigestArticleScore(b.article);
+      if (aScore !== null && bScore !== null) {
+        if (bScore !== aScore) return bScore - aScore;
+      } else if (aScore !== null) {
+        return -1;
+      } else if (bScore !== null) {
+        return 1;
+      }
+      return a.index - b.index;
     });
 
     const keptIds = new Set<string>();
@@ -718,6 +795,78 @@ function boundOfflineDigestPayload(
       }
     }
     record.allArticles = boundedAll;
+
+    if (Array.isArray(rawRecord.activeFeeds)) {
+      const retainedFeedCounts = new Map<string, number>();
+      const retainedFeedTitles = new Map<string, string>();
+      for (const entry of boundedAll) {
+        const art = asObjectRecord(entry);
+        const feedId =
+          typeof art?.feed_id === 'string' && art.feed_id.trim()
+            ? art.feed_id
+            : null;
+        if (!feedId) continue;
+        retainedFeedCounts.set(
+          feedId,
+          (retainedFeedCounts.get(feedId) ?? 0) + 1,
+        );
+        if (
+          !retainedFeedTitles.has(feedId) &&
+          typeof art?.feed_title === 'string' &&
+          art.feed_title.trim()
+        ) {
+          retainedFeedTitles.set(feedId, art.feed_title.trim());
+        }
+      }
+
+      if (retainedFeedCounts.size > 0 || boundedAll.length === 0) {
+        const hasAnyArticleFeedId = boundedAll.some((entry) => {
+          const art = asObjectRecord(entry);
+          return typeof art?.feed_id === 'string' && art.feed_id.trim();
+        });
+        if (hasAnyArticleFeedId || boundedAll.length === 0) {
+          const nextActiveFeeds: DigestPayloadRecord[] = [];
+          const seenFeedIds = new Set<string>();
+          for (const rawFeed of rawRecord.activeFeeds) {
+            const feed = asObjectRecord(rawFeed);
+            if (!feed) continue;
+            const feedId =
+              typeof feed.feedId === 'string' && feed.feedId.trim()
+                ? feed.feedId
+                : null;
+            if (!feedId || seenFeedIds.has(feedId)) continue;
+            const count = retainedFeedCounts.get(feedId) ?? 0;
+            if (count <= 0) continue;
+            seenFeedIds.add(feedId);
+            const clonedFeed = cloneOfflineJsonValue(
+              feed,
+            ) as DigestPayloadRecord;
+            clonedFeed.count = count;
+            nextActiveFeeds.push(clonedFeed);
+          }
+          for (const [feedId, count] of retainedFeedCounts) {
+            if (count <= 0 || seenFeedIds.has(feedId)) continue;
+            seenFeedIds.add(feedId);
+            nextActiveFeeds.push({
+              feedId,
+              title: retainedFeedTitles.get(feedId) ?? 'Unknown Feed',
+              count,
+            });
+          }
+          nextActiveFeeds.sort((a, b) => {
+            const countDiff = Number(b.count ?? 0) - Number(a.count ?? 0);
+            if (countDiff !== 0) return countDiff;
+            const titleDiff = String(a.title ?? '').localeCompare(
+              String(b.title ?? ''),
+            );
+            return titleDiff !== 0
+              ? titleDiff
+              : String(a.feedId ?? '').localeCompare(String(b.feedId ?? ''));
+          });
+          record.activeFeeds = nextActiveFeeds;
+        }
+      }
+    }
   } else if ('allArticles' in rawRecord) {
     record.allArticles = cloneOfflineJsonValue(rawRecord.allArticles);
   }
@@ -746,8 +895,9 @@ function boundOfflineDigestPayload(
 }
 
 function sortCachedDigests(a: CachedDigest, b: CachedDigest): number {
-  const aiDiff = Number(isAiDigestRecord(b)) - Number(isAiDigestRecord(a));
-  if (aiDiff !== 0) return aiDiff;
+  const fallbackDiff =
+    Number(isFallbackDigestRecord(a)) - Number(isFallbackDigestRecord(b));
+  if (fallbackDiff !== 0) return fallbackDiff;
   return b.updatedAt - a.updatedAt || a.key.localeCompare(b.key);
 }
 
@@ -767,6 +917,105 @@ function makeCachedDigest(
   };
 }
 
+function mergePreviousDigestArticleMetadata(
+  nextPayload: OfflineJsonValue,
+  previousPayload: OfflineJsonValue | undefined,
+): void {
+  const prevRecord = asObjectRecord(previousPayload);
+  const nextRecord = asObjectRecord(nextPayload);
+  if (!prevRecord || !nextRecord) return;
+
+  const metaById = new Map<
+    string,
+    { author?: OfflineJsonValue; summary?: string | null }
+  >();
+  const collectArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const hasAuthor = typeof art.author === 'string' && art.author.trim();
+    const clippedSummary = clipDigestArticleSummary(art.summary);
+    const hasSummary = Boolean(clippedSummary);
+    if (!hasAuthor && !hasSummary) return;
+    const existing = metaById.get(art.id) ?? {};
+    if (existing.author === undefined && hasAuthor) {
+      existing.author = art.author;
+    }
+    if (existing.summary === undefined && hasSummary) {
+      existing.summary = clippedSummary;
+    }
+    metaById.set(art.id, existing);
+  };
+  const collectStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) collectArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(prevRecord.allArticles)) {
+    for (const item of prevRecord.allArticles) collectArticle(item);
+  }
+  collectStories(prevRecord.topStories);
+  collectStories(prevRecord.missedStories);
+  const prevBriefing = asObjectRecord(prevRecord.briefing);
+  if (prevBriefing) {
+    collectStories(prevBriefing.topSignal);
+    collectStories(prevBriefing.worthYourTime);
+    collectStories(prevBriefing.whatChanged);
+  }
+  if (Array.isArray(prevRecord.themes)) {
+    for (const rawTheme of prevRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) collectArticle(item);
+      }
+    }
+  }
+
+  if (metaById.size === 0) return;
+
+  const applyArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const meta = metaById.get(art.id);
+    if (!meta) return;
+    if (art.author === undefined && meta.author !== undefined) {
+      art.author = meta.author;
+    }
+    if (art.summary === undefined && meta.summary !== undefined) {
+      art.summary = meta.summary;
+    }
+  };
+  const applyStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) applyArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(nextRecord.allArticles)) {
+    for (const item of nextRecord.allArticles) applyArticle(item);
+  }
+  applyStories(nextRecord.topStories);
+  applyStories(nextRecord.missedStories);
+  const nextBriefing = asObjectRecord(nextRecord.briefing);
+  if (nextBriefing) {
+    applyStories(nextBriefing.topSignal);
+    applyStories(nextBriefing.worthYourTime);
+    applyStories(nextBriefing.whatChanged);
+  }
+  if (Array.isArray(nextRecord.themes)) {
+    for (const rawTheme of nextRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) applyArticle(item);
+      }
+    }
+  }
+}
+
 export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
@@ -784,37 +1033,59 @@ export async function cacheDigest(
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
     const boundedPayload = boundOfflineDigestPayload(digest.payload);
-    const incomingIsAi = isAiDigestPayload(boundedPayload);
-    const incomingWindowDays = getDigestWindowDays(boundedPayload);
+    const incomingIsFallback = isFallbackDigestPayload(boundedPayload);
+    const incomingSlotKey = getDigestSlotKey({
+      id: digest.id,
+      payload: boundedPayload,
+    });
 
-    // Do not let a non-AI fallback response shadow an existing AI briefing for the same window.
+    const existingByKey = new Map(existing.map((item) => [item.key, item]));
+    const sameSlotExisting =
+      incomingSlotKey !== null
+        ? existing
+            .filter((item) => getDigestSlotKey(item) === incomingSlotKey)
+            .sort(sortCachedDigests)
+        : [];
+
+    // Do not let a transient fallback response shadow an existing AI or intentional heuristic briefing for the same slot.
     if (
-      !incomingIsAi &&
-      incomingWindowDays !== null &&
-      existing.some(
-        (item) =>
-          isAiDigestRecord(item) &&
-          getDigestWindowDays(item.payload) === incomingWindowDays,
+      incomingIsFallback &&
+      sameSlotExisting.some(
+        (item) => isAiDigestRecord(item) || !isFallbackDigestRecord(item),
       )
     ) {
       return;
     }
 
-    const existingByKey = new Map(existing.map((item) => [item.key, item]));
-    const merged = new Map(existingByKey);
     const targetKey = scopedKey(scope, digest.id);
-    const previous = merged.get(targetKey);
+    const previousAtKey = existingByKey.get(targetKey);
 
-    // Prevent overwriting an existing AI briefing at the same key with a non-AI payload.
-    if (previous && isAiDigestRecord(previous) && !incomingIsAi) {
+    // Prevent overwriting an existing non-fallback briefing at the same key with a transient fallback payload.
+    if (
+      previousAtKey &&
+      !isFallbackDigestRecord(previousAtKey) &&
+      incomingIsFallback
+    ) {
       return;
     }
 
-    const maxExistingUpdatedAt = existing.reduce(
+    const previous = previousAtKey ?? sameSlotExisting[0];
+    if (previous) {
+      mergePreviousDigestArticleMetadata(boundedPayload, previous.payload);
+    }
+
+    const merged = new Map(existingByKey);
+    for (const duplicate of sameSlotExisting) {
+      if (duplicate.key !== targetKey) {
+        merged.delete(duplicate.key);
+      }
+    }
+
+    const maxExistingUpdatedAt = [...merged.values()].reduce(
       (max, item) => Math.max(max, item.updatedAt),
       0,
     );
-    const timestamp = incomingIsAi
+    const timestamp = !incomingIsFallback
       ? Math.max(now(), maxExistingUpdatedAt + 1)
       : now();
 
@@ -833,26 +1104,28 @@ export async function cacheDigest(
       .sort(sortCachedDigests)
       .slice(0, digestLimit);
 
-    const aiKept = prioritized.filter(isAiDigestRecord);
-    const nonAiKept = prioritized.filter((item) => !isAiDigestRecord(item));
-    if (aiKept.length > 0 && nonAiKept.length > 0) {
-      const minAiUpdatedAt = aiKept.reduce(
+    const primaryKept = prioritized.filter(
+      (item) => !isFallbackDigestRecord(item),
+    );
+    const fallbackKept = prioritized.filter(isFallbackDigestRecord);
+    if (primaryKept.length > 0 && fallbackKept.length > 0) {
+      const minPrimaryUpdatedAt = primaryKept.reduce(
         (min, item) => Math.min(min, item.updatedAt),
         Infinity,
       );
-      let ceiling = minAiUpdatedAt - 1;
-      for (let i = 0; i < nonAiKept.length; i += 1) {
-        if (nonAiKept[i].updatedAt > ceiling) {
-          nonAiKept[i] = {
-            ...nonAiKept[i],
+      let ceiling = minPrimaryUpdatedAt - 1;
+      for (let i = 0; i < fallbackKept.length; i += 1) {
+        if (fallbackKept[i].updatedAt > ceiling) {
+          fallbackKept[i] = {
+            ...fallbackKept[i],
             updatedAt: ceiling,
           };
         }
-        ceiling = nonAiKept[i].updatedAt - 1;
+        ceiling = fallbackKept[i].updatedAt - 1;
       }
     }
 
-    const kept = [...aiKept, ...nonAiKept];
+    const kept = [...primaryKept, ...fallbackKept];
     const keptKeys = new Set(kept.map((item) => item.key));
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
@@ -975,18 +1248,456 @@ export async function cacheOfflineSnapshot(
   }
 }
 
+type FeedReconcileAction =
+  | { type: 'delete' }
+  | { type: 'clear' }
+  | {
+      type: 'update';
+      enabled: boolean;
+      title?: string | null;
+      openMode?: string | null;
+    };
+
+function isFlagTrue(value: unknown): boolean {
+  return value === true || value === 1;
+}
+
+function reconcileDigestPayloadForFeed(
+  payload: OfflineJsonValue,
+  feedId: string,
+  action: FeedReconcileAction,
+): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const record = payload as Record<string, unknown>;
+  let changed = false;
+  const removedIds = new Set<string>();
+
+  const reconcileArticleRecord = (
+    rawArticle: unknown,
+  ): { keep: boolean; article: Record<string, unknown> | null } => {
+    if (
+      !rawArticle ||
+      typeof rawArticle !== 'object' ||
+      Array.isArray(rawArticle)
+    ) {
+      return { keep: true, article: null };
+    }
+    const art = rawArticle as Record<string, unknown>;
+    if (art.feed_id !== feedId) {
+      return { keep: true, article: art };
+    }
+    const artId = typeof art.id === 'string' ? art.id : '';
+    if (action.type === 'delete') {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (action.type === 'clear') {
+      if (isFlagTrue(art.saved)) {
+        return { keep: true, article: art };
+      }
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (!action.enabled) {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+
+    const nextTitle =
+      action.title !== undefined ? action.title : art.feed_title;
+    const nextOpenMode =
+      action.openMode !== undefined ? action.openMode : art.feed_open_mode;
+    if (nextTitle !== art.feed_title || nextOpenMode !== art.feed_open_mode) {
+      changed = true;
+      return {
+        keep: true,
+        article: {
+          ...art,
+          ...(action.title !== undefined ? { feed_title: action.title } : {}),
+          ...(action.openMode !== undefined
+            ? { feed_open_mode: action.openMode }
+            : {}),
+        },
+      };
+    }
+    return { keep: true, article: art };
+  };
+
+  const reconcileArticleArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: unknown[] = [];
+    for (const item of value) {
+      const res = reconcileArticleRecord(item);
+      if (!res.keep) continue;
+      next.push(res.article ?? item);
+    }
+    return next;
+  };
+
+  const reconcileStoryArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: Array<Record<string, unknown>> = [];
+    for (const rawStory of value) {
+      if (
+        !rawStory ||
+        typeof rawStory !== 'object' ||
+        Array.isArray(rawStory)
+      ) {
+        continue;
+      }
+      const story = rawStory as Record<string, unknown>;
+      const res = reconcileArticleRecord(story.article);
+      if (!res.keep) continue;
+      next.push(
+        res.article && res.article !== story.article
+          ? { ...story, article: res.article }
+          : story,
+      );
+    }
+    return next;
+  };
+
+  const hadAllArticles =
+    Array.isArray(record.allArticles) && record.allArticles.length > 0;
+  const nextAllArticles = reconcileArticleArray(record.allArticles);
+  let nextTopStories = reconcileStoryArray(record.topStories);
+  let nextMissedStories = reconcileStoryArray(record.missedStories);
+
+  let nextBriefing = record.briefing;
+  if (
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+  ) {
+    const briefingObj = record.briefing as Record<string, unknown>;
+    nextBriefing = {
+      ...briefingObj,
+      topSignal: reconcileStoryArray(briefingObj.topSignal),
+      worthYourTime: reconcileStoryArray(briefingObj.worthYourTime),
+      whatChanged: reconcileStoryArray(briefingObj.whatChanged),
+    };
+  }
+
+  let nextThemes = record.themes;
+  if (Array.isArray(record.themes)) {
+    const updatedThemes: unknown[] = [];
+    for (const rawTheme of record.themes) {
+      if (
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
+      ) {
+        updatedThemes.push(rawTheme);
+        continue;
+      }
+      const theme = rawTheme as Record<string, unknown>;
+      if (!Array.isArray(theme.articles)) {
+        updatedThemes.push(theme);
+        continue;
+      }
+      const hadArticles = theme.articles.length > 0;
+      const articles = reconcileArticleArray(theme.articles) as unknown[];
+      if (hadArticles && articles.length === 0) {
+        changed = true;
+        continue;
+      }
+      updatedThemes.push({ ...theme, articles });
+    }
+    nextThemes = updatedThemes;
+  }
+
+  let nextClusters = record.clusters;
+  const clusterByArticleId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(record.clusters)) {
+    const remainingFeedByArticleId = new Map<string, string>();
+    if (Array.isArray(nextAllArticles)) {
+      for (const item of nextAllArticles) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const art = item as Record<string, unknown>;
+          if (typeof art.id === 'string' && typeof art.feed_id === 'string') {
+            remainingFeedByArticleId.set(art.id, art.feed_id);
+          }
+        }
+      }
+    }
+    const updatedClusters: Array<Record<string, unknown>> = [];
+    for (const rawCluster of record.clusters) {
+      if (
+        !rawCluster ||
+        typeof rawCluster !== 'object' ||
+        Array.isArray(rawCluster)
+      ) {
+        continue;
+      }
+      const cluster = rawCluster as Record<string, unknown>;
+      const rawIds = Array.isArray(cluster.articleIds)
+        ? cluster.articleIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [];
+      const articleIds = rawIds.filter((id) => !removedIds.has(id));
+      if (rawIds.length !== articleIds.length) changed = true;
+      if (articleIds.length === 0) {
+        changed = true;
+        continue;
+      }
+      const rawFeedIds = Array.isArray(cluster.feedIds)
+        ? cluster.feedIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const feedIds =
+        remainingFeedByArticleId.size > 0
+          ? Array.from(
+              new Set(
+                articleIds
+                  .map((id) => remainingFeedByArticleId.get(id))
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            )
+          : action.type === 'delete' ||
+              (action.type === 'update' && !action.enabled)
+            ? rawFeedIds.filter((id) => id !== feedId)
+            : rawFeedIds;
+      const representativeId =
+        typeof cluster.representativeId === 'string' &&
+        articleIds.includes(cluster.representativeId)
+          ? cluster.representativeId
+          : articleIds[0];
+      const nextCluster = {
+        ...cluster,
+        representativeId,
+        articleIds,
+        feedIds:
+          feedIds.length > 0
+            ? feedIds
+            : rawFeedIds.filter((id) => id !== feedId),
+      };
+      updatedClusters.push(nextCluster);
+      for (const id of articleIds) clusterByArticleId.set(id, nextCluster);
+    }
+    nextClusters = updatedClusters;
+  }
+
+  if (removedIds.size > 0) {
+    const pruneRelatedOnStories = (stories: unknown): unknown => {
+      if (!Array.isArray(stories)) return stories;
+      return stories.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return entry;
+        }
+        const story = entry as Record<string, unknown>;
+        const art =
+          story.article && typeof story.article === 'object'
+            ? (story.article as Record<string, unknown>)
+            : null;
+        const artId = typeof art?.id === 'string' ? art.id : '';
+        const related = Array.isArray(story.relatedArticleIds)
+          ? story.relatedArticleIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && !removedIds.has(id),
+            )
+          : [];
+        const cluster = artId ? clusterByArticleId.get(artId) : undefined;
+        const clusterFeedCount = Array.isArray(cluster?.feedIds)
+          ? cluster.feedIds.length
+          : undefined;
+        return {
+          ...story,
+          ...(Array.isArray(story.relatedArticleIds)
+            ? {
+                relatedArticleIds:
+                  related.length > 0 ? related : artId ? [artId] : [],
+              }
+            : {}),
+          ...(clusterFeedCount !== undefined
+            ? { sourceCount: Math.max(1, clusterFeedCount) }
+            : {}),
+        };
+      });
+    };
+
+    nextTopStories = pruneRelatedOnStories(nextTopStories);
+    nextMissedStories = pruneRelatedOnStories(nextMissedStories);
+    if (
+      nextBriefing &&
+      typeof nextBriefing === 'object' &&
+      !Array.isArray(nextBriefing)
+    ) {
+      const briefingObj = nextBriefing as Record<string, unknown>;
+      nextBriefing = {
+        ...briefingObj,
+        topSignal: pruneRelatedOnStories(briefingObj.topSignal),
+        worthYourTime: pruneRelatedOnStories(briefingObj.worthYourTime),
+        whatChanged: pruneRelatedOnStories(briefingObj.whatChanged),
+      };
+    }
+  }
+
+  let nextActiveFeeds = record.activeFeeds;
+  if (hadAllArticles && Array.isArray(nextAllArticles)) {
+    const counts = new Map<
+      string,
+      { feedId: string; title: string; count: number }
+    >();
+    for (const rawArt of nextAllArticles) {
+      if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+        continue;
+      }
+      const art = rawArt as Record<string, unknown>;
+      const fId = typeof art.feed_id === 'string' ? art.feed_id : '';
+      if (!fId) continue;
+      const rawTitle =
+        typeof art.feed_title === 'string' ? art.feed_title.trim() : '';
+      const current = counts.get(fId) || {
+        feedId: fId,
+        title: rawTitle || 'Unknown Feed',
+        count: 0,
+      };
+      current.count += 1;
+      counts.set(fId, current);
+    }
+    nextActiveFeeds = [...counts.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.title.localeCompare(b.title) ||
+        a.feedId.localeCompare(b.feedId),
+    );
+  } else if (Array.isArray(record.activeFeeds)) {
+    const updatedFeeds: unknown[] = [];
+    for (const rawFeed of record.activeFeeds) {
+      if (!rawFeed || typeof rawFeed !== 'object' || Array.isArray(rawFeed)) {
+        updatedFeeds.push(rawFeed);
+        continue;
+      }
+      const feedEntry = rawFeed as Record<string, unknown>;
+      if (feedEntry.feedId !== feedId) {
+        updatedFeeds.push(feedEntry);
+        continue;
+      }
+      if (
+        action.type === 'delete' ||
+        action.type === 'clear' ||
+        (action.type === 'update' && !action.enabled)
+      ) {
+        changed = true;
+        continue;
+      }
+      if (action.type === 'update' && action.title !== undefined) {
+        const nextTitle = action.title?.trim() || 'Unknown Feed';
+        if (nextTitle !== feedEntry.title) {
+          changed = true;
+          updatedFeeds.push({ ...feedEntry, title: nextTitle });
+          continue;
+        }
+      }
+      updatedFeeds.push(feedEntry);
+    }
+    nextActiveFeeds = updatedFeeds;
+  }
+
+  if (!changed) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const nextRecord: Record<string, unknown> = {
+    ...record,
+    ...(Array.isArray(record.allArticles)
+      ? { allArticles: nextAllArticles }
+      : {}),
+    ...(Array.isArray(record.topStories) ? { topStories: nextTopStories } : {}),
+    ...(Array.isArray(record.missedStories)
+      ? { missedStories: nextMissedStories }
+      : {}),
+    ...(nextBriefing !== undefined ? { briefing: nextBriefing } : {}),
+    ...(Array.isArray(record.themes) ? { themes: nextThemes } : {}),
+    ...(Array.isArray(record.clusters) ? { clusters: nextClusters } : {}),
+    ...(Array.isArray(record.activeFeeds)
+      ? { activeFeeds: nextActiveFeeds }
+      : {}),
+  };
+
+  if (Array.isArray(nextAllArticles)) {
+    const artRecords = nextAllArticles.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+    const totalArticles = artRecords.length;
+    const totalFeeds = new Set(
+      artRecords
+        .map((item) => item.feed_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ).size;
+    const unreadArticles = artRecords.filter(
+      (item) => !isFlagTrue(item.read),
+    ).length;
+    const savedArticles = artRecords.filter((item) =>
+      isFlagTrue(item.saved),
+    ).length;
+    const readCount = totalArticles - unreadArticles;
+    const visibleUnread = artRecords.filter(
+      (item) => !isFlagTrue(item.read) && !isFlagTrue(item.hidden),
+    ).length;
+    const hiddenRead = artRecords.filter(
+      (item) => isFlagTrue(item.read) && isFlagTrue(item.hidden),
+    ).length;
+    const deduplicatedArticles = Array.isArray(nextClusters)
+      ? nextClusters.length
+      : Math.min(Number(record.deduplicatedArticles) || 0, totalArticles);
+    const pageLimit = Math.max(1, Number(record.limit) || 60);
+
+    nextRecord.totalArticles = totalArticles;
+    nextRecord.totalFeeds = totalFeeds;
+    nextRecord.unreadArticles = unreadArticles;
+    nextRecord.savedArticles = savedArticles;
+    nextRecord.deduplicatedArticles = deduplicatedArticles;
+    nextRecord.totalPages = Math.max(1, Math.ceil(totalArticles / pageLimit));
+
+    if (
+      record.inclusionCounts &&
+      typeof record.inclusionCounts === 'object' &&
+      !Array.isArray(record.inclusionCounts)
+    ) {
+      const prevInclusion = record.inclusionCounts as Record<string, unknown>;
+      const excludedArticles = Math.max(
+        0,
+        Number(prevInclusion.excludedArticles) || 0,
+      );
+      nextRecord.inclusionCounts = {
+        ...prevInclusion,
+        windowArticles: totalArticles + excludedArticles,
+        eligibleArticles: totalArticles,
+        visibleUnread,
+        hiddenRead,
+        read: readCount,
+        unread: unreadArticles,
+        saved: savedArticles,
+        deduplicatedArticles,
+        duplicateArticles: Math.max(0, totalArticles - deduplicatedArticles),
+      };
+    }
+  }
+
+  const empty =
+    hadAllArticles &&
+    Array.isArray(nextAllArticles) &&
+    nextAllArticles.length === 0;
+
+  return {
+    changed: true,
+    empty,
+    payload: nextRecord as OfflineJsonValue,
+  };
+}
+
 export async function reconcileCachedFeed(
   userScope: string,
   feedId: string,
-  action:
-    | { type: 'delete' }
-    | { type: 'clear' }
-    | {
-        type: 'update';
-        enabled: boolean;
-        title?: string | null;
-        openMode?: string | null;
-      },
+  action: FeedReconcileAction,
 ): Promise<void> {
   return serialize(async () => {
     const timestamp = now();
@@ -1030,7 +1741,46 @@ export async function reconcileCachedFeed(
     }
 
     await commitArticleChanges(existing, updated);
+
+    const existingDigests = (
+      await getAllRecords<CachedDigest>('digests')
+    ).filter(
+      (item) =>
+        item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
+    );
+    const updatedDigests: CachedDigest[] = [];
+    const deletedDigestKeys: string[] = [];
+    for (const digest of existingDigests) {
+      const reconciled = reconcileDigestPayloadForFeed(
+        digest.payload,
+        feedId,
+        action,
+      );
+      if (!reconciled.changed) continue;
+      if (reconciled.empty) {
+        deletedDigestKeys.push(digest.key);
+        continue;
+      }
+      updatedDigests.push({
+        ...digest,
+        payload: reconciled.payload,
+        updatedAt: digest.updatedAt,
+      });
+    }
+    if (updatedDigests.length > 0 || deletedDigestKeys.length > 0) {
+      await replaceRecords('digests', updatedDigests, deletedDigestKeys);
+    }
   });
+}
+
+function isOfflineDigest(value: unknown): value is OfflineDigest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const digest = value as Partial<OfflineDigest>;
+  return (
+    typeof digest.id === 'string' &&
+    digest.id.trim().length > 0 &&
+    digest.payload !== undefined
+  );
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {
@@ -1066,6 +1816,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    digests?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -1077,6 +1828,9 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    ...(Array.isArray(snapshot.digests)
+      ? { digests: snapshot.digests.filter(isOfflineDigest) }
+      : {}),
   });
   return true;
 }
