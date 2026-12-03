@@ -2138,4 +2138,212 @@ describe('Webhooks', () => {
     deleteWebhook(hookA);
     deleteWebhook(hookB);
   });
+
+  it('recovers interrupted initial deliveries, interrupted retries, and scheduled Retry-After retries across poller restart', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { enqueueWebhookEvent } = await import('./webhooks');
+    const { getNextQueuedJobAt } = await import('./feed/job-queue');
+    const { pollFeeds, startPolling, stopPolling } = await import('./poller');
+
+    try {
+      stopPolling();
+      const hookId = await createWebhook('Restart Recovery Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      const baseNow = Date.now();
+      vi.useFakeTimers();
+      vi.setSystemTime(baseNow);
+
+      // 1. Enqueue a delivery that fails Attempt 1 with HTTP 429 + 2-hour Retry-After,
+      //    then simulate a server crash while Attempt 2 was mid-flight ('processing', attempts = 2).
+      fetchMock.mockResolvedValueOnce(
+        new Response('Rate Limited', {
+          status: 429,
+          headers: { 'Retry-After': '7200' },
+        }),
+      );
+      const retryDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-retry-art',
+        timestamp: baseNow,
+        payload: {
+          article: {
+            id: 'restart-retry-art',
+            title: 'Interrupted Retry Story',
+            url: 'https://example.com/restart-retry',
+          },
+        },
+      });
+      const retryDeliveryId = retryDispatch.deliveryIds[0]!;
+      const retryRowBeforeCrash = db
+        .prepare(
+          'SELECT job_id, next_retry_at, response_status, error_message FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(retryDeliveryId) as {
+        job_id: string;
+        next_retry_at: number;
+        response_status: number;
+        error_message: string;
+      };
+      expect(retryRowBeforeCrash.response_status).toBe(429);
+      expect(retryRowBeforeCrash.error_message).toContain('HTTP 429');
+      expect(retryRowBeforeCrash.next_retry_at).toBe(baseNow + 7_200_000);
+
+      // Simulate Attempt 2 having been claimed right before an unclean shutdown
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = 2, started_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 500, retryRowBeforeCrash.job_id);
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'processing', attempts = 2, updated_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 500, retryDeliveryId);
+
+      // 2. Enqueue an initial delivery interrupted mid-flight ('processing', attempts = 1)
+      const interruptedInitial = enqueueWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-initial-art',
+        timestamp: baseNow + 1_000,
+        payload: {
+          article: {
+            id: 'restart-initial-art',
+            title: 'Interrupted Initial Story',
+            url: 'https://example.com/restart-initial',
+          },
+        },
+      });
+      const interruptedInitialId = interruptedInitial.deliveryIds[0]!;
+      const interruptedInitialJobId = db
+        .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(interruptedInitialId) as string;
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = 1, started_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 1_000, interruptedInitialJobId);
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'processing', attempts = 1, updated_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 1_000, interruptedInitialId);
+
+      // 3. Enqueue an unclaimed queued delivery right before shutdown
+      const unclaimedQueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-queued-art',
+        timestamp: baseNow + 1_500,
+        payload: {
+          article: {
+            id: 'restart-queued-art',
+            title: 'Unclaimed Queued Story',
+            url: 'https://example.com/restart-queued',
+          },
+        },
+      });
+      const unclaimedQueuedId = unclaimedQueued.deliveryIds[0]!;
+
+      // 4. Simulate server restart via startPolling():
+      //    startPolling() synchronously reclaims interrupted processing jobs and schedules pollFeeds().
+      const postRestartDeliveredIds: string[] = [];
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          postRestartDeliveredIds.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          return new Response('Delivered After Restart', { status: 200 });
+        },
+      );
+
+      const restartNow = baseNow + 5_000;
+      vi.setSystemTime(restartNow);
+      startPolling();
+      // Stop background timers immediately after startup reclaim so we can inspect
+      // the reclaimed DB state deterministically and then drive pollFeeds() directly.
+      stopPolling();
+
+      // Verify interrupted Attempt 2 preserved its prior HTTP 429 error & uncapped 2-hour Retry-After!
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(retryDeliveryId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 1,
+        response_status: 429,
+        error_message: retryRowBeforeCrash.error_message,
+        next_retry_at: baseNow + 7_200_000,
+      });
+
+      // Verify interrupted Attempt 1 was refunded to attempts = 0 and ready immediately
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(interruptedInitialId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 0,
+        next_retry_at: restartNow,
+      });
+
+      // Drive post-restart worker cycle: delivers both due initial deliveries on Attempt 1,
+      // while keeping the 2-hour Retry-After delivery held until its Retry-After window expires.
+      await pollFeeds();
+      expect(postRestartDeliveredIds.sort()).toEqual(
+        [interruptedInitialId, unclaimedQueuedId].sort(),
+      );
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(interruptedInitialId),
+      ).toEqual({ status: 'delivered', attempts: 1, response_status: 200 });
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(unclaimedQueuedId),
+      ).toEqual({ status: 'delivered', attempts: 1, response_status: 200 });
+
+      // Scheduler reports the exact uncapped 2-hour Retry-After wake-up timestamp
+      expect(getNextQueuedJobAt(restartNow)).toBe(baseNow + 7_200_000);
+
+      // Advance past the 2-hour Retry-After window and run pollFeeds(): retry settles as delivered (attempts = 2)!
+      vi.setSystemTime(baseNow + 7_200_000 + 1_000);
+      await pollFeeds();
+      expect(postRestartDeliveredIds).toContain(retryDeliveryId);
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(retryDeliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        error_message: '',
+        next_retry_at: null,
+      });
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      deleteWebhook(hookId);
+    } finally {
+      stopPolling();
+      vi.useRealTimers();
+      errorLog.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
 });
