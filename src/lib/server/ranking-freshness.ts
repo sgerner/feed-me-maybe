@@ -585,8 +585,12 @@ export async function flushRankingRefreshQueue(
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const { isAiProcessingConfigured } =
     await import('#lib/server/ai/runtime.ts');
+  const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+    await import('#lib/server/feed/job-queue.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
-  const aiConfigured = isAiProcessingConfigured();
+  const aiCanRunNow =
+    isAiProcessingConfigured() &&
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db) <= now;
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -606,24 +610,30 @@ export async function flushRankingRefreshQueue(
        WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
          AND (
            f.enabled = 0
-           OR (
-             NOT EXISTS (
-               SELECT 1 FROM jobs crawl
-               WHERE crawl.type = 'article_crawl'
-                 AND crawl.status IN ('queued', 'processing')
-                 AND CASE WHEN json_valid(crawl.payload) = 1
-                          THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM jobs ai
-               WHERE ai.type = 'ai_process'
-                 AND (
-                   ai.status = 'processing'
-                   OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+           OR NOT EXISTS (
+             SELECT 1 FROM jobs crawl
+             WHERE crawl.type = 'article_crawl'
+               AND crawl.status IN ('queued', 'processing')
+               AND CASE WHEN json_valid(crawl.payload) = 1
+                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+           )
+         )
+         AND (
+           ? = 0
+           OR f.enabled = 0
+           OR NOT EXISTS (
+             SELECT 1 FROM jobs ai
+             WHERE ai.type = 'ai_process'
+               AND (
+                 ai.status = 'processing'
+                 OR (
+                   ai.status = 'queued'
+                   AND ai.attempts < ai.max_attempts
+                   AND (ai.scheduled_at IS NULL OR ai.scheduled_at <= ?)
                  )
-                 AND CASE WHEN json_valid(ai.payload) = 1
-                          THEN json_extract(ai.payload, '$.articleId') END = q.article_id
-             )
+               )
+               AND CASE WHEN json_valid(ai.payload) = 1
+                        THEN json_extract(ai.payload, '$.articleId') END = q.article_id
            )
          )
        ORDER BY q.created_at ASC, q.article_id ASC
@@ -632,7 +642,8 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
-      aiConfigured ? 1 : 0,
+      aiCanRunNow ? 1 : 0,
+      now,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
     article_id: string;

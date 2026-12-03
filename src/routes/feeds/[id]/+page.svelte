@@ -3,23 +3,37 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
-  import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
+  import {
+    buildFeedFirstPageHref,
+    cancelFeedSync,
+    formatClearFeedResultToast,
+    formatSavedBookmarkDeleteWarning,
+    getFeedSyncAnnouncement,
+    retryFailedCrawls,
+    syncFeed,
+  } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { reconcileCachedFeed } from '#lib/offline/index.ts';
+  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
   import {
     createFocusGuard,
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
   } from '#lib/utils/focus.ts';
+  import {
+    completeFeedStateMutation,
+    emitFeedStateMutation,
+  } from '#lib/utils/sidebar-state.ts';
 
   type FeedArticle = {
     id: string;
@@ -47,8 +61,9 @@
     title?: string | null;
     custom_title?: boolean | number | null;
     category?: string | null;
-    enabled?: boolean;
+    enabled?: boolean | number;
     error_count: number;
+    saved_count?: number;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -77,6 +92,8 @@
       sort?: 'ranked' | 'newest' | 'oldest';
       snapshotAt?: number;
       proxyAvailable?: boolean;
+      feedCategories?: string[];
+      userId?: string | null;
     };
   }>();
 
@@ -94,6 +111,11 @@
   let deleting = $state(false);
   let clearing = $state(false);
   let saveSuccess = $state(false);
+  let confirmingAction = $state<'delete' | 'clear' | null>(null);
+  let confirmDialogEl = $state<HTMLDivElement | null>(null);
+  let saveButtonEl = $state<HTMLButtonElement | null>(null);
+  let deleteButtonEl = $state<HTMLButtonElement | null>(null);
+  let clearButtonEl = $state<HTMLButtonElement | null>(null);
 
   type SaveSettingsField = 'url' | 'poll_interval_mins' | 'css_selector';
 
@@ -105,7 +127,7 @@
   let category = $state('');
   let enabled = $state(true);
   let openMode = $state('');
-  let pollInterval = $state('');
+  let pollInterval = $state<string | number | null>('');
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
@@ -157,11 +179,10 @@
   let syncing = $state(false);
   let retryingCrawls = $state(false);
   let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
+  let syncStatusAnnouncement = $state('');
+  let activeSyncRunId = 0;
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
-  let saveButtonEl = $state<HTMLButtonElement | null>(null);
-  let clearButtonEl = $state<HTMLButtonElement | null>(null);
-  let deleteButtonEl = $state<HTMLButtonElement | null>(null);
 
   async function handleRetryCrawls() {
     if (retryingCrawls) return;
@@ -222,6 +243,33 @@
     }
     return null;
   }
+
+  function cancelActiveClientSync(targetFeedId = pageData.feedId) {
+    activeSyncRunId += 1;
+    cancelFeedSync(targetFeedId);
+    syncing = false;
+  }
+
+  const savedBookmarkCount = $derived(
+    Math.max(0, Math.floor(Number(feed.saved_count || 0))),
+  );
+  const availableCategories = $derived.by(() => {
+    const raw: unknown[] = Array.isArray(pageData.feedCategories)
+      ? pageData.feedCategories
+      : Array.isArray(pageStore.data?.feedCategories)
+        ? (pageStore.data.feedCategories as unknown[])
+        : [];
+    return Array.from(
+      new Set(
+        raw
+          .map((value: unknown) => String(value).trim())
+          .filter((value: string) => value.length > 0),
+      ),
+    ).sort((left: string, right: string) => left.localeCompare(right));
+  });
+  const offlineScope = $derived(
+    String(pageData.userId || pageStore.data?.userId || 'admin'),
+  );
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
@@ -304,9 +352,14 @@
   $effect(() => {
     const incomingFeed = pageData.feed;
     const incomingFeedId = pageData.feedId;
-    const feedSwitched = incomingFeedId !== lastSyncedFeedId;
+    const previousFeedId = lastSyncedFeedId;
+    const feedSwitched = incomingFeedId !== previousFeedId;
     lastSyncedFeedId = incomingFeedId;
     if (feedSwitched) {
+      if (previousFeedId) {
+        cancelActiveClientSync(previousFeedId);
+        syncStatusAnnouncement = '';
+      }
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
@@ -330,28 +383,59 @@
   });
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
+    if (!feed.enabled) {
+      syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
+      addToast('Feed is paused. Enable it in Settings to refresh.', 'info');
+      return 'skipped' as const;
+    }
+    const runId = ++activeSyncRunId;
     const focusGuard = createFocusGuard(refreshButtonEl);
     let shouldRestoreRefreshFocus = focusGuard.hadFocus;
     syncing = true;
+    syncStatusAnnouncement = 'Syncing feed.';
     try {
       const result = await syncFeed(pageData.feedId);
+      if (runId !== activeSyncRunId) {
+        return 'canceled' as const;
+      }
       shouldRestoreRefreshFocus = focusGuard.shouldRestore();
-      if (result === 'completed') {
-        if (pageData.page > 1) {
-          await goto(`/feeds/${pageData.feedId}`, {
-            replace: false,
-            ...(shouldRestoreRefreshFocus ? { reset: false } : {}),
-          });
-        } else {
-          await refreshAll();
+      syncStatusAnnouncement = getFeedSyncAnnouncement(result);
+      if (
+        result === 'completed' ||
+        result === 'failed' ||
+        result === 'skipped' ||
+        result === 'canceled'
+      ) {
+        try {
+          if (result === 'completed' && pageData.page > 1) {
+            const targetHref = buildFeedFirstPageHref(pageData.feedId, {
+              unreadOnly: pageData.unreadOnly,
+              sort: pageData.sort,
+              showHiddenContent: pageData.showHiddenContent,
+              currentSearch:
+                pageStore.url?.search ||
+                (typeof window !== 'undefined' ? window.location.search : ''),
+            });
+            await goto(targetHref, {
+              replace: false,
+              ...(shouldRestoreRefreshFocus ? { reset: false } : {}),
+            });
+          } else {
+            await refreshAll();
+          }
+        } catch {
+          // Isolate post-sync navigation/refresh failures from sync outcome.
         }
       }
+      return result;
     } finally {
-      syncing = false;
-      if (shouldRestoreRefreshFocus) {
-        await tick();
-        focusGuard.restore(() => refreshButtonEl);
+      if (runId === activeSyncRunId) {
+        syncing = false;
+        if (shouldRestoreRefreshFocus) {
+          await tick();
+          focusGuard.restore(() => refreshButtonEl);
+        }
       }
     }
   }
@@ -395,6 +479,12 @@
     saveSuccess = false;
     saveError = '';
     saveErrorField = null;
+    const wasEnabled = Boolean(feed.enabled);
+    const previousUrl = String(feed.url ?? '');
+    let savedTitle: string;
+    let savedCategory: string;
+    let savedEnabled: boolean;
+    let savedOpenMode: string | null;
     try {
       const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
@@ -419,7 +509,7 @@
           payload.candidateTitle = selectedCandidate.title;
         }
       }
-      const trimmedInterval = pollInterval.trim();
+      const trimmedInterval = String(pollInterval ?? '').trim();
       if (trimmedInterval === '') {
         payload.poll_interval_mins = null;
       } else {
@@ -485,17 +575,22 @@
         throw new Error('Failed to save settings');
       }
 
+      savedTitle = String(data.feed.title || '');
+      savedCategory = normalizeCategory(data.feed.category);
+      savedEnabled = !!data.feed.enabled;
+      savedOpenMode = data.feed.open_mode ?? null;
+
       if (!unmounted) {
         urlCandidates = [];
         selectedCandidateUrl = '';
         submittedDiscoveryUrl = '';
         saveSuccess = true;
         feed = data.feed;
-        title = data.feed.title || '';
+        title = savedTitle;
         feedUrl = data.feed.url || '';
-        category = data.feed.category || '';
-        enabled = !!data.feed.enabled;
-        openMode = data.feed.open_mode ?? '';
+        category = savedCategory;
+        enabled = savedEnabled;
+        openMode = savedOpenMode ?? '';
         pollInterval =
           data.feed.poll_interval_mins == null
             ? ''
@@ -505,6 +600,28 @@
         cssSelector = String(data.feed.css_selector ?? '');
         saving = false;
       }
+      const urlChanged =
+        Boolean(data.feed.url) && data.feed.url !== previousUrl;
+      if ((wasEnabled && !savedEnabled) || urlChanged) {
+        cancelActiveClientSync();
+        if (!savedEnabled) {
+          syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
+        } else {
+          syncStatusAnnouncement = '';
+        }
+      }
+      await syncOfflineFeedAction(
+        offlineScope,
+        [pageData.feedId],
+        {
+          type: 'update',
+          enabled: savedEnabled,
+          title: savedTitle,
+          category: savedCategory,
+          openMode: savedOpenMode,
+        },
+        { resumed: !wasEnabled && savedEnabled },
+      ).catch(() => undefined);
     } catch (error) {
       if (unmounted) return;
       saveError =
@@ -521,24 +638,30 @@
       }
     }
 
-    await reconcileCachedFeed(
-      String(pageStore.data.userId || 'admin'),
-      pageData.feedId,
-      {
-        type: 'update',
-        enabled,
-        title,
-        openMode: openMode || null,
-      },
-    ).catch(() => undefined);
+    const mutationId = emitFeedStateMutation({
+      type: 'update_feed',
+      feedId: pageData.feedId,
+      title: savedTitle,
+      category: savedCategory,
+      enabled: savedEnabled,
+    });
+    let refreshSucceeded = false;
     try {
       await refreshAll();
+      refreshSucceeded = true;
     } catch {
       addToast('Settings saved, but failed to refresh the view.', 'warning');
+    } finally {
+      completeFeedStateMutation(mutationId, { refreshSucceeded });
     }
+
     if (!unmounted && focusGuard.shouldRestore()) {
-      await tick();
-      restoreSettingsFocus();
+      try {
+        await tick();
+        restoreSettingsFocus();
+      } catch {
+        // Ignore focus restoration errors.
+      }
     }
     setTimeout(() => {
       if (!unmounted) {
@@ -547,42 +670,63 @@
     }, 2000);
   }
 
-  async function deleteFeed() {
-    if (deleting) return;
-    if (
-      !confirm(
-        'Are you sure you want to delete this feed? All articles will be removed.',
-      )
-    ) {
-      return;
-    }
+  function requestDeleteFeed() {
+    if (deleting || clearing) return;
+    confirmingAction = 'delete';
+  }
 
-    const focusGuard = createFocusGuard(deleteButtonEl);
+  function requestClearFeedItems() {
+    if (deleting || clearing) return;
+    confirmingAction = 'clear';
+  }
+
+  async function cancelConfirmDialog() {
+    if (deleting || clearing) return;
+    const previous = confirmingAction;
+    confirmingAction = null;
+    if (!previous) return;
+    try {
+      await tick();
+      if (previous === 'delete') {
+        deleteButtonEl?.focus();
+      } else {
+        clearButtonEl?.focus();
+      }
+    } catch {
+      // Ignore focus restoration errors.
+    }
+  }
+
+  async function confirmDeleteFeed(triggerEl?: HTMLButtonElement | null) {
+    if (deleting || clearing) return;
+    const focusGuard = createFocusGuard(
+      confirmDialogEl ?? triggerEl ?? deleteButtonEl,
+    );
+    confirmingAction = null;
     deleting = true;
     let deleted = false;
+    let deleteFailed = false;
+    let deleteMutationId: number | undefined;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
       if (res.ok) {
-        deleted = true;
-        await reconcileCachedFeed(
-          String(pageStore.data.userId || 'admin'),
-          pageData.feedId,
-          { type: 'delete' },
-        ).catch(() => undefined);
+        cancelActiveClientSync();
+        deleteMutationId = emitFeedStateMutation({
+          type: 'delete_feeds',
+          feedIds: [pageData.feedId],
+        });
+        await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
+          type: 'delete',
+        }).catch(() => undefined);
         addToast('Feed deleted', 'success');
-        await goto('/');
-        try {
-          await refreshAll();
-        } catch {
-          // Navigation already succeeded
-        }
+        deleted = true;
       } else {
         throw new Error();
       }
     } catch {
-      deleted = false;
+      deleteFailed = true;
       addToast('Failed to delete feed', 'error');
     } finally {
       deleting = false;
@@ -591,36 +735,53 @@
         focusGuard.retain(() => deleteButtonEl);
       }
     }
+
+    if (deleted) {
+      let refreshSucceeded = false;
+      try {
+        await goto('/');
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-delete navigation/refresh errors.
+      } finally {
+        if (deleteMutationId !== undefined) {
+          completeFeedStateMutation(deleteMutationId, { refreshSucceeded });
+        }
+      }
+    } else if (deleteFailed) {
+      try {
+        await tick();
+        focusGuard.restore([() => deleteButtonEl]);
+      } catch {
+        // Ignore focus restoration errors.
+      }
+    }
   }
 
-  async function clearFeedItems() {
-    if (clearing) return;
-    if (
-      !confirm(
-        'Hide all unsaved articles currently in this feed? Saved articles will stay visible, and new articles will still sync.',
-      )
-    ) {
-      return;
-    }
-
-    const focusGuard = createFocusGuard(clearButtonEl);
+  async function confirmClearFeedItems(triggerEl?: HTMLButtonElement | null) {
+    if (clearing || deleting) return;
+    const focusGuard = createFocusGuard(
+      confirmDialogEl ?? triggerEl ?? clearButtonEl,
+    );
+    confirmingAction = null;
     clearing = true;
+    let clearedOk = false;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });
       if (res.ok) {
-        await reconcileCachedFeed(
-          String(pageStore.data.userId || 'admin'),
-          pageData.feedId,
-          { type: 'clear' },
-        ).catch(() => undefined);
-        addToast('Feed items cleared', 'success');
-        try {
-          await refreshAll();
-        } catch {
-          // Keep clear action successful if background refresh fails
-        }
+        const result = (await res.json().catch(() => ({}))) as {
+          cleared?: unknown;
+          preservedSaved?: unknown;
+        };
+        await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
+          type: 'clear',
+        }).catch(() => undefined);
+        const toast = formatClearFeedResultToast(result);
+        addToast(toast.message, toast.type);
+        clearedOk = true;
       } else {
         throw new Error();
       }
@@ -633,6 +794,20 @@
         focusGuard.retain(() => clearButtonEl);
       }
     }
+
+    if (clearedOk) {
+      try {
+        await refreshAll();
+      } catch {
+        // Isolate post-clear refresh errors.
+      }
+    }
+    try {
+      await tick();
+      focusGuard.restore([() => clearButtonEl]);
+    } catch {
+      // Ignore focus restoration errors.
+    }
   }
 </script>
 
@@ -640,7 +815,12 @@
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
 </svelte:head>
 
-<PullToRefresh onSync={handleSync} {syncing}>
+<PullToRefresh
+  onSync={handleSync}
+  {syncing}
+  disabled={!feed.enabled}
+  statusMessage={syncStatusAnnouncement}
+>
   <StreamHeader title={feed.title || 'Untitled Feed'}>
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
@@ -756,9 +936,13 @@
         bind:buttonEl={refreshButtonEl}
         baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"
         busy={syncing}
+        disabled={!feed.enabled}
         label="Refresh feed"
         busyLabel="Refreshing…"
         onclick={handleSync}
+        title={!feed.enabled
+          ? 'Feed is paused. Enable it in Settings to refresh.'
+          : undefined}
       />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
@@ -816,7 +1000,10 @@
       <button
         type="button"
         class="btn preset-filled-surface-200-800 flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
-        onclick={() => (showSettings = !showSettings)}
+        onclick={() => {
+          showSettings = !showSettings;
+          if (!showSettings) confirmingAction = null;
+        }}
         aria-label="Settings"
         aria-expanded={showSettings}
         title="Settings"
@@ -1073,12 +1260,19 @@
           <input
             class="input glass-input"
             type="text"
+            list="feed-detail-categories"
+            autocomplete="off"
             bind:value={category}
             placeholder="e.g., Technology, News"
             readonly={saving}
             aria-disabled={saving ? 'true' : undefined}
           />
         </label>
+        <datalist id="feed-detail-categories">
+          {#each availableCategories as cat (cat)}
+            <option value={cat}></option>
+          {/each}
+        </datalist>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
           <select
@@ -1256,13 +1450,14 @@
             type="button"
             class="btn action-btn"
             style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--color-warning-300);"
-            aria-disabled={clearing}
+            aria-disabled={clearing || deleting}
             aria-busy={clearing}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, clearing)) return;
-              void clearFeedItems();
+              if (guardAriaDisabledClick(event, clearing || deleting)) return;
+              requestClearFeedItems();
             }}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, clearing)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, clearing || deleting)}
           >
             {clearing ? 'Clearing...' : 'Clear Items'}
           </button>
@@ -1270,18 +1465,53 @@
             bind:this={deleteButtonEl}
             type="button"
             class="btn preset-tonal-error"
-            aria-disabled={deleting}
+            aria-disabled={deleting || clearing}
             aria-busy={deleting}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, deleting)) return;
-              void deleteFeed();
+              if (guardAriaDisabledClick(event, deleting || clearing)) return;
+              requestDeleteFeed();
             }}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, deleting)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, deleting || clearing)}
           >
             {deleting ? 'Deleting...' : 'Delete Feed'}
           </button>
         </div>
       </div>
+
+      {#if confirmingAction === 'delete'}
+        <FeedConfirmDialog
+          bind:element={confirmDialogEl}
+          idPrefix="confirm-feed-delete"
+          tone="danger"
+          class="mt-6 mb-0"
+          heading="Confirm feed deletion"
+          description="Delete this feed? All of its articles will be removed."
+          warning={formatSavedBookmarkDeleteWarning(savedBookmarkCount, 1)}
+          confirmLabel="Confirm delete"
+          busyLabel="Deleting..."
+          busy={deleting}
+          onConfirm={confirmDeleteFeed}
+          onCancel={cancelConfirmDialog}
+        />
+      {:else if confirmingAction === 'clear'}
+        <FeedConfirmDialog
+          bind:element={confirmDialogEl}
+          idPrefix="confirm-feed-clear"
+          tone="warning"
+          class="mt-6 mb-0"
+          heading="Confirm clearing feed items"
+          description="Hide all unsaved articles currently in this feed? Saved articles will stay visible, and new articles will still sync."
+          warning={savedBookmarkCount > 0
+            ? `${savedBookmarkCount} saved ${savedBookmarkCount === 1 ? 'bookmark' : 'bookmarks'} stored in this feed will stay visible.`
+            : ''}
+          confirmLabel="Confirm clear"
+          busyLabel="Clearing..."
+          busy={clearing}
+          onConfirm={confirmClearFeedItems}
+          onCancel={cancelConfirmDialog}
+        />
+      {/if}
     </div>
   {/if}
 
