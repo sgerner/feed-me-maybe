@@ -4013,7 +4013,7 @@
               target="_blank"
               rel="noopener noreferrer"
               class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-              onclick={closeReaderMore}
+              onclick={() => closeReaderMore()}
               aria-label="Discussion thread"
               title="Open Discussion Thread"
             >
