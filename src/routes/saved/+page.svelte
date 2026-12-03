@@ -20,6 +20,7 @@
       totalPages: number;
       totalArticles: number;
       initialHasMore: boolean;
+      nextCursor?: string | null;
       snapshotAt: number;
     };
   }>();
@@ -195,6 +196,7 @@
     bind:articles
     initialPage={data.page}
     initialHasMore={data.initialHasMore}
+    initialNextCursor={data.nextCursor}
     totalPages={data.totalPages}
     showInfiniteScroll={true}
     onSnapshotCountDelta={applySnapshotCountDelta}

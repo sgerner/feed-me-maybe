@@ -2040,35 +2040,52 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
 export function buildRecoveryHideReasonExpression(alias: string): string {
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const metaFor = (uAlias: string) =>
+    `CASE WHEN json_valid(${uAlias}.metadata) THEN ${uAlias}.metadata ELSE '{}' END`;
+  const manualOrReversalPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND (
+      ${uAlias}.interaction_type != 'hide'
+      OR COALESCE(json_extract(${metaFor(uAlias)}, '$.auto'), 0) = 0
+    )
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const anyVisibilityPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const safeUiMeta = metaFor('ui');
   return `
     CASE
       WHEN ${alias}.rejected = 1 OR ${alias}.thumbs_down = 1 THEN 'rejected'
       WHEN COALESCE((
         SELECT ui.interaction_type
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND (
-            ui.interaction_type != 'hide'
-            OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        WHERE ${manualOrReversalPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${manualOrReversalPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
           )
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
         LIMIT 1
       ), '') = 'hide' THEN 'manual_hide'
       ELSE COALESCE((
         SELECT CASE
           WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
-          WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
+          WHEN json_extract(${safeUiMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
           ELSE 'hide_on_open'
         END
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
+        WHERE ${anyVisibilityPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${anyVisibilityPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
+          )
         LIMIT 1
       ), 'manual_hide')
     END

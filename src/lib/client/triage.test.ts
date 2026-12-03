@@ -38,6 +38,9 @@ import {
 describe('shared client triage helper', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.goto.mockResolvedValue(undefined);
+    mocks.applyMutationToCachedArticle.mockResolvedValue(undefined);
+    mocks.cacheArticles.mockResolvedValue(undefined);
     clearOnlineSaves();
     vi.stubGlobal('navigator', { onLine: true });
   });
@@ -254,5 +257,103 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+
+  it('compares online-save serverRevisionAt and snapshotAt in the same server revision domain under +/-60s client clock skew and isolates user scopes', async () => {
+    const serverBaseTime = 1_760_000_000_000;
+    const serverSaveRevisionAt = serverBaseTime + 5_000;
+
+    // Simulate client clock lagging 60s BEHIND server clock
+    const dateNowSpy = vi
+      .spyOn(Date, 'now')
+      .mockReturnValue(serverBaseTime - 60_000);
+
+    try {
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-skew-behind',
+          changes: [
+            {
+              changed: true,
+              createdAt: serverSaveRevisionAt,
+              after: { saved: true, savedAt: serverSaveRevisionAt },
+            },
+          ],
+        }),
+      );
+
+      await executeArticleTriage({
+        articleId: 'bm-skew-1',
+        action: 'save',
+        scope: 'user-alpha',
+      });
+
+      // Even though client Date.now() < preSaveSnapshotAt, serverRevisionAt (serverBaseTime + 5_000) >= preSaveSnapshotAt!
+      const preSaveSnapshotAt = serverBaseTime + 1_000;
+      const postSaveSnapshotAt = serverBaseTime + 6_000;
+      expect([
+        ...getProtectedOnlineSaveIds('user-alpha', preSaveSnapshotAt),
+      ]).toEqual(['bm-skew-1']);
+      expect([
+        ...getProtectedOnlineSaveIds('user-alpha', postSaveSnapshotAt),
+      ]).toEqual([]);
+      // Other user scope never sees user-alpha's protected save
+      expect([
+        ...getProtectedOnlineSaveIds('user-beta', preSaveSnapshotAt),
+      ]).toEqual([]);
+
+      // Simulate client clock running 60s AHEAD of server clock
+      dateNowSpy.mockReturnValue(serverBaseTime + 60_000);
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-skew-ahead',
+          changes: [
+            {
+              changed: true,
+              createdAt: serverSaveRevisionAt,
+              after: { saved: true, savedAt: serverSaveRevisionAt },
+            },
+          ],
+        }),
+      );
+
+      await executeArticleTriage({
+        articleId: 'bm-skew-2',
+        action: 'save',
+        scope: 'user-alpha',
+      });
+
+      // Even though client Date.now() > postSaveSnapshotAt, serverRevisionAt < postSaveSnapshotAt so stale protection is NOT retained!
+      expect([
+        ...getProtectedOnlineSaveIds('user-alpha', preSaveSnapshotAt),
+      ]).toContain('bm-skew-2');
+      expect([
+        ...getProtectedOnlineSaveIds('user-alpha', postSaveSnapshotAt),
+      ]).toEqual([]);
+
+      // Explicit unsave immediately clears settled online-save protection
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-unsave',
+          changes: [
+            {
+              changed: true,
+              createdAt: serverSaveRevisionAt + 500,
+              after: { saved: false, savedAt: null },
+            },
+          ],
+        }),
+      );
+      await executeArticleTriage({
+        articleId: 'bm-skew-2',
+        action: 'unsave',
+        scope: 'user-alpha',
+      });
+      expect([
+        ...getProtectedOnlineSaveIds('user-alpha', preSaveSnapshotAt),
+      ]).not.toContain('bm-skew-2');
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 });

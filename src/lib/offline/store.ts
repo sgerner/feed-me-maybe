@@ -335,6 +335,7 @@ export async function cacheArticles(
           {
             ...previous,
             ...article,
+            ...(onlineSaveKeys.has(key) ? { saved: true } : {}),
             content: preserveArticleContent(article.content, previous?.content),
           },
           pending,
@@ -902,7 +903,13 @@ export async function cacheOfflineSnapshot(
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
+    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
+      ? new Set(snapshot.savedArticles.map((article) => article.id))
+      : null;
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+      snapshotAt: snapshot.snapshotAt,
+      ...(savedSnapshotIds ? { incomingIds: savedSnapshotIds } : {}),
+    });
     const protectedSaveKeys = new Set([...pendingSaveKeys, ...onlineSaveKeys]);
     const pendingArticleKeys = new Set(
       pending
@@ -916,9 +923,6 @@ export async function cacheOfflineSnapshot(
       existing.map((article) => [article.key, article]),
     );
     const reconciled = new Map<string, CachedArticle>();
-    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
-      ? new Set(snapshot.savedArticles.map((article) => article.id))
-      : null;
 
     const incomingArticles = [
       ...(snapshot.articles ?? []).map((article) =>
@@ -941,6 +945,7 @@ export async function cacheOfflineSnapshot(
         {
           ...previous,
           ...article,
+          ...(onlineSaveKeys.has(key) ? { saved: true } : {}),
           content: preserveArticleContent(article.content, previous?.content),
         },
         pending,
@@ -1081,6 +1086,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    snapshotAt?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -1092,6 +1098,10 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    ...(typeof snapshot.snapshotAt === 'number' &&
+    Number.isFinite(snapshot.snapshotAt)
+      ? { snapshotAt: snapshot.snapshotAt }
+      : {}),
   });
   return true;
 }

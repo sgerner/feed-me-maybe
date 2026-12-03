@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
+  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -15,10 +16,14 @@
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
     deduplicateArticleIds,
+    normalizeReaderQueue,
+    readDismissedQueueIds,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
@@ -48,9 +53,11 @@
   let activeFeedId = $state<string | null>(null);
   let activeFeedTitle = $state('');
   let activeClusterFilter = $state<{
+    id: string;
     title: string;
     articleIds: string[];
   } | null>(null);
+  let pendingClusterId = $state<string | null>(null);
   let includedPagination = $state({ key: '', pages: 1 });
   let requestId = 0;
   let abortController: AbortController | null = null;
@@ -63,30 +70,154 @@
     return String(pageStore.data.userId || 'admin');
   }
 
+  function buildDigestOriginPath(): string {
+    const params = new SvelteURLSearchParams();
+    if (selectedDays !== 7) {
+      params.set('days', String(selectedDays));
+    }
+    const activeClusterId = activeClusterFilter?.id || pendingClusterId;
+    if (activeClusterId) {
+      params.set('cluster', activeClusterId);
+    } else if (activeFeedId) {
+      params.set('feedId', activeFeedId);
+    } else if (showAll && !allQuery.trim()) {
+      params.set('all', '1');
+    }
+    if (allQuery.trim()) {
+      params.set('q', allQuery.trim());
+    }
+    const qs = params.toString();
+    return `/digest${qs ? `?${qs}` : ''}`;
+  }
+
+  async function syncDigestUrlFilters(): Promise<void> {
+    const target = buildDigestOriginPath();
+    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    if (target !== current) {
+      try {
+        await goto(target, { replace: true, reset: false });
+      } catch {
+        // Ignore URL sync errors in non-navigation contexts.
+      }
+    }
+  }
+
+  function parseInitialDigestUrlFilters(): void {
+    const searchParams = pageStore.url.searchParams;
+    const rawDays = searchParams.get('days') || searchParams.get('windowDays');
+    if (rawDays && /^\d+$/.test(rawDays)) {
+      const parsed = Number(rawDays);
+      if ([1, 3, 7, 14, 30].includes(parsed)) {
+        selectedDays = parsed;
+      }
+    }
+    const rawCluster = searchParams.get('cluster')?.trim();
+    if (rawCluster) {
+      pendingClusterId = rawCluster;
+      showAll = true;
+    }
+    const rawFeedId = searchParams.get('feedId')?.trim();
+    if (rawFeedId && !rawCluster) {
+      activeFeedId = rawFeedId;
+      showAll = true;
+    }
+    const rawQuery = searchParams.get('q');
+    if (rawQuery !== null) {
+      allQuery = rawQuery;
+      if (rawQuery.trim()) {
+        showAll = true;
+      }
+    }
+    if (searchParams.get('all') === '1') {
+      showAll = true;
+    }
+  }
+
+  function resolvePendingClusterFilter(data: WeeklyDigest): void {
+    if (!pendingClusterId) return;
+    const targetId = pendingClusterId;
+    const allCandidateStories = [
+      ...(data.briefing?.topSignal || data.topStories || []),
+      ...(data.briefing?.worthYourTime || data.missedStories || []),
+      ...(data.briefing?.whatChanged || []),
+    ];
+    const matchedStory = allCandidateStories.find(
+      (story) =>
+        story.article.id === targetId ||
+        story.relatedArticleIds.includes(targetId),
+    );
+    if (matchedStory) {
+      activeClusterFilter = {
+        id: matchedStory.article.id,
+        title: matchedStory.article.title,
+        articleIds:
+          matchedStory.relatedArticleIds.length > 0
+            ? matchedStory.relatedArticleIds
+            : [matchedStory.article.id],
+      };
+      pendingClusterId = null;
+      return;
+    }
+    const matchedCluster = (data.clusters || []).find(
+      (cluster) =>
+        cluster.representativeId === targetId ||
+        cluster.id === targetId ||
+        cluster.articleIds.includes(targetId),
+    );
+    if (matchedCluster) {
+      const rep = data.allArticles.find(
+        (item) => item.id === matchedCluster.representativeId,
+      );
+      activeClusterFilter = {
+        id: matchedCluster.representativeId,
+        title: rep?.title || 'Cluster',
+        articleIds: matchedCluster.articleIds,
+      };
+    }
+    pendingClusterId = null;
+  }
+
   const digestSource = $derived(
-    validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/digest',
+    validateStreamOrigin(buildDigestOriginPath()) ?? '/digest',
   );
 
   function digestArticleHref(articleId: string): string {
     return buildReaderArticleHref(articleId, {
-      mode: 'app',
       from: digestSource,
     });
   }
 
-  function writeDigestSectionQueue(sectionIds: readonly string[]): void {
+  function writeDigestSectionQueue(
+    sectionIds: readonly string[],
+  ): ReaderQueue | null {
+    const scope = offlineScope();
+    const dedupedIds = deduplicateArticleIds(sectionIds);
     try {
-      const serialized = serializeReaderQueue({
-        ids: deduplicateArticleIds(sectionIds),
+      const idSet = new SvelteSet(dedupedIds);
+      const priorDismissed = readDismissedQueueIds(
+        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+        digestSource,
+        scope,
+      ).filter((id) => !idSet.has(id));
+      const queue = normalizeReaderQueue({
+        ids: dedupedIds,
+        dismissedIds: priorDismissed,
         source: digestSource,
+        scope,
         pagination: null,
       });
+      const serialized = queue ? serializeReaderQueue(queue) : null;
       if (serialized) {
         sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
       }
+      return queue;
     } catch {
-      // Direct reader navigation still works without session storage.
+      return normalizeReaderQueue({
+        ids: dedupedIds,
+        source: digestSource,
+        scope,
+        pagination: null,
+      });
     }
   }
 
@@ -106,7 +237,7 @@
     },
     sectionIds: readonly string[],
   ) {
-    writeDigestSectionQueue(sectionIds);
+    const writtenQueue = writeDigestSectionQueue(sectionIds);
     if (
       event.button !== 0 ||
       event.metaKey ||
@@ -137,7 +268,15 @@
           hidden: isTrue(article.hidden),
         },
       );
+      return;
     }
+    event.preventDefault();
+    await goto(
+      buildReaderArticleHref(article.id, {
+        from: digestSource,
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
   }
 
   function renderDigestMarkdown(text: string | null | undefined): string {
@@ -336,9 +475,11 @@
 
   function filterByCluster(story: DigestStory) {
     resetIncludedPagination();
+    pendingClusterId = null;
     activeFeedId = null;
     activeFeedTitle = '';
     activeClusterFilter = {
+      id: story.article.id,
       title: story.article.title,
       articleIds:
         story.relatedArticleIds.length > 0
@@ -346,6 +487,7 @@
           : [story.article.id],
     };
     showAll = true;
+    void syncDigestUrlFilters();
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -356,6 +498,7 @@
     feedTitle = 'Unknown feed',
   ) {
     resetIncludedPagination();
+    pendingClusterId = null;
     activeClusterFilter = null;
     if (typeof feedId === 'string' && feedId.trim().length > 0) {
       activeFeedId = feedId;
@@ -366,6 +509,7 @@
       allQuery = formatFeedTitle(feedTitle);
     }
     showAll = true;
+    void syncDigestUrlFilters();
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -375,14 +519,17 @@
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
+    void syncDigestUrlFilters();
   }
 
   function clearIncludedFilters() {
     resetIncludedPagination();
+    pendingClusterId = null;
     activeClusterFilter = null;
     activeFeedId = null;
     activeFeedTitle = '';
     allQuery = '';
+    void syncDigestUrlFilters();
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
@@ -424,6 +571,8 @@
       resetIncludedPagination();
       digest = data;
       selectedDays = nextDays;
+      resolvePendingClusterFilter(data);
+      void syncDigestUrlFilters();
       hasLoaded = true;
       if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
         statusAnnouncement =
@@ -464,6 +613,7 @@
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
         selectedDays = digest.windowDays || selectedDays;
+        resolvePendingClusterFilter(digest);
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
@@ -482,6 +632,7 @@
   }
 
   onMount(() => {
+    parseInitialDigestUrlFilters();
     void loadDigest();
     return () => abortController?.abort();
   });
@@ -492,6 +643,7 @@
     resetIncludedPagination();
     selectedDays =
       Number((event.currentTarget as HTMLSelectElement).value) || 7;
+    void syncDigestUrlFilters();
     void loadDigest();
   }
 </script>
@@ -572,13 +724,16 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          value={String(selectedDays)}
           onchange={handleWindowChange}
           ><option value="1">Past day</option><option value="3"
             >Past 3 days</option
           ><option value="7">Past 7 days</option><option value="14"
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value="30">Past 30 days</option
+          >{#if ![1, 3, 7, 14, 30].includes(selectedDays)}<option
+              value={String(selectedDays)}>Past {selectedDays} days</option
+            >{/if}</select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"
@@ -1051,6 +1206,7 @@
               oninput={() => {
                 resetIncludedPagination();
                 if (allQuery.trim().length > 0) showAll = true;
+                void syncDigestUrlFilters();
               }}
             /><button
               type="button"
@@ -1062,6 +1218,7 @@
                   clearIncludedFilters();
                 } else {
                   showAll = true;
+                  void syncDigestUrlFilters();
                 }
               }}
               >{isAllListVisible

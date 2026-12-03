@@ -33,9 +33,12 @@ export type TriageAction =
 export type ArticleStatePayload = {
   read: boolean;
   saved: boolean;
+  savedAt?: number | null;
   hidden: boolean;
   thumbsUp: boolean;
   thumbsDown: boolean;
+  updatedAt?: number | null;
+  stateVersion?: number;
 };
 
 const ACTION_LABELS: Record<TriageAction, string> = {
@@ -107,13 +110,13 @@ export async function executeArticleTriage(options: {
     action === 'save' ? beginOnlineSave(scope, articleId) : null;
   if (action === 'save') {
     if (cacheSnapshot) {
-      void cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]).catch(
-        () => undefined,
-      );
+      void Promise.resolve(
+        cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]),
+      ).catch(() => undefined);
     } else {
-      void applyMutationToCachedArticle(scope, articleId, 'save').catch(
-        () => undefined,
-      );
+      void Promise.resolve(
+        applyMutationToCachedArticle(scope, articleId, 'save'),
+      ).catch(() => undefined);
     }
   }
 
@@ -131,9 +134,9 @@ export async function executeArticleTriage(options: {
     if (res.status === 401) {
       if (finishOnlineSave) {
         finishOnlineSave({ committed: false });
-        void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
-          () => undefined,
-        );
+        void Promise.resolve(
+          applyMutationToCachedArticle(scope, articleId, 'unsave'),
+        ).catch(() => undefined);
       }
       await redirectToLoginOnUnauthorized();
       throw new UnauthorizedError();
@@ -144,9 +147,9 @@ export async function executeArticleTriage(options: {
   } catch (error) {
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
-      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
-        () => undefined,
-      );
+      void Promise.resolve(
+        applyMutationToCachedArticle(scope, articleId, 'unsave'),
+      ).catch(() => undefined);
     }
     throw error;
   }
@@ -155,6 +158,7 @@ export async function executeArticleTriage(options: {
     operationId: string;
     changes: Array<{
       changed: boolean;
+      createdAt?: number;
       after?: ArticleStatePayload;
     }>;
   };
@@ -163,6 +167,7 @@ export async function executeArticleTriage(options: {
       operationId: string;
       changes: Array<{
         changed: boolean;
+        createdAt?: number;
         after?: ArticleStatePayload;
       }>;
     };
@@ -185,19 +190,17 @@ export async function executeArticleTriage(options: {
       action === 'save'
         ? { ...cacheSnapshot, saved: after?.saved ?? true }
         : cacheSnapshot;
-    const writePromise = cacheArticles(scope, [nextSnapshot]).catch(
-      () => undefined,
-    );
+    const writePromise = Promise.resolve(
+      cacheArticles(scope, [nextSnapshot]),
+    ).catch(() => undefined);
     if (action === 'save') {
       await writePromise;
     } else {
       void writePromise;
     }
   } else {
-    const updatePromise = applyMutationToCachedArticle(
-      scope,
-      articleId,
-      offlineType,
+    const updatePromise = Promise.resolve(
+      applyMutationToCachedArticle(scope, articleId, offlineType),
     ).catch(() => undefined);
     if (action === 'save') {
       await updatePromise;
@@ -206,7 +209,11 @@ export async function executeArticleTriage(options: {
     }
   }
 
-  finishOnlineSave?.({ committed: after ? after.saved : true });
+  finishOnlineSave?.({
+    committed: after ? after.saved : true,
+    serverRevisionAt:
+      after?.savedAt ?? after?.updatedAt ?? change?.createdAt ?? null,
+  });
 
   invalidateReaderCounts();
 

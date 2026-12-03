@@ -4,9 +4,11 @@
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
@@ -18,6 +20,8 @@
   type FeedArticle = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -60,21 +64,16 @@
       feedId: string;
       page: number;
       totalPages: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       hiddenContentLimit?: number | null;
       showHiddenContent?: boolean;
       unreadOnly?: boolean;
-      sort?: 'ranked' | 'newest' | 'oldest';
+      sort?: ArticleSort;
       snapshotAt?: number;
       proxyAvailable?: boolean;
     };
   }>();
-
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
 
   let articles = $state<FeedArticle[]>([]);
   let feed = $state<FeedData>({ error_count: 0 });
@@ -153,20 +152,6 @@
       next.searchParams.set('unread', '1');
     } else {
       next.searchParams.delete('unread');
-    }
-    next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, {
-      replace: true,
-      reset: false,
-    });
-  }
-
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(window.location.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
     void goto(`${next.pathname}${next.search}`, {
@@ -981,21 +966,12 @@
         >
       </div>
       {#snippet actions()}
-        <div
-          class="feed-sort-tabs"
-          role="group"
-          aria-label="Sort feed articles"
-        >
-          {#each SORT_OPTIONS as option (option.value)}
-            <button
-              type="button"
-              class="feed-sort-tab"
-              class:feed-sort-tab-active={currentSort === option.value}
-              aria-pressed={currentSort === option.value}
-              onclick={() => setSort(option.value)}>{option.label}</button
-            >
-          {/each}
-        </div>
+        <ArticleSortPills
+          sort={currentSort}
+          ariaLabel="Sort feed articles"
+          replace
+          urlSource="window"
+        />
       {/snippet}
     </FeedToolbar>
   {/if}
@@ -1003,6 +979,9 @@
   {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`}
     <ArticleList
       bind:articles
+      initialPage={pageData.page}
+      initialHasMore={pageData.initialHasMore}
+      initialNextCursor={pageData.nextCursor}
       totalPages={pageData.totalPages}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}

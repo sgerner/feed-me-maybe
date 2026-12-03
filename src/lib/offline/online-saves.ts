@@ -12,13 +12,22 @@ type InFlightEntry = {
   promises: Set<Promise<void>>;
 };
 
+type SettledSaveEntry = {
+  clientSettledAt: number;
+  serverRevisionAt: number | null;
+};
+
 const inFlightByKey = new Map<string, InFlightEntry>();
-const settledAtByKey = new Map<string, number>();
+const settledAtByKey = new Map<string, SettledSaveEntry>();
 
 export function beginOnlineSave(
   rawScope: string,
   articleId: string,
-): (options?: { committed?: boolean }) => void {
+): (options?: {
+  committed?: boolean;
+  serverRevisionAt?: number | null;
+  serverTimestamp?: number | null;
+}) => void {
   const scope = normalizeScope(rawScope);
   const key = makeScopedKey(scope, articleId);
   let resolveDone!: () => void;
@@ -35,12 +44,29 @@ export function beginOnlineSave(
   }
 
   let finished = false;
-  return (options: { committed?: boolean } = {}) => {
+  return (
+    options: {
+      committed?: boolean;
+      serverRevisionAt?: number | null;
+      serverTimestamp?: number | null;
+    } = {},
+  ) => {
     if (finished) return;
     finished = true;
 
     if (options.committed) {
-      settledAtByKey.set(key, Date.now());
+      const rawServerRevision =
+        options.serverRevisionAt ?? options.serverTimestamp ?? null;
+      const serverRevisionAt =
+        typeof rawServerRevision === 'number' &&
+        Number.isFinite(rawServerRevision) &&
+        rawServerRevision > 0
+          ? rawServerRevision
+          : null;
+      settledAtByKey.set(key, {
+        clientSettledAt: Date.now(),
+        serverRevisionAt,
+      });
     }
 
     const current = inFlightByKey.get(key);
@@ -119,8 +145,8 @@ export function getProtectedOnlineSaveKeys(
     }
   }
 
-  for (const [key, settledAt] of settledAtByKey.entries()) {
-    if (currentTime - settledAt > SETTLED_SAVE_RETENTION_MS) {
+  for (const [key, entry] of settledAtByKey.entries()) {
+    if (currentTime - entry.clientSettledAt > SETTLED_SAVE_RETENTION_MS) {
       settledAtByKey.delete(key);
       continue;
     }
@@ -129,11 +155,16 @@ export function getProtectedOnlineSaveKeys(
     if (options.incomingIds?.has(articleId)) {
       continue;
     }
-    if (options.snapshotAt !== undefined) {
-      if (settledAt >= options.snapshotAt) {
+    if (options.snapshotAt !== undefined && options.snapshotAt > 0) {
+      const comparisonRevision =
+        entry.serverRevisionAt ?? entry.clientSettledAt;
+      if (comparisonRevision >= options.snapshotAt) {
         protectedKeys.add(key);
       }
-    } else if (currentTime - settledAt <= RECENT_SETTLED_SAVE_WINDOW_MS) {
+    } else if (
+      currentTime - entry.clientSettledAt <=
+      RECENT_SETTLED_SAVE_WINDOW_MS
+    ) {
       protectedKeys.add(key);
     }
   }

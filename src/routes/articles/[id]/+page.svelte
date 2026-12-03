@@ -104,8 +104,11 @@
     applyQueuePageResponse,
     buildQueueNextPageRequest,
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    extendReaderQueue,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    getQueueDismissalChange,
     isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
@@ -147,9 +150,26 @@
     archive_url?: string | null;
   };
 
+  type ClientReaderMode = 'app' | 'iframe' | 'proxy' | 'archive';
+
+  function parseClientReaderMode(
+    value: string | null | undefined,
+  ): ClientReaderMode | null {
+    if (
+      value === 'app' ||
+      value === 'iframe' ||
+      value === 'proxy' ||
+      value === 'archive'
+    ) {
+      return value;
+    }
+    return null;
+  }
+
   let { data: pageData } = $props<{
     data: {
       article: ArticleData;
+      effectiveMode?: ClientReaderMode;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
@@ -157,7 +177,16 @@
   }>();
 
   const article = $derived(pageData.article);
-  const mode = $derived(page.url.searchParams.get('mode') || 'app');
+  const requestedUrlMode = $derived(
+    parseClientReaderMode(page.url.searchParams.get('mode')),
+  );
+  const mode = $derived<ClientReaderMode>(
+    requestedUrlMode ??
+      parseClientReaderMode(pageData.effectiveMode) ??
+      parseClientReaderMode(article.feed_open_mode) ??
+      parseClientReaderMode(page.data.globalSettings?.articleOpenMode) ??
+      'app',
+  );
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
@@ -262,6 +291,7 @@
   let dismissedQueueIds = $state<string[]>([]);
   let referrerStream = $state<string | null>(null);
   let prefetchInFlight: Promise<void> | null = null;
+  let prefetchingQueue = $state(false);
   let failedPrefetchKey = $state<string | null>(null);
 
   const rawFrom = $derived(page.url.searchParams.get('from'));
@@ -312,6 +342,10 @@
       ? fallbackNext
       : null;
   });
+
+  const canLoadMoreNext = $derived(
+    !nextId && readerIndex >= 0 && queueCanLoadMore(readerQueue),
+  );
 
   const returnPath = $derived(
     resolveReaderReturnPath({
@@ -521,6 +555,7 @@
         ids: queue.ids,
         dismissedIds: [...nextDismissed],
         source: queue.source,
+        scope: queue.scope ?? offlineScope(),
         pagination: queue.pagination ?? null,
       });
       if (serialized) {
@@ -547,7 +582,8 @@
     );
     if (!requestUrl) return;
 
-    const attemptKey = getPaginationAttemptKey(snapshotQueue);
+    const attemptKey = getPaginationAttemptKey(snapshotQueue, article.id);
+    prefetchingQueue = true;
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
@@ -573,6 +609,7 @@
       } finally {
         if (prefetchInFlight === task) {
           prefetchInFlight = null;
+          prefetchingQueue = false;
         }
       }
     })();
@@ -787,6 +824,22 @@
     await goto(destination, { replace: true });
   }
 
+  function handleBackLinkClick(event: MouseEvent): void {
+    if (
+      inFlightTriagePromises.size === 0 ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void returnToStream();
+  }
+
   async function cacheReaderState(
     state: ReaderStateSnapshot,
     targetId = article.id,
@@ -877,6 +930,15 @@
       readingProgressCache.flush();
     };
 
+    const onWindowOnline = () => {
+      failedPrefetchKey = null;
+      if (
+        shouldPrefetchReaderQueue(readerQueue, article.id, dismissedQueueIds)
+      ) {
+        void prefetchNextQueuePage();
+      }
+    };
+
     mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
       passive: true,
     });
@@ -887,6 +949,7 @@
       passive: true,
     });
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', onWindowOnline);
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -923,6 +986,7 @@
       mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
       mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', onWindowOnline);
       scrollCoalescer.cancel();
       readingProgressCache.flush();
       cachedHeadingElements = [];
@@ -969,34 +1033,44 @@
     if (typeof window === 'undefined') return;
     const currentId = article.id;
     const currentRawFrom = rawFrom;
+    const activeScope = offlineScope();
     const expectedSource =
       currentRawFrom !== null ? validatedFrom : referrerStream;
     const currentQueue = untrack(() => readerQueue);
+    const currentDismissed = untrack(() => dismissedQueueIds);
 
     if (
       currentQueue &&
       expectedSource &&
       currentQueue.source === expectedSource &&
-      (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
+      (currentQueue.scope === undefined ||
+        currentQueue.scope === activeScope) &&
+      (currentQueue.ids.includes(currentId) ||
+        Boolean(currentQueue.dismissedIds?.includes(currentId)) ||
+        currentDismissed.includes(currentId) ||
+        prefetchInFlight !== null)
     ) {
       return;
     }
 
     try {
-      const stored = parseStoredReaderQueue(
-        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
-        {
-          articleId: currentId,
-          rawFrom: currentRawFrom,
-          referrer: referrerStream
-            ? `${location.origin}${referrerStream}`
-            : document.referrer,
-          currentOrigin: location.origin,
-        },
-      );
+      const rawStored = sessionStorage.getItem(READER_QUEUE_STORAGE_KEY);
+      const stored = parseStoredReaderQueue(rawStored, {
+        articleId: currentId,
+        rawFrom: currentRawFrom,
+        referrer: referrerStream
+          ? `${location.origin}${referrerStream}`
+          : document.referrer,
+        currentOrigin: location.origin,
+        scope: activeScope,
+        neighbors: pageData.neighbors ?? null,
+      });
       readerQueue = stored;
       dismissedQueueIds = stored?.dismissedIds ? [...stored.dismissedIds] : [];
       failedPrefetchKey = null;
+      if (stored && serializeReaderQueue(stored) !== rawStored) {
+        persistReaderQueue(stored, dismissedQueueIds);
+      }
     } catch {
       readerQueue = null;
       dismissedQueueIds = [];
@@ -1010,7 +1084,7 @@
     ) {
       return;
     }
-    const attemptKey = getPaginationAttemptKey(readerQueue);
+    const attemptKey = getPaginationAttemptKey(readerQueue, article.id);
     if (attemptKey && failedPrefetchKey === attemptKey) return;
     void prefetchNextQueuePage();
   });
@@ -2573,24 +2647,12 @@
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      readerNavigationSeq += 1;
-      shortcutShell?.focusMainContent();
-      void goto(readerHref(destination), { replace: true }).then(() => {
-        shortcutShell?.focusMainContent();
-      });
+      void navigateToReaderNeighbor(destination);
       return true;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
       event.preventDefault();
-      readerNavigationSeq += 1;
-      shortcutShell?.focusMainContent();
-      failedPrefetchKey = null;
-      void prefetchNextQueuePage().then(async () => {
-        if (nextId) {
-          await goto(readerHref(nextId), { replace: true });
-          shortcutShell?.focusMainContent();
-        }
-      });
+      void handleLoadMoreNext();
       return true;
     }
     if (key === 'j' || key === 'k') {
@@ -2667,6 +2729,9 @@
     const prevHidden = hidden;
     const prevExplicitlyHidden = explicitlyHidden;
     const prevRead = read;
+    const wasDismissedBeforeInteract =
+      dismissedQueueIds.includes(targetArticleId);
+    const activeStreamOrigin = readerQueue?.source ?? preservedFrom;
     const previousSnapshot = captureArticleSnapshot({
       read: prevRead,
       saved: prevSaved,
@@ -2681,6 +2746,18 @@
     const restoringRejection = restoring && prevDisliked;
     const shouldHide =
       (!restoring && type === 'hide') || type === 'thumbs_down';
+    const actualType: TriageAction =
+      type === 'save' && prevSaved
+        ? 'unsave'
+        : type === 'thumbs_up' && prevLiked
+          ? 'unthumbs_up'
+          : type === 'thumbs_up' && (prevHidden || prevDisliked)
+            ? 'boost'
+            : type === 'hide' && restoring
+              ? restoringRejection
+                ? 'restore'
+                : 'unhide'
+              : type;
 
     let nextLiked = prevLiked;
     let nextDisliked = prevDisliked;
@@ -2725,32 +2802,17 @@
       thumbsDown: nextDisliked,
     });
 
-    if (isSavedQueue) {
-      if (type === 'save') {
-        markQueueArticleDismissed(targetArticleId, !nextSaved);
-      }
-    } else if (shouldHide) {
-      markQueueArticleDismissed(targetArticleId, true);
-    } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
-      markQueueArticleDismissed(targetArticleId, false);
+    const dismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      actualType,
+    );
+    if (dismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, dismissalChange);
     }
 
     await trackInFlightTriage(
       (async () => {
         try {
-          const actualType: TriageAction =
-            type === 'save' && prevSaved
-              ? 'unsave'
-              : type === 'thumbs_up' && prevLiked
-                ? 'unthumbs_up'
-                : type === 'thumbs_up' && (prevHidden || prevDisliked)
-                  ? 'boost'
-                  : type === 'hide' && restoring
-                    ? restoringRejection
-                      ? 'restore'
-                      : 'unhide'
-                    : type;
-
           const result = await executeArticleTriage({
             articleId: targetArticleId,
             action: actualType,
@@ -2768,7 +2830,7 @@
               }
               markQueueArticleDismissed(
                 targetArticleId,
-                isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+                wasDismissedBeforeInteract,
               );
               void cacheReaderState(
                 {
@@ -2862,7 +2924,13 @@
               readerNavigationSeq === navSeqAtStart
             ) {
               const destinationHref = destinationId
-                ? readerHref(destinationId)
+                ? readerHref(destinationId, {
+                    queued: canSkipServerNeighbors(
+                      readerQueue,
+                      destinationId,
+                      dismissedQueueIds,
+                    ),
+                  })
                 : returnPath;
               setArticlePendingAction(targetArticleId, null);
               readerNavigationSeq += 1;
@@ -2886,7 +2954,7 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+            wasDismissedBeforeInteract,
           );
           void cacheReaderState(
             {
@@ -2909,14 +2977,69 @@
     );
   }
 
-  function readerHref(id: string) {
-    return buildReaderArticleHref(id, { mode, from: preservedFrom });
+  function readerHref(id: string, options?: { queued?: boolean }) {
+    return buildReaderArticleHref(id, {
+      mode: requestedUrlMode,
+      from: preservedFrom,
+      queued: options?.queued,
+    });
+  }
+
+  async function navigateToReaderNeighbor(targetId: string): Promise<void> {
+    let activeQueue = readerQueue;
+    if (activeQueue && !activeQueue.ids.includes(targetId)) {
+      activeQueue = extendReaderQueue(
+        activeQueue,
+        article.id,
+        pageData.neighbors ?? null,
+      );
+      readerQueue = activeQueue;
+      persistReaderQueue(activeQueue, dismissedQueueIds);
+    }
+    const queued = canSkipServerNeighbors(
+      activeQueue,
+      targetId,
+      dismissedQueueIds,
+    );
+    readerNavigationSeq += 1;
+    shortcutShell?.focusMainContent();
+    await goto(readerHref(targetId, { queued }), { replace: true });
+    shortcutShell?.focusMainContent();
+  }
+
+  function handleNeighborLinkClick(event: MouseEvent, targetId: string): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void navigateToReaderNeighbor(targetId);
+  }
+
+  async function handleLoadMoreNext(): Promise<void> {
+    if (prefetchingQueue || !queueCanLoadMore(readerQueue)) return;
+    readerNavigationSeq += 1;
+    shortcutShell?.focusMainContent();
+    failedPrefetchKey = null;
+    await prefetchNextQueuePage();
+    if (nextId) {
+      await navigateToReaderNeighbor(nextId);
+    }
   }
 
   async function toggleRead() {
     const targetArticleId = article.id;
     if (pendingActionsByArticle[targetArticleId]) return;
     const prevRead = read;
+    const wasDismissedBeforeToggle =
+      dismissedQueueIds.includes(targetArticleId);
+    const activeStreamOrigin = readerQueue?.source ?? preservedFrom;
     const snapSaved = saved;
     const snapHidden = hidden;
     const snapLiked = liked;
@@ -2932,6 +3055,13 @@
     });
     setArticlePendingAction(targetArticleId, nextAction);
     read = nextRead;
+    const toggleDismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      nextAction,
+    );
+    if (toggleDismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, toggleDismissalChange);
+    }
     const optimisticSnapshot = captureArticleSnapshot({
       read: nextRead,
       saved: snapSaved,
@@ -2952,6 +3082,10 @@
               if (article.id === targetArticleId) {
                 read = prevRead;
               }
+              markQueueArticleDismissed(
+                targetArticleId,
+                wasDismissedBeforeToggle,
+              );
               void cacheReaderState(
                 {
                   read: prevRead,
@@ -3000,6 +3134,7 @@
           if (article.id === targetArticleId) {
             read = prevRead;
           }
+          markQueueArticleDismissed(targetArticleId, wasDismissedBeforeToggle);
           void cacheReaderState(
             {
               read: prevRead,
@@ -4187,6 +4322,7 @@
     <div class="reader-bar-primary">
       <a
         href={returnPath}
+        onclick={handleBackLinkClick}
         data-sveltekit-replacestate
         class="reader-bar-btn"
         aria-label="Back to article list"
@@ -4211,6 +4347,7 @@
           class="reader-bar-btn"
           href={readerHref(previousId)}
           data-sveltekit-replacestate
+          onclick={(event) => handleNeighborLinkClick(event, previousId)}
           aria-label="Previous article"
           title="Previous article (k)"
         >
@@ -4234,6 +4371,7 @@
           class="reader-bar-btn"
           href={readerHref(nextId)}
           data-sveltekit-replacestate
+          onclick={(event) => handleNeighborLinkClick(event, nextId)}
           aria-label="Next article"
           title="Next article (j)"
         >
@@ -4251,6 +4389,37 @@
             ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
           >
         </a>
+      {:else if canLoadMoreNext}
+        <button
+          type="button"
+          class="reader-bar-btn"
+          aria-label="Next article"
+          title="Next article (j)"
+          aria-busy={prefetchingQueue}
+          disabled={prefetchingQueue}
+          onclick={() => void handleLoadMoreNext()}
+        >
+          {#if prefetchingQueue}
+            <span
+              class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+              aria-hidden="true"
+            ></span>
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
+            >
+          {/if}
+        </button>
       {/if}
 
       <div class="reader-bar-divider" aria-hidden="true"></div>

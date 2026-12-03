@@ -1,20 +1,22 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
   import { buildUnreadSearchQuery } from '#lib/search-query.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     summary?: string | null;
     image_url?: string | null;
@@ -29,12 +31,6 @@
     thumbs_down?: boolean | null;
   };
 
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
-
   let {
     data,
   }: {
@@ -42,6 +38,8 @@
       articles: Article[];
       totalPages: number;
       totalArticles: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
@@ -101,18 +99,6 @@
     params.set('q', buildUnreadSearchQuery(data.category));
     return `/search?${params.toString()}`;
   });
-
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(pageStore.url.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
-    }
-    next.searchParams.delete('page');
-    const target = `${next.pathname}${next.search}`;
-    void goto(target, { replaceState: true, reset: false });
-  }
 
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(data.articles);
@@ -191,17 +177,11 @@
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
   />
   <FeedToolbar>
-    <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
-      {#each SORT_OPTIONS as option (option.value)}
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentSort === option.value}
-          aria-pressed={currentSort === option.value}
-          onclick={() => setSort(option.value)}>{option.label}</button
-        >
-      {/each}
-    </div>
+    <ArticleSortPills
+      sort={currentSort}
+      ariaLabel="Sort unread stories"
+      replace
+    />
     {#snippet actions()}
       <a href={unreadSearchHref} class="btn preset-tonal no-underline"
         >Search unread</a
@@ -212,6 +192,8 @@
   {#key `${data.category}:${currentSort}`}
     <ArticleList
       bind:articles
+      initialHasMore={data.initialHasMore}
+      initialNextCursor={data.nextCursor}
       totalPages={data.totalPages}
       liveUpdates
       onLiveArticlesAdded={addLiveUnreadArticles}

@@ -127,6 +127,7 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   inclusionCounts: DigestInclusionCounts;
   history: DigestHistoryEntry[];
   deduplicatedArticles: number;
+  clusters?: DigestCluster[];
 };
 
 export const EMPTY_DIGEST_INCLUSION_COUNTS: DigestInclusionCounts = {

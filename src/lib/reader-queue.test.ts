@@ -3,9 +3,15 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  canSkipServerNeighbors,
+  extendReaderQueue,
+  getQueueDismissalChange,
   isActiveArticleReaderPage,
+  isArticleDismissedFromStream,
   isSavedStreamOrigin,
+  MAX_OVERLAPPING_QUEUE_PAGES,
   parseStoredReaderQueue,
+  readDismissedQueueIds,
   resolveReaderReturnPath,
   serializeReaderQueue,
   shouldPrefetchReaderQueue,
@@ -575,5 +581,214 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(excluded).toHaveLength(23);
     expect(excluded).not.toContain('bm-2');
     expect(excluded).not.toContain('bm-10');
+  });
+
+  it('uses snapshot nextCursor for ArticlesQueuePagination without offset/excludeIds and caps legacy overlap pages', () => {
+    const cursorQueue: ReaderQueue = {
+      ids: ['c-1', 'c-2', 'c-3'],
+      dismissedIds: ['c-1'],
+      source: '/inbox?category=Tech&sort=ranked',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        nextCursor: 'snap-cursor-1',
+        limit: 25,
+        feedId: null,
+        params: { unread: '1', category: 'Tech', sort: 'ranked' },
+      },
+    };
+
+    const reqUrl = new URL(
+      buildQueueNextPageRequest(cursorQueue)!,
+      'http://localhost',
+    );
+    expect(reqUrl.pathname).toBe('/api/articles');
+    expect(reqUrl.searchParams.get('cursor')).toBe('snap-cursor-1');
+    expect(reqUrl.searchParams.get('unread')).toBe('1');
+    expect(reqUrl.searchParams.get('category')).toBe('Tech');
+    expect(reqUrl.searchParams.get('sort')).toBe('ranked');
+    expect(reqUrl.searchParams.has('page')).toBe(false);
+    expect(reqUrl.searchParams.has('offset')).toBe(false);
+    expect(reqUrl.searchParams.has('excludeIds')).toBe(false);
+
+    const advanced = applyQueuePageResponse(cursorQueue, {
+      articles: [{ id: 'c-1' }, { id: 'c-3' }, { id: 'c-4' }],
+      nextCursor: 'snap-cursor-2',
+    });
+    expect(advanced.ids).toEqual(['c-1', 'c-2', 'c-3', 'c-4']);
+    expect(advanced.pagination).toMatchObject({
+      kind: 'articles',
+      hasMore: true,
+      nextCursor: 'snap-cursor-2',
+    });
+
+    const exhausted = applyQueuePageResponse(advanced, {
+      articles: [{ id: 'c-5' }],
+      nextCursor: null,
+    });
+    expect(exhausted.pagination).toMatchObject({
+      kind: 'articles',
+      hasMore: false,
+      nextCursor: null,
+    });
+    expect(buildQueueNextPageRequest(exhausted)).toBeNull();
+
+    // Legacy offset fallback halts after MAX_OVERLAPPING_QUEUE_PAGES consecutive empty/duplicate responses
+    let legacyQueue: ReaderQueue = {
+      ids: ['l-1', 'l-2'],
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 2,
+        removedCount: 0,
+        initialPage: 1,
+        feedId: null,
+        params: { unread: '1' },
+      },
+    };
+    for (let step = 0; step < MAX_OVERLAPPING_QUEUE_PAGES; step += 1) {
+      legacyQueue = applyQueuePageResponse(legacyQueue, {
+        articles: [{ id: 'l-1' }, { id: 'l-2' }],
+      });
+    }
+    expect(legacyQueue.pagination).toMatchObject({
+      kind: 'articles',
+      hasMore: false,
+    });
+  });
+
+  it('computes canSkipServerNeighbors at interior vs boundary positions and preserves explicit mode in buildReaderArticleHref', () => {
+    const queue: ReaderQueue = {
+      ids: ['a-1', 'a-2', 'a-3', 'a-4'],
+      dismissedIds: ['a-3'],
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        initialPage: 2,
+        limit: 25,
+        nextCursor: 'more-after-a4',
+      },
+    };
+
+    // Active non-dismissed order is ['a-1', 'a-2', 'a-4'] with prior server pages (initialPage: 2) and more pages (nextCursor):
+    // 'a-1' is at leading boundary -> cannot skip; 'a-2' has buffered prev ('a-1') and next ('a-4') -> can skip; 'a-4' is at trailing boundary -> cannot skip
+    expect(canSkipServerNeighbors(queue, 'a-1')).toBe(false);
+    expect(canSkipServerNeighbors(queue, 'a-2')).toBe(true);
+    expect(canSkipServerNeighbors(queue, 'a-4')).toBe(false);
+    expect(canSkipServerNeighbors(queue, 'a-3')).toBe(false);
+
+    // Exhausted page-1 queue can skip even at boundaries because no server pages exist before or after
+    expect(
+      canSkipServerNeighbors({ ids: ['a-1', 'a-2'], source: '/inbox' }, 'a-1'),
+    ).toBe(true);
+
+    expect(
+      buildReaderArticleHref('a-2', {
+        mode: 'archive',
+        from: '/inbox',
+        queued: true,
+      }),
+    ).toBe('/articles/a-2?mode=archive&from=%2Finbox&queued=1');
+    expect(
+      buildReaderArticleHref('a-2', {
+        mode: null,
+        from: '/inbox',
+        queued: false,
+      }),
+    ).toBe('/articles/a-2?from=%2Finbox');
+  });
+
+  it('tracks stream dismissal + Undo restoration and isolates stored queues across user scopes during offline/online transitions', () => {
+    // Dismissal & Undo restoration across stream origins
+    expect(getQueueDismissalChange('/saved', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/saved', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/inbox', 'unsave')).toBeNull();
+    expect(getQueueDismissalChange('/inbox', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/inbox', 'restore')).toBe(false);
+    expect(getQueueDismissalChange('/', 'read')).toBeNull();
+    expect(getQueueDismissalChange('/', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'unsave')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/recovery', 'restore')).toBe(true);
+    expect(getQueueDismissalChange('/recovery', 'hide')).toBe(false);
+
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: true,
+        hidden: true,
+        thumbsDown: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArticleDismissedFromStream('/saved', {
+        saved: false,
+        hidden: false,
+        thumbsDown: false,
+      }),
+    ).toBe(true);
+
+    // Undo restores a dismissed item into active queue navigation
+    const dismissedQueue: ReaderQueue = {
+      ids: ['u-1', 'u-2', 'u-3'],
+      dismissedIds: ['u-2'],
+      source: '/saved',
+      scope: 'user-a',
+    };
+    const afterUndoDismissedIds = (dismissedQueue.dismissedIds ?? []).filter(
+      (id) => id !== 'u-2',
+    );
+    const restoredAfterUndo = parseStoredReaderQueue(
+      serializeReaderQueue({
+        ...dismissedQueue,
+        dismissedIds: afterUndoDismissedIds,
+      }),
+      { articleId: 'u-2', rawFrom: '/saved', scope: 'user-a' },
+    );
+    expect(restoredAfterUndo?.dismissedIds).toEqual([]);
+    expect(canSkipServerNeighbors(restoredAfterUndo, 'u-2')).toBe(true);
+
+    // Offline/online transition across user scopes: a queue stored while offline under user-a
+    // must NOT be consumed or leak dismissed IDs when transitioning to user-b
+    const scopedRaw = serializeReaderQueue({
+      ids: ['off-1', 'off-2', 'off-3'],
+      dismissedIds: ['off-1'],
+      source: '/inbox',
+      scope: 'user-a',
+    });
+    expect(
+      parseStoredReaderQueue(scopedRaw, {
+        articleId: 'off-2',
+        rawFrom: '/inbox',
+        scope: 'user-a',
+      })?.ids,
+    ).toEqual(['off-1', 'off-2', 'off-3']);
+    expect(
+      parseStoredReaderQueue(scopedRaw, {
+        articleId: 'off-2',
+        rawFrom: '/inbox',
+        scope: 'user-b',
+      }),
+    ).toBeNull();
+
+    expect(readDismissedQueueIds(scopedRaw, '/inbox', 'user-a')).toEqual([
+      'off-1',
+    ]);
+    expect(readDismissedQueueIds(scopedRaw, '/inbox', 'user-b')).toEqual([]);
+
+    // extendReaderQueue inserts adjacent neighbor in order while preserving scope
+    const extended = extendReaderQueue(
+      { ids: ['off-1', 'off-3'], source: '/inbox', scope: 'user-a' },
+      'off-2',
+      { previous: 'off-1', next: 'off-3' },
+    );
+    expect(extended).toEqual({
+      ids: ['off-1', 'off-2', 'off-3'],
+      source: '/inbox',
+      scope: 'user-a',
+    });
   });
 });

@@ -409,4 +409,90 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       comments_url: 'https://news.ycombinator.com/item?id=99999',
     });
   });
+
+  it('paginates /saved SSR nextCursor through GET /api/articles?saved=1&cursor=... without offset drift when page-1 items are unsaved', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-cur',
+      'https://example.com/cur.xml',
+      'Curated',
+      baseTime,
+      baseTime,
+    );
+
+    const insertSaved = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, saved, saved_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-cur', ?, ?, 1, ?, ?, ?, ?, ?)
+    `);
+
+    for (let i = 1; i <= 28; i += 1) {
+      const id = `cur-bm-${String(i).padStart(2, '0')}`;
+      const savedAt = baseTime + i * 1_000;
+      insertSaved.run(
+        id,
+        `https://example.com/${id}`,
+        `Saved ${i}`,
+        savedAt,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const ssrPage1 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      snapshotAt: number;
+    };
+
+    expect(ssrPage1.articles).toHaveLength(25);
+    expect(ssrPage1.articles[0]?.id).toBe('cur-bm-28');
+    expect(ssrPage1.articles[24]?.id).toBe('cur-bm-04');
+    expect(ssrPage1.nextCursor).toBeTruthy();
+
+    // Unsave three items on page 1 AND save a brand new bookmark after snapshotAt
+    db.prepare(
+      'UPDATE articles SET saved = 0, saved_at = NULL WHERE id IN (?, ?, ?)',
+    ).run('cur-bm-28', 'cur-bm-20', 'cur-bm-04');
+    const afterSnap = ssrPage1.snapshotAt + 5_000;
+    insertSaved.run(
+      'cur-bm-after',
+      'https://example.com/after',
+      'Saved After Snapshot',
+      afterSnap,
+      baseTime,
+      baseTime,
+      baseTime,
+      afterSnap,
+    );
+
+    const cursorRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&limit=25&cursor=${encodeURIComponent(ssrPage1.nextCursor!)}`,
+      ),
+    } as never);
+    const cursorPage2 = (await cursorRes.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+
+    expect(cursorPage2.articles.map((a) => a.id)).toEqual([
+      'cur-bm-03',
+      'cur-bm-02',
+      'cur-bm-01',
+    ]);
+    expect(cursorPage2.nextCursor).toBeNull();
+  });
 });

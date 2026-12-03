@@ -448,4 +448,86 @@ describe('feed article queries', () => {
       comments_url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
     });
   });
+
+  it('paginates GET /api/articles via opaque nextCursor across ranked/newest/oldest/feed streams without drift when page-1 items change', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run('cur-a', 'https://example.com/cur-a', 'Cur A', 'Tech', now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run('cur-b', 'https://example.com/cur-b', 'Cur B', 'Tech', now, now);
+
+    const seed = (id: string, feedId: string, score: number, ageMs: number) => {
+      const ts = now - ageMs;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, read, hidden, thumbs_down, heuristic_score,
+          published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)`,
+      ).run(id, feedId, `https://example.com/${id}`, id, score, ts, ts, ts, ts);
+    };
+
+    seed('ca-1', 'cur-a', 100, 1_000);
+    seed('ca-2', 'cur-a', 99, 2_000);
+    seed('cb-1', 'cur-b', 98, 3_000);
+    seed('ca-3', 'cur-a', 90, 4_000);
+
+    // Reject malformed cursor and unsupported showHidden+cursor with 400 Response
+    const badCursorRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?cursor=invalid'),
+    } as never);
+    expect(badCursorRes.status).toBe(400);
+
+    const p1Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/api/articles?unread=1&category=Tech&sort=ranked&limit=2',
+      ),
+    } as never);
+    const p1 = (await p1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(p1.articles.map((a) => a.id)).toEqual(['ca-1', 'cb-1']);
+    expect(p1.nextCursor).toBeTruthy();
+
+    const showHiddenCursorRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=cur-a&showHidden=1&cursor=${encodeURIComponent(p1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(showHiddenCursorRes.status).toBe(400);
+
+    // Triage ca-1 after snapshotAt before fetching page 2
+    const afterSnap = Date.now() + 5_000;
+    db.prepare('UPDATE articles SET read = 1, hidden = 1 WHERE id = ?').run(
+      'ca-1',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('u-open-ca1', 'ca-1', 'open', afterSnap, '{}');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('u-hide-ca1', 'ca-1', 'hide', afterSnap, '{}');
+
+    const p2Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?unread=1&category=Tech&sort=ranked&limit=2&cursor=${encodeURIComponent(p1.nextCursor!)}`,
+      ),
+    } as never);
+    const p2 = (await p2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(p2.articles.map((a) => a.id)).toEqual(['ca-2', 'ca-3']);
+    expect(p2.nextCursor).toBeNull();
+  });
 });
