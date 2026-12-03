@@ -26,6 +26,7 @@ export type FeedArticleRow = {
   hidden: number;
   thumbs_up: number;
   thumbs_down: number;
+  hide_reason?: 'preference_model' | null;
   heuristic_score: number | null;
   combined_score: number | null;
   feed_title: string | null;
@@ -81,12 +82,12 @@ export function buildAutoHiddenWhereClause(alias: string): string {
   `;
 }
 
-function buildFeedArticleSelect(): string {
+function buildFeedArticleSelect(extraColumns = ''): string {
   return `
     SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url, a.categories,
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
            a.heuristic_score, a.combined_score,
-           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode, f.category as feed_category
+           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode, f.category as feed_category${extraColumns}
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
   `;
@@ -113,7 +114,7 @@ export function getFeedArticles(
     const articles = db
       .prepare(
         `
-        ${buildFeedArticleSelect()}
+        ${buildFeedArticleSelect(", 'preference_model' as hide_reason")}
         WHERE a.feed_id = ?
           AND ${buildAutoHiddenWhereClause('a')}
         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC

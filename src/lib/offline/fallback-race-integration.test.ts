@@ -209,10 +209,23 @@ import * as searchQueryModule from '#lib/search-query.ts';
 import * as articleCardUiModule from '#lib/utils/article-card-ui.ts';
 import * as articleLinksModule from '#lib/utils/article-links.ts';
 import * as disclosureMenuModule from '#lib/utils/disclosure-menu.ts';
+import * as focusModule from '#lib/utils/focus.ts';
 import * as formatModule from '#lib/utils/format.ts';
 import * as keyboardShortcutsModule from '#lib/utils/keyboard-shortcuts.ts';
 import * as toggleButtonModule from '#lib/utils/toggle-button.ts';
-import { buildOfflineSvelteKitDataResponse } from '../../sw';
+
+type BuildOfflineSvelteKitDataResponse = (
+  url: URL,
+  options?: {
+    scope?: string;
+    layoutSummary?: offlineTypesModule.CachedLayoutFeedSummary | null;
+  },
+) => Response | null;
+
+const swModulePath: string = '../../sw';
+const { buildOfflineSvelteKitDataResponse } = (await import(swModulePath)) as {
+  buildOfflineSvelteKitDataResponse: BuildOfflineSvelteKitDataResponse;
+};
 
 declare global {
   var __fallbackRaceBridge: Record<string, unknown> | undefined;
@@ -551,6 +564,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       articleCardUi: articleCardUiModule,
       articleLinks: articleLinksModule,
       disclosureMenu: disclosureMenuModule,
+      focus: focusModule,
       format: formatModule,
       keyboardShortcuts: keyboardShortcutsModule,
       toggleButton: toggleButtonModule,
@@ -720,6 +734,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
         'disclosure-menu.mjs',
         'disclosureMenu',
       ),
+      '#lib/utils/focus.ts': writeBridgeModule('focus.mjs', 'focus'),
       '#lib/utils/format.ts': writeBridgeModule('format.mjs', 'format'),
       '#lib/utils/keyboard-shortcuts.ts': writeBridgeModule(
         'keyboard-shortcuts.mjs',
@@ -776,6 +791,11 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       await compileSvelteComponent(
         'src/lib/components/ToggleButton.svelte',
         'ToggleButton.mjs',
+      );
+    moduleMap['#lib/components/PaginationControl.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/PaginationControl.svelte',
+        'PaginationControl.mjs',
       );
     moduleMap['#lib/components/ArticleList.svelte'] =
       await compileSvelteComponent(

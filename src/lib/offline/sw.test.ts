@@ -117,7 +117,20 @@ vi.mock('./db', () => ({
   settleOutboxReplay: vi.fn(async () => undefined),
 }));
 
-import { buildOfflineSvelteKitDataResponse } from '../../sw';
+import type { CachedLayoutFeedSummary } from './types';
+
+type BuildOfflineSvelteKitDataResponse = (
+  url: URL,
+  options?: {
+    scope?: string;
+    layoutSummary?: CachedLayoutFeedSummary | null;
+  },
+) => Response | null;
+
+const swModulePath: string = '../../sw';
+const { buildOfflineSvelteKitDataResponse } = (await import(swModulePath)) as {
+  buildOfflineSvelteKitDataResponse: BuildOfflineSvelteKitDataResponse;
+};
 
 describe('service worker synthetic SvelteKit __data.json fallback', () => {
   beforeEach(() => {
