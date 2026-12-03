@@ -212,4 +212,83 @@ describe('recovery client helpers', () => {
       'preference_model',
     );
   });
+
+  it('strips HTML, folds diacritics, orders by state_changed_at, and falls back to layout feedMetadata offline', () => {
+    const cached: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'older-state-newer-cache',
+        url: 'https://gamma.example/older',
+        title: 'Plain systems note',
+        feed_id: 'feed-gamma',
+        summary: '<p>Café&nbsp;<strong>résumé</strong> analysis</p>',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        state_changed_at: 2_000,
+        updatedAt: 9_000,
+      },
+      {
+        id: 'newer-state-older-cache',
+        url: 'https://gamma.example/newer',
+        title: 'Naïve distributed queue',
+        feed_id: 'feed-gamma',
+        content: '<div>Deep dive into <em>latte</em> &amp; throughput</div>',
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: 8_000,
+        updatedAt: 3_000,
+      },
+    ];
+
+    const feedMetadata = [
+      {
+        id: 'feed-gamma',
+        title: 'Gamma Research',
+        category: 'Systems',
+        url: 'https://gamma.example/rss.xml',
+        enabled: true,
+      },
+    ];
+
+    // Orders by state_changed_at descending rather than cache updatedAt
+    const ordered = projectOfflineRecovery(
+      cached,
+      { reason: 'actionable', feedId: '', appliedQuery: '' },
+      [],
+      feedMetadata,
+    );
+    expect(ordered.articles.map((a) => a.id)).toEqual([
+      'newer-state-older-cache',
+      'older-state-newer-cache',
+    ]);
+    expect(ordered.articles[0].feedTitle).toBe('Gamma Research');
+
+    // Matches HTML-wrapped accented words and layout feed category/url fallback
+    const matchedHtmlAndDiacritics = projectOfflineRecovery(
+      cached,
+      {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'category:Systems "cafe resume"',
+      },
+      [],
+      feedMetadata,
+    );
+    expect(matchedHtmlAndDiacritics.articles.map((a) => a.id)).toEqual([
+      'older-state-newer-cache',
+    ]);
+
+    const matchedAccentedQuery = projectOfflineRecovery(
+      cached,
+      {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'from:https://gamma.example/rss.xml naive',
+      },
+      [],
+      feedMetadata,
+    );
+    expect(matchedAccentedQuery.articles.map((a) => a.id)).toEqual([
+      'newer-state-older-cache',
+    ]);
+  });
 });

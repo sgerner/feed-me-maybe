@@ -1720,5 +1720,34 @@ describe('article state foundation', () => {
     expect(refilled.articles).toHaveLength(15);
     expect(refilled.nextCursor).toBeNull();
     expect(refilled.reasonCounts.preference_model).toBe(15);
+
+    // Lightweight cursor pagination with includeCounts: false omits facet counts while returning identical page items
+    const pageWithoutCounts = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 10,
+      includeCounts: false,
+    });
+    expect(pageWithoutCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.slice(0, 10).map((a) => a.id),
+    );
+    expect(pageWithoutCounts.nextCursor).toBeTruthy();
+    expect(pageWithoutCounts.reasonCounts).toBeUndefined();
+    expect(pageWithoutCounts.feeds).toBeUndefined();
+
+    // Zero-count reason short-circuits cleanly while still returning scoped facets
+    const zeroRejectedInOpenFeed = listRecoveryArticles({
+      reason: 'rejected',
+      feedId: 'feed-open-only',
+    });
+    expect(zeroRejectedInOpenFeed.articles).toEqual([]);
+    expect(zeroRejectedInOpenFeed.nextCursor).toBeNull();
+    expect(zeroRejectedInOpenFeed.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
   });
 });

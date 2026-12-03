@@ -722,4 +722,61 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('retains a bounded 100-item recovery slice ordered by actionable reason and state_changed_at and applies batched mutations in one write', async () => {
+    const { DEFAULT_OFFLINE_LIMITS } = await import('./types');
+    const { applyMutationsToCachedArticles } = await import('./store');
+    expect(DEFAULT_OFFLINE_LIMITS.recoveryArticles).toBe(100);
+
+    const recoveryInput = Array.from({ length: 120 }, (_, index) => ({
+      id: `rec-${String(index + 1).padStart(3, '0')}`,
+      url: `https://example.com/rec-${index + 1}`,
+      title: `Recovery ${index + 1}`,
+      hidden: true,
+      hide_reason: (index < 15 ? 'hide_on_open' : 'preference_model') as
+        'hide_on_open' | 'preference_model',
+      state_changed_at: 10_000 + index,
+      published_at: 1_000,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        recoveryArticles: recoveryInput,
+      }),
+    );
+
+    const cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(100);
+    // All 105 actionable preference_model items take priority over hide_on_open, keeping the newest 100 (rec-021..rec-120)
+    expect(cached.some((item) => item.hide_reason === 'hide_on_open')).toBe(
+      false,
+    );
+    expect(cached.some((item) => item.id === 'rec-120')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-021')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-020')).toBe(false);
+
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    try {
+      await applyMutationsToCachedArticles('reader', [
+        { articleId: 'rec-120', type: 'restore' },
+        { articleId: 'rec-119', type: 'restore' },
+      ]);
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect(putSpy.mock.calls[0][1]).toHaveLength(2);
+    } finally {
+      putSpy.mockRestore();
+    }
+
+    const afterBatch = await getCachedArticles('reader');
+    expect(afterBatch.find((item) => item.id === 'rec-120')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(afterBatch.find((item) => item.id === 'rec-119')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+  });
 });

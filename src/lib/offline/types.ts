@@ -11,6 +11,7 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  recoveryArticles: 100,
   digests: 8,
 } as const;
 
@@ -65,6 +66,7 @@ export interface OfflineArticle {
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
+  state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;

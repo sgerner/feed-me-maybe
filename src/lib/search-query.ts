@@ -33,6 +33,15 @@ export type SearchFilters = {
   rejected?: boolean;
 };
 
+export type SearchFeedMetadata = {
+  id: string;
+  title?: string | null;
+  category?: string | null;
+  url?: string | null;
+  site_url?: string | null;
+  enabled?: boolean | number | null;
+};
+
 export type ParsedSearchQuery = {
   text: string;
   filters: SearchFilters;
@@ -274,6 +283,34 @@ export function extractTextTermsFromTokens(tokens: string[]): string[] {
   return terms;
 }
 
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : ' ';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_match, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : ' ';
+    });
+}
+
+function stripHtmlAndFoldOfflineText(value: string): string {
+  return decodeBasicHtmlEntities(value.replace(/<[^>]*>/g, ' '))
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
 export function matchesOfflineTextQuery(
   tokens: string[],
   rawHaystack: string,
@@ -281,15 +318,18 @@ export function matchesOfflineTextQuery(
   const terms = extractTextTermsFromTokens(tokens);
   if (terms.length === 0) return true;
 
-  const normalizedHaystack = rawHaystack
+  const normalizedHaystack = stripHtmlAndFoldOfflineText(rawHaystack)
     .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
     .toLowerCase()
     .trim()
     .replace(/\s+/g, ' ');
   const haystackPadded = ` ${normalizedHaystack} `;
 
+  const offlinePhraseWords = (raw: string): string[] =>
+    normalizePhraseWords(stripHtmlAndFoldOfflineText(unquoteSearchValue(raw)));
+
   const phraseMatches = (raw: string): boolean => {
-    const words = normalizePhraseWords(raw).map((w) => w.toLowerCase());
+    const words = offlinePhraseWords(raw).map((w) => w.toLowerCase());
     if (words.length === 0) return false;
     const target = words.join(' ');
     return (
@@ -308,14 +348,14 @@ export function matchesOfflineTextQuery(
       const next = terms[i + 1];
       if (next !== 'OR' && next !== 'NOT') {
         i += 1;
-        if (normalizePhraseWords(next).length > 0) negatedPhrases.push(next);
+        if (offlinePhraseWords(next).length > 0) negatedPhrases.push(next);
       }
       pendingOr = false;
       continue;
     }
     if (token.startsWith('-') && token.length > 1) {
       const stripped = token.slice(1);
-      if (normalizePhraseWords(stripped).length > 0) {
+      if (offlinePhraseWords(stripped).length > 0) {
         negatedPhrases.push(stripped);
       }
       pendingOr = false;
@@ -325,7 +365,7 @@ export function matchesOfflineTextQuery(
       if (positiveGroups.length > 0) pendingOr = true;
       continue;
     }
-    if (normalizePhraseWords(token).length === 0) continue;
+    if (offlinePhraseWords(token).length === 0) continue;
     if (pendingOr && positiveGroups.length > 0) {
       positiveGroups[positiveGroups.length - 1].push(token);
     } else {

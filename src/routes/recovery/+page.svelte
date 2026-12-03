@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { afterNavigate, goto, invalidate } from '$app/navigation';
+  import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -28,15 +28,19 @@
     createFocusGuard,
     findElementById,
     focusElement,
+    guardAriaDisabledClick,
+    isAriaDisabled,
     restorePaginationFocus,
+    type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
-    applyMutationToCachedArticle,
+    applyMutationsToCachedArticles,
     cacheArticles,
-    enqueueOfflineMutation,
+    enqueueOfflineMutations,
     getCachedArticles,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
+  import type { SearchFeedMetadata } from '#lib/search-query.ts';
   import {
     buildReaderArticleHref,
     READER_QUEUE_STORAGE_KEY,
@@ -65,6 +69,8 @@
   let batchRestoring = $state(false);
   let heading = $state<HTMLHeadingElement>();
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let selectAllInputEl = $state<HTMLInputElement | null>(null);
+  let batchRestoreButtonEl = $state<HTMLButtonElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
@@ -87,6 +93,15 @@
   const partiallySelected = $derived(
     selectedCount > 0 && !allSelectableSelected,
   );
+  const allSelectedRestoring = $derived(
+    selectedCount > 0 &&
+      articles
+        .filter((article) => selectedIds.has(article.id))
+        .every((article) => Boolean(restoring[article.id])),
+  );
+  const isBatchRestoreInactive = $derived(
+    selectedCount === 0 || batchRestoring || allSelectedRestoring,
+  );
 
   function setIndeterminate(node: HTMLInputElement, value: boolean) {
     node.indeterminate = value;
@@ -99,6 +114,12 @@
 
   function offlineScope(): string {
     return String(pageStore.data.userId || 'admin');
+  }
+
+  function layoutFeedMetadata(): SearchFeedMetadata[] {
+    return Array.isArray(pageStore.data.feeds)
+      ? (pageStore.data.feeds as SearchFeedMetadata[])
+      : [];
   }
 
   const recoverySource = $derived(
@@ -209,7 +230,7 @@
           reset: false,
         });
       } catch {
-        // Ignore URL sync errors in non-navigation contexts.
+        lastAppliedUrlSearch = pageStore.url.search;
       }
     }
   }
@@ -225,6 +246,7 @@
           appliedQuery,
         },
         feeds,
+        layoutFeedMetadata(),
       );
       feeds = projected.feeds;
       reasonCounts = projected.reasonCounts;
@@ -266,9 +288,8 @@
   ) {
     const { append = false, silent = false, trigger } = options;
     if (append && (!nextCursor || loadingMore || batchRestoring)) return;
-    const paginationGuard = append
-      ? createFocusGuard(trigger ?? loadMoreButtonEl)
-      : null;
+    const paginationGuard =
+      append && !silent ? createFocusGuard(trigger ?? loadMoreButtonEl) : null;
     const sequence = ++requestSequence;
     activeController?.abort();
     const controller = new AbortController();
@@ -328,9 +349,13 @@
       offlineFallback = false;
       const incoming = payload.articles || [];
       if (incoming.length > 0) {
+        const knownFeeds = [
+          ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
+          ...layoutFeedMetadata(),
+        ];
         void cacheArticles(
           offlineScope(),
-          incoming.map(toOfflineCacheArticle),
+          incoming.map((item) => toOfflineCacheArticle(item, knownFeeds)),
         ).catch(() => undefined);
       }
       let firstNewItemId: string | null = null;
@@ -390,19 +415,23 @@
       }
       const message =
         error instanceof Error ? error.message : 'Recovery failed.';
-      if (append && paginationGuard) {
+      if (append) {
         loadMoreError = message;
-        statusAnnouncement = '';
+        if (!silent) {
+          statusAnnouncement = '';
+        }
         loadingMore = false;
-        await tick();
-        restorePaginationFocus({
-          guard: paginationGuard,
-          failed: true,
-          lastItemId: articles[articles.length - 1]?.id ?? null,
-          resolveItemAnchor: (id) => findElementById(`recovery-title-${id}`),
-          paginationButton: () => loadMoreButtonEl,
-          fallbackTarget: () => searchInputEl ?? heading,
-        });
+        if (paginationGuard) {
+          await tick();
+          restorePaginationFocus({
+            guard: paginationGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findElementById(`recovery-title-${id}`),
+            paginationButton: () => loadMoreButtonEl,
+            fallbackTarget: () => searchInputEl ?? heading,
+          });
+        }
       } else {
         errorMessage = message;
         statusAnnouncement = errorMessage;
@@ -560,6 +589,18 @@
     statusAnnouncement = `Selected ${selectedIds.size} ${selectedIds.size === 1 ? 'article' : 'articles'}.`;
   }
 
+  async function clearSelection(trigger?: HTMLElement | null) {
+    if (batchRestoring || isAriaDisabled(trigger)) return;
+    const focusGuard = createFocusGuard(trigger);
+    selectedIds.clear();
+    statusAnnouncement = 'Cleared selection.';
+    await tick();
+    focusGuard.restore([
+      () => selectAllInputEl ?? findElementById('select-all-recovery'),
+      () => searchInputEl ?? findElementById('recovery-search'),
+    ]);
+  }
+
   function adjustLocalCounts(
     items: RecoveryArticle[],
     direction: -1 | 1,
@@ -630,16 +671,11 @@
 
   async function removeArticlesAndRefocus(
     removedArticles: RecoveryArticle[],
-    trigger: HTMLElement | null,
-    hadFocusAtStart: boolean,
+    focusGuard: FocusGuard,
   ) {
     if (removedArticles.length === 0) return;
     const removedSet = new SvelteSet(removedArticles.map((item) => item.id));
     const firstIndex = articles.findIndex((item) => removedSet.has(item.id));
-    const focusLostOrOnTrigger =
-      hadFocusAtStart ||
-      (trigger !== null && document.activeElement === trigger) ||
-      document.activeElement === document.body;
 
     for (const id of removedSet) {
       selectedIds.delete(id);
@@ -656,22 +692,17 @@
     }
 
     await tick();
-    if (
-      focusLostOrOnTrigger &&
-      (document.activeElement === document.body ||
-        document.activeElement === trigger ||
-        (trigger instanceof HTMLButtonElement && trigger.disabled))
-    ) {
-      const neighborIndex = Math.max(
-        0,
-        Math.min(firstIndex >= 0 ? firstIndex : 0, articles.length - 1),
-      );
-      const neighbor = articles[neighborIndex];
-      const nextFocusTarget = neighbor
-        ? document.getElementById(`restore-${neighbor.id}`)
-        : (loadMoreButtonEl ?? heading);
-      nextFocusTarget?.focus();
-    }
+    const neighborIndex = Math.max(
+      0,
+      Math.min(firstIndex >= 0 ? firstIndex : 0, articles.length - 1),
+    );
+    const neighbor = articles[neighborIndex];
+    focusGuard.restore([
+      neighbor ? () => findElementById(`restore-${neighbor.id}`) : null,
+      () => loadMoreButtonEl,
+      () => heading,
+      () => searchInputEl ?? findElementById('recovery-search'),
+    ]);
   }
 
   async function undoRestoreOperation(
@@ -711,6 +742,17 @@
         return;
       }
 
+      const revertedItems = snapshotArticles.filter((item) =>
+        revertedIds.has(item.id),
+      );
+      if (revertedItems.length > 0) {
+        const knownFeeds = [...feeds, ...layoutFeedMetadata()];
+        void cacheArticles(
+          offlineScope(),
+          revertedItems.map((item) => toOfflineCacheArticle(item, knownFeeds)),
+        ).catch(() => undefined);
+      }
+
       const filtersChanged =
         selectedReason !== restoreFilters.reason ||
         selectedFeedId !== restoreFilters.feedId ||
@@ -719,9 +761,6 @@
         selectedIds.clear();
         await loadRecovery({ silent: true });
       } else {
-        const revertedItems = snapshotArticles.filter((item) =>
-          revertedIds.has(item.id),
-        );
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const merged = [
           ...articles,
@@ -765,6 +804,7 @@
     trigger: HTMLButtonElement | null,
     isBatch: boolean,
   ) {
+    if (batchRestoring || isAriaDisabled(trigger)) return;
     const pendingArticles = targetArticles
       .filter((item) => !restoring[item.id])
       .slice(0, MAX_BATCH_RESTORE);
@@ -776,11 +816,11 @@
       feedId: selectedFeedId,
       query: appliedQuery.trim(),
     };
-    const hadFocusAtStart =
-      trigger !== null && document.activeElement === trigger;
+    const focusGuard = createFocusGuard(
+      trigger ?? (isBatch ? batchRestoreButtonEl : undefined),
+    );
 
     if (isBatch) {
-      if (batchRestoring) return;
       batchRestoring = true;
     }
     const nextRestoring = { ...restoring };
@@ -802,14 +842,15 @@
 
     const queueOfflineRestore = async () => {
       const scope = offlineScope();
-      for (const id of targetIds) {
-        await enqueueOfflineMutation(scope, {
-          articleId: id,
-          type: 'restore',
-        });
-      }
+      await enqueueOfflineMutations(
+        scope,
+        targetIds.map((articleId) => ({
+          articleId,
+          type: 'restore' as const,
+        })),
+      );
       clearPending();
-      await removeArticlesAndRefocus(pendingArticles, trigger, hadFocusAtStart);
+      await removeArticlesAndRefocus(pendingArticles, focusGuard);
       statusAnnouncement =
         targetIds.length === 1
           ? 'Queued 1 article restore for sync.'
@@ -858,16 +899,18 @@
       };
 
       const scope = offlineScope();
-      for (const id of targetIds) {
-        void applyMutationToCachedArticle(scope, id, 'restore').catch(
-          () => undefined,
-        );
-      }
+      void applyMutationsToCachedArticles(
+        scope,
+        targetIds.map((articleId) => ({
+          articleId,
+          type: 'restore' as const,
+        })),
+      ).catch(() => undefined);
       void invalidate('app:reader-counts');
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
       clearPending();
-      await removeArticlesAndRefocus(pendingArticles, trigger, hadFocusAtStart);
+      await removeArticlesAndRefocus(pendingArticles, focusGuard);
 
       const count = targetIds.length;
       statusAnnouncement =
@@ -913,6 +956,13 @@
         error instanceof Error ? error.message : 'Restore failed',
         'error',
       );
+      clearPending();
+      await tick();
+      focusGuard.retain([
+        () => selectAllInputEl ?? findElementById('select-all-recovery'),
+        () => searchInputEl ?? findElementById('recovery-search'),
+        () => heading,
+      ]);
     } finally {
       clearPending();
     }
@@ -976,28 +1026,6 @@
       resetPaginationAndSelection();
       void loadRecovery();
     });
-  });
-
-  afterNavigate(({ to }) => {
-    if (to?.url.pathname !== '/recovery' || to.url.search !== '') return;
-    if (searchDebounceTimer) {
-      clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
-    if (
-      selectedReason !== 'actionable' ||
-      selectedFeedId !== '' ||
-      searchInput !== '' ||
-      appliedQuery !== ''
-    ) {
-      selectedReason = 'actionable';
-      selectedFeedId = '';
-      searchInput = '';
-      appliedQuery = '';
-      lastAppliedUrlSearch = '';
-      resetPaginationAndSelection();
-      void loadRecovery();
-    }
   });
 
   onMount(() => {
@@ -1243,6 +1271,7 @@
         >
           <input
             id="select-all-recovery"
+            bind:this={selectAllInputEl}
             type="checkbox"
             class="checkbox h-4 w-4"
             checked={allSelectableSelected}
@@ -1264,33 +1293,45 @@
               (limit reached){/if}
           </span>
           <button
+            id="clear-recovery-selection"
             type="button"
-            class="text-xs text-secondary-300 underline underline-offset-2 hover:text-secondary-200"
-            onclick={() => {
-              selectedIds.clear();
-              statusAnnouncement = 'Cleared selection.';
+            class="text-xs text-secondary-300 underline underline-offset-2 hover:text-secondary-200 {batchRestoring
+              ? 'cursor-not-allowed'
+              : ''}"
+            aria-disabled={batchRestoring}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, batchRestoring)) return;
+              void clearSelection(event.currentTarget);
             }}
-            disabled={batchRestoring}
           >
-            Clear
+            <span class={batchRestoring ? 'opacity-65' : undefined}>Clear</span>
           </button>
         {/if}
       </div>
 
       <button
         id="batch-restore-button"
+        bind:this={batchRestoreButtonEl}
         type="button"
-        class="btn preset-filled-secondary-500 text-sm"
-        disabled={selectedCount === 0 || batchRestoring}
-        onclick={(event) => void restoreSelected(event.currentTarget)}
+        class="btn preset-filled-secondary-500 text-sm {isBatchRestoreInactive
+          ? 'cursor-not-allowed'
+          : ''}"
+        aria-busy={batchRestoring}
+        aria-disabled={isBatchRestoreInactive}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, isBatchRestoreInactive)) return;
+          void restoreSelected(event.currentTarget);
+        }}
       >
-        {#if batchRestoring}
-          Restoring {selectedCount}…
-        {:else if selectedCount > 0}
-          Restore selected ({selectedCount})
-        {:else}
-          Restore selected
-        {/if}
+        <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
+          {#if batchRestoring}
+            Restoring {selectedCount}…
+          {:else if selectedCount > 0}
+            Restore selected ({selectedCount})
+          {:else}
+            Restore selected
+          {/if}
+        </span>
       </button>
     </div>
 
@@ -1357,16 +1398,24 @@
             >
             <button
               type="button"
-              class="btn preset-filled-secondary-500"
+              class="btn preset-filled-secondary-500 {isRowPending
+                ? 'cursor-not-allowed'
+                : ''}"
               id="restore-{article.id}"
               aria-label={restoring[article.id]
-                ? `Restoring ${article.title}`
+                ? `Restoring… ${article.title}`
                 : `Restore ${article.title}`}
-              onclick={(event) =>
-                void restoreSingle(article, event.currentTarget)}
-              disabled={isRowPending}
-              >{restoring[article.id] ? 'Restoring…' : 'Restore'}</button
+              aria-busy={Boolean(restoring[article.id])}
+              aria-disabled={isRowPending}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, isRowPending)) return;
+                void restoreSingle(article, event.currentTarget);
+              }}
             >
+              <span class={isRowPending ? 'opacity-65' : undefined}>
+                {restoring[article.id] ? 'Restoring…' : 'Restore'}
+              </span>
+            </button>
           </div>
         </article>
       {/each}

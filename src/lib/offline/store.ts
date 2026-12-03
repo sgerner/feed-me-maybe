@@ -34,7 +34,6 @@ import {
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
-const DEFAULT_RECOVERY_LIMIT = 50;
 
 let operationQueue: Promise<void> = Promise.resolve();
 
@@ -63,7 +62,9 @@ function normalizeLimits(limits: OfflineStorageLimits = {}) {
     ),
     recoveryArticles: Math.max(
       0,
-      Math.floor(limits.recoveryArticles ?? DEFAULT_RECOVERY_LIMIT),
+      Math.floor(
+        limits.recoveryArticles ?? DEFAULT_OFFLINE_LIMITS.recoveryArticles,
+      ),
     ),
     digests: Math.max(
       0,
@@ -141,12 +142,19 @@ function mergeArticleWithPrevious(
   extra?: Partial<OfflineArticle>,
 ): OfflineArticle {
   const hideReason = preserveHideReason(incoming, previous);
+  const stateChangedAt =
+    incoming.state_changed_at !== undefined
+      ? incoming.state_changed_at
+      : previous?.state_changed_at;
   return {
     ...previous,
     ...incoming,
     ...extra,
     content: preserveArticleContent(incoming.content, previous?.content),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
+    ...(stateChangedAt !== undefined
+      ? { state_changed_at: stateChangedAt }
+      : {}),
   };
 }
 
@@ -201,6 +209,7 @@ function hasCachedArticleChanged(
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
+    (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -306,6 +315,14 @@ function sortRecoveryArticles(a: CachedArticle, b: CachedArticle): number {
   const aActionable = resolveOfflineHideReason(a) !== 'hide_on_open' ? 1 : 0;
   const bActionable = resolveOfflineHideReason(b) !== 'hide_on_open' ? 1 : 0;
   if (aActionable !== bActionable) return bActionable - aActionable;
+  if (a.state_changed_at != null || b.state_changed_at != null) {
+    const aState =
+      a.state_changed_at ?? a.published_at ?? a.fetched_at ?? a.updatedAt;
+    const bState =
+      b.state_changed_at ?? b.published_at ?? b.fetched_at ?? b.updatedAt;
+    if (bState !== aState) return bState - aState;
+    return b.id.localeCompare(a.id);
+  }
   return sortArticles(a, b);
 }
 
@@ -1140,24 +1157,42 @@ export async function refreshOfflineArticleBodies(
   return true;
 }
 
+export async function applyMutationsToCachedArticles(
+  userScope: string,
+  mutations: ReadonlyArray<{ articleId: string; type: OfflineMutationType }>,
+): Promise<void> {
+  if (mutations.length === 0) return;
+  return serialize(async () => {
+    const scope = normalizeOfflineScope(userScope);
+    const articles = await getScopedArticles(scope);
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+    for (const { articleId, type } of mutations) {
+      const original = byId.get(articleId);
+      const current = changed.get(articleId) ?? original;
+      if (!current || !original) continue;
+      const updated = makeCachedArticle(
+        scope,
+        applyMutationToArticle(current, type),
+        original,
+      );
+      if (updated !== original) {
+        changed.set(articleId, updated);
+      } else {
+        changed.delete(articleId);
+      }
+    }
+    if (changed.size === 0) return;
+    await putRecords('articles', [...changed.values()]);
+  });
+}
+
 export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
 ): Promise<void> {
-  return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
-    const articles = await getScopedArticles(scope);
-    const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
-    const updated = makeCachedArticle(
-      scope,
-      applyMutationToArticle(article, type),
-      article,
-    );
-    if (updated === article) return;
-    await putRecords('articles', [updated]);
-  });
+  return applyMutationsToCachedArticles(userScope, [{ articleId, type }]);
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {

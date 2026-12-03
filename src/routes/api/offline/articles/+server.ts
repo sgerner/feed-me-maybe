@@ -7,7 +7,7 @@ import { rankingOrderExpression } from '#lib/server/ranking.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
-const RECOVERY_ARTICLE_LIMIT = 50;
+const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
 
 export const GET: RequestHandler = async ({ locals }) => {
@@ -28,7 +28,11 @@ export const GET: RequestHandler = async ({ locals }) => {
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
-      `SELECT ${columns}
+      `SELECT ${columns},
+              CASE
+                WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+                THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+              END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
        ${savedSort}
@@ -85,7 +89,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        SELECT id, feed_id, url, title, author, summary, content,
               image_url, categories, published_at, fetched_at, read, saved,
               hidden, rejected, thumbs_up, thumbs_down, cleared_at,
-              hide_reason, heuristic_score, combined_score,
+              hide_reason, state_changed_at, heuristic_score, combined_score,
               feed_title, feed_url, feed_site_url, feed_category,
               feed_open_mode, feed_enabled
        FROM recovery_items
