@@ -2682,6 +2682,9 @@ describe('synchronous feed resume reconciliation', () => {
       db.prepare(
         "DELETE FROM ranking_refresh_queue WHERE article_id = 'cd-pos-feedback'",
       ).run();
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'cd-pos-feedback'",
+      ).run();
 
       // Track heuristic_score writes on articles to verify #274 single-pass score write deduplication
       db.exec(`

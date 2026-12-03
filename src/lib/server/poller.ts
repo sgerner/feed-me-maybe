@@ -72,7 +72,7 @@ export function stopPolling(): void {
 }
 
 export function wakePoller(): void {
-  wakeActiveWorker({ maxJobs: DEFAULT_JOB_BATCH_SIZE });
+  wakeActiveWorker({ maxJobs: DEFAULT_JOB_BATCH_SIZE, expandScoring: false });
   if (activePollCycles > 0) {
     wakeRequested = true;
   }

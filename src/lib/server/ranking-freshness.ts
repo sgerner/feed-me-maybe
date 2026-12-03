@@ -604,6 +604,8 @@ export async function flushRankingRefreshQueue(
   if (!hasAny) return 0;
 
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up

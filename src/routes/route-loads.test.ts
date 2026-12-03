@@ -261,4 +261,57 @@ describe('pruned route server loads', () => {
     expect(authenticated).not.toHaveProperty('topStories');
     expect(authenticated).not.toHaveProperty('totalArticles');
   });
+
+  it('loads saved_count for /feeds/[id] scoped to saved articles in that feed', async () => {
+    const { load } = await import('./feeds/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'saved-count-feed',
+      title: 'Saved Count Feed',
+      now,
+    });
+    const otherFeedId = insertTestFeed(db, {
+      id: 'other-saved-feed',
+      title: 'Other Feed',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'sc-saved-1',
+      feedId,
+      saved: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sc-saved-2',
+      feedId,
+      saved: 1,
+      hidden: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sc-unsaved',
+      feedId,
+      saved: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sc-other-feed-saved',
+      feedId: otherFeedId,
+      saved: 1,
+      now,
+    });
+
+    const result = (await load({
+      locals: { sessionId: 'sess-1' },
+      params: { id: feedId },
+      url: new URL(`http://localhost/feeds/${feedId}`),
+    } as never)) as {
+      feed: { saved_count: number };
+    };
+
+    expect(result.feed.saved_count).toBe(2);
+  });
 });
