@@ -634,6 +634,11 @@ export async function flushRankingRefreshQueue(
   limit = 8,
 ): Promise<number> {
   const db = getDb();
+  const hasAny = db
+    .prepare('SELECT 1 FROM ranking_refresh_queue LIMIT 1')
+    .get();
+  if (!hasAny) return 0;
+
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
@@ -741,8 +746,11 @@ export async function flushRankingRefreshQueue(
   }>;
   if (!rows.length) return 0;
 
-  const { enqueueJevProcess, isArticleReadyForRanking } =
-    await import('#lib/server/feed/job-queue.ts');
+  const {
+    canEnqueueRankingRefreshJevJob,
+    enqueueJevProcess,
+    isArticleReadyForRanking,
+  } = await import('#lib/server/feed/job-queue.ts');
 
   let queued = 0;
   for (const row of rows) {
@@ -811,6 +819,10 @@ export async function flushRankingRefreshQueue(
       db.prepare(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
       ).run(row.article_id, revision, revision);
+      continue;
+    }
+
+    if (!canEnqueueRankingRefreshJevJob(row.article_id, row.feed_id, db)) {
       continue;
     }
 

@@ -111,7 +111,9 @@ describe('feed management', () => {
   });
 
   it('normalizes feed URLs without changing trailing slashes or query strings', async () => {
-    const { normalizeFeedUrl } = await import('./feed-management');
+    const { normalizeFeedInputUrl, normalizeFeedUrl } =
+      await import('./feed-management');
+    const { validatePublicUrl } = await import('./network');
 
     expect(
       normalizeFeedUrl('HTTPS://EXAMPLE.COM:443/rss/?b=2&a=1#tracking'),
@@ -119,6 +121,30 @@ describe('feed management', () => {
     expect(normalizeFeedUrl('https://example.com/feed/?rss')).toBe(
       'https://example.com/feed/?rss',
     );
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('example.com/feed.xml')).href,
+      ),
+    ).toBe('https://example.com/feed.xml');
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('r/sveltejs')).href,
+      ),
+    ).toBe('https://www.reddit.com/r/sveltejs');
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('/u/sgerner')).href,
+      ),
+    ).toBe('https://www.reddit.com/u/sgerner');
+
+    for (const unsafe of [
+      'ftp://example.com/rss.xml',
+      'javascript:alert(1)',
+      'localhost:5173/rss',
+      '10.0.0.1/rss',
+    ]) {
+      expect(() => validatePublicUrl(normalizeFeedInputUrl(unsafe))).toThrow();
+    }
   });
 
   it('calculates adaptive polling intervals', async () => {
@@ -384,14 +410,118 @@ describe('feed management', () => {
           title: 'Example Site',
           format: 'rss',
           type: 'rss',
+          hasStreamTitle: false,
         });
         expect(discovered.candidates[1]).toMatchObject({
           url: 'https://example.com/comments.atom',
           title: 'Comments Feed',
           format: 'atom',
           type: 'atom',
+          hasStreamTitle: true,
         });
       }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns an empty object from parseRedditSourceMetadata for JSON "null" and non-string originalUrl values', async () => {
+    const { parseRedditSourceMetadata } = await import('./feed-management');
+
+    expect(parseRedditSourceMetadata('null')).toEqual({});
+    expect(parseRedditSourceMetadata(null)).toEqual({});
+    expect(parseRedditSourceMetadata(undefined)).toEqual({});
+    expect(parseRedditSourceMetadata('')).toEqual({});
+    expect(parseRedditSourceMetadata('[]')).toEqual({});
+    expect(parseRedditSourceMetadata('{"originalUrl":123}')).toEqual({});
+    expect(parseRedditSourceMetadata('{invalid')).toEqual({});
+    expect(
+      parseRedditSourceMetadata(
+        '{"originalUrl":"https://old.reddit.com/r/sveltejs"}',
+      ),
+    ).toEqual({ originalUrl: 'https://old.reddit.com/r/sveltejs' });
+  });
+
+  it('fetches directly without HTML autodiscovery when discover is false and retries via proxy with a fresh attempt deadline', async () => {
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const { vi } = await import('vitest');
+    const calls: Array<{
+      url: string;
+      discover?: boolean;
+      proxyBaseUrl?: string;
+      fallbackProxyBaseUrl?: string;
+      abortedAtStart: boolean;
+    }> = [];
+
+    const spy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementationOnce(async (url, opts) => {
+        calls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+          fallbackProxyBaseUrl: opts?.fallbackProxyBaseUrl,
+          abortedAtStart: Boolean(opts?.deadline?.aborted),
+        });
+        return {
+          success: false,
+          items: [],
+          httpStatus: 403,
+          error: 'Direct fetch blocked',
+        };
+      })
+      .mockImplementationOnce(async (url, opts) => {
+        calls.push({
+          url,
+          discover: opts?.discover,
+          proxyBaseUrl: opts?.proxyBaseUrl,
+          fallbackProxyBaseUrl: opts?.fallbackProxyBaseUrl,
+          abortedAtStart: Boolean(opts?.deadline?.aborted),
+        });
+        return {
+          success: true,
+          subscriptionUrl: 'https://dual.example.com/feed',
+          title: 'Direct JSON Stream',
+          format: 'json',
+          items: [],
+        };
+      });
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+      const discovered = await discoverAndValidateFeedSource({
+        url: 'https://dual.example.com/feed',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        discover: false,
+      });
+
+      expect(discovered.ok).toBe(true);
+      if (discovered.ok) {
+        expect(discovered).toMatchObject({
+          normalizedUrl: 'https://dual.example.com/feed',
+          format: 'json',
+          useProxy: true,
+          autoEnabledProxy: true,
+          defaultTitle: 'Direct JSON Stream',
+        });
+      }
+      expect(calls).toEqual([
+        {
+          url: 'https://dual.example.com/feed',
+          discover: false,
+          proxyBaseUrl: undefined,
+          fallbackProxyBaseUrl: undefined,
+          abortedAtStart: false,
+        },
+        {
+          url: 'https://dual.example.com/feed',
+          discover: false,
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          fallbackProxyBaseUrl: undefined,
+          abortedAtStart: false,
+        },
+      ]);
     } finally {
       spy.mockRestore();
     }
