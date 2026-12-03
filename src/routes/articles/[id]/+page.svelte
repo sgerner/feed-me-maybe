@@ -38,13 +38,20 @@
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
+    parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
-  import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    extractArticleImages,
+    getCanonicalImageKey,
+    normalizeArticleImageUrl,
+    shouldShowArticleHero,
+    type ArticleImage,
+  } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -132,6 +139,7 @@
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
+  let mediaPictureSources = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
@@ -448,6 +456,9 @@
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
+      mediaPictureSources = {};
+      resetLightboxSwipeState();
+      lightboxSuppressClickUntil = 0;
       iframeLoading = true;
       stopSpeech();
       if (hadPreviousArticle) {
@@ -475,14 +486,29 @@
   const renderedArticleContent = $derived(
     activeBodyContent ? renderContent(activeBodyContent, article.url) : '',
   );
-  const articleImages = $derived(
-    extractArticleImages({
+  const showHero = $derived(
+    shouldShowArticleHero({
       articleUrl: article.url,
       heroUrl: heroImageBroken ? null : article.image_url,
       content: activeBodyContent,
     }),
   );
+  const articleImages = $derived(
+    extractArticleImages({
+      articleUrl: article.url,
+      heroUrl: showHero ? article.image_url : null,
+      content: activeBodyContent,
+    }),
+  );
   const activeLightboxImage = $derived(articleImages[lightboxIndex] ?? null);
+  const activeLightboxSrc = $derived(
+    activeLightboxImage
+      ? mediaPictureSources[lightboxIndex] || activeLightboxImage.src
+      : '',
+  );
+  const activeLightboxCaption = $derived(
+    (activeLightboxImage?.caption || activeLightboxImage?.alt || '').trim(),
+  );
   const sourceHref = $derived(
     mode === 'archive'
       ? article.archive_url ||
@@ -1095,24 +1121,119 @@
     };
   });
 
+  function findArticleImageIndex(
+    images: readonly ArticleImage[],
+    image: HTMLImageElement | null,
+    anchorHref?: string | null,
+  ): number {
+    const lookupUrls: string[] = [];
+    const pushCandidate = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const normalized = normalizeArticleImageUrl(raw, article.url);
+      if (normalized && !lookupUrls.includes(normalized)) {
+        lookupUrls.push(normalized);
+      }
+    };
+
+    if (image) {
+      pushCandidate(image.currentSrc);
+      pushCandidate(image.getAttribute('src'));
+      pushCandidate(image.getAttribute('data-src'));
+      pushCandidate(image.getAttribute('data-lazy-src'));
+      pushCandidate(image.getAttribute('data-original'));
+    }
+    pushCandidate(anchorHref);
+
+    if (!lookupUrls.length) return -1;
+
+    const exactIndex = images.findIndex((item) =>
+      lookupUrls.some(
+        (url) => item.src === url || item.matchUrls.includes(url),
+      ),
+    );
+    if (exactIndex >= 0) return exactIndex;
+
+    const lookupKeys = lookupUrls.map((url) => getCanonicalImageKey(url));
+    return images.findIndex((item) =>
+      [item.src, ...item.matchUrls].some((url) =>
+        lookupKeys.includes(getCanonicalImageKey(url)),
+      ),
+    );
+  }
+
+  function syncMediaPictureSource(
+    index: number,
+    image: HTMLImageElement | null,
+    anchor?: HTMLAnchorElement | null,
+  ): void {
+    if (index < 0 || !image) return;
+    const picture = image.closest('picture');
+    if (!picture?.querySelector('source[media]')) return;
+
+    if (anchor) {
+      const href = normalizeArticleImageUrl(
+        anchor.getAttribute('href') ?? '',
+        article.url,
+      );
+      const slide = untrack(() => articleImages[index]);
+      if (href && slide && slide.src === href && !slide.linkHref) {
+        const pictureUrls = [
+          image.currentSrc,
+          image.getAttribute('src') ?? '',
+          ...Array.from(picture.querySelectorAll('source')).flatMap(
+            (sourceEl) =>
+              parseSrcsetCandidates(sourceEl.getAttribute('srcset') ?? '').map(
+                (entry) => entry.url,
+              ),
+          ),
+        ]
+          .map((raw) =>
+            raw ? normalizeArticleImageUrl(raw, article.url) : null,
+          )
+          .filter((url): url is string => Boolean(url));
+        if (!pictureUrls.includes(href)) {
+          return;
+        }
+      }
+    }
+
+    const current = normalizeArticleImageUrl(image.currentSrc, article.url);
+    const prev = untrack(() => mediaPictureSources);
+    if (current && prev[index] !== current) {
+      mediaPictureSources = { ...prev, [index]: current };
+    }
+  }
+
   $effect(() => {
     const content = articleContentEl;
     const images = articleImages;
     // Rebuild controls when Svelte replaces the rendered article HTML.
-    if (!content || !renderedArticleContent) return;
+    if (!content || !renderedArticleContent) {
+      mediaPictureSources = {};
+      return;
+    }
 
-    const buttons = [...content.querySelectorAll('img')].flatMap((image) => {
-      if (image.closest('a, button')) return [];
-      const source = image.getAttribute('src');
-      if (!source) return [];
-      let absoluteSource: string;
-      try {
-        absoluteSource = new URL(source, article.url).href;
-      } catch {
-        return [];
+    mediaPictureSources = {};
+    const cleanups: (() => void)[] = [];
+    const buttons: HTMLButtonElement[] = [];
+
+    for (const image of content.querySelectorAll('img')) {
+      const anchor = image.closest('a');
+      const index = findArticleImageIndex(
+        images,
+        image,
+        anchor?.getAttribute('href'),
+      );
+      const picture = image.closest('picture');
+      if (index >= 0 && picture?.querySelector('source[media]')) {
+        const sync = () => syncMediaPictureSource(index, image, anchor);
+        sync();
+        image.addEventListener('load', sync);
+        cleanups.push(() => image.removeEventListener('load', sync));
       }
-      const index = images.findIndex((item) => item.src === absoluteSource);
-      if (index < 0) return [];
+
+      const wrapperTarget = picture ?? image;
+      if (wrapperTarget.closest('a, button') || index < 0) continue;
 
       const button = document.createElement('button');
       button.type = 'button';
@@ -1124,12 +1245,32 @@
           ? `Enlarge image: ${image.alt}`
           : `Enlarge article image ${index + 1}`,
       );
-      button.onclick = () => openLightbox(index, button);
-      image.replaceWith(button);
-      button.append(image);
-      return [button];
-    });
+      button.onclick = () => {
+        syncMediaPictureSource(index, image, null);
+        openLightbox(index, button);
+      };
+      wrapperTarget.replaceWith(button);
+      button.append(wrapperTarget);
+      buttons.push(button);
+    }
+
+    const onResize = () => {
+      for (const image of content.querySelectorAll('picture img')) {
+        if (!(image instanceof HTMLImageElement)) continue;
+        const anchor = image.closest('a');
+        const index = findArticleImageIndex(
+          images,
+          image,
+          anchor?.getAttribute('href'),
+        );
+        syncMediaPictureSource(index, image, anchor);
+      }
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+
     return () => {
+      window.removeEventListener('resize', onResize);
+      for (const cleanup of cleanups) cleanup();
       for (const button of buttons) button.replaceWith(...button.childNodes);
     };
   });
@@ -1273,6 +1414,22 @@
       const target = event.target instanceof Element ? event.target : null;
       const anchor = target?.closest('a');
       if (!anchor) return;
+
+      if (anchor.getAttribute('data-image-link') === 'true') {
+        const image = anchor.querySelector('img');
+        const index = findArticleImageIndex(
+          articleImages,
+          image,
+          anchor.getAttribute('href'),
+        );
+        if (index >= 0) {
+          event.preventDefault();
+          syncMediaPictureSource(index, image, anchor);
+          openLightbox(index, anchor);
+          return;
+        }
+      }
+
       const rawHref = anchor.getAttribute('href')?.trim();
       if (!rawHref || !rawHref.startsWith('#')) return;
 
@@ -1288,11 +1445,155 @@
     };
   });
 
+  let lightboxSwipeStartX: number | null = null;
+  let lightboxSwipeStartY: number | null = null;
+  let lightboxSwipePointerId: number | null = null;
+  let lightboxSwipeMoved = false;
+  let lightboxTouchActive = false;
+  let lightboxSuppressClickUntil = 0;
+  const LIGHTBOX_SWIPE_THRESHOLD = 48;
+  const LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT = 96;
+  const LIGHTBOX_KEEP_OPEN_SELECTOR =
+    'img, button, a, [role="status"], [data-lightbox-keep-open]';
+
+  function resetLightboxSwipeState() {
+    lightboxSwipeStartX = null;
+    lightboxSwipeStartY = null;
+    lightboxSwipePointerId = null;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = false;
+  }
+
+  function finishLightboxSwipeGesture(endX: number, endY: number) {
+    if (lightboxSwipeStartX === null || lightboxSwipeStartY === null) {
+      resetLightboxSwipeState();
+      return;
+    }
+    const dx = endX - lightboxSwipeStartX;
+    const dy = endY - lightboxSwipeStartY;
+    const wasDrag = lightboxSwipeMoved || Math.hypot(dx, dy) > 10;
+    resetLightboxSwipeState();
+
+    if (wasDrag) {
+      lightboxSuppressClickUntil = Date.now() + 400;
+    }
+
+    if (
+      articleImages.length > 1 &&
+      Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD &&
+      Math.abs(dy) <= LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT &&
+      Math.abs(dx) > Math.abs(dy) * 1.2
+    ) {
+      goToLightboxImage(dx < 0 ? 1 : -1);
+    }
+  }
+
+  function handleLightboxPointerDown(event: PointerEvent) {
+    if (
+      !event.isPrimary ||
+      (event.pointerType === 'mouse' && event.button !== 0) ||
+      (event.target instanceof Element && Boolean(event.target.closest('a')))
+    ) {
+      return;
+    }
+    lightboxSwipeStartX = event.clientX;
+    lightboxSwipeStartY = event.clientY;
+    lightboxSwipePointerId = event.pointerId;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = false;
+  }
+
+  function handleLightboxPointerMove(event: PointerEvent) {
+    if (
+      event.pointerId !== lightboxSwipePointerId ||
+      lightboxSwipeStartX === null ||
+      lightboxSwipeStartY === null
+    ) {
+      return;
+    }
+    const dx = event.clientX - lightboxSwipeStartX;
+    const dy = event.clientY - lightboxSwipeStartY;
+    if (Math.hypot(dx, dy) > 10) {
+      lightboxSwipeMoved = true;
+    }
+  }
+
+  function handleLightboxPointerUp(event: PointerEvent) {
+    if (event.pointerId !== lightboxSwipePointerId) return;
+    finishLightboxSwipeGesture(event.clientX, event.clientY);
+  }
+
+  function handleLightboxPointerCancel() {
+    if (lightboxSwipeMoved) {
+      lightboxSuppressClickUntil = Date.now() + 400;
+    }
+    resetLightboxSwipeState();
+  }
+
+  function handleLightboxTouchStart(event: TouchEvent) {
+    if (lightboxSwipePointerId !== null || event.touches.length !== 1) return;
+    if (event.target instanceof Element && Boolean(event.target.closest('a'))) {
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    lightboxSwipeStartX = touch.clientX;
+    lightboxSwipeStartY = touch.clientY;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = true;
+  }
+
+  function handleLightboxTouchMove(event: TouchEvent) {
+    if (
+      !lightboxTouchActive ||
+      lightboxSwipeStartX === null ||
+      lightboxSwipeStartY === null
+    ) {
+      return;
+    }
+    if (event.touches.length !== 1) {
+      lightboxSwipeMoved = true;
+      resetLightboxSwipeState();
+      lightboxSuppressClickUntil = Date.now() + 400;
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    if (
+      Math.hypot(
+        touch.clientX - lightboxSwipeStartX,
+        touch.clientY - lightboxSwipeStartY,
+      ) > 10
+    ) {
+      lightboxSwipeMoved = true;
+    }
+  }
+
+  function handleLightboxTouchEnd(event: TouchEvent) {
+    if (!lightboxTouchActive) return;
+    const touch = event.changedTouches[0];
+    if (!touch) {
+      resetLightboxSwipeState();
+      return;
+    }
+    finishLightboxSwipeGesture(touch.clientX, touch.clientY);
+  }
+
   $effect(() => {
     if (!lightboxBackdropEl) return;
 
     const onClick = (event: MouseEvent) => {
-      if (event.target === lightboxBackdropEl) {
+      if (Date.now() < lightboxSuppressClickUntil) {
+        lightboxSuppressClickUntil = 0;
+        return;
+      }
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (target && !target.closest(LIGHTBOX_KEEP_OPEN_SELECTOR)) {
         closeLightbox();
       }
     };
@@ -1304,54 +1605,31 @@
     };
   });
 
-  // Check if the hero image is already the first thing in the content to avoid duplicates
-  function contentFirstImg(): string | null {
-    const sourceContent = activeBodyContent;
-    if (!sourceContent) return null;
-
-    const imgTagMatch = sourceContent.match(/<img\b[^>]*>/i);
-    if (imgTagMatch) {
-      const tag = imgTagMatch[0];
-      const srcAttr = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
-      const lazyAttr = tag.match(
-        /\bdata-(?:src|lazy-src|original)=["']([^"']+)["']/i,
-      )?.[1];
-      const candidate =
-        srcAttr && !/^(?:data:|blob:|about:)/i.test(srcAttr.trim())
-          ? srcAttr
-          : lazyAttr || srcAttr;
-      if (candidate) return candidate;
-    }
-
-    const markdownMatch = sourceContent.match(
-      /!\[[^\]]*]\(([^)\s]+)(?:\s+"[^"]*")?\)/,
+  $effect(() => {
+    if (!lightboxOpen || !lightboxBackdropEl) return;
+    void lightboxIndex;
+    const activeThumb = lightboxBackdropEl.querySelector<HTMLElement>(
+      '[data-lightbox-keep-open] button[aria-pressed="true"]',
     );
-    return markdownMatch ? markdownMatch[1] : null;
-  }
+    activeThumb?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
 
   function shouldShowHero(): boolean {
-    if (!article.image_url || heroImageBroken) return false;
-    const firstImg = contentFirstImg();
-    if (!firstImg) return true;
-
-    // Normalize against article.url so relative first-image paths deduplicate properly
-    try {
-      const heroUrl = new URL(article.image_url, article.url);
-      const firstUrl = new URL(firstImg, article.url);
-      return heroUrl.pathname !== firstUrl.pathname;
-    } catch {
-      return article.image_url !== firstImg;
-    }
+    return showHero;
   }
 
   function openLightbox(index: number, trigger: HTMLElement) {
     if (!articleImages.length) return;
+    resetLightboxSwipeState();
+    lightboxSuppressClickUntil = 0;
     lightboxIndex = Math.max(0, Math.min(index, articleImages.length - 1));
     lightboxPreviouslyFocused = trigger;
     lightboxOpen = true;
   }
 
   function closeLightbox() {
+    resetLightboxSwipeState();
+    lightboxSuppressClickUntil = 0;
     lightboxOpen = false;
   }
 
@@ -2301,7 +2579,7 @@
         {/if}
 
         <div
-          class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words [&_img]:cursor-zoom-in"
+          class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
           bind:this={articleContentEl}
           style="font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
@@ -2376,12 +2654,23 @@
         </div>
 
         <div
-          class="flex min-h-0 flex-1 items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
+          class="relative flex min-h-0 flex-1 select-none items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
+          role="group"
+          aria-label="Image stage"
+          style:touch-action="pinch-zoom"
+          onpointerdown={handleLightboxPointerDown}
+          onpointermove={handleLightboxPointerMove}
+          onpointerup={handleLightboxPointerUp}
+          onpointercancel={handleLightboxPointerCancel}
+          ontouchstart={handleLightboxTouchStart}
+          ontouchmove={handleLightboxTouchMove}
+          ontouchend={handleLightboxTouchEnd}
+          ontouchcancel={handleLightboxPointerCancel}
         >
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute left-3 top-1/2 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:left-6"
+              class="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:left-6"
               onclick={() => goToLightboxImage(-1)}
               aria-label="Previous image"
             >
@@ -2403,8 +2692,9 @@
             class="flex h-full w-full min-h-0 min-w-0 items-center justify-center"
           >
             <img
-              src={activeLightboxImage.src}
+              src={activeLightboxSrc}
               alt={activeLightboxImage.alt ||
+                activeLightboxImage.caption ||
                 (activeLightboxImage.source === 'hero'
                   ? `Illustration for ${article.title}`
                   : `Article image ${lightboxIndex + 1}`)}
@@ -2417,7 +2707,7 @@
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute right-3 top-1/2 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:right-6"
+              class="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:right-6"
               onclick={() => goToLightboxImage(1)}
               aria-label="Next image"
             >
@@ -2436,33 +2726,81 @@
           {/if}
         </div>
 
-        {#if articleImages.length > 1}
+        {#if activeLightboxCaption || activeLightboxImage.linkHref || articleImages.length > 1}
           <div
-            class="border-t border-white/10 bg-black/65 px-3 py-3 backdrop-blur-md md:px-6"
+            data-lightbox-keep-open
+            class="border-t border-white/10 bg-black/65 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md md:px-6"
           >
-            <div class="flex gap-2 overflow-x-auto pb-1">
-              {#each articleImages as image, index (image.src)}
-                <button
-                  type="button"
-                  class="relative h-16 w-24 flex-none overflow-hidden rounded-sm border transition md:h-20 md:w-28 {index ===
-                  lightboxIndex
-                    ? 'border-primary-400 ring-1 ring-primary-400'
-                    : 'border-white/10 opacity-70 hover:opacity-100'}"
-                  onclick={() => (lightboxIndex = index)}
-                  aria-label={`Show image ${index + 1}`}
-                  aria-pressed={index === lightboxIndex}
-                >
-                  <img
-                    src={image.src}
-                    alt=""
-                    class="h-full w-full object-cover"
-                    draggable="false"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </button>
-              {/each}
-            </div>
+            {#if activeLightboxCaption || activeLightboxImage.linkHref}
+              <div
+                class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 {articleImages.length >
+                1
+                  ? 'mb-3'
+                  : ''}"
+              >
+                {#if activeLightboxCaption}
+                  <p
+                    class="max-h-24 min-w-0 flex-1 overflow-y-auto text-sm leading-relaxed text-white/85"
+                  >
+                    {activeLightboxCaption}
+                  </p>
+                {/if}
+                {#if activeLightboxImage.linkHref}
+                  <a
+                    href={activeLightboxImage.linkHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                  >
+                    <span>Open link</span>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                      />
+                      <polyline points="15 3 21 3 21 9" />
+                      <line x1="10" y1="14" x2="21" y2="3" />
+                    </svg>
+                  </a>
+                {/if}
+              </div>
+            {/if}
+
+            {#if articleImages.length > 1}
+              <div class="flex gap-2 overflow-x-auto pb-1">
+                {#each articleImages as image, index (image.src)}
+                  <button
+                    type="button"
+                    class="relative h-16 w-24 flex-none overflow-hidden rounded-sm border transition md:h-20 md:w-28 {index ===
+                    lightboxIndex
+                      ? 'border-primary-400 ring-1 ring-primary-400'
+                      : 'border-white/10 opacity-70 hover:opacity-100'}"
+                    onclick={() => (lightboxIndex = index)}
+                    aria-label={`Show image ${index + 1}`}
+                    aria-pressed={index === lightboxIndex}
+                  >
+                    <img
+                      src={mediaPictureSources[index] || image.src}
+                      alt=""
+                      class="h-full w-full object-cover"
+                      draggable="false"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       </div>
@@ -3360,6 +3698,11 @@
   :global(.prose-glass pre) {
     max-width: 100%;
     overflow-x: auto;
+  }
+
+  :global(.prose-glass a[data-image-link='true']),
+  :global(.prose-glass a[data-image-link='true'] img) {
+    cursor: zoom-in;
   }
 
   :global(.prose-glass.prose h1) {
