@@ -87,12 +87,12 @@ export function pruneOperationalHistory(now: number): void {
        WHERE status NOT IN ('pending', 'fetching') AND created_at < ?
          AND id NOT IN (
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs
            ) WHERE newest = 1
            UNION
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs WHERE status = 'success'
            ) WHERE newest = 1
          )`,
@@ -108,18 +108,17 @@ export function pruneOperationalHistory(now: number): void {
              AND json_valid(j.payload) = 1
              AND json_extract(j.payload, '$.articleId') = articles.id
              AND json_valid(j.result) = 1
-             AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
-         )
-           THEN 'crawled'
+             AND json_extract(j.result, '$.upgraded') = 1
+         ) THEN 'crawled'
          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
-              AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-           THEN 'empty'
+          AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+         THEN 'empty'
          WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
          WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
          WHEN EXISTS (
@@ -131,33 +130,33 @@ export function pruneOperationalHistory(now: number): void {
              AND json_valid(j.result) = 1
              AND json_extract(j.result, '$.upgraded') = 0
          )
-              AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
-              AND (
-                length(TRIM(strip_html(COALESCE(content, '')))) <
-                  length(TRIM(strip_html(COALESCE(summary, '')))) + 50
-                OR (
-                  LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
-                  AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
-                )
-              )
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-           THEN 'summary'
+          AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+          AND (
+            length(TRIM(strip_html(COALESCE(content, '')))) <
+              length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+            OR (
+              LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+         THEN 'summary'
          WHEN (
            length(TRIM(strip_html(COALESCE(content, '')))) <=
              length(TRIM(strip_html(COALESCE(summary, ''))))
@@ -185,28 +184,16 @@ export function pruneOperationalHistory(now: number): void {
              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
            )
          )
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-           THEN 'summary'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+         THEN 'summary'
          ELSE 'full'
        END
-       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
-          OR (
-            body_origin != 'crawled'
-            AND EXISTS (
-              SELECT 1 FROM jobs j
-              WHERE j.type = 'article_crawl'
-                AND j.status = 'completed'
-                AND json_valid(j.payload) = 1
-                AND json_extract(j.payload, '$.articleId') = articles.id
-                AND json_valid(j.result) = 1
-                AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
-            )
-          )`,
+       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
     ).run();
     db.prepare(
       `DELETE FROM jobs
@@ -216,28 +203,46 @@ export function pruneOperationalHistory(now: number): void {
            type IN ('feed_fetch', 'ai_process')
            OR (
              type = 'article_crawl'
-             AND id NOT IN (
-               SELECT id FROM (
-                 SELECT j.id,
-                        ROW_NUMBER() OVER (
-                          PARTITION BY json_extract(j.payload, '$.articleId')
-                          ORDER BY COALESCE(j.completed_at, j.created_at) DESC,
-                                   j.created_at DESC,
-                                   j.id DESC
-                        ) AS newest
-                 FROM jobs j
+             AND (
+               status != 'completed'
+               OR id != COALESCE((
+                 SELECT keep.id
+                 FROM jobs keep
                  JOIN articles a
                    ON a.id = CASE
-                     WHEN json_valid(j.payload) = 1
-                     THEN json_extract(j.payload, '$.articleId')
+                     WHEN json_valid(keep.payload) = 1
+                     THEN json_extract(keep.payload, '$.articleId')
                    END
-                 WHERE j.type = 'article_crawl'
-                   AND j.status = 'completed'
-                   AND a.cleared_at IS NULL
+                 WHERE keep.type = 'article_crawl'
+                   AND keep.status = 'completed'
                    AND COALESCE(a.read, 0) = 0
-                   AND a.body_origin IN ('empty', 'summary')
-               )
-               WHERE newest = 1
+                   AND a.cleared_at IS NULL
+                   AND (
+                     a.body_origin IN ('empty', 'summary')
+                     OR (
+                       a.body_origin = 'full'
+                       AND EXISTS (
+                         SELECT 1 FROM feeds f
+                         WHERE f.id = a.feed_id
+                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+                       )
+                     )
+                     OR (
+                       COALESCE(a.body_origin, '') = ''
+                       AND length(strip_html(COALESCE(a.content, ''))) <=
+                           length(strip_html(COALESCE(a.summary, '')))
+                     )
+                   )
+                   AND CASE
+                     WHEN json_valid(keep.payload) = 1
+                     THEN json_extract(keep.payload, '$.articleId')
+                   END = CASE
+                     WHEN json_valid(jobs.payload) = 1
+                     THEN json_extract(jobs.payload, '$.articleId')
+                   END
+                 ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
+                 LIMIT 1
+               ), '')
              )
            )
            OR (

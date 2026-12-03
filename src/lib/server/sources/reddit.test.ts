@@ -287,6 +287,24 @@ describe('extractBestRedditImage', () => {
       'https://example.com/gallery.jpg',
     );
   });
+
+  it('decodes preview and gallery image URL entities in a single pass', () => {
+    expect(
+      extractBestRedditImage({
+        preview: {
+          images: [
+            {
+              source: {
+                url: 'https://preview.redd.it/pic.jpg?width=1080&amp;crop=smart&#38;auto=webp&amp;amp;raw=1',
+              },
+            },
+          ],
+        },
+      }),
+    ).toBe(
+      'https://preview.redd.it/pic.jpg?width=1080&crop=smart&auto=webp&amp;raw=1',
+    );
+  });
 });
 
 describe('parseRedditPost', () => {
@@ -417,6 +435,51 @@ describe('parseRedditPost', () => {
     expect(crosspost.guid).toBe('t3_xp1');
     expect(crosspost.externalUrl).toBe(
       'https://www.reddit.com/r/a/comments/orig/original_post/',
+    );
+  });
+
+  it('decodes selftext_html and body_html once before sanitizeHtml and keeps >500-char escaped code summaries valid', () => {
+    const post = parseRedditPost({
+      id: 'codepost1',
+      author: 'dave',
+      subreddit: 'rust',
+      title: 'Generics in Rust',
+      permalink: '/r/rust/comments/codepost1/generics_in_rust/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;pre&gt;&lt;code&gt;fn collect() -&amp;gt; Vec&amp;lt;String&amp;gt; {\n  if a &amp;lt; b &amp;amp;&amp;amp; c &amp;gt; d {}\n}&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;' +
+        'y'.repeat(520) +
+        '&amp;lt;Tail&amp;gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+    });
+
+    expect(post.content).not.toContain('script');
+    expect(post.content).toContain('<pre tabindex="0"><code>');
+    expect(post.content).toContain('Vec&lt;String&gt;');
+    expect(post.content).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary).toBeDefined();
+    expect(post.summary).toContain('Vec&lt;String&gt;');
+    expect(post.summary).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary!.length).toBeLessThanOrEqual(500);
+    expect(post.summary).not.toMatch(/&[^;]*$/);
+
+    const commentFromHtml = parseRedditPost(
+      {
+        id: 'comhtml1',
+        author: 'erin',
+        subreddit: 'reactjs',
+        link_title: 'JSX Patterns',
+        permalink: '/r/reactjs/comments/jsx/comhtml1/',
+        body_html:
+          '&lt;div class="md"&gt;&lt;p&gt;Render &lt;code&gt;&amp;lt;Button variant="primary" /&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(commentFromHtml.content).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
+    );
+    expect(commentFromHtml.summary).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
     );
   });
 
@@ -872,6 +935,91 @@ describe('fetchRedditSource', () => {
 
     expect(result.success).toBe(false);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('attaches lazy sanitized bodies for 500-char summary checks on posts and live comments', async () => {
+    const { getRawFetchedItemBodies } =
+      await import('#lib/server/feed/fetcher.ts');
+    const formatMod = await import('#lib/utils/format.ts');
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+
+    try {
+      const longSelftext = `<p>${'Reddit self post lead sentence. '.repeat(20)}</p>`;
+      const postItem = parseRedditPost({
+        id: 'lazy1',
+        title: 'Lazy Reddit Post',
+        permalink: '/r/test/comments/lazy1/lazy_reddit_post/',
+        author: 'alice',
+        selftext: longSelftext,
+        is_self: true,
+        subreddit: 'test',
+      });
+
+      // Parsing attaches raw bodies without eagerly invoking sanitizeHtml
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+      const rawPostBodies = getRawFetchedItemBodies(postItem);
+      expect(rawPostBodies?.rawContent).toBe(longSelftext);
+      expect(rawPostBodies?.rawSummary).toBe(longSelftext);
+      expect(postItem.summary?.length).toBeLessThanOrEqual(500);
+      expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+
+      // Comments endpoint composes Top comments lazily and caps summary at 500 chars
+      sanitizeSpy.mockClear();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify([
+            {
+              data: {
+                children: [
+                  {
+                    data: {
+                      id: 'c500',
+                      title: 'Long OP With Comments',
+                      permalink: '/r/test/comments/c500/long_op/',
+                      author: 'alice',
+                      selftext: 'A'.repeat(540),
+                      is_self: true,
+                      subreddit: 'test',
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              data: {
+                children: [
+                  {
+                    data: {
+                      id: 'top1',
+                      author: 'bob',
+                      body: 'Live top comment that changes score every minute',
+                      score: 99,
+                    },
+                  },
+                ],
+              },
+            },
+          ]),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const source = normalizeRedditUrl(
+        'https://reddit.com/r/test/comments/c500/long_op',
+      );
+      const res = await fetchRedditSource(source);
+      expect(res.success).toBe(true);
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      const commentsBodies = getRawFetchedItemBodies(res.items[0]);
+      expect(commentsBodies?.rawSummary).toContain('Top comments:');
+      expect(commentsBodies?.rawContent).toBe('A'.repeat(540));
+      expect(res.items[0].summary).toBe('A'.repeat(500));
+    } finally {
+      sanitizeSpy.mockRestore();
+    }
   });
 
   it('requests raw_json=1, sends conditional headers, handles HTTP 304, and preserves cached validators on JSON fallback', async () => {
@@ -1479,23 +1627,25 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
 
     const linkArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_link101') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
     const selfArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_self102') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
 
     expect(linkArticle.external_url).toBe(
@@ -1504,10 +1654,12 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(linkArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/link101/async_await_2026/',
     );
+    expect(linkArticle.body_origin).toBe('summary');
     expect(selfArticle.external_url).toBe('');
     expect(selfArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
     );
+    expect(selfArticle.body_origin).toBe('full');
 
     const crawlRow = getArticleCrawlRow(linkArticle.id, db)!;
     expect(getArticlePublisherTargetUrl(crawlRow)).toBe(

@@ -299,6 +299,8 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
@@ -493,7 +495,7 @@
 
     try {
       const trimmedTitle = feedTitle.trim();
-      const trimmedSelector = cssSelector.trim();
+      const trimmedCssSelector = cssSelector.trim();
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -503,9 +505,9 @@
           url: targetUrl,
           title: trimmedTitle,
           category: feedCategory.trim(),
-          discover: false,
           ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
+          discover: false,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
           (matchedCandidate.hasStreamTitle || isMultiStream)
@@ -523,9 +525,9 @@
         requestBody = {
           urls: targetUrls,
           category: feedCategory.trim(),
-          discover: false,
           ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
+          discover: false,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }
             : {}),
@@ -557,13 +559,11 @@
       if (!response.ok) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
-          feedUrlInvalid = !isPreviewing && payload?.field === 'url';
           cssSelectorInvalid = payload?.field === 'css_selector';
           setBusy(false);
           await handoffFormFocus(
             [
               () => (cssSelectorInvalid ? cssSelectorInputEl : null),
-              () => (feedUrlInvalid ? urlInputEl : null),
               () =>
                 previewContainerEl?.querySelector<HTMLInputElement>(
                   'input[type="checkbox"]:not(:disabled)',
@@ -1137,84 +1137,78 @@
     {/each}
   </datalist>
 
-  <div class="space-y-3 rounded-sm border border-white/10 bg-white/[0.03] p-3">
-    <div class="flex flex-col gap-1">
-      <div class="flex items-center justify-between gap-3">
-        <label
-          id="{idPrefix}-fetch-full-text-label"
-          for="{idPrefix}-fetch-full-text"
-          class="cursor-pointer text-sm font-medium text-surface-200"
-        >
-          Fetch full text automatically
-        </label>
-        <button
-          id="{idPrefix}-fetch-full-text"
-          type="button"
-          role="switch"
-          aria-checked={fetchFullText}
-          aria-labelledby="{idPrefix}-fetch-full-text-label"
-          aria-describedby="{idPrefix}-fetch-full-text-help"
-          aria-disabled={formDisabled}
-          onclick={(event) => {
-            if (guardAriaDisabledClick(event, formDisabled)) return;
-            fetchFullText = !fetchFullText;
-          }}
-          onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
-          class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors {fetchFullText
-            ? 'border-primary-400/50 bg-primary-500/80'
-            : 'border-white/15 bg-surface-800'}"
-        >
-          <span
-            aria-hidden="true"
-            class="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform {fetchFullText
-              ? 'translate-x-5'
-              : 'translate-x-1'}"
-          ></span>
-        </button>
-      </div>
-      <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
-        Queue background publisher extraction for summary-only or truncated
-        articles.
-      </p>
-    </div>
-
-    <label class="label block">
-      <span class="mb-1 block text-sm font-medium text-surface-200">
-        CSS selector <span class="font-normal text-surface-300">(optional)</span
-        >
+  <div class="space-y-1">
+    <button
+      id="{idPrefix}-fetch-full-text"
+      type="button"
+      role="switch"
+      aria-checked={fetchFullText}
+      aria-describedby="{idPrefix}-fetch-full-text-help"
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, formDisabled)) return;
+        fetchFullText = !fetchFullText;
+      }}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+    >
+      <span class="text-sm font-medium text-surface-200">
+        Fetch full text automatically
       </span>
-      <input
-        bind:this={cssSelectorInputEl}
-        id="{idPrefix}-css-selector"
-        name="cssSelector"
-        type="text"
-        bind:value={cssSelector}
-        oninput={() => {
-          if (cssSelectorInvalid) {
-            feedError = '';
-            cssSelectorInvalid = false;
-          }
-        }}
-        placeholder="e.g. article .post-body, [itemprop=&quot;articleBody&quot;]"
-        autocomplete="off"
-        class="input glass-input w-full font-mono text-sm"
-        aria-invalid={cssSelectorInvalid ? 'true' : undefined}
-        aria-describedby={cssSelectorInvalid
-          ? `${idPrefix}-css-selector-help ${idPrefix}-error`
-          : `${idPrefix}-css-selector-help`}
-        readonly={formDisabled}
-        aria-disabled={formDisabled ? 'true' : undefined}
-        onkeydown={(event) =>
-          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-      />
       <span
-        id="{idPrefix}-css-selector-help"
-        class="mt-1 block text-xs text-surface-300"
+        aria-hidden="true"
+        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+          ? 'bg-primary-500'
+          : 'bg-white/20'}"
       >
-        Tried before Readability when extracting publisher pages.
+        <span
+          class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+            ? 'translate-x-4'
+            : 'translate-x-0'}"
+        ></span>
       </span>
-    </label>
+    </button>
+    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
+      Queue background publisher extraction for summary-only articles.
+    </p>
   </div>
+
+  <label class="label block">
+    <span class="mb-1 block text-sm font-medium text-surface-200">
+      CSS selector <span class="font-normal text-surface-300">(optional)</span>
+    </span>
+    <input
+      bind:this={cssSelectorInputEl}
+      id="{idPrefix}-css-selector"
+      name="cssSelector"
+      type="text"
+      bind:value={cssSelector}
+      oninput={() => {
+        if (cssSelectorInvalid) {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }
+      }}
+      placeholder="e.g. article .post-body, .entry-content"
+      autocomplete="off"
+      spellcheck="false"
+      class="input glass-input w-full font-mono text-sm"
+      aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+      aria-describedby={cssSelectorInvalid
+        ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+        : `${idPrefix}-css-selector-help`}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
+    />
+    <span
+      id="{idPrefix}-css-selector-help"
+      class="mt-1 block text-xs text-surface-300"
+    >
+      Tried before Readability when extracting publisher pages.
+    </span>
+  </label>
 
   {#if allowAddAnother}
     <label

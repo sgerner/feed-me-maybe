@@ -502,64 +502,80 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     },
   );
 
-  it('saves fetch_full_text and css_selector on POST /api/feeds and queues bounded initial crawls', async () => {
+  it('persists fetch_full_text and normalized css_selector on POST /api/feeds and validates invalid selectors', async () => {
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
 
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: true,
-      subscriptionUrl: 'https://example.com/fulltext.xml',
-      title: 'Full Text Stream',
-      format: 'rss',
-      items: Array.from({ length: 28 }, (_, idx) => ({
-        guid: `sub-ft-${idx + 1}`,
-        url: `https://example.com/ft/${idx + 1}`,
-        title: `Story ${idx + 1}`,
-        summary: 'Short summary',
-        content: '<p>Short summary</p>',
-        categories: [],
-      })),
-    });
-
-    const res = await POST({
+    const badSelectorRes = await POST({
       locals: { sessionId: 'sess-1' },
       request: new Request('http://localhost/api/feeds', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           url: 'https://example.com/fulltext.xml',
-          category: 'Reading',
           fetch_full_text: true,
-          css_selector: '  article .entry-body  ',
+          css_selector: 'div[unclosed',
         }),
       }),
     } as Parameters<typeof POST>[0]);
-
-    expect(res.status).toBe(201);
-    const body = (await res.json()) as {
-      feed: {
-        id: string;
-        fetch_full_text: number;
-        css_selector: string;
-      };
-    };
-    expect(body.feed).toMatchObject({
-      fetch_full_text: 1,
-      css_selector: 'article .entry-body',
+    expect(badSelectorRes.status).toBe(400);
+    expect(await badSelectorRes.json()).toMatchObject({
+      field: 'css_selector',
     });
 
-    const queuedCrawls = db
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://example.com/fulltext.xml',
+      title: 'Full Text Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'ft-teaser-1',
+          url: 'https://example.com/posts/ft-1',
+          title: 'Truncated Post',
+          summary: 'Teaser text.',
+          content: '<p>Teaser text.</p>',
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+      ],
+    });
+
+    const okRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: true,
+          css_selector: '  article .entry-content  ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(okRes.status).toBe(201);
+    const created = (await okRes.json()) as {
+      feed: { id: string; fetch_full_text: number; css_selector: string };
+    };
+    expect(created.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .entry-content',
+    });
+
+    const crawlJob = db
       .prepare(
-        `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN json_extract(payload, '$.force') = 1 THEN 1 ELSE 0 END) AS forced
+        `SELECT status,
+                json_extract(payload, '$.cssSelector') AS css_selector
          FROM jobs
          WHERE type = 'article_crawl'
-           AND status = 'queued'
            AND json_extract(payload, '$.feedId') = ?`,
       )
-      .get(body.feed.id) as { total: number; forced: number };
-    expect(queuedCrawls).toEqual({ total: 28, forced: 28 });
+      .get(created.feed.id);
+    expect(crawlJob).toEqual({
+      status: 'queued',
+      css_selector: 'article .entry-content',
+    });
   });
 
   it('normalizes bare domains and r/ or u/ shorthands in POST /api/feeds while rejecting non-http schemes and private hosts', async () => {

@@ -35,7 +35,7 @@ export type UpdatedOpmlFeed = {
   id: string;
   enabled: boolean;
   title: string | null;
-  category?: string;
+  category?: string | null;
   openMode: string | null;
 };
 
@@ -45,6 +45,7 @@ export type OpmlImportResult = {
   updated: number;
   unchanged: number;
   errors: string[];
+  warnings?: string[];
   updatedFeeds?: UpdatedOpmlFeed[];
 };
 
@@ -60,7 +61,7 @@ export type OpmlImportOptions = {
 };
 
 export type OpmlToastImportOptions = {
-  userScope?: string;
+  userScope?: string | null;
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
   onStart?: () => void;
@@ -95,7 +96,7 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
       id: candidate.id,
       enabled: Boolean(candidate.enabled),
       title: typeof candidate.title === 'string' ? candidate.title : null,
-      ...(typeof candidate.category === 'string'
+      ...(typeof candidate.category === 'string' || candidate.category === null
         ? { category: candidate.category }
         : {}),
       openMode:
@@ -144,12 +145,19 @@ export function formatOpmlImportSummary(result: OpmlImportResult): {
 }
 
 export async function reconcileOpmlOfflineCache(
-  userScope: string | undefined,
+  userScope: string | null | undefined,
   result: OpmlImportResult,
 ): Promise<void> {
   if (result.added + result.updated <= 0 && result.imported <= 0) return;
   const scope = userScope?.trim() || 'admin';
-  for (const feed of result.updatedFeeds ?? []) {
+  const updatedFeeds = result.updatedFeeds ?? [];
+  const disabledIds = updatedFeeds
+    .filter((feed) => !feed.enabled)
+    .map((feed) => feed.id);
+  if (disabledIds.length > 0) {
+    cancelFeedSync(disabledIds);
+  }
+  for (const feed of updatedFeeds) {
     await reconcileCachedFeed(scope, feed.id, {
       type: 'update',
       enabled: feed.enabled,
@@ -232,6 +240,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
         updated?: unknown;
         unchanged?: unknown;
         errors?: unknown;
+        warnings?: unknown;
         updatedFeeds?: unknown;
       } | null;
       if (!raw || typeof raw !== 'object') {
@@ -255,6 +264,11 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
             (message): message is string => typeof message === 'string',
           )
         : [];
+      const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
       const updatedFeeds = parseUpdatedFeeds(raw.updatedFeeds);
 
       await options.onSuccess?.({
@@ -263,6 +277,7 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
         updated,
         unchanged,
         errors,
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(updatedFeeds.length > 0 ? { updatedFeeds } : {}),
       });
     } catch (error) {
@@ -316,7 +331,17 @@ export function importOpmlWithToasts(
               run: options.onInspectErrors,
             }
           : undefined;
-      addToast(summary.message, summary.tone, 3000, action);
+      const hasSelectorWarnings =
+        result.errors.length === 0 &&
+        Boolean(result.warnings && result.warnings.length > 0);
+      addToast(
+        hasSelectorWarnings
+          ? `${summary.message} ${result.warnings![0]}`
+          : summary.message,
+        hasSelectorWarnings ? 'warning' : summary.tone,
+        3000,
+        action,
+      );
 
       if (result.added + result.updated > 0 || result.imported > 0) {
         await reconcileOpmlOfflineCache(options.userScope, result);
@@ -364,18 +389,243 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
   return syncRequest;
 }
 
+export type FeedSyncOutcome =
+  'completed' | 'skipped' | 'canceled' | 'failed' | 'pending' | false;
+
+type FeedRefreshJobResult = {
+  skipped?: boolean;
+  reason?: string;
+  error?: string;
+  status?: string;
+};
+
+type FeedRefreshJobPayload = {
+  id?: string;
+  status?: string;
+  scheduledAt?: number | null;
+  result?: FeedRefreshJobResult | null;
+};
+
+function formatSkippedFeedSyncMessage(
+  result?: FeedRefreshJobResult | null,
+): string {
+  if (
+    result?.reason === 'feed_disabled' ||
+    result?.error === 'Feed is disabled'
+  ) {
+    return 'Feed sync skipped because this feed is paused';
+  }
+  if (result?.reason === 'fetch_canceled') {
+    return 'Feed sync canceled because this feed changed';
+  }
+  if (typeof result?.error === 'string' && result.error.trim().length > 0) {
+    return result.error.trim();
+  }
+  return 'Feed sync skipped';
+}
+
+export function getFeedSyncAnnouncement(
+  outcome: FeedSyncOutcome | boolean | void,
+): string {
+  if (outcome === 'skipped') {
+    return 'Feed sync skipped because this feed is paused.';
+  }
+  if (outcome === 'canceled') {
+    return 'Feed sync canceled.';
+  }
+  if (outcome === 'pending') {
+    return 'Feed sync is queued.';
+  }
+  if (outcome === 'failed' || outcome === false) {
+    return 'Feed sync failed.';
+  }
+  return 'Feed sync finished.';
+}
+
+export function buildFeedFirstPageHref(
+  feedId: string,
+  options: {
+    unreadOnly?: boolean;
+    sort?: string | null;
+    showHiddenContent?: boolean;
+    currentSearch?: string;
+  } = {},
+): string {
+  const source = new URLSearchParams(options.currentSearch ?? '');
+  const params = new URLSearchParams();
+  const unread = options.unreadOnly ?? source.get('unread') === '1';
+  const sort = options.sort ?? source.get('sort');
+  const showHidden =
+    options.showHiddenContent ?? source.get('showHidden') === '1';
+
+  if (unread) params.set('unread', '1');
+  if (sort && sort !== 'ranked') params.set('sort', sort);
+  if (showHidden) params.set('showHidden', '1');
+
+  const query = params.toString();
+  const basePath = `/feeds/${encodeURIComponent(feedId)}`;
+  return query ? `${basePath}?${query}` : basePath;
+}
+
+export function formatSavedBookmarkDeleteWarning(
+  savedCount: number,
+  feedCount = 1,
+): string {
+  const safeSaved = Math.max(0, Math.floor(Number(savedCount || 0)));
+  if (safeSaved <= 0) return '';
+  return `Warning: This will permanently delete ${safeSaved} saved ${safeSaved === 1 ? 'bookmark' : 'bookmarks'} stored in ${feedCount === 1 ? 'this feed' : 'these feeds'}.`;
+}
+
+export function formatClearFeedResultToast(result: {
+  cleared?: unknown;
+  preservedSaved?: unknown;
+}): {
+  message: string;
+  type: 'success' | 'info';
+} {
+  const cleared =
+    typeof result.cleared === 'number' &&
+    Number.isFinite(result.cleared) &&
+    result.cleared > 0
+      ? Math.floor(result.cleared)
+      : 0;
+  const preservedSaved =
+    typeof result.preservedSaved === 'number' &&
+    Number.isFinite(result.preservedSaved) &&
+    result.preservedSaved > 0
+      ? Math.floor(result.preservedSaved)
+      : 0;
+
+  const preservedSuffix =
+    preservedSaved > 0
+      ? ` · ${preservedSaved} saved ${preservedSaved === 1 ? 'bookmark' : 'bookmarks'} preserved`
+      : '';
+
+  if (cleared === 0) {
+    return {
+      message: `No unsaved stories to clear${preservedSuffix}`,
+      type: 'info',
+    };
+  }
+
+  return {
+    message: `Cleared ${cleared} ${cleared === 1 ? 'story' : 'stories'}${preservedSuffix}`,
+    type: 'success',
+  };
+}
+
+export type FeedDisplayStatus =
+  'paused' | 'error' | 'queued' | 'fetching' | 'stale' | 'never' | 'healthy';
+
+export function resolveFeedDisplayStatus(feed: {
+  enabled?: boolean | number | null;
+  health_status?: string | null;
+  health_stale?: boolean | null;
+  error_count?: number | null;
+  last_fetch_status?: string | null;
+}): FeedDisplayStatus {
+  if (!feed.enabled) return 'paused';
+  switch (feed.health_status) {
+    case 'disabled':
+      return 'paused';
+    case 'error':
+      return 'error';
+    case 'queued':
+      return 'queued';
+    case 'fetching':
+      return 'fetching';
+    case 'stale':
+      return 'stale';
+    case 'never':
+      return 'never';
+    case 'healthy':
+      return 'healthy';
+    default:
+      if (
+        Number(feed.error_count || 0) > 0 ||
+        feed.last_fetch_status === 'error'
+      ) {
+        return 'error';
+      }
+      if (feed.last_fetch_status === 'fetching') return 'fetching';
+      if (feed.health_stale) return 'stale';
+      if (feed.last_fetch_status === 'success') return 'healthy';
+      return 'never';
+  }
+}
+
+export function isErroredFeed(feed: {
+  enabled?: boolean | number | null;
+  health_status?: string | null;
+  error_count?: number | null;
+  last_fetch_status?: string | null;
+}): boolean {
+  if (!feed.enabled) return false;
+  return (
+    feed.health_status === 'error' ||
+    Number(feed.error_count || 0) > 0 ||
+    feed.last_fetch_status === 'error'
+  );
+}
+
+const activeFeedSyncControllers = new Map<string, Set<AbortController>>();
+
+export function cancelFeedSync(feedIds: string | ReadonlyArray<string>): void {
+  const ids = typeof feedIds === 'string' ? [feedIds] : feedIds;
+  for (const rawId of ids) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) continue;
+    const controllers = activeFeedSyncControllers.get(id);
+    if (!controllers) continue;
+    activeFeedSyncControllers.delete(id);
+    for (const controller of controllers) {
+      controller.abort();
+    }
+  }
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(Boolean(signal?.aborted));
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function syncFeed(
   feedId: string,
-  options: { silent?: boolean } = {},
-): Promise<'completed' | 'failed' | 'pending' | false> {
-  const { silent = false } = options;
+  options: { silent?: boolean; signal?: AbortSignal } = {},
+): Promise<FeedSyncOutcome> {
+  const { silent = false, signal: externalSignal } = options;
+  if (externalSignal?.aborted) return 'canceled';
   if (isOffline()) return false;
+
+  const runController = new AbortController();
+  let registeredSet = activeFeedSyncControllers.get(feedId);
+  if (!registeredSet) {
+    registeredSet = new Set();
+    activeFeedSyncControllers.set(feedId, registeredSet);
+  }
+  registeredSet.add(runController);
+  const signal = externalSignal
+    ? AbortSignal.any([runController.signal, externalSignal])
+    : runController.signal;
+
   try {
     const res = await fetchWithCsrf(`/api/feeds/${feedId}/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
+      ...(externalSignal ? { signal } : {}),
     });
+    if (signal?.aborted) return 'canceled';
     if (res.status === 401) {
       if (!silent) {
         await redirectToLoginOnUnauthorized();
@@ -385,12 +635,10 @@ export async function syncFeed(
     if (!res.ok) throw new Error('Feed sync request failed');
     if (silent) return 'pending';
     const queued = (await res.json()) as {
-      job?: {
-        id?: string;
-        status?: string;
-        scheduledAt?: number | null;
-      };
+      job?: FeedRefreshJobPayload | null;
+      fetch?: { errorMessage?: string } | null;
     };
+    if (signal?.aborted) return 'canceled';
     const jobId = queued.job?.id;
     if (!jobId) throw new Error('Feed sync response did not include a job');
 
@@ -398,6 +646,13 @@ export async function syncFeed(
       typeof scheduledAt === 'number' &&
       Number.isFinite(scheduledAt) &&
       scheduledAt > Date.now() + 1_500;
+
+    if (queued.job?.status === 'failed') {
+      if (!silent) {
+        addToast(queued.fetch?.errorMessage || 'Feed sync failed', 'error');
+      }
+      return 'failed';
+    }
 
     if (
       queued.job?.status === 'queued' &&
@@ -411,20 +666,26 @@ export async function syncFeed(
 
     const deadline = Date.now() + 30_000;
     let status = queued.job?.status;
+    let jobResult = queued.job?.result;
     while (
       status !== 'completed' &&
       status !== 'failed' &&
       Date.now() < deadline
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      const aborted = await waitWithSignal(750, signal);
+      if (aborted || signal?.aborted) return 'canceled';
       try {
+        const pollSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+          : AbortSignal.timeout(10_000);
         const poll = await fetch(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal: AbortSignal.timeout(10_000),
+            signal: pollSignal,
           },
         );
+        if (signal?.aborted) return 'canceled';
         if (poll.status === 401) {
           if (!silent) {
             await redirectToLoginOnUnauthorized();
@@ -433,10 +694,14 @@ export async function syncFeed(
         }
         if (!poll.ok) break;
         const detail = (await poll.json()) as {
-          job?: { status?: string; scheduledAt?: number | null } | null;
+          job?: FeedRefreshJobPayload | null;
           fetch?: { errorMessage?: string } | null;
         };
+        if (signal?.aborted) return 'canceled';
         status = detail.job?.status;
+        if (detail.job?.result !== undefined) {
+          jobResult = detail.job.result;
+        }
         if (status === 'failed') {
           if (!silent) {
             addToast(detail.fetch?.errorMessage || 'Feed sync failed', 'error');
@@ -457,58 +722,102 @@ export async function syncFeed(
           return 'pending';
         }
       } catch {
+        if (signal?.aborted) return 'canceled';
         // Keep polling after a transient connection failure until the bounded wait ends.
       }
     }
 
+    if (signal?.aborted) return 'canceled';
     if (status === 'completed') {
+      if (jobResult?.skipped === true) {
+        if (!silent) {
+          addToast(formatSkippedFeedSyncMessage(jobResult), 'info');
+        }
+        return jobResult.reason === 'fetch_canceled' ? 'canceled' : 'skipped';
+      }
       if (!silent) addToast('Feed sync finished', 'success');
       return 'completed';
     }
     if (!silent) addToast('Feed sync is still queued or running', 'info');
     return 'pending';
   } catch {
+    if (signal.aborted) return 'canceled';
     if (!silent) {
       addToast('Sync failed', 'error');
     }
     return false;
+  } finally {
+    const currentSet = activeFeedSyncControllers.get(feedId);
+    if (currentSet) {
+      currentSet.delete(runController);
+      if (currentSet.size === 0) {
+        activeFeedSyncControllers.delete(feedId);
+      }
+    }
   }
 }
 
-export async function retryFailedCrawls(): Promise<
-  { queued: number; limit: number } | false
-> {
-  if (isOffline()) return false;
+export async function retryFailedCrawls(
+  input: string | { feedId?: string } = {},
+): Promise<{ queuedCount: number } | false> {
+  const options = typeof input === 'string' ? { feedId: input } : input;
+  if (isOffline()) {
+    addToast('Reconnect to retry failed full-text crawls', 'warning');
+    return false;
+  }
   try {
-    const res = await fetchWithCsrf('/api/feeds/crawl-retry', {
+    const endpoint = options.feedId
+      ? `/api/feeds/${encodeURIComponent(options.feedId)}/refresh`
+      : '/api/feeds/crawl-retry';
+    const body = options.feedId ? { retryCrawls: true } : {};
+    const res = await fetchWithCsrf(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify(body),
     });
     if (res.status === 401) {
       await redirectToLoginOnUnauthorized();
       return false;
     }
-    const data = (await res.json().catch(() => ({}))) as {
-      queued?: number;
-      limit?: number;
-      error?: string;
-    };
+    const payload = (await res.json().catch(() => null)) as {
+      queuedCount?: unknown;
+      retriedCrawls?: unknown;
+      retried?: unknown;
+      queued?: unknown;
+      error?: unknown;
+    } | null;
     if (!res.ok) {
-      addToast(data.error || 'Failed to retry article crawls', 'error');
-      return false;
+      throw new Error(
+        typeof payload?.error === 'string' && payload.error
+          ? payload.error
+          : 'Failed to retry full-text crawls',
+      );
     }
-    const queued = Number(data.queued ?? 0);
-    const limit = Number(data.limit ?? 25);
+    const rawCount =
+      payload?.queuedCount ??
+      payload?.retriedCrawls ??
+      payload?.retried ??
+      (typeof payload?.queued === 'number' ? payload.queued : 0);
+    const queuedCount =
+      typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.floor(rawCount)
+        : 0;
+    if (queuedCount > 0) {
+      addToast(
+        `Queued ${queuedCount} full-text ${queuedCount === 1 ? 'crawl' : 'crawls'} for retry`,
+        'success',
+      );
+    } else {
+      addToast('No eligible failed full-text crawls to retry', 'info');
+    }
+    return { queuedCount };
+  } catch (error) {
     addToast(
-      queued > 0
-        ? `Queued ${queued} failed article ${queued === 1 ? 'crawl' : 'crawls'} for retry`
-        : 'No failed article crawls available to retry',
-      queued > 0 ? 'success' : 'info',
+      error instanceof Error && error.message
+        ? error.message
+        : 'Failed to retry full-text crawls',
+      'error',
     );
-    return { queued, limit };
-  } catch {
-    addToast('Failed to retry article crawls', 'error');
     return false;
   }
 }

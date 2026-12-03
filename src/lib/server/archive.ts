@@ -1,11 +1,24 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
+import { readRetryAt } from '#lib/server/feed/fetcher.ts';
+import {
+  decodeHtmlEntities,
+  findTagEnd,
   formatContent,
+  isHtmlOpenTagDelimiter,
+  isHtmlWhitespace,
+  parseOpeningTagAttributes,
   sanitizeHtml as sanitizeContent,
-} from '../utils/format';
-import { readRetryAt } from './feed/fetcher';
+  scanNamedOpeningTags,
+  skipHtmlProlog,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
+  toAsciiLowerCase,
+} from '#lib/utils/format.ts';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
@@ -14,6 +27,14 @@ import {
   fetchSafe,
   readResponseText,
 } from './network';
+import {
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  isRetryablePublisherHttpStatus,
+  recordPublisherFailure,
+  type PublisherFetchFailure,
+  type PublisherFetchFailureReason,
+} from './publisher-fetch-context';
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -61,61 +82,30 @@ function buildHeaders(): HeadersInit {
   };
 }
 
-export class PublisherFetchError extends Error {
-  readonly retryable: boolean;
-  readonly httpStatus?: number;
-  readonly retryAt?: number;
-
-  constructor(
-    message: string,
-    options: {
-      retryable: boolean;
-      httpStatus?: number;
-      retryAt?: number;
-      cause?: unknown;
-    },
-  ) {
-    super(
-      message,
-      options.cause !== undefined ? { cause: options.cause } : undefined,
-    );
-    this.name = 'PublisherFetchError';
-    this.retryable = options.retryable;
-    this.httpStatus = options.httpStatus;
-    this.retryAt = options.retryAt;
-  }
-}
-
-export type PublisherFetchFailureDetails = {
-  error: string;
-  retryable: boolean;
-  httpStatus?: number;
-  retryAt?: number;
-  ssrfBlocked?: boolean;
+export {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  isRetryablePublisherHttpStatus,
+  type PublisherFetchFailure,
+  type PublisherFetchFailureReason,
 };
 
-const publisherFailureStore = new AsyncLocalStorage<{
-  failure: PublisherFetchFailureDetails | null;
-}>();
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+  removedSelectorMatched?: boolean;
+  retryable?: boolean;
+  retryAt?: number;
+  httpStatus?: number;
+  ssrfBlocked?: boolean;
+  error?: string;
+};
 
-function recordPublisherFailure(details: PublisherFetchFailureDetails): void {
-  const store = publisherFailureStore.getStore();
-  if (store) {
-    store.failure = details;
-  }
-}
-
-export async function runWithPublisherFailureCapture<T>(
-  fn: () => Promise<T>,
-): Promise<{ value: T; failure: PublisherFetchFailureDetails | null }> {
-  const store: { failure: PublisherFetchFailureDetails | null } = {
-    failure: null,
-  };
-  const value = await publisherFailureStore.run(store, fn);
-  return { value, failure: store.failure };
-}
-
-type PageFetchResult =
+type FetchPageResult =
   | { ok: true; url: string; html: string }
   | {
       ok: false;
@@ -124,27 +114,42 @@ type PageFetchResult =
       httpStatus?: number;
       retryAt?: number;
       ssrfBlocked?: boolean;
+      cause?: unknown;
     };
 
-function isRetryableHttpStatus(status: number): boolean {
-  return (
-    status === 408 ||
-    status === 425 ||
-    status === 429 ||
-    (status >= 500 && status <= 599)
-  );
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (typeof readRetryAt === 'function') {
+    return readRetryAt(value);
+  }
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(time) ? time : undefined;
 }
 
-async function fetchPageResult(
+function isRetryableHttpStatus(status: number): boolean {
+  return isRetryablePublisherHttpStatus(status);
+}
+
+function isRetryableFetchError(error: unknown): boolean {
+  if (error instanceof SafeFetchError) {
+    return error.code === 'dns_failure';
+  }
+  return true;
+}
+
+async function fetchPage(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
-): Promise<PageFetchResult> {
+): Promise<FetchPageResult> {
   if (deadline?.aborted) {
     return {
       ok: false,
-      error: 'Publisher request timed out',
+      error: 'Aborted',
       retryable: true,
     };
   }
@@ -164,123 +169,67 @@ async function fetchPageResult(
       },
     );
     if (!response.ok) {
-      const status = response.status;
-      const retryable = isRetryableHttpStatus(status);
+      const retryable = isRetryableHttpStatus(response.status);
       const retryAt = retryable
-        ? readRetryAt(response.headers.get('retry-after'))
+        ? parseRetryAfterHeader(response.headers.get('retry-after'))
         : undefined;
+      const error = `Publisher returned HTTP ${response.status}`;
+      recordPublisherFailure({
+        error,
+        retryable,
+        permanent: !retryable,
+        reason: 'http_error',
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
       return {
         ok: false,
-        error: `Publisher returned HTTP ${status}`,
+        error,
+        httpStatus: response.status,
         retryable,
-        httpStatus: status,
-        retryAt,
-        ssrfBlocked: false,
+        ...(retryAt !== undefined ? { retryAt } : {}),
       };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { ok: true, url: finalUrl, html };
-  } catch (error) {
-    if (error instanceof SafeFetchError) {
-      const ssrfBlocked =
-        error.code === 'private_network' || error.code === 'unsafe_redirect';
-      return {
-        ok: false,
-        error: error.message,
-        retryable: error.code === 'dns_failure',
-        ssrfBlocked,
-      };
-    }
+  } catch (err: unknown) {
+    const retryable = isRetryableFetchError(err);
+    const ssrfBlocked =
+      err instanceof SafeFetchError &&
+      (err.code === 'private_network' ||
+        err.code === 'invalid_url' ||
+        err.code === 'unsafe_redirect');
     const isTimeout =
-      error instanceof Error &&
-      (error.name === 'TimeoutError' || error.name === 'AbortError');
+      err instanceof Error &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const reason: PublisherFetchFailureReason = ssrfBlocked
+      ? 'blocked_fetch'
+      : err instanceof SafeFetchError && err.code === 'dns_failure'
+        ? 'dns_failure'
+        : isTimeout
+          ? 'timeout'
+          : 'network_error';
+    const error = err instanceof Error ? err.message : 'Network error';
+    recordPublisherFailure({
+      error,
+      retryable,
+      permanent: !retryable,
+      reason,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
+    });
     return {
       ok: false,
-      error: isTimeout
-        ? 'Publisher request timed out'
-        : error instanceof Error && error.message
-          ? error.message
-          : 'Publisher request failed',
-      retryable: true,
+      error,
+      retryable,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
     };
   }
 }
 
-async function fetchPage(
-  url: string,
-  timeoutMs = 15000,
-  proxyBaseUrl?: string,
-  deadline?: AbortSignal,
-): Promise<{ url: string; html: string } | null> {
-  const result = await fetchPageResult(url, timeoutMs, proxyBaseUrl, deadline);
-  return result.ok ? { url: result.url, html: result.html } : null;
-}
-
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
-
-function isHtmlWhitespaceChar(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
-}
-
-function findRootHtmlTagStart(html: string): number {
-  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
-
-  while (i < html.length) {
-    while (i < html.length && isHtmlWhitespaceChar(html[i])) {
-      i++;
-    }
-    if (i >= html.length) {
-      return -1;
-    }
-
-    if (html.startsWith('<!--', i)) {
-      const commentEnd = html.indexOf('-->', i + 4);
-      if (commentEnd === -1) {
-        return -1;
-      }
-      i = commentEnd + 3;
-      continue;
-    }
-
-    if (html.startsWith('<?', i)) {
-      const piEnd = html.indexOf('?>', i + 2);
-      if (piEnd === -1) {
-        return -1;
-      }
-      i = piEnd + 2;
-      continue;
-    }
-
-    if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
-      const next = html[i + 9];
-      if (next === '>' || (next !== undefined && isHtmlWhitespaceChar(next))) {
-        const doctypeEnd = html.indexOf('>', i + 9);
-        if (doctypeEnd === -1) {
-          return -1;
-        }
-        i = doctypeEnd + 1;
-        continue;
-      }
-      return -1;
-    }
-
-    if (html.slice(i, i + 5).toLowerCase() !== '<html') {
-      return -1;
-    }
-    const boundary = html[i + 5];
-    if (
-      boundary === '>' ||
-      boundary === '/' ||
-      (boundary !== undefined && isHtmlWhitespaceChar(boundary))
-    ) {
-      return i;
-    }
-    return -1;
-  }
-
-  return -1;
-}
 
 function matchesBackgroundColorValue(
   rawValue: string,
@@ -362,80 +311,24 @@ export function hasRootHtmlBackgroundColor(
   html: string,
   expectedColor: string,
 ): boolean {
-  const tagStart = findRootHtmlTagStart(html);
-  if (tagStart === -1) {
+  const tagStart = skipHtmlProlog(html);
+  if (
+    tagStart === -1 ||
+    !/^<html(?=[\s/>])/i.test(html.slice(tagStart, tagStart + 6))
+  ) {
     return false;
   }
 
   const tagSlice = html.slice(tagStart, tagStart + MAX_ROOT_HTML_TAG_LENGTH);
-  const tagEnd = tagSlice.indexOf('>');
+  const tagEnd = findTagEnd(tagSlice, 5);
   if (tagEnd === -1 || tagEnd <= 5) {
     return false;
   }
 
-  let pos = 5;
-  while (pos < tagEnd) {
-    while (
-      pos < tagEnd &&
-      (isHtmlWhitespaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
-    ) {
-      pos++;
-    }
-    if (pos >= tagEnd) {
-      break;
-    }
-
-    const nameStart = pos;
-    while (
-      pos < tagEnd &&
-      !isHtmlWhitespaceChar(tagSlice[pos]) &&
-      tagSlice[pos] !== '=' &&
-      tagSlice[pos] !== '/'
-    ) {
-      pos++;
-    }
-    const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
-
-    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
-      pos++;
-    }
-
-    if (pos >= tagEnd || tagSlice[pos] !== '=') {
-      continue;
-    }
-    pos++;
-
-    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
-      pos++;
-    }
-    if (pos >= tagEnd) {
-      return false;
-    }
-
-    let attrValue: string;
-    const quote = tagSlice[pos];
-    if (quote === '"' || quote === "'") {
-      pos++;
-      const closeQuote = tagSlice.indexOf(quote, pos);
-      if (closeQuote === -1 || closeQuote > tagEnd) {
-        return false;
-      }
-      attrValue = tagSlice.slice(pos, closeQuote);
-      pos = closeQuote + 1;
-    } else {
-      const valueStart = pos;
-      while (pos < tagEnd && !isHtmlWhitespaceChar(tagSlice[pos])) {
-        pos++;
-      }
-      attrValue = tagSlice.slice(valueStart, pos);
-    }
-
-    if (attrName === 'style') {
-      return styleHasBackgroundColor(attrValue, expectedColor);
-    }
-  }
-
-  return false;
+  const attrs = parseOpeningTagAttributes(tagSlice.slice(5, tagEnd));
+  return attrs.style !== undefined
+    ? styleHasBackgroundColor(attrs.style, expectedColor)
+    : false;
 }
 
 export function isCloudflareChallenge(html: string): boolean {
@@ -564,131 +457,8 @@ function extractSnapshotIdsFromSearchPage(
   return [...ids];
 }
 
-function toAsciiLowerCase(value: string): string {
-  const lower = value.toLowerCase();
-  if (lower.length === value.length) {
-    return lower;
-  }
-  return value.replace(/[A-Z]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) + 32),
-  );
-}
-
-function isHtmlWhitespaceCode(code: number): boolean {
-  return (
-    code === 0x20 ||
-    code === 0x09 ||
-    code === 0x0a ||
-    code === 0x0c ||
-    code === 0x0d
-  );
-}
-
-function isHtmlTagBoundary(code: number): boolean {
-  return isHtmlWhitespaceCode(code) || code === 0x2f || code === 0x3e;
-}
-
-function parseMetaTagContent(
-  rawTag: string,
-  lowerTag: string,
-  targetProperty: string,
-): string | undefined {
-  const len = rawTag.length;
-  let i = 0;
-  let matchedTarget = false;
-  let contentValue: string | undefined;
-
-  while (i < len) {
-    while (
-      i < len &&
-      (isHtmlWhitespaceCode(lowerTag.charCodeAt(i)) ||
-        lowerTag.charCodeAt(i) === 0x2f)
-    ) {
-      i++;
-    }
-    if (i >= len) break;
-
-    const startCode = lowerTag.charCodeAt(i);
-    if (startCode === 0x3d) {
-      i++;
-      continue;
-    }
-    if (startCode === 0x22 || startCode === 0x27) {
-      const quoteChar = startCode === 0x22 ? '"' : "'";
-      const closeQuote = rawTag.indexOf(quoteChar, i + 1);
-      if (closeQuote === -1) break;
-      i = closeQuote + 1;
-      continue;
-    }
-
-    const nameStart = i;
-    while (i < len) {
-      const code = lowerTag.charCodeAt(i);
-      if (
-        isHtmlWhitespaceCode(code) ||
-        code === 0x2f ||
-        code === 0x3d ||
-        code === 0x22 ||
-        code === 0x27
-      ) {
-        break;
-      }
-      i++;
-    }
-    const attrName = lowerTag.slice(nameStart, i);
-
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-      i++;
-    }
-    if (i >= len || lowerTag.charCodeAt(i) !== 0x3d) {
-      continue;
-    }
-    i++; // consume '='
-
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-      i++;
-    }
-    if (i >= len) break;
-
-    let attrValue: string;
-    const valueStartCode = rawTag.charCodeAt(i);
-    if (valueStartCode === 0x22 || valueStartCode === 0x27) {
-      const quoteChar = valueStartCode === 0x22 ? '"' : "'";
-      const valueStart = i + 1;
-      const closeQuote = rawTag.indexOf(quoteChar, valueStart);
-      if (closeQuote === -1) {
-        break;
-      }
-      attrValue = rawTag.slice(valueStart, closeQuote);
-      i = closeQuote + 1;
-    } else {
-      if (i === len - 1 && rawTag.charCodeAt(i) === 0x2f) {
-        break;
-      }
-      const valueStart = i;
-      while (i < len && !isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
-        i++;
-      }
-      attrValue = rawTag.slice(valueStart, i);
-    }
-
-    if (attrName === 'property' || attrName === 'name') {
-      if (toAsciiLowerCase(attrValue.trim()) === targetProperty) {
-        matchedTarget = true;
-      }
-    } else if (attrName === 'content' && contentValue === undefined) {
-      const trimmed = attrValue.trim();
-      if (trimmed) {
-        contentValue = trimmed;
-      }
-    }
-
-    if (matchedTarget && contentValue !== undefined) {
-      return contentValue;
-    }
-  }
-
-  return undefined;
+function cleanArchiveHtml(html: string): string {
+  return stripHtmlComments(stripDoctypeDeclarations(html));
 }
 
 function extractMetaContentFromLower(
@@ -699,38 +469,32 @@ function extractMetaContentFromLower(
   const targetProperty = toAsciiLowerCase(property.trim());
   if (!targetProperty) return undefined;
 
-  let cursor = 0;
-  while (cursor < lowerHtml.length) {
-    const openIndex = lowerHtml.indexOf('<meta', cursor);
-    if (openIndex === -1) break;
-
-    const afterTagName = openIndex + 5;
-    if (afterTagName >= lowerHtml.length) break;
-
-    const boundaryCode = lowerHtml.charCodeAt(afterTagName);
-    if (!isHtmlTagBoundary(boundaryCode)) {
-      cursor = afterTagName;
-      continue;
-    }
-
-    const closeIndex = lowerHtml.indexOf('>', afterTagName);
-    if (closeIndex === -1) break;
-
-    if (closeIndex > afterTagName) {
-      const matched = parseMetaTagContent(
-        html.slice(afterTagName, closeIndex),
-        lowerHtml.slice(afterTagName, closeIndex),
-        targetProperty,
-      );
-      if (matched !== undefined) {
-        return matched;
+  let foundContent: string | undefined;
+  scanNamedOpeningTags(
+    html,
+    'meta',
+    (attrSource) => {
+      if (!attrSource) return;
+      const attrs = parseOpeningTagAttributes(attrSource, {
+        acceptValue: (name, value) =>
+          name !== 'content' || value.trim().length > 0,
+      });
+      const propName = attrs.property
+        ? toAsciiLowerCase(attrs.property.trim())
+        : '';
+      const metaName = attrs.name ? toAsciiLowerCase(attrs.name.trim()) : '';
+      if (propName === targetProperty || metaName === targetProperty) {
+        const content = attrs.content?.trim();
+        if (content) {
+          foundContent = content;
+          return false;
+        }
       }
-    }
+    },
+    { lowerHtml, recoverUnclosedQuotes: true },
+  );
 
-    cursor = closeIndex + 1;
-  }
-
-  return undefined;
+  return foundContent;
 }
 
 function extractImageFromLower(
@@ -754,22 +518,8 @@ function extractImageFromHtml(
   html: string,
   pageUrl: string,
 ): string | undefined {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
-function decodeHtmlEntities(value: string): string {
-  const entities: Record<string, string> = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#39;': "'",
-  };
-  return value.replace(
-    /&(?:amp|lt|gt|quot|#39);/gi,
-    (match) => entities[match.toLowerCase()] ?? match,
-  );
 }
 
 function stripTags(value: string): string {
@@ -781,7 +531,9 @@ function stripTags(value: string): string {
   let cursor = 0;
   const parts: string[] = [];
   while (openIndex !== -1) {
-    const closeIndex = value.indexOf('>', openIndex + 1);
+    const closeIndex = findTagEnd(value, openIndex + 1, {
+      recoverUnclosedQuotes: true,
+    });
     if (closeIndex === -1) {
       break;
     }
@@ -802,37 +554,6 @@ function stripTags(value: string): string {
   return parts.join('');
 }
 
-function stripHtmlComments(html: string): string {
-  let openIndex = html.indexOf('<!--');
-  if (openIndex === -1) {
-    return html;
-  }
-
-  let cursor = 0;
-  const parts: string[] = [];
-  while (openIndex !== -1) {
-    if (openIndex > cursor) {
-      parts.push(html.slice(cursor, openIndex));
-    }
-    const closeIndex = html.indexOf('-->', openIndex + 4);
-    if (closeIndex === -1) {
-      cursor = html.length;
-      break;
-    }
-    cursor = closeIndex + 3;
-    openIndex = html.indexOf('<!--', cursor);
-  }
-
-  if (cursor < html.length) {
-    parts.push(html.slice(cursor));
-  }
-  return parts.join('');
-}
-
-function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
-  return ch === '>' || ch === '/' || isHtmlWhitespaceChar(ch);
-}
-
 function findNextOpenTag(
   lowerHtml: string,
   tagName: string,
@@ -851,7 +572,9 @@ function findNextOpenTag(
       continue;
     }
 
-    const closeAngle = lowerHtml.indexOf('>', afterName);
+    const closeAngle = findTagEnd(lowerHtml, afterName, {
+      recoverUnclosedQuotes: true,
+    });
     if (closeAngle === -1) return null;
 
     return { start, end: closeAngle + 1 };
@@ -873,10 +596,7 @@ function findNextCloseTag(
     if (start === -1) return null;
 
     let cursor = start + prefix.length;
-    while (
-      cursor < lowerHtml.length &&
-      isHtmlWhitespaceChar(lowerHtml[cursor])
-    ) {
+    while (cursor < lowerHtml.length && isHtmlWhitespace(lowerHtml[cursor])) {
       cursor++;
     }
 
@@ -937,7 +657,7 @@ function extractTitleFromLower(
   fallback: string,
 ): string {
   const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
-  if (ogTitle) return decodeHtmlEntities(ogTitle);
+  if (ogTitle) return ogTitle;
 
   const titleRange = findFirstClosedTagInnerRange(lowerHtml, 'title');
   if (titleRange && titleRange.end > titleRange.start) {
@@ -951,12 +671,12 @@ function extractTitleFromLower(
 }
 
 function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   const lowerCleaned = toAsciiLowerCase(cleaned);
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
@@ -1086,6 +806,62 @@ function splitTopLevelCommas(
   return { parts };
 }
 
+function isNonAsciiCssIdentCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00b7 ||
+    (cp >= 0x00c0 && cp <= 0x00d6) ||
+    (cp >= 0x00d8 && cp <= 0x00f6) ||
+    (cp >= 0x00f8 && cp <= 0x037d) ||
+    (cp >= 0x037f && cp <= 0x1fff) ||
+    (cp >= 0x200c && cp <= 0x200d) ||
+    (cp >= 0x203f && cp <= 0x2040) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd) ||
+    cp >= 0x10000
+  );
+}
+
+function isCssIdentStartCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    cp === 0x5f ||
+    isNonAsciiCssIdentCodePoint(cp)
+  );
+}
+
+function isCssIdentBodyCodePoint(cp: number, allowColon: boolean): boolean {
+  return (
+    isCssIdentStartCodePoint(cp) ||
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x2d ||
+    (allowColon && cp === 0x3a)
+  );
+}
+
+function consumeCssEscape(input: string, slashIndex: number): number | null {
+  if (slashIndex + 1 >= input.length) return null;
+  const next = input[slashIndex + 1];
+  if (/[\r\n\f]/.test(next)) return null;
+  if (/[0-9A-Fa-f]/.test(next)) {
+    let i = slashIndex + 2;
+    let digits = 1;
+    while (i < input.length && digits < 6 && /[0-9A-Fa-f]/.test(input[i])) {
+      i++;
+      digits++;
+    }
+    if (i < input.length && /\s/.test(input[i])) {
+      i++;
+    }
+    return i;
+  }
+  const codePoint = input.codePointAt(slashIndex + 1) ?? 0;
+  return slashIndex + 1 + (codePoint > 0xffff ? 2 : 1);
+}
+
 function consumeCssIdentifier(
   input: string,
   start: number,
@@ -1095,34 +871,38 @@ function consumeCssIdentifier(
 
   let i = start;
   if (input[i] === '\\') {
-    if (i + 1 >= input.length) return null;
-    i += 2;
+    const escapedEnd = consumeCssEscape(input, i);
+    if (escapedEnd === null) return null;
+    i = escapedEnd;
   } else if (input[i] === '-') {
     if (i + 1 >= input.length) return null;
     const next = input[i + 1];
-    if (next === '\\') {
-      if (i + 2 >= input.length) return null;
-      i += 3;
-    } else if (/[A-Za-z_-]/.test(next)) {
+    if (next === '-') {
       i += 2;
+    } else if (next === '\\') {
+      const escapedEnd = consumeCssEscape(input, i + 1);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
     } else {
-      return null;
+      const cp = input.codePointAt(i + 1) ?? 0;
+      if (!isCssIdentStartCodePoint(cp)) return null;
+      i += 1 + (cp > 0xffff ? 2 : 1);
     }
-  } else if (/[A-Za-z_]/.test(input[i])) {
-    i++;
   } else {
-    return null;
+    const cp = input.codePointAt(i) ?? 0;
+    if (!isCssIdentStartCodePoint(cp)) return null;
+    i += cp > 0xffff ? 2 : 1;
   }
 
-  const bodyCharPattern = allowColon ? /[A-Za-z0-9_:-]/ : /[A-Za-z0-9_-]/;
   while (i < input.length) {
     if (input[i] === '\\') {
-      if (i + 1 >= input.length) return null;
-      i += 2;
-    } else if (bodyCharPattern.test(input[i])) {
-      i++;
+      const escapedEnd = consumeCssEscape(input, i);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
     } else {
-      break;
+      const cp = input.codePointAt(i) ?? 0;
+      if (!isCssIdentBodyCodePoint(cp, allowColon)) break;
+      i += cp > 0xffff ? 2 : 1;
     }
   }
 
@@ -1348,10 +1128,60 @@ const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
   '<div><article><p class="probe">ok</p></article></div>',
 ).document;
 
+function normalizeCssSelectorWhitespace(selector: string): string {
+  const trimmed = selector.trim();
+  if (!trimmed) return '';
+  let result = '';
+  let inPendingSpace = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      result += ch + trimmed[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      const closeQuote = findClosingCssQuote(trimmed, i);
+      if (closeQuote === -1) {
+        result += trimmed.slice(i);
+        break;
+      }
+      result += trimmed.slice(i, closeQuote + 1);
+      i = closeQuote;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      inPendingSpace = true;
+      continue;
+    }
+    if (inPendingSpace) {
+      result += ' ';
+      inPendingSpace = false;
+    }
+    result += ch;
+  }
+  return result;
+}
+
 function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
-  const normalized = selector.trim().replace(/\s+/g, ' ');
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/.test(selector)) {
+    return {
+      valid: false,
+      error: 'CSS selector contains invalid control characters',
+    };
+  }
+  const normalized = normalizeCssSelectorWhitespace(selector);
   if (!normalized) {
     return { valid: true, normalized: '' };
   }
@@ -1362,7 +1192,7 @@ function normalizeCssSelectorSyntax(
     };
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(normalized)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return {
       valid: false,
       error: 'CSS selector contains invalid control characters',
@@ -1402,74 +1232,6 @@ function normalizeContent(
   return sanitizeContent(html, baseUrl, originalUrl);
 }
 
-const STRIPPED_CONTROL_TAGS = new Set([
-  'button',
-  'select',
-  'label',
-  'form',
-  'dialog',
-  'nav',
-  'script',
-  'style',
-  'noscript',
-  'template',
-]);
-
-const INLINE_HIDDEN_STYLE_RE =
-  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
-
-type SelectorCandidateNode = {
-  tagName?: string;
-  parentNode?: unknown;
-  hasAttribute?: (name: string) => boolean;
-  getAttribute?: (name: string) => string | null;
-  cloneNode?: (deep?: boolean) => SelectorCandidateNode;
-  querySelectorAll?: (
-    selector: string,
-  ) => ArrayLike<SelectorCandidateNode & { remove?: () => void }>;
-  outerHTML?: string;
-  innerHTML?: string;
-};
-
-function isHiddenOrStrippedElement(node: SelectorCandidateNode): boolean {
-  const tag = node.tagName?.toLowerCase() || '';
-  if (STRIPPED_CONTROL_TAGS.has(tag)) return true;
-  if (node.hasAttribute?.('hidden')) return true;
-  const ariaHidden = node.getAttribute?.('aria-hidden')?.trim().toLowerCase();
-  if (ariaHidden === 'true') return true;
-  const role = node.getAttribute?.('role')?.trim().toLowerCase();
-  if (role === 'navigation') return true;
-  const style = node.getAttribute?.('style') || '';
-  if (style && INLINE_HIDDEN_STYLE_RE.test(style)) return true;
-  return false;
-}
-
-function isInsideOrMatchesStrippedControl(
-  candidate: SelectorCandidateNode,
-): boolean {
-  if (isHiddenOrStrippedElement(candidate)) return true;
-  let ancestor = (candidate.parentNode as SelectorCandidateNode | null) ?? null;
-  while (ancestor) {
-    if (isHiddenOrStrippedElement(ancestor)) return true;
-    ancestor = (ancestor.parentNode as SelectorCandidateNode | null) ?? null;
-  }
-  return false;
-}
-
-function pruneHiddenAndNoiseDescendants(root: SelectorCandidateNode): void {
-  if (!root.querySelectorAll) return;
-  const noiseNodes = Array.from(
-    root.querySelectorAll(
-      '[hidden], [aria-hidden="true"], nav, [role="navigation"], button, select, label, form, dialog, script, style, noscript, template, [style]',
-    ),
-  );
-  for (const node of noiseNodes) {
-    if (isHiddenOrStrippedElement(node)) {
-      node.remove?.();
-    }
-  }
-}
-
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
   matches: T[],
 ): T[] {
@@ -1487,6 +1249,68 @@ function filterTopLevelMatches<T extends { parentNode: unknown }>(
   });
 }
 
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
+
+const PRUNED_SELECTOR_DESCENDANTS =
+  '[hidden], [aria-hidden="true"], dialog:not([open]), nav, [role="navigation"], button, select, label, form';
+
+function isPrunedSelectorElement(element: Element): boolean {
+  if (element.hasAttribute('hidden')) return true;
+  if (element.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  const styleAttr = element.getAttribute('style');
+  if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+    return true;
+  }
+  const tag = (element.localName || element.tagName || '').toLowerCase();
+  if (
+    tag === 'nav' ||
+    tag === 'button' ||
+    tag === 'select' ||
+    tag === 'label' ||
+    tag === 'form' ||
+    (tag === 'dialog' && !element.hasAttribute('open'))
+  ) {
+    return true;
+  }
+  const role = element.getAttribute('role')?.trim().toLowerCase();
+  return role === 'navigation';
+}
+
+function hasPrunedSelectorAncestor(element: Element): boolean {
+  let current = element.parentElement;
+  while (current) {
+    if (isPrunedSelectorElement(current)) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function serializePrunedSelectorMatch(element: Element): string {
+  if (isPrunedSelectorElement(element) || hasPrunedSelectorAncestor(element)) {
+    return '';
+  }
+  const clone = element.cloneNode(true) as Element;
+  for (const noisy of Array.from(
+    clone.querySelectorAll(PRUNED_SELECTOR_DESCENDANTS),
+  )) {
+    noisy.remove();
+  }
+  for (const styled of Array.from(clone.querySelectorAll('[style]'))) {
+    const styleAttr = styled.getAttribute('style');
+    if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+      styled.remove();
+    }
+  }
+  return clone.outerHTML || clone.innerHTML || '';
+}
+
+function plainTextLength(html: string): number {
+  return stripTags(html).replace(/\s+/g, ' ').trim().length;
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1501,19 +1325,14 @@ function extractFromDocumentWithCssSelector(
   try {
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    ).filter((candidate) => !isInsideOrMatchesStrippedControl(candidate));
+    );
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => {
-        const candidate = element as unknown as SelectorCandidateNode;
-        const clone = candidate.cloneNode?.(true) ?? candidate;
-        pruneHiddenAndNoiseDescendants(clone);
-        return clone.outerHTML || clone.innerHTML || '';
-      })
+      .map((element) => serializePrunedSelectorMatch(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1521,7 +1340,12 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
@@ -1534,10 +1358,37 @@ function extractFromDocumentWithCssSelector(
   }
 }
 
+function stripRemovedElements(
+  document: ParsedDocument,
+  removeSelector?: string | null,
+): number {
+  if (!removeSelector || !removeSelector.trim()) return 0;
+  const validation = validateCssSelector(removeSelector);
+  if (!validation.valid || !validation.normalized) return 0;
+
+  try {
+    const matches = Array.from(
+      document.querySelectorAll(validation.normalized),
+    );
+    const topLevel = filterTopLevelMatches(matches);
+    for (const element of topLevel) {
+      if (typeof element.remove === 'function') {
+        element.remove();
+      } else {
+        element.parentNode?.removeChild(element);
+      }
+    }
+    return topLevel.length;
+  } catch {
+    return 0;
+  }
+}
+
 export function extractWithCssSelector(
   html: string,
   pageUrl: string,
   cssSelector: string,
+  removeSelector?: string | null,
 ): { title: string; content: string } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -1545,12 +1396,17 @@ export function extractWithCssSelector(
   }
 
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) {
+      return null;
+    }
+    const { document } = parseHTML(domHtml);
+    stripRemovedElements(document, removeSelector);
     return extractFromDocumentWithCssSelector(
       document,
       pageUrl,
       validation.normalized,
-      () => extractTitleFromHtml(html, ''),
+      () => extractTitleFromHtml(domHtml, ''),
     );
   } catch {
     return null;
@@ -1579,9 +1435,13 @@ function extractWithReadability(
   html: string,
   pageUrl: string,
   originalUrl?: string,
+  removeSelector?: string | null,
 ): { title: string; content: string } | null {
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) return null;
+    const { document } = parseHTML(domHtml);
+    stripRemovedElements(document, removeSelector);
     return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
@@ -1592,50 +1452,66 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-): Promise<{
-  title: string;
-  content: string;
-  imageUrl?: string;
-  selectorMatched?: boolean;
-} | null> {
-  const pageResult = await fetchPageResult(url, 12000, proxyBaseUrl);
-  if (!pageResult.ok) {
-    if (pageResult.retryable) {
-      throw new PublisherFetchError(pageResult.error, {
-        retryable: true,
-        httpStatus: pageResult.httpStatus,
-        retryAt: pageResult.retryAt,
-      });
-    }
+  removeSelector?: string | null,
+): Promise<PublisherArticleResult | null> {
+  const page = await fetchPage(url, 12000, proxyBaseUrl);
+  if (!page.ok) {
     recordPublisherFailure({
-      error: pageResult.error,
-      retryable: false,
-      httpStatus: pageResult.httpStatus,
-      ssrfBlocked: pageResult.ssrfBlocked,
+      error: page.error,
+      retryable: page.retryable,
+      permanent: !page.retryable,
+      ...(page.httpStatus !== undefined
+        ? { reason: 'http_error' as const, httpStatus: page.httpStatus }
+        : {}),
+      ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+      ...(page.ssrfBlocked
+        ? { reason: 'blocked_fetch' as const, ssrfBlocked: true }
+        : {}),
+      cause: page.cause,
     });
+    if (page.retryable) {
+      return {
+        title: '',
+        content: '',
+        retryable: true,
+        error: page.error,
+        ...(page.httpStatus !== undefined
+          ? { httpStatus: page.httpStatus }
+          : {}),
+        ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+      };
+    }
     return null;
   }
-  const page = { url: pageResult.url, html: pageResult.html };
   if (isCloudflareChallenge(page.html)) {
     recordPublisherFailure({
       error: 'Publisher returned a bot challenge page',
       retryable: false,
+      permanent: true,
+      reason: 'challenge',
     });
     return null;
   }
+
+  const domHtml = stripDoctypeDeclarations(page.html);
+  if (!domHtml.trim()) return null;
 
   let document: ParsedDocument;
   try {
-    ({ document } = parseHTML(page.html));
-  } catch {
+    ({ document } = parseHTML(domHtml));
+  } catch (error) {
     recordPublisherFailure({
-      error: 'Failed to parse publisher HTML',
+      error: 'Failed to extract full text from publisher',
       retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+      cause: error,
     });
     return null;
   }
 
-  const cleanedHtml = stripHtmlComments(page.html);
+  const removedMatches = stripRemovedElements(document, removeSelector);
+  const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
@@ -1648,7 +1524,12 @@ export async function fetchPublisherArticle(
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl, selectorMatched: true };
+    return {
+      ...selectorParsed,
+      imageUrl,
+      selectorMatched: true,
+      ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),
+    };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1663,11 +1544,18 @@ export async function fetchPublisherArticle(
     recordPublisherFailure({
       error: 'Failed to extract full text from publisher',
       retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
     });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl, selectorMatched: false };
+  return {
+    ...readabilityParsed,
+    imageUrl,
+    selectorMatched: false,
+    ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),
+  };
 }
 
 function extractWithFallback(
@@ -1777,7 +1665,7 @@ async function tryArchiveMirror(
     undefined,
     deadline,
   );
-  if (!searchPage || callbacks.cancelSignal.aborted) {
+  if (!searchPage.ok || callbacks.cancelSignal.aborted) {
     return null;
   }
 
@@ -1842,7 +1730,7 @@ async function tryArchiveMirror(
           snapshotDeadline,
         );
         if (
-          !snapshotPage ||
+          !snapshotPage.ok ||
           snapshotController.signal.aborted ||
           callbacks.cancelSignal.aborted
         ) {
@@ -2036,7 +1924,7 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage) {
+  if (originalPage.ok) {
     return extractFromSnapshotPage(
       originalPage.html,
       originalPage.url,

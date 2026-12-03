@@ -188,31 +188,34 @@ function findRawTextCloseEnd(
   return -1;
 }
 
-function isSelfClosingTagEnd(source: string, searchFrom: number): number {
-  let pos = searchFrom;
+function isSelfClosingTagEnd(
+  source: string,
+  attrStart: number,
+  tagEnd: number,
+): boolean {
+  let pos = tagEnd - 1;
+  while (pos >= attrStart && isAsciiWhitespace(source.charCodeAt(pos))) {
+    pos--;
+  }
+  return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
+}
+
+function findRawTagEnd(source: string, searchFrom: number): number {
   let quote = 0;
-  while (pos < source.length) {
-    const code = source.charCodeAt(pos);
+  for (let i = searchFrom; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
     if (quote !== 0) {
-      if (code === quote) quote = 0;
-      pos++;
-      continue;
-    }
-    if (code === 0x22 || code === 0x27) {
-      quote = code;
-      pos++;
-      continue;
-    }
-    if (code === 0x3e) {
-      let prev = pos - 1;
-      while (prev >= searchFrom && isAsciiWhitespace(source.charCodeAt(prev))) {
-        prev--;
+      if (ch === quote) {
+        quote = 0;
       }
-      return prev >= searchFrom && source.charCodeAt(prev) === 0x2f
-        ? pos + 1
-        : -1;
+      continue;
     }
-    pos++;
+    if (ch === 0x3e) {
+      return i;
+    }
+    if (ch === 0x22 || ch === 0x27) {
+      quote = ch;
+    }
   }
   return -1;
 }
@@ -268,13 +271,17 @@ export function stripHtml(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const selfCloseEnd = isSelfClosingTagEnd(value, lt + 7);
-      if (selfCloseEnd !== -1) {
-        textStart = selfCloseEnd;
+      const tagEnd = findRawTagEnd(value, lt + 7);
+      if (tagEnd === -1) {
+        textStart = value.length;
+        break;
+      }
+      if (isSelfClosingTagEnd(value, lt + 7, tagEnd)) {
+        textStart = tagEnd + 1;
         scanPos = textStart;
         continue;
       }
-      const closeEnd = findRawTextCloseEnd(value, lt + 7, 'script');
+      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'script');
       if (closeEnd === -1) {
         textStart = value.length;
         break;
@@ -290,13 +297,17 @@ export function stripHtml(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const selfCloseEnd = isSelfClosingTagEnd(value, lt + 6);
-      if (selfCloseEnd !== -1) {
-        textStart = selfCloseEnd;
+      const tagEnd = findRawTagEnd(value, lt + 6);
+      if (tagEnd === -1) {
+        textStart = value.length;
+        break;
+      }
+      if (isSelfClosingTagEnd(value, lt + 6, tagEnd)) {
+        textStart = tagEnd + 1;
         scanPos = textStart;
         continue;
       }
-      const closeEnd = findRawTextCloseEnd(value, lt + 6, 'style');
+      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'style');
       if (closeEnd === -1) {
         textStart = value.length;
         break;
@@ -312,7 +323,7 @@ export function stripHtml(value: string): string {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
       const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
-      const tagEnd = value.indexOf('>', gtSearchStart);
+      const tagEnd = findRawTagEnd(value, gtSearchStart);
       if (tagEnd === -1) {
         textStart = value.length;
         break;

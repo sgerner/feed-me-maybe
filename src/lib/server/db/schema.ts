@@ -150,13 +150,13 @@ export const articles = sqliteTable(
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
         ),
-      index('idx_articles_recovery_uncleared_order')
-        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
-      index('idx_articles_feed_recovery_uncleared_order')
-        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),

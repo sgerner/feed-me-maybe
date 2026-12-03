@@ -57,7 +57,7 @@ describe('provider value normalization', () => {
     expect(coerceText({ x: 'ignored', count: 42 })).toBe('');
   });
 
-  it('strips raw comments, scripts, styles, and tags before decoding HTML entities once', async () => {
+  it('strips raw comments, scripts, styles, and tags (including > inside quoted attributes) before decoding HTML entities once', async () => {
     const { stripHtml } = await import('./normalization');
     expect(
       stripHtml(
@@ -82,15 +82,27 @@ describe('provider value normalization', () => {
         '<script src="/bundle.js" /><style href="/theme.css" /><p>Later prose after self-closing tags</p><iframe src="https://example.com"><p>More prose</p>',
       ),
     ).toBe('Later prose after self-closing tags More prose');
+    expect(
+      stripHtml(
+        '<span title="a > b">Alpha</span> <img alt=\'1 > 0\' src="x" /> <script data-expr="x > y">alert(1)</script><style media="(width > 600px)">body > p { color: red; }</style>Beta',
+      ),
+    ).toBe('Alpha Beta');
   });
 
-  it('escapes plain-text summaries and drops incomplete trailing entities within 500 chars', async () => {
+  it('escapes plain-text summaries and drops incomplete trailing entities or lone surrogates within maxLength', async () => {
     const { truncateSummary } = await import('./normalization');
     expect(
       truncateSummary(
         '<p>Compare <code>Vec&lt;String&gt;</code> &amp; <code>a &lt; b &gt; c</code></p>',
       ),
     ).toBe('Compare Vec&lt;String&gt; &amp; a &lt; b &gt; c');
+    expect(
+      stripHtml(
+        truncateSummary(
+          '<p>Use <code>Vec&lt;String&gt;</code> and <code>&lt;Button /&gt;</code>.</p>',
+        ),
+      ),
+    ).toBe('Use Vec<String> and <Button /> .');
 
     const cutInsideAmp = `<p>${'x'.repeat(497)}&amp;tail</p>`;
     const truncatedAmp = truncateSummary(cutInsideAmp);
@@ -104,6 +116,13 @@ describe('provider value normalization', () => {
 
     const exactBoundaryLt = `<p>${'x'.repeat(496)}&lt;T&gt;</p>`;
     expect(truncateSummary(exactBoundaryLt)).toBe(`${'x'.repeat(496)}&lt;`);
+
+    const truncatedEntity = truncateSummary('<p>Alpha &amp; Beta</p>', 9);
+    expect(truncatedEntity).toBe('Alpha');
+    expect(truncatedEntity).not.toMatch(/&[^;]*$/);
+
+    const truncatedSurrogate = truncateSummary('Hello 🦀 world', 7);
+    expect(truncatedSurrogate).toBe('Hello');
   });
 
   it('preserves single-pass entity decoding, valid HTML behavior, and literal angle brackets', () => {
@@ -188,7 +207,13 @@ describe('provider value normalization', () => {
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
-    for (const token of ['<script>', '<style>', '<div a=1 ', '<script a=1 ']) {
+    for (const token of [
+      '<script>',
+      '<style>',
+      '<div a=1 ',
+      '<script a=1 ',
+      '<div title="',
+    ]) {
       const payload = `${marker} ${token.repeat(12000)}`;
       const start = performance.now();
       expect(stripHtml(payload)).toBe(marker);

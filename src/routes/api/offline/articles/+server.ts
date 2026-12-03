@@ -1,26 +1,43 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
-import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
+import {
+  buildOptionalHideReasonExpression,
+  buildRecoveryHideReasonExpression,
+} from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
 const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
+const MAX_TARGETED_IDS = 50;
+const MAX_TARGETED_BODY_CHARS = 512 * 1024;
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'private, no-store, max-age=0',
+  Pragma: 'no-cache',
+  Vary: 'Cookie',
+} as const;
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const hideReasonExpr = buildOptionalHideReasonExpression('a');
-  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
+  const optionalHideReasonExpr = buildOptionalHideReasonExpression('a');
+  const recoveryHideReasonExpr = buildRecoveryHideReasonExpression('a');
+  const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
+  const rejectedExpr =
+    'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
+  const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
-                   (${hideReasonExpr}) AS hide_reason,
+                   a.body_origin,
+                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved, a.saved_at,
+                   a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.category AS feed_category,
@@ -28,10 +45,12 @@ export const GET: RequestHandler = async ({ locals }) => {
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
-      `SELECT ${columns},
+      `SELECT ${baseColumns},
+              (${optionalHideReasonExpr}) AS hide_reason,
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
-                THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+                THEN ${stateChangedExpr}
+                ELSE NULL
               END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
@@ -64,7 +83,8 @@ export const GET: RequestHandler = async ({ locals }) => {
                   a.id DESC
          LIMIT ?
        )
-       SELECT ${columns},
+       SELECT ${baseColumns},
+              NULL AS hide_reason,
               (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
        FROM ranked_unread r
        JOIN articles a ON a.id = r.id
@@ -75,39 +95,146 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  // Stream over idx_articles_recovery_uncleared_order using two co-routine legs
+  // (actionable items first, then hide_on_open fallback) so SQLite stops early
+  // without a full-table TEMP B-TREE sort and loads 30KB bodies only for the top 100 IDs.
   const recoveryArticles = db
     .prepare(
-      `WITH recovery_items AS (
-         SELECT ${columns},
-                COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.saved = 0
-           AND a.cleared_at IS NULL
-           AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+      `WITH top_recovery AS (
+         SELECT id, hide_reason, state_changed_at
+         FROM (
+           SELECT id, hide_reason, state_changed_at
+           FROM (
+             SELECT a.id,
+                    (${recoveryHideReasonExpr}) AS hide_reason,
+                    ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             WHERE a.cleared_at IS NULL
+               AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+               AND a.saved = 0
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           WHERE hide_reason != 'hide_on_open'
+           LIMIT ?
+         )
+         UNION ALL
+         SELECT id, hide_reason, state_changed_at
+         FROM (
+           SELECT id, hide_reason, state_changed_at
+           FROM (
+             SELECT a.id,
+                    (${recoveryHideReasonExpr}) AS hide_reason,
+                    ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             WHERE a.cleared_at IS NULL
+               AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+               AND a.saved = 0
+               AND a.hidden = 1
+               AND COALESCE(a.rejected, 0) = 0
+               AND COALESCE(a.thumbs_down, 0) = 0
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           WHERE hide_reason = 'hide_on_open'
+           LIMIT ?
+         )
+         LIMIT ?
        )
-       SELECT id, feed_id, url, external_url, comments_url, title, author, summary, content,
-              image_url, categories, published_at, fetched_at, read, saved,
-              hidden, rejected, thumbs_up, thumbs_down, cleared_at,
-              hide_reason, state_changed_at, heuristic_score, combined_score,
-              feed_title, feed_url, feed_site_url, feed_category,
-              feed_open_mode, feed_enabled
-       FROM recovery_items
-       ORDER BY CASE WHEN hide_reason != 'hide_on_open' THEN 0 ELSE 1 END ASC,
-                state_changed_at DESC,
-                id DESC
-       LIMIT ?`,
+       SELECT ${baseColumns},
+              r.hide_reason AS hide_reason,
+              r.state_changed_at AS state_changed_at
+       FROM top_recovery r
+       CROSS JOIN articles a ON a.id = r.id
+       CROSS JOIN feeds f ON f.id = a.feed_id`,
     )
-    .all(MAX_BODY_CHARS, RECOVERY_ARTICLE_LIMIT) as OfflineArticle[];
+    .all(
+      RECOVERY_ARTICLE_LIMIT,
+      RECOVERY_ARTICLE_LIMIT,
+      RECOVERY_ARTICLE_LIMIT,
+      MAX_BODY_CHARS,
+    ) as OfflineArticle[];
 
   return Response.json(
     { articles, savedArticles, recoveryArticles },
     {
-      headers: {
-        'Cache-Control': 'private, no-store, max-age=0',
-        Pragma: 'no-cache',
-        Vary: 'Cookie',
-      },
+      headers: NO_STORE_HEADERS,
     },
   );
+};
+
+export const POST: RequestHandler = async ({ locals, request }) => {
+  if (!locals.sessionId) throw error(401, 'Unauthorized');
+
+  const body = await readJsonObject(request);
+  const rawIds = Array.isArray(body?.ids) ? body.ids : [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawIds) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > 128 ||
+      seen.has(entry)
+    ) {
+      continue;
+    }
+    seen.add(entry);
+    ids.push(entry);
+    if (ids.length >= MAX_TARGETED_IDS) break;
+  }
+
+  if (ids.length === 0) {
+    return Response.json({ articles: [] }, { headers: NO_STORE_HEADERS });
+  }
+
+  const db = getDb();
+  const hideReasonExpr = buildOptionalHideReasonExpression('a');
+  const rows = db
+    .prepare(
+      `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
+              substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
+              CASE WHEN length(a.content) <= ? THEN a.content END AS content,
+              a.body_origin,
+              a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
+              a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
+              (${hideReasonExpr}) AS hide_reason,
+              a.heuristic_score, a.combined_score,
+              f.title AS feed_title, f.url AS feed_url,
+              f.site_url AS feed_site_url, f.category AS feed_category,
+              f.open_mode AS feed_open_mode,
+              f.enabled AS feed_enabled,
+              (
+                SELECT CASE
+                  WHEN j.status IN ('queued', 'processing') THEN 'pending'
+                  WHEN j.status = 'failed' THEN 'failed'
+                  ELSE 'idle'
+                END
+                FROM jobs j
+                WHERE j.type = ?
+                  AND CASE WHEN json_valid(j.payload) = 1
+                           THEN json_extract(j.payload, '$.articleId') END = a.id
+                ORDER BY CASE WHEN j.status IN ('processing', 'queued') THEN 0 ELSE 1 END ASC,
+                         COALESCE(j.completed_at, j.created_at) DESC,
+                         j.rowid DESC
+                LIMIT 1
+              ) AS crawl_status
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE a.id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(
+      MAX_TARGETED_BODY_CHARS,
+      ARTICLE_CRAWL_JOB_TYPE,
+      JSON.stringify(ids),
+    ) as Array<
+    OfflineArticle & { crawl_status?: 'pending' | 'failed' | 'idle' | null }
+  >;
+
+  const articles = rows.map((row) => ({
+    ...row,
+    crawl_status: row.crawl_status ?? 'idle',
+  }));
+
+  return Response.json({ articles }, { headers: NO_STORE_HEADERS });
 };

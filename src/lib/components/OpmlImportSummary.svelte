@@ -87,6 +87,14 @@
       </span>
     </p>
 
+    {#if result.warnings && result.warnings.length > 0}
+      <ul class="mt-2 list-disc space-y-1 pl-5 text-warning-200">
+        {#each result.warnings as warn, idx (`${idx}:${warn}`)}
+          <li class="break-words leading-5">{warn}</li>
+        {/each}
+      </ul>
+    {/if}
+
     {#if failedCount > 0}
       <details
         bind:this={detailsEl}

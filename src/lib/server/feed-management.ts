@@ -19,6 +19,7 @@ import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   isClaimableFeedFetchJob,
+  MAX_CONCURRENT_ARTICLE_CRAWLS,
   retryFailedArticleCrawlsForFeed,
   runDueJobs,
   type JobRecord,
@@ -79,7 +80,6 @@ export type FeedFetchLogSummary = {
 type FeedHealthRow = {
   id: string;
   enabled: number | null;
-  fetch_full_text: number | null;
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
@@ -151,7 +151,6 @@ const GROUPED_FEED_HEALTH_SELECT = `
   SELECT
     f.id,
     f.enabled,
-    f.fetch_full_text,
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
@@ -167,9 +166,9 @@ const GROUPED_FEED_HEALTH_SELECT = `
     j.job_max_attempts,
     j.job_scheduled_at,
     j.job_started_at,
-    COALESCE(crawl.crawl_failure_count, 0) AS crawl_failure_count,
-    COALESCE(crawl.crawl_pending_count, 0) AS crawl_pending_count,
-    COALESCE(crawl.last_crawl_error, '') AS last_crawl_error
+    COALESCE(c.crawl_failure_count, 0) AS crawl_failure_count,
+    COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
+    c.last_crawl_error
   FROM feeds f
   LEFT JOIN (
     SELECT
@@ -212,60 +211,56 @@ const GROUPED_FEED_HEALTH_SELECT = `
   LEFT JOIN (
     SELECT
       feed_id,
-      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS crawl_failure_count,
-      SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END) AS crawl_pending_count,
-      MAX(CASE WHEN status = 'failed' AND err_rn = 1 THEN error_message END) AS last_crawl_error
+      COUNT(DISTINCT CASE WHEN status = 'failed' THEN article_id END) AS crawl_failure_count,
+      COUNT(DISTINCT CASE WHEN status IN ('queued', 'processing') THEN article_id END) AS crawl_pending_count,
+      MAX(CASE WHEN err_rn = 1 THEN error_message END) AS last_crawl_error
     FROM (
       SELECT
-        feed_id,
-        status,
-        error_message,
-        ROW_NUMBER() OVER (
-          PARTITION BY feed_id, CASE WHEN status = 'failed' THEN 0 ELSE 1 END
-          ORDER BY sort_ts DESC, created_at DESC, job_rowid DESC
-        ) AS err_rn
-      FROM (
-        SELECT
+        COALESCE(
           a.feed_id,
-          cj.status,
-          cj.error_message,
-          COALESCE(cj.completed_at, cj.started_at, cj.created_at) AS sort_ts,
-          cj.created_at,
-          cj.rowid AS job_rowid,
-          ROW_NUMBER() OVER (
-            PARTITION BY a.id
-            ORDER BY COALESCE(cj.completed_at, cj.started_at, cj.created_at) DESC,
-                     cj.created_at DESC,
-                     cj.rowid DESC
-          ) AS art_rn
-        FROM jobs cj
-        JOIN articles a ON a.id = CASE
-          WHEN json_valid(cj.payload) = 1
-          THEN json_extract(cj.payload, '$.articleId')
-        END
-        WHERE cj.type = 'article_crawl'
-          AND a.cleared_at IS NULL
-          AND (
-            COALESCE(a.hidden, 0) = 0
-            OR COALESCE(a.saved, 0) = 1
-            OR (
-              COALESCE(a.read, 0) = 1
-              AND NOT EXISTS (
-                SELECT 1 FROM user_interactions ix
-                WHERE ix.article_id = a.id
-                  AND ix.interaction_type = 'hide'
-                  AND COALESCE(json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.auto'), 0) = 0
-                  AND json_extract(CASE WHEN json_valid(ix.metadata) THEN ix.metadata ELSE '{}' END, '$.undone_at') IS NULL
-              )
+          CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
+        ) AS feed_id,
+        CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END AS article_id,
+        cj.status,
+        cj.error_message,
+        ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(
+            a.feed_id,
+            CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
+          )
+          ORDER BY
+            CASE WHEN cj.status = 'failed' AND COALESCE(cj.error_message, '') != '' THEN 0 ELSE 1 END,
+            COALESCE(cj.completed_at, cj.created_at) DESC,
+            cj.id DESC
+        ) AS err_rn
+      FROM jobs cj
+      LEFT JOIN articles a
+        ON a.id = CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END
+      WHERE cj.type = 'article_crawl'
+        AND (
+          cj.status IN ('queued', 'processing')
+          OR (
+            cj.status = 'failed'
+            AND a.id IS NOT NULL
+            AND COALESCE(a.read, 0) = 0
+            AND COALESCE(a.hidden, 0) = 0
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+            AND a.cleared_at IS NULL
+            AND COALESCE(a.body_origin, 'empty') != 'crawled'
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs active
+              WHERE active.type = 'article_crawl'
+                AND active.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(active.payload) = 1
+                         THEN json_extract(active.payload, '$.articleId') END = a.id
             )
           )
-          AND COALESCE(a.rejected, 0) = 0
-          AND COALESCE(a.thumbs_down, 0) = 0
-      )
-      WHERE art_rn = 1
+        )
     )
+    WHERE feed_id IS NOT NULL
     GROUP BY feed_id
-  ) crawl ON crawl.feed_id = f.id
+  ) c ON c.feed_id = f.id
 `;
 
 function buildFeedHealthFromRow(
@@ -319,16 +314,6 @@ function buildFeedHealthFromRow(
   else if (stale) status = 'stale';
   else status = 'healthy';
 
-  const fullTextActive = Boolean(feed.enabled && feed.fetch_full_text);
-  const crawlFailureCount = fullTextActive
-    ? Number(feed.crawl_failure_count || 0)
-    : 0;
-  const crawlPendingCount = fullTextActive
-    ? Number(feed.crawl_pending_count || 0)
-    : 0;
-  const lastCrawlError =
-    fullTextActive && crawlFailureCount > 0 ? feed.last_crawl_error || '' : '';
-
   return {
     feedId: feed.id,
     status,
@@ -352,11 +337,77 @@ function buildFeedHealthFromRow(
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt: feed.last_success_at ?? null,
     lastError: feed.last_error || '',
-    crawlFailureCount,
-    crawlPendingCount,
-    lastCrawlError,
+    crawlFailureCount: Number(feed.crawl_failure_count || 0),
+    crawlPendingCount: Number(feed.crawl_pending_count || 0),
+    lastCrawlError: feed.last_crawl_error || '',
     activeJob,
   };
+}
+
+export function reconcileFeedFetchStatus(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  return db
+    .prepare(
+      `
+        UPDATE feeds
+        SET last_fetch_status = CASE
+              WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+              WHEN last_fetch_at IS NULL THEN 'never'
+              ELSE COALESCE(
+                (
+                  SELECT l.status FROM feed_fetch_logs l
+                  WHERE l.feed_id = feeds.id
+                    AND l.status IN ('success', 'error')
+                  ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
+                  LIMIT 1
+                ),
+                'success'
+              )
+            END,
+            updated_at = ?
+        WHERE id IN (${placeholders})
+          AND last_fetch_status IN ('pending', 'fetching')
+          AND NOT EXISTS (
+            SELECT 1 FROM feed_fetch_logs l
+            WHERE l.feed_id = feeds.id
+              AND l.status IN ('pending', 'fetching')
+          )
+      `,
+    )
+    .run(now, ...uniqueIds).changes;
+}
+
+export function cancelActiveFetchLogsForFeeds(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const canceled = db
+    .prepare(
+      `
+        UPDATE feed_fetch_logs
+        SET status = 'canceled',
+            completed_at = COALESCE(completed_at, ?)
+        WHERE feed_id IN (${placeholders})
+          AND status IN ('pending', 'fetching')
+      `,
+    )
+    .run(now, ...uniqueIds).changes;
+  reconcileFeedFetchStatus(uniqueIds, now, db);
+  return canceled;
 }
 
 export function getFeedHealth(
@@ -390,7 +441,7 @@ export function getLatestFeedFetchLog(
                error_message, started_at, completed_at, created_at
         FROM feed_fetch_logs
         WHERE feed_id = ?
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, rowid DESC
         LIMIT 1
       `,
     )
@@ -527,10 +578,11 @@ export function getFeedExists(feedId: string): { id: string } | undefined {
     { id: string } | undefined;
 }
 
-export async function parseRefreshOptions(
-  request?: Request,
-): Promise<{ force: boolean; retryCrawls: boolean }> {
-  const body = request ? await readJsonObject(request) : null;
+export async function parseRefreshOptions(request: Request): Promise<{
+  force: boolean;
+  retryCrawls: boolean;
+}> {
+  const body = await readJsonObject(request);
   return {
     force: body?.force !== false,
     retryCrawls: body?.retryCrawls === true,
@@ -540,29 +592,46 @@ export async function parseRefreshOptions(
 export async function parseRefreshForceFlag(
   request: Request,
 ): Promise<boolean> {
-  const options = await parseRefreshOptions(request);
-  return options.force;
+  return (await parseRefreshOptions(request)).force;
 }
 
 export function dispatchFeedCrawlRetry(
   feedId: string,
-  _options: { path?: string } = {},
+  options: { path?: string } = {},
 ): {
   success: true;
-  retriedCrawls: number;
   queued: boolean;
+  retriedCrawls: number;
+  job: null;
+  fetch: FeedFetchLogSummary | null;
   health: FeedHealth | null;
 } {
-  const now = Date.now();
-  const retriedCrawls = retryFailedArticleCrawlsForFeed(feedId, { now });
+  const retriedCrawls = retryFailedArticleCrawlsForFeed(feedId);
   if (retriedCrawls > 0) {
+    void runDueJobs({
+      maxJobs: Math.min(retriedCrawls, MAX_CONCURRENT_ARTICLE_CRAWLS),
+    })
+      .catch((error) => {
+        recordAppError({
+          source: 'api.feed.crawl-retry.worker',
+          error,
+          details: { feedId, retriedCrawls },
+          path: options.path || `/api/feeds/${feedId}/refresh`,
+          method: 'POST',
+        });
+      })
+      .finally(() => scheduleNextPoll());
+  } else {
     wakePoller();
   }
+
   return {
     success: true,
-    retriedCrawls,
     queued: retriedCrawls > 0,
-    health: getFeedHealth(feedId, now),
+    retriedCrawls,
+    job: null,
+    fetch: getLatestFeedFetchLog(feedId),
+    health: getFeedHealth(feedId),
   };
 }
 

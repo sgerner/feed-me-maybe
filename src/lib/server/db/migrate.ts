@@ -825,7 +825,7 @@ const migrations: Migration[] = [
                 AND json_valid(j.payload) = 1
                 AND json_extract(j.payload, '$.articleId') = articles.id
                 AND json_valid(j.result) = 1
-                AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
             )
             THEN 'crawled'
             WHEN content_source IN ('extracted', 'crawled') THEN 'crawled'
@@ -886,7 +886,7 @@ const migrations: Migration[] = [
               AND json_valid(j.payload) = 1
               AND json_extract(j.payload, '$.articleId') = articles.id
               AND json_valid(j.result) = 1
-              AND COALESCE(json_extract(j.result, '$.upgraded'), 0) = 1
+              AND json_extract(j.result, '$.upgraded') = 1
           )
           THEN 'crawled'
           WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
@@ -973,6 +973,11 @@ const migrations: Migration[] = [
           ELSE 'full'
         END
         WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled');
+
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
       `);
     },
   },
@@ -991,9 +996,6 @@ function runVersionedMigrations(): void {
   const db = getDb();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)',
-  ).run();
-  db.prepare(
-    "DELETE FROM schema_migrations WHERE name = 'rebuild_fts_preserved_escaped_code' AND version = 16",
   ).run();
   db.prepare(
     "DELETE FROM schema_migrations WHERE name = 'article_body_origin_provenance' AND version != 17",
@@ -1043,9 +1045,9 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
   ).run();
@@ -1188,10 +1190,10 @@ export function initializeDatabase(): void {
         AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',
