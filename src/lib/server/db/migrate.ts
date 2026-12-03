@@ -782,6 +782,34 @@ const migrations: Migration[] = [
   },
   {
     version: 16,
+    name: 'recovery_visibility_and_uncleared_indexes',
+    apply: (db) => {
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+          ON user_interactions (article_id, timestamp DESC)
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND (
+              interaction_type != 'hide'
+              OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+            )
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
+          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+      `);
+    },
+  },
+  {
+    version: 17,
     name: 'article_body_origin_provenance',
     apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
@@ -819,21 +847,11 @@ const migrations: Migration[] = [
           ELSE 'full'
         END
         WHERE COALESCE(body_origin, '') = '';
-      `);
-    },
-  },
-  {
-    version: 17,
-    name: 'rebuild_fts_preserved_escaped_code',
-    apply: (db) => {
-      db.exec(`
-        DELETE FROM article_search;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a JOIN feeds f ON f.id = a.feed_id;
+
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
       `);
     },
   },
@@ -1023,6 +1041,30 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_user_interactions_type_article ON user_interactions(interaction_type, article_id)',
+  ).run();
+  const safeInteractionMeta =
+    "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_active
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_visibility_manual
+      ON user_interactions (article_id, timestamp DESC)
+      WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeInteractionMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeInteractionMeta}, '$.undone_at'), 0) = 0`,
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',

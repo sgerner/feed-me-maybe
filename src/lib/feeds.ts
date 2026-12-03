@@ -35,6 +35,7 @@ export type UpdatedOpmlFeed = {
   id: string;
   enabled: boolean;
   title: string | null;
+  category?: string;
   openMode: string | null;
 };
 
@@ -86,6 +87,7 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
       id?: unknown;
       enabled?: unknown;
       title?: unknown;
+      category?: unknown;
       openMode?: unknown;
     };
     if (typeof candidate.id !== 'string' || !candidate.id) continue;
@@ -93,6 +95,9 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
       id: candidate.id,
       enabled: Boolean(candidate.enabled),
       title: typeof candidate.title === 'string' ? candidate.title : null,
+      ...(typeof candidate.category === 'string'
+        ? { category: candidate.category }
+        : {}),
       openMode:
         typeof candidate.openMode === 'string' ? candidate.openMode : null,
     });
@@ -149,6 +154,7 @@ export async function reconcileOpmlOfflineCache(
       type: 'update',
       enabled: feed.enabled,
       title: feed.title,
+      ...(feed.category !== undefined ? { category: feed.category } : {}),
       openMode: feed.openMode,
     }).catch(() => undefined);
   }
