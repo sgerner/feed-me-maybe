@@ -11,6 +11,10 @@ import {
   getEffectivePollIntervalMins,
   getGlobalPollIntervalMins,
 } from '#lib/server/feed-management.ts';
+import {
+  getLatestRankingFeedbackTimestamp,
+  getRankingFeedbackRevision,
+} from '#lib/server/ranking-freshness.ts';
 
 export const FEED_FETCH_JOB_TYPE = 'feed_fetch';
 export const ARTICLE_CRAWL_JOB_TYPE = 'article_crawl';
@@ -1187,6 +1191,9 @@ export function enqueueJevBackfill(
     const batchSize = Math.min(limit, remainingCapacity);
     if (batchSize === 0) return 0;
 
+    const feedbackRevision = getRankingFeedbackRevision(db);
+    const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
+
     const candidates = db
       .prepare(
         `SELECT a.id, a.feed_id,
@@ -1235,7 +1242,20 @@ export function enqueueJevBackfill(
                  j.status IN ('queued', 'processing')
                  OR (j.status = 'completed'
                      AND CASE WHEN json_valid(j.payload) = 1
-                              THEN json_extract(j.payload, '$.backfill') END = 1)
+                              THEN json_extract(j.payload, '$.backfill') END = 1
+                     AND (
+                       ? IS NULL
+                       OR COALESCE(j.completed_at, j.created_at, 0) > ?
+                       OR (
+                         COALESCE(j.completed_at, j.created_at, 0) = ?
+                         AND CASE WHEN json_valid(j.result) = 1
+                                  THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
+                                  ELSE -1 END >= ?
+                         AND CASE WHEN json_valid(j.result) = 1
+                                  THEN CAST(COALESCE(json_extract(j.result, '$.feedbackTimestamp'), -1) AS INTEGER)
+                                  ELSE -1 END >= ?
+                       )
+                     ))
                  OR (j.status = 'failed'
                      AND (
                        CASE WHEN json_valid(j.payload) = 1
@@ -1250,6 +1270,11 @@ export function enqueueJevBackfill(
       .all(
         now - FAILED_JEV_BACKFILL_COOLDOWN_MS,
         aiProcessingEnabled ? 1 : 0,
+        latestFeedbackAt,
+        latestFeedbackAt,
+        latestFeedbackAt,
+        feedbackRevision,
+        latestFeedbackAt,
         now - FAILED_JEV_BACKFILL_COOLDOWN_MS,
         batchSize,
       ) as Array<{
@@ -2315,7 +2340,10 @@ async function executeJob(
       articleId,
       processed: true,
       ...(telemetry && typeof telemetry === 'object' ? telemetry : {}),
-      ...(feedbackState ?? {}),
+      ...(feedbackState ?? {
+        feedbackRevision: getRankingFeedbackRevision(),
+        feedbackTimestamp: getLatestRankingFeedbackTimestamp() ?? 0,
+      }),
     };
   }
 

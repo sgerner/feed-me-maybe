@@ -736,4 +736,125 @@ describe('parseOpml', () => {
       },
     ]);
   });
+
+  it('runs full resume reconciliation when OPML re-enables a paused subscription', async () => {
+    const { recordInteraction } = await import('./interactions');
+    const { encrypt } = await import('./ai/crypto');
+    const { JEV_PROCESS_JOB_TYPE } = await import('./feed/job-queue');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 60_000;
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-test-opml-resume' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+        (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('cfg-opml-resume', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+    ).run(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('opml-pref-train', 'https://opml-train.example/rss', 'Train Feed', 1, 0, ?, ?),
+              ('opml-paused-reconcile', 'https://opml-paused.example/rss', 'Paused Reconcile Feed', 0, 1, ?, ?)`,
+    ).run(t0, t0, t0, t0);
+
+    const longProse =
+      'Comprehensive systems engineering article summary with plenty of prose for AI enrichment.';
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, read, saved, hidden, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('opml-paused-disliked', 'opml-paused-reconcile', 'https://opml-paused.example/1', 'Crypto Token Hype Launch', ?, ?, '["crypto_hype"]', 0, 0, 0, NULL, NULL, NULL, 50, NULL, ?, ?, ?),
+        ('opml-paused-visible', 'opml-paused-reconcile', 'https://opml-paused.example/2', 'Distributed Consensus Design', ?, ?, '["distributed_systems"]', 0, 0, 0, 0.88, ?, ?, 50, 77, ?, ?, ?)`,
+    ).run(
+      longProse,
+      `<p>${longProse}</p>`,
+      now - 1_000,
+      t0,
+      t0,
+      longProse,
+      `<p>${longProse}</p>`,
+      t0,
+      t0,
+      now - 2_000,
+      t0,
+      t0,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('opml-done-jev', ?, 'completed', ?, '{"processed":true}', 1, 4, ?, ?)`,
+    ).run(
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'opml-paused-visible',
+        feedId: 'opml-paused-reconcile',
+        backfill: true,
+      }),
+      t0,
+      t0,
+    );
+
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'opml-pref-train', ?, ?, 'Token launch spam', '["crypto_hype"]', ?, ?, ?)`,
+      ).run(
+        `opml-train-neg-${i}`,
+        `https://opml-train.example/${i}`,
+        `Crypto Token Hype ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`opml-train-neg-${i}`, 'thumbs_down');
+    }
+
+    const result = importOpml(
+      `<outline text="Paused Reconcile Feed" type="rss" xmlUrl="https://opml-paused.example/rss" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>`,
+    );
+    expect(result).toEqual({ imported: 1, errors: [] });
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('opml-paused-disliked'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('opml-paused-visible'),
+    ).toEqual({ jev_score: null, combined_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('opml-paused-visible'),
+    ).toEqual({ article_id: 'opml-paused-visible' });
+
+    const queuedTypes = (
+      db
+        .prepare(
+          `SELECT type FROM jobs
+           WHERE status = 'queued'
+             AND (
+               json_extract(payload, '$.feedId') = 'opml-paused-reconcile'
+               OR json_extract(payload, '$.articleId') = 'opml-paused-visible'
+             )
+           ORDER BY type`,
+        )
+        .all() as Array<{ type: string }>
+    ).map((r) => r.type);
+    expect(queuedTypes).toEqual(['ai_process', 'article_crawl', 'feed_fetch']);
+
+    db.prepare(
+      "UPDATE app_settings SET value = 'false' WHERE key = 'ai_enabled'",
+    ).run();
+  });
 });

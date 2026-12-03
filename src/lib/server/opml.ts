@@ -7,6 +7,7 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
 } from './feed/job-queue';
+import { reconcileResumedFeeds } from './feed/resume';
 import {
   findExistingRedditFeedId,
   normalizeFeedUrl,
@@ -274,6 +275,7 @@ export function importOpml(xml: string): {
   const db = getDb();
   const outlines = parseOpml(xml);
   const changedFeedIds = new Set<string>();
+  const needsResumeReconcile = new Set<string>();
   let shouldWakePoller = false;
   const errors: string[] = [];
   const importTx = db.transaction(() => {
@@ -309,7 +311,12 @@ export function importOpml(xml: string): {
               )
               .get(existingId) as ExistingOpmlFeedRow | undefined;
             if (!existing) {
-              return { feedId: null, wakePoller: false };
+              return {
+                feedId: null,
+                wakePoller: false,
+                reEnabled: false,
+                disabledNow: false,
+              };
             }
 
             const isFullFmmOutline =
@@ -500,7 +507,12 @@ export function importOpml(xml: string): {
             }
 
             if (updates.length === 0) {
-              return { feedId: null, wakePoller: false };
+              return {
+                feedId: null,
+                wakePoller: false,
+                reEnabled: false,
+                disabledNow: false,
+              };
             }
 
             const reEnabled = !existingEnabled && Boolean(nextEnabled);
@@ -524,7 +536,12 @@ export function importOpml(xml: string): {
               .prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`)
               .run(...values);
             if (!result.changes) {
-              return { feedId: null, wakePoller: false };
+              return {
+                feedId: null,
+                wakePoller: false,
+                reEnabled: false,
+                disabledNow: false,
+              };
             }
 
             if (disabledNow) {
@@ -535,11 +552,16 @@ export function importOpml(xml: string): {
 
             const needsPollerWake =
               (useProxyChanged || reEnabled) && Boolean(nextEnabled);
-            if (needsPollerWake) {
+            if (useProxyChanged && !reEnabled && Boolean(nextEnabled)) {
               enqueueFeedFetch(existing.id, { force: true, now });
             }
 
-            return { feedId: existing.id, wakePoller: needsPollerWake };
+            return {
+              feedId: existing.id,
+              wakePoller: needsPollerWake,
+              reEnabled,
+              disabledNow,
+            };
           }
 
           const id = crypto.randomUUID();
@@ -603,16 +625,31 @@ export function importOpml(xml: string): {
           if (enabled) {
             enqueueFeedFetch(id, { now });
           }
-          return { feedId: id, wakePoller: Boolean(enabled) };
+          return {
+            feedId: id,
+            wakePoller: Boolean(enabled),
+            reEnabled: false,
+            disabledNow: false,
+          };
         })();
         if (outcome.feedId) {
           changedFeedIds.add(outcome.feedId);
+          if (outcome.disabledNow) {
+            needsResumeReconcile.delete(outcome.feedId);
+          } else if (outcome.reEnabled) {
+            needsResumeReconcile.add(outcome.feedId);
+          }
           if (outcome.wakePoller) shouldWakePoller = true;
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         errors.push(`Error importing ${outline.xmlUrl}: ${message}`);
       }
+    }
+
+    if (needsResumeReconcile.size > 0) {
+      reconcileResumedFeeds([...needsResumeReconcile], { now: Date.now(), db });
+      shouldWakePoller = true;
     }
   });
   importTx();
