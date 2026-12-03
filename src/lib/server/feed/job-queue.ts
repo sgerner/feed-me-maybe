@@ -2713,7 +2713,9 @@ function failOrRetryJob(
             UPDATE webhook_deliveries
             SET status = 'failed', attempts = ?, response_status = ?,
                 duration_ms = COALESCE(?, duration_ms), error_message = ?,
-                next_retry_at = NULL, completed_at = ?, updated_at = ?
+                next_retry_at = NULL,
+                completed_at = MAX(COALESCE(completed_at, 0), ?),
+                updated_at = MAX(updated_at, ?)
             WHERE id = ?
               AND (job_id IS NULL OR job_id = ?)
               AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))
@@ -2910,7 +2912,8 @@ function failOrRetryJob(
           UPDATE webhook_deliveries
           SET status = 'retrying', attempts = ?, response_status = ?,
               duration_ms = COALESCE(?, duration_ms), error_message = ?,
-              next_retry_at = ?, completed_at = NULL, updated_at = ?
+              next_retry_at = ?, completed_at = NULL,
+              updated_at = MAX(updated_at, ?)
           WHERE id = ?
             AND (job_id IS NULL OR job_id = ?)
             AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))

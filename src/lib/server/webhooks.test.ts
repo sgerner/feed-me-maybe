@@ -1655,6 +1655,151 @@ describe('Webhooks', () => {
         disabledDeliveryId,
       ]);
 
+      // 3. Disabling a webhook while a non-replay retry is queued fails the retry
+      // without sending an extra HTTP attempt or inflating attempts, while manual
+      // replay still succeeds with the same deliveryId.
+      await updateWebhook(hookId, { enabled: true });
+      fetchMock.mockResolvedValueOnce(
+        new Response('Upstream Retry Needed', { status: 503 }),
+      );
+      const retryingDispatch = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000300000,
+        payload: {
+          article: {
+            id: 'disabled-mid-retry-art',
+            title: 'Disabled Mid Retry Story',
+            url: 'https://example.com/disabled-mid-retry',
+          },
+        },
+      });
+      const midRetryDeliveryId = retryingDispatch.deliveryIds[0]!;
+      const midRetryBeforeDisable = db
+        .prepare(
+          'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(midRetryDeliveryId) as {
+        status: string;
+        attempts: number;
+        next_retry_at: number;
+      };
+      expect(midRetryBeforeDisable).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+      });
+
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await runDueJobs({
+        now: midRetryBeforeDisable.next_retry_at + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(midRetryDeliveryId),
+      ).toEqual({
+        status: 'failed',
+        attempts: 1,
+        error_message: 'Webhook disabled',
+        next_retry_at: null,
+      });
+
+      fetchMock.mockImplementationOnce(
+        async (_input: string | URL, init?: RequestInit) => {
+          expect(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery'),
+          ).toBe(midRetryDeliveryId);
+          return new Response('Delivered On Manual Replay While Disabled', {
+            status: 200,
+          });
+        },
+      );
+      const recoveredMidRetry = await replayWebhookDelivery(
+        hookId,
+        midRetryDeliveryId,
+      );
+      expect(recoveredMidRetry).toMatchObject({
+        id: midRetryDeliveryId,
+        status: 'delivered',
+        attempts: 1,
+        response_status: 200,
+      });
+
+      // 4. Replaying an older delivery after a newer 200 test ping reflects the
+      // replay's failure and recovery in last_error / last_failure without leaking
+      // to a sibling hook on the same origin.
+      const siblingHookId = await createWebhook(
+        'Same Origin Healthy Sibling',
+        `${WEBHOOK_URL}/sibling`,
+        ['article.manual_save'],
+      );
+      await updateWebhook(hookId, { enabled: true });
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Initial Failure', { status: 500 }),
+      );
+      const olderDispatch = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000400000,
+        payload: {
+          article: {
+            id: 'older-replay-diag-art',
+            title: 'Older Replay Diagnostic Story',
+            url: 'https://example.com/older-replay-diag',
+          },
+        },
+      });
+      const olderDeliveryId = olderDispatch.deliveryIds[0]!;
+
+      // Newer test ping succeeds, clearing last_error while olderDeliveryId remains earlier in created_at order.
+      fetchMock.mockResolvedValueOnce(new Response('Pong', { status: 200 }));
+      expect((await testWebhook(hookId)).ok).toBe(true);
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      // Replaying the older delivery fails permanently (400): last_error must surface this replay failure!
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Payload', {
+          status: 400,
+          statusText: 'Bad Request',
+        }),
+      );
+      const failedOlderReplay = await replayWebhookDelivery(
+        hookId,
+        olderDeliveryId,
+      );
+      expect(failedOlderReplay).toMatchObject({
+        id: olderDeliveryId,
+        status: 'failed',
+        response_status: 400,
+      });
+      const afterFailedOlderReplay = getWebhooks();
+      expect(afterFailedOlderReplay.find((h) => h.id === hookId)).toMatchObject(
+        {
+          last_error: 'HTTP 400: Bad Request',
+          last_failure: {
+            message: 'HTTP 400: Bad Request',
+            event: 'article.manual_save',
+          },
+        },
+      );
+      expect(
+        afterFailedOlderReplay.find((h) => h.id === siblingHookId)?.last_error,
+      ).toBeNull();
+
+      // Replaying the older delivery again with 200 clears last_error cleanly.
+      fetchMock.mockResolvedValueOnce(new Response('Fixed', { status: 200 }));
+      const recoveredOlderReplay = await replayWebhookDelivery(
+        hookId,
+        olderDeliveryId,
+      );
+      expect(recoveredOlderReplay.status).toBe('delivered');
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      deleteWebhook(siblingHookId);
       deleteWebhook(hookId);
     } finally {
       errorLog.mockRestore();

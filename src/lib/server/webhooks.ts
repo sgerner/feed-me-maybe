@@ -657,6 +657,29 @@ function toDeliverySummary(row: RawWebhookDeliveryRow): WebhookDeliverySummary {
   };
 }
 
+function readMaxWebhookDeliveryUpdatedAt(
+  db: ReturnType<typeof getDb>,
+  webhookId: string,
+): number {
+  const maxUpdatedAt = db
+    .prepare(
+      'SELECT MAX(updated_at) FROM webhook_deliveries WHERE webhook_id = ?',
+    )
+    .pluck()
+    .get(webhookId) as number | null | undefined;
+  return typeof maxUpdatedAt === 'number' && Number.isFinite(maxUpdatedAt)
+    ? maxUpdatedAt
+    : 0;
+}
+
+function nextWebhookActivityTimestamp(
+  db: ReturnType<typeof getDb>,
+  webhookId: string,
+  floor = Date.now(),
+): number {
+  return Math.max(floor, readMaxWebhookDeliveryUpdatedAt(db, webhookId) + 1);
+}
+
 export type EnqueueWebhookEventResult = {
   queued: number;
   failed: number;
@@ -721,6 +744,7 @@ export function enqueueWebhookEvent(
           continue;
         }
         const deliveryId = crypto.randomUUID();
+        const activityAt = nextWebhookActivityTimestamp(db, hook.id, now);
         const unreadableError = getUnreadableCredentialError(hook);
         if (unreadableError) {
           insertFailedDelivery.run(
@@ -730,9 +754,9 @@ export function enqueueWebhookEvent(
             serializedPayload,
             DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
             unreadableError,
+            activityAt,
             now,
-            now,
-            now,
+            activityAt,
           );
           blockedFailures.push({
             webhookId: hook.id,
@@ -751,7 +775,7 @@ export function enqueueWebhookEvent(
           serializedPayload,
           DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
           now,
-          now,
+          activityAt,
         );
         const job = enqueueWebhookDelivery(deliveryId, hook.id, {
           now,
@@ -973,25 +997,34 @@ export async function executeWebhookDeliveryJob(
         const disabledUpdate = db
           .prepare(
             `UPDATE webhook_deliveries
-             SET status = 'failed', attempts = ?, error_message = 'Webhook disabled',
-                 next_retry_at = NULL, completed_at = ?, updated_at = ?
+             SET status = 'failed', error_message = 'Webhook disabled',
+                 next_retry_at = NULL,
+                 completed_at = MAX(COALESCE(completed_at, 0), ?),
+                 updated_at = MAX(updated_at, ?)
              WHERE id = ?
                AND (job_id IS NULL OR job_id = ?)
-               AND status IN ('queued', 'retrying', 'processing')`,
+               AND (
+                 status IN ('queued', 'retrying')
+                 OR (status = 'processing' AND attempts <= ?)
+               )`,
           )
-          .run(job.attempts, now, now, deliveryId, job.id);
+          .run(now, now, deliveryId, job.id, job.attempts);
         return disabledUpdate.changes === 1 ? 'disabled' : 'superseded';
       }
 
       const claimUpdate = db
         .prepare(
           `UPDATE webhook_deliveries
-           SET status = 'processing', attempts = ?, job_id = ?, updated_at = ?
+           SET status = 'processing', attempts = ?, job_id = ?,
+               updated_at = MAX(updated_at, ?)
            WHERE id = ?
              AND (job_id IS NULL OR job_id = ?)
-             AND status IN ('queued', 'retrying', 'processing')`,
+             AND (
+               status IN ('queued', 'retrying')
+               OR (status = 'processing' AND attempts <= ?)
+             )`,
         )
-        .run(job.attempts, job.id, now, deliveryId, job.id);
+        .run(job.attempts, job.id, now, deliveryId, job.id, job.attempts);
       return claimUpdate.changes === 1 ? 'claimed' : 'superseded';
     })
     .immediate();
@@ -1014,7 +1047,7 @@ export async function executeWebhookDeliveryJob(
 
   try {
     const outcome = await sendWebhook(hook, parsedEvent, delivery.id);
-    const completedAt = Date.now();
+    const completedAt = Math.max(now, Date.now());
     const settled = db
       .transaction((): boolean => {
         if (!isActiveJobAttempt(job, db)) {
@@ -1025,7 +1058,8 @@ export async function executeWebhookDeliveryJob(
             `UPDATE webhook_deliveries
              SET status = 'delivered', attempts = ?, response_status = ?,
                  duration_ms = ?, error_message = '', next_retry_at = NULL,
-                 completed_at = ?, updated_at = ?
+                 completed_at = MAX(updated_at, ?),
+                 updated_at = MAX(updated_at, ?)
              WHERE id = ?
                AND job_id = ?
                AND status = 'processing'
@@ -1114,6 +1148,7 @@ export async function replayWebhookDelivery(
   }
 
   const now = Date.now();
+  const activityAt = nextWebhookActivityTimestamp(db, webhookId, now);
   const unreadableError = getUnreadableCredentialError(hook);
   if (unreadableError) {
     db.transaction(() => {
@@ -1127,7 +1162,7 @@ export async function replayWebhookDelivery(
              response_status = NULL, duration_ms = 0, error_message = ?,
              next_retry_at = NULL, completed_at = ?, updated_at = ?
          WHERE id = ?`,
-      ).run(unreadableError, now, now, deliveryId);
+      ).run(unreadableError, activityAt, activityAt, deliveryId);
     }).immediate();
 
     recordWebhookDiagnosticFailure({
@@ -1164,7 +1199,12 @@ export async function replayWebhookDelivery(
              error_message = '', next_retry_at = NULL, completed_at = NULL,
              updated_at = ?
          WHERE id = ?`,
-      ).run(DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS, job.id, now, deliveryId);
+      ).run(
+        DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
+        job.id,
+        activityAt,
+        deliveryId,
+      );
       return job.id;
     })
     .immediate();
@@ -1191,6 +1231,7 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
   }
 
   const startedAt = Date.now();
+  const activityAt = nextWebhookActivityTimestamp(db, hook.id, startedAt);
   const deliveryId = crypto.randomUUID();
   const event: WebhookEvent = {
     type: 'webhook.test',
@@ -1217,9 +1258,9 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
       hook.id,
       JSON.stringify(event),
       unreadableError,
+      activityAt,
       startedAt,
-      startedAt,
-      startedAt,
+      activityAt,
     );
     recordWebhookDiagnosticFailure({
       webhookId: hook.id,
@@ -1241,7 +1282,7 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
 
   try {
     const { status, durationMs } = await sendWebhook(hook, event, deliveryId);
-    const completedAt = Date.now();
+    const completedAt = Math.max(activityAt, Date.now());
     db.prepare(
       `INSERT INTO webhook_deliveries (
         id, webhook_id, job_id, event_type, payload, status,
@@ -1269,8 +1310,9 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
       error: null,
     };
   } catch (err: any) {
-    const completedAt = Date.now();
-    const durationMs = Math.max(0, completedAt - startedAt);
+    const wallCompletedAt = Date.now();
+    const completedAt = Math.max(activityAt, wallCompletedAt);
+    const durationMs = Math.max(0, wallCompletedAt - startedAt);
     const status = typeof err?.status === 'number' ? err.status : null;
     const errorMessage =
       err instanceof Error ? err.message : 'Webhook test failed';
@@ -1349,11 +1391,26 @@ export function getWebhooks(): PublicWebhookRow[] {
   }>;
 
   const deliveriesByHookId = new Map<string, WebhookDeliverySummary[]>();
+  const latestActivityByHookId = new Map<
+    string,
+    WebhookDeliverySummary | null
+  >();
+  const failedCountByHookId = new Map<string, number>();
   const selectDeliveries = db.prepare(
     `SELECT * FROM webhook_deliveries
      WHERE webhook_id = ?
      ORDER BY created_at DESC, rowid DESC
      LIMIT ?`,
+  );
+  const selectLatestActivityDelivery = db.prepare(
+    `SELECT * FROM webhook_deliveries
+     WHERE webhook_id = ?
+     ORDER BY updated_at DESC, created_at DESC, rowid DESC
+     LIMIT 1`,
+  );
+  const countFailedDeliveries = db.prepare(
+    `SELECT COUNT(*) FROM webhook_deliveries
+     WHERE webhook_id = ? AND status IN ('failed', 'retrying')`,
   );
   for (const hook of hooks) {
     const rows = selectDeliveries.all(
@@ -1361,6 +1418,15 @@ export function getWebhooks(): PublicWebhookRow[] {
       RECENT_DELIVERIES_PER_WEBHOOK,
     ) as RawWebhookDeliveryRow[];
     deliveriesByHookId.set(hook.id, rows.map(toDeliverySummary));
+    const latestRow = selectLatestActivityDelivery.get(hook.id) as
+      RawWebhookDeliveryRow | undefined;
+    latestActivityByHookId.set(
+      hook.id,
+      latestRow ? toDeliverySummary(latestRow) : null,
+    );
+    const failedCount = countFailedDeliveries.pluck().get(hook.id) as
+      number | undefined;
+    failedCountByHookId.set(hook.id, Number(failedCount ?? 0));
   }
 
   const errorRows = db
@@ -1434,7 +1500,7 @@ export function getWebhooks(): PublicWebhookRow[] {
       hasStoredHeaders && isHeadersUnreadable(rawHeaders);
 
     const deliveries = deliveriesByHookId.get(hook.id) || [];
-    const latestDelivery = deliveries[0] || null;
+    const latestDelivery = latestActivityByHookId.get(hook.id) || null;
     const target = logSafeWebhookTarget(hook.url);
     const legacyFailure =
       webhookIdsByTarget.get(target)?.length === 1
@@ -1504,9 +1570,7 @@ export function getWebhooks(): PublicWebhookRow[] {
         }
       : activeFailure;
 
-    const failedDeliveriesCount = deliveries.filter(
-      (item) => item.status === 'failed' || item.status === 'retrying',
-    ).length;
+    const failedDeliveriesCount = failedCountByHookId.get(hook.id) ?? 0;
 
     return {
       ...hook,
@@ -1648,8 +1712,12 @@ export async function updateWebhook(
 
   if (sets.length === 0) return;
 
+  const updatedAt = Math.max(
+    Date.now(),
+    readMaxWebhookDeliveryUpdatedAt(db, id),
+  );
   sets.push('updated_at = ?');
-  params.push(Date.now());
+  params.push(updatedAt);
 
   params.push(id);
   const canClearErrors =
