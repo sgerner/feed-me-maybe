@@ -1,3 +1,4 @@
+import { parseHTML } from 'linkedom';
 import { describe, expect, it, vi } from 'vitest';
 import {
   canSwipeCardLeft,
@@ -5,7 +6,9 @@ import {
   closeOpenOverflowMenus,
   DEFAULT_OVERFLOW_MENU_HEIGHT,
   getCardSwipeIndicator,
+  isWithinOverflowFocusScrollGuard,
   MAX_SWIPE_OFFSET,
+  OVERFLOW_FOCUS_SCROLL_GUARD_MS,
   OVERFLOW_MENU_MARGIN,
   resolveCardSwipeAction,
   shouldFlipOverflowMenu,
@@ -13,6 +16,7 @@ import {
   SWIPE_LONG_LEFT_THRESHOLD,
   type OverflowMenuElementLike,
 } from './article-card-ui';
+import { disclosureMenu, isDisclosureOpen } from './disclosure-menu';
 
 describe('article-card-ui utilities', () => {
   describe('shouldFlipOverflowMenu', () => {
@@ -103,6 +107,33 @@ describe('article-card-ui utilities', () => {
         }),
       ).toBe(true);
     });
+
+    it('compares full <main> bounds in 360px-375px landscape viewports when unobstructed clearances are tight', () => {
+      // 740x360 / 640x360 landscape: top space (140) < 162 and unobstructed bottom (296 - 184 = 112) < 162,
+      // while full <main> bottom space (360 - 184 = 176) fits the 154px menu above .mobile-core-nav at z-index 35.
+      expect(
+        shouldFlipOverflowMenu({
+          triggerTop: 140,
+          triggerBottom: 184,
+          menuHeight: 154,
+          containerTop: 0,
+          containerBottom: 360,
+          obstructionTop: 296,
+        }),
+      ).toBe(true);
+
+      // 667x375 landscape: top space (148) < 162, full <main> bottom space (375 - 192 = 183) >= 162.
+      expect(
+        shouldFlipOverflowMenu({
+          triggerTop: 148,
+          triggerBottom: 192,
+          menuHeight: 154,
+          containerTop: 0,
+          containerBottom: 375,
+          obstructionTop: 311,
+        }),
+      ).toBe(true);
+    });
   });
 
   describe('closeOpenOverflowMenus', () => {
@@ -140,6 +171,124 @@ describe('article-card-ui utilities', () => {
         1,
       );
       expect(openMenu.open).toBe(false);
+    });
+
+    it('keeps a focused menu open during the Tab focus-scroll guard window while closing unfocused peer menus', () => {
+      const { document } = parseHTML(`<!doctype html><html><body>
+        <details id="peer-menu" data-article-overflow open>
+          <summary id="peer-summary">Peer more</summary>
+          <button id="peer-share" type="button">Share</button>
+        </details>
+        <details id="focused-menu" data-article-overflow open>
+          <summary id="focused-summary">More actions</summary>
+          <div role="group">
+            <button id="focused-hide" type="button">Hide</button>
+            <button id="focused-share" type="button">Share</button>
+          </div>
+        </details>
+      </body></html>`);
+
+      const peerMenu = document.getElementById(
+        'peer-menu',
+      ) as HTMLDetailsElement;
+      const focusedMenu = document.getElementById(
+        'focused-menu',
+      ) as HTMLDetailsElement;
+      const focusedShare = document.getElementById(
+        'focused-share',
+      ) as HTMLElement;
+
+      expect(
+        isWithinOverflowFocusScrollGuard({
+          focusScrollGuardArmedAt: 1000,
+          now: 1000 + OVERFLOW_FOCUS_SCROLL_GUARD_MS - 1,
+        }),
+      ).toBe(true);
+      expect(
+        isWithinOverflowFocusScrollGuard({
+          focusScrollGuardArmedAt: 1000,
+          now: 1000 + OVERFLOW_FOCUS_SCROLL_GUARD_MS,
+        }),
+      ).toBe(false);
+
+      const closed = closeOpenOverflowMenus(document, {
+        activeElement: focusedShare,
+        focusScrollGuardArmedAt: 1000,
+        now: 1040,
+      });
+
+      expect(closed).toBe(1);
+      expect(isDisclosureOpen(peerMenu)).toBe(false);
+      expect(isDisclosureOpen(focusedMenu)).toBe(true);
+    });
+
+    it('restores <summary> focus with preventScroll when user scrolling closes a focused menu', () => {
+      const onOpenChange = vi.fn();
+      const { document } = parseHTML(`<!doctype html><html><body>
+        <details id="focused-menu" data-article-overflow open>
+          <summary id="focused-summary">More actions</summary>
+          <div role="group">
+            <button id="focused-hide" type="button">Hide</button>
+          </div>
+        </details>
+        <details id="unfocused-menu" data-article-overflow open>
+          <summary id="unfocused-summary">Other actions</summary>
+          <div role="group">
+            <button id="unfocused-hide" type="button">Hide</button>
+          </div>
+        </details>
+      </body></html>`);
+
+      let currentActive: Element | null = document.getElementById(
+        'focused-hide',
+      ) as HTMLElement;
+      Object.defineProperty(document, 'activeElement', {
+        configurable: true,
+        get: () => currentActive,
+      });
+
+      const focusedMenu = document.getElementById(
+        'focused-menu',
+      ) as HTMLDetailsElement;
+      const focusedSummary = document.getElementById(
+        'focused-summary',
+      ) as HTMLElement;
+      const unfocusedMenu = document.getElementById(
+        'unfocused-menu',
+      ) as HTMLDetailsElement;
+      const unfocusedSummary = document.getElementById(
+        'unfocused-summary',
+      ) as HTMLElement;
+
+      focusedSummary.focus = vi.fn(() => {
+        currentActive = focusedSummary;
+      });
+      unfocusedSummary.focus = vi.fn(() => {
+        currentActive = unfocusedSummary;
+      });
+
+      const action = disclosureMenu(focusedMenu, {
+        onOpenChange,
+        doc: document as unknown as Document,
+      });
+
+      const closed = closeOpenOverflowMenus(document, {
+        focusScrollGuardArmedAt: 1000,
+        now: 1000 + OVERFLOW_FOCUS_SCROLL_GUARD_MS + 50,
+      });
+
+      expect(closed).toBe(2);
+      expect(focusedMenu.open).toBe(false);
+      expect(unfocusedMenu.open).toBe(false);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(focusedSummary.focus).toHaveBeenCalledOnce();
+      expect(focusedSummary.focus).toHaveBeenCalledWith({
+        preventScroll: true,
+      });
+      expect(unfocusedSummary.focus).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(focusedSummary);
+
+      action.destroy();
     });
   });
 
