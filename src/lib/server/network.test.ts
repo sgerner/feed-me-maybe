@@ -4,15 +4,19 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   SafeFetchError,
+  assertPublicNetworkUrl,
   createPinnedLookup,
   fetchPinned,
   fetchSafe,
+  isLoopbackIpAddress,
+  isLoopbackUrl,
   isPermanentSafeFetchError,
   isPrivateIpAddress,
   readResponseText,
   retryAtFromHeader,
   validatePublicUrl,
 } from './network';
+import { isLoopbackBaseUrl } from '#lib/client/ai-settings-state.ts';
 
 async function startLocalServer(
   handler: http.RequestListener,
@@ -478,6 +482,402 @@ describe('safe server-side networking', () => {
       proxyAuthorization: null,
       accept: 'application/rss+xml',
     });
+  });
+
+  it('recognizes loopback HTTP/HTTPS URLs with full browser/server IPv4-mapped IPv6 parity while keeping validatePublicUrl and assertPublicNetworkUrl strict', async () => {
+    expect(isLoopbackIpAddress('127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('127.255.255.254')).toBe(true);
+    expect(isLoopbackIpAddress('::1')).toBe(true);
+    expect(isLoopbackIpAddress('[::1]')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('[::ffff:127.255.255.254]')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:7f00:1')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:8.8.8.8')).toBe(false);
+    expect(isLoopbackIpAddress('::ffff:10.0.0.1')).toBe(false);
+    expect(isLoopbackIpAddress('::1%lo0')).toBe(false);
+    expect(isLoopbackIpAddress('127.0.0.1%eth0')).toBe(false);
+    expect(isLoopbackIpAddress('0.0.0.0')).toBe(false);
+
+    const loopbackUrls = [
+      'http://localhost:11434/v1',
+      'https://localhost:8443/v1',
+      'http://localhost.:11434/v1',
+      'http://127.0.0.1:8080/v1',
+      'https://127.0.0.5:8443/v1',
+      'http://127.255.255.254:11434/v1',
+      'http://[::1]:1234/v1',
+      'https://[::1]/v1',
+      'http://[0:0:0:0:0:0:0:1]:11434/v1',
+      'http://[::ffff:127.0.0.1]:11434/v1',
+      'https://[::ffff:127.255.255.254]:8443/v1',
+      'http://[::ffff:7f00:1]:11434/v1',
+    ];
+    for (const candidate of loopbackUrls) {
+      expect(isLoopbackUrl(candidate), candidate).toBe(true);
+      expect(isLoopbackBaseUrl(candidate), candidate).toBe(true);
+    }
+
+    const nonLoopbackUrls = [
+      'http://user:pass@localhost:11434/v1',
+      'ftp://localhost:11434/v1',
+      'http://sub.localhost:11434/v1',
+      'http://0.0.0.0:11434/v1',
+      'http://10.0.0.5:11434/v1',
+      'http://192.168.1.10:11434/v1',
+      'http://127.256.0.1:11434/v1',
+      'http://[::ffff:8.8.8.8]:11434/v1',
+      'http://[::ffff:93.184.216.34]:11434/v1',
+      'http://[::ffff:10.0.0.1]:11434/v1',
+      'http://[::1%25lo0]:11434/v1',
+      'https://api.openai.com/v1',
+      'not-a-url',
+    ];
+    for (const candidate of nonLoopbackUrls) {
+      expect(isLoopbackUrl(candidate), candidate).toBe(false);
+      expect(isLoopbackBaseUrl(candidate), candidate).toBe(false);
+    }
+
+    for (const loopbackTarget of [
+      'http://localhost:11434/v1',
+      'http://127.0.0.1:11434/v1',
+      'http://[::1]:11434/v1',
+      'http://[::ffff:127.0.0.1]:11434/v1',
+    ]) {
+      expect(() => validatePublicUrl(loopbackTarget)).toThrow(
+        /private network/i,
+      );
+      await expect(
+        assertPublicNetworkUrl(loopbackTarget),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+  });
+
+  it('requires nonempty all-loopback DNS answers when allowLoopback is enabled for localhost and keeps public policy unchanged', async () => {
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    activeServers.push(server.close);
+
+    // Single, dual-stack, and IPv4-mapped loopback DNS answers succeed for localhost when allowLoopback is enabled
+    const lookupSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never)
+      .mockResolvedValueOnce([
+        { address: '127.0.0.1', family: 4 },
+        { address: '::1', family: 6 },
+      ] as never)
+      .mockResolvedValueOnce([
+        { address: '127.0.0.1', family: 4 },
+        { address: '::ffff:127.0.0.1', family: 6 },
+      ] as never);
+
+    for (let i = 0; i < 3; i += 1) {
+      const okLoopback = await fetchSafe(
+        `http://localhost:${server.port}/v1/models`,
+        {},
+        { allowLoopback: true },
+      );
+      expect(okLoopback.response.status).toBe(200);
+      await expect(okLoopback.response.json()).resolves.toEqual({ ok: true });
+    }
+
+    // Rejects empty, private non-loopback, mixed private, public, mixed [loopback, public], mixed [public, loopback], and IPv4-mapped public DNS answers for localhost
+    for (const badAnswers of [
+      [],
+      [{ address: '10.0.0.5', family: 4 }],
+      [{ address: '169.254.169.254', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '192.168.1.9', family: 4 },
+      ],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+      [
+        { address: '::1', family: 6 },
+        { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+      ],
+      [
+        { address: '::1', family: 6 },
+        { address: '::ffff:93.184.216.34', family: 6 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badAnswers as never);
+      await expect(
+        fetchSafe(
+          `http://localhost:${server.port}/v1/models`,
+          {},
+          { allowLoopback: true },
+        ),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    // Rejects non-localhost hostname resolving to loopback even when allowLoopback is true
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe(
+        `https://rebind.example:${server.port}/v1/models`,
+        {},
+        { allowLoopback: true },
+      ),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Ordinary public endpoint policy remains unchanged: multi-A public DNS succeeds while empty, loopback, and mixed [public, loopback] reject
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '1.1.1.1', family: 4 },
+    ] as never);
+    await expect(
+      assertPublicNetworkUrl('https://public-api.example/v1'),
+    ).resolves.toMatchObject({
+      href: 'https://public-api.example/v1',
+    });
+    for (const badPublicAnswers of [
+      [],
+      [{ address: '127.0.0.1', family: 4 }],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badPublicAnswers as never);
+      await expect(
+        assertPublicNetworkUrl('https://public-api.example/v1'),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(Response.json({ choices: [] }, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    const okPublic = await fetchSafe('https://public.example/v1/models');
+    expect(okPublic.response.status).toBe(200);
+    await okPublic.response.body?.cancel();
+
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe('https://public.example/v1/models'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Public-to-loopback redirects are blocked even when allowLoopback is true,
+    // while loopback-to-loopback redirects remain allowed.
+    const loopbackHitPaths: string[] = [];
+    const redirectTargetServer = await startLocalServer((req, res) => {
+      loopbackHitPaths.push(req.url ?? '');
+      if (req.url === '/start') {
+        res.writeHead(302, {
+          location: `http://127.0.0.1:${redirectTargetServer.port}/final`,
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ redirected: true }));
+    });
+    activeServers.push(redirectTargetServer.close);
+
+    for (const forbiddenRedirect of [
+      `http://localhost:${redirectTargetServer.port}/final`,
+      `http://127.0.0.1:${redirectTargetServer.port}/final`,
+      `http://[::1]:${redirectTargetServer.port}/final`,
+      `http://[::ffff:127.0.0.1]:${redirectTargetServer.port}/final`,
+    ]) {
+      lookupSpy.mockImplementation(async (hostname: string) => {
+        if (hostname === 'public-redirect.example') {
+          return [{ address: '93.184.216.34', family: 4 }] as never;
+        }
+        if (hostname === 'localhost') {
+          return [{ address: '127.0.0.1', family: 4 }] as never;
+        }
+        throw new Error(`Unexpected DNS lookup for ${hostname}`);
+      });
+      fetchMock.mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: forbiddenRedirect },
+        }),
+      );
+      await expect(
+        fetchSafe(
+          'https://public-redirect.example/v1/chat/completions',
+          {},
+          { allowLoopback: true },
+        ),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+    expect(loopbackHitPaths).toEqual([]);
+
+    vi.unstubAllGlobals();
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    const loopbackRedirect = await fetchSafe(
+      `http://localhost:${redirectTargetServer.port}/start`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(loopbackRedirect.response.status).toBe(200);
+    await expect(loopbackRedirect.response.json()).resolves.toEqual({
+      redirected: true,
+    });
+    expect(loopbackHitPaths).toEqual(['/start', '/final']);
+
+    // Proxy base URL disables allowLoopback so loopback URLs are never forwarded to an external proxy
+    await expect(
+      fetchSafe(
+        `http://127.0.0.1:${server.port}/v1/models`,
+        {},
+        { allowLoopback: true, proxyBaseUrl: 'https://proxy.example/fetch?u=' },
+      ),
+    ).rejects.toMatchObject({ code: 'private_network' });
+  });
+
+  it('keeps loopback strictly opt-in for AI requests while blocking feeds, previews, crawls, archives, webhooks, and ranking callers', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getConfiguredAiClient } = await import('#lib/server/ai/runtime.ts');
+    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { fetchArchivedArticle, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const { validatePublicUrlWithDns } =
+      await import('#lib/server/webhooks.ts');
+    const { POST: previewFeedPost } =
+      await import('../../routes/api/feeds/preview/+server');
+
+    const prevAppSecret = process.env.APP_SECRET;
+    const prevTypesafeUrl = process.env.TYPESAFE_API_URL;
+    const prevTypesafeKey = process.env.TYPESAFE_API_KEY;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const hitPaths: string[] = [];
+    const server = await startLocalServer((req, res) => {
+      hitPaths.push(req.url ?? '');
+      if (req.url?.endsWith('/chat/completions')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: 'ai-ok' } }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/rss+xml' });
+      res.end(
+        '<rss><channel><title>Should never be read</title></channel></rss>',
+      );
+    });
+    activeServers.push(server.close);
+
+    const testDb = createTestDb('feed-me-maybe-loopback-scope-');
+    try {
+      const now = Date.now();
+      const emptyCreds = encrypt(JSON.stringify({}));
+      testDb.db
+        .prepare(
+          `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+           VALUES ('loopback-ai', 'ollama', 'llama3.2', ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(
+          emptyCreds.encrypted,
+          emptyCreds.nonce,
+          `http://127.0.0.1:${server.port}/v1`,
+          now,
+          now,
+        );
+
+      // 1. Configured AI client with loopback custom_base_url CAN reach loopback server
+      const aiClient = await getConfiguredAiClient();
+      expect(aiClient).not.toBeNull();
+      await expect(aiClient!.completeChat('sys', 'hello')).resolves.toBe(
+        'ai-ok',
+      );
+      expect(hitPaths).toEqual(['/v1/chat/completions']);
+
+      // 2. Non-AI callers MUST reject loopback URLs without touching the loopback server
+      const loopbackBase = `http://127.0.0.1:${server.port}`;
+      const localhostBase = `http://localhost:${server.port}`;
+
+      const feedResult = await fetchFeed(`${loopbackBase}/feed.xml`);
+      expect(feedResult.success).toBe(false);
+      expect(feedResult.errorCode).toBe('private_network');
+
+      const previewRes = await previewFeedPost({
+        request: new Request('http://localhost/api/feeds/preview', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: `${localhostBase}/feed.xml` }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      expect(previewRes.status).toBe(400);
+
+      await expect(
+        fetchPublisherArticle(`${loopbackBase}/article`, 'Story'),
+      ).resolves.toBeNull();
+      await expect(
+        fetchArchivedArticle(`${localhostBase}/article`, 'Story'),
+      ).resolves.toBeNull();
+
+      await expect(
+        validatePublicUrlWithDns(`${loopbackBase}/webhook`),
+      ).rejects.toMatchObject({ code: 'private_network' });
+      await expect(
+        validatePublicUrlWithDns(`http://[::1]:${server.port}/webhook`),
+      ).rejects.toMatchObject({ code: 'private_network' });
+
+      // Ranking provider (Jev/SystemOne) must also reject loopback endpoint
+      process.env.TYPESAFE_API_URL = `${loopbackBase}/v1/systemone`;
+      process.env.TYPESAFE_API_KEY = 'ts-test-key';
+      testDb.db
+        .prepare(
+          'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+        )
+        .run('f-rank', 'https://example.com/rss', now, now);
+      testDb.db
+        .prepare(
+          'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          'a-rank',
+          'f-rank',
+          'https://example.com/1',
+          'Ranking Story',
+          'Body text for ranking.',
+          now,
+          now,
+          now,
+        );
+      await expect(processJevArticle('a-rank')).rejects.toMatchObject({
+        cause: { code: 'private_network' },
+      });
+
+      // Only the initial AI request ever hit the loopback server
+      expect(hitPaths).toEqual(['/v1/chat/completions']);
+    } finally {
+      testDb.cleanup();
+      if (prevAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevAppSecret;
+      if (prevTypesafeUrl === undefined) delete process.env.TYPESAFE_API_URL;
+      else process.env.TYPESAFE_API_URL = prevTypesafeUrl;
+      if (prevTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
+      else process.env.TYPESAFE_API_KEY = prevTypesafeKey;
+    }
   });
 
   it('parses Retry-After headers with a positive-timestamp guard and classifies permanent SafeFetchErrors', () => {

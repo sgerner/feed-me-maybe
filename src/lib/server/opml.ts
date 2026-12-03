@@ -1,4 +1,5 @@
 import { DOMParser } from 'linkedom';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateCssSelector } from './archive';
 import { getDb } from './db';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
@@ -9,6 +10,7 @@ import {
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -136,11 +138,12 @@ export function exportOpml(): string {
   const uncategorized: OpmlExportFeedRow[] = [];
 
   for (const feed of feeds) {
-    if (feed.category) {
-      let catFeeds = categorized.get(feed.category);
+    const category = normalizeCategory(feed.category);
+    if (category) {
+      let catFeeds = categorized.get(category);
       if (!catFeeds) {
         catFeeds = [];
-        categorized.set(feed.category, catFeeds);
+        categorized.set(category, catFeeds);
       }
       catFeeds.push(feed);
     } else {
@@ -570,10 +573,14 @@ export function parseOpml(xml: string): OpmlOutline[] {
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
       const explicitCategory = getAttr(child, 'category');
-      const category =
+      const normalizedExplicit =
         explicitCategory !== undefined
-          ? explicitCategory.trim() !== ''
-            ? explicitCategory.trim()
+          ? normalizeCategory(explicitCategory)
+          : undefined;
+      const category =
+        normalizedExplicit !== undefined
+          ? normalizedExplicit !== ''
+            ? normalizedExplicit
             : (inheritedCategory ?? '')
           : inheritedCategory;
       const hasOutlineChildren = Array.from(child.children).some(
@@ -610,7 +617,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
           xmlUrl,
           htmlUrl: getAttr(child, 'htmlUrl'),
           type: getAttr(child, 'type'),
-          category,
+          ...(category !== undefined ? { category } : {}),
           ...(description !== undefined ? { description } : {}),
           ...(fmmIconUrl !== undefined ? { fmmIconUrl } : {}),
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
@@ -630,7 +637,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
         });
       }
 
-      visit(child, text?.trim() ? text : inheritedCategory);
+      const normalizedFolder = normalizeCategory(text);
+      visit(child, normalizedFolder || inheritedCategory);
     }
   }
 
@@ -972,7 +980,7 @@ export function importOpml(xml: string): OpmlImportSummary {
             const existingCategory = existing.category ?? '';
             const nextCategory =
               outline.category !== undefined
-                ? outline.category
+                ? normalizeCategory(outline.category)
                 : isFullFmmOutline
                   ? ''
                   : existingCategory;
@@ -1199,7 +1207,7 @@ export function importOpml(xml: string): OpmlImportSummary {
             outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
             safeHttpUrl(outline.fmmIconUrl) || '',
-            outline.category || '',
+            normalizeCategory(outline.category),
             redditSource ? 'reddit' : 'rss',
             redditSource
               ? serializeRedditSourceMetadata(redditSource, feedUrl)
@@ -1258,6 +1266,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         shouldWakePoller = true;
       } else if (sawDisableTransition.has(addedId)) {
         cancelQueuedArticleWorkForFeeds([addedId], db);
+        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1327,6 +1336,7 @@ export function importOpml(xml: string): OpmlImportSummary {
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
         cancelQueuedArticleWorkForFeeds([feedId], db);
+        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       }
@@ -1343,7 +1353,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         id: feedId,
         enabled: isEnabled,
         title: final.title || null,
-        category: final.category ?? '',
+        category: normalizeCategory(final.category),
         openMode: final.open_mode ?? null,
       });
     }

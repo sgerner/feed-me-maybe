@@ -121,6 +121,35 @@ describe('GET /api/proxy', () => {
     expect(text).toContain('<p>記事</p>');
   });
 
+  it('preserves first-wins duplicate attributes, quoted >, and strips incomplete DOCTYPE subsets through GET /api/proxy', async () => {
+    mockUpstreamHtml(
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <!ENTITY cmt "<!--"> ]>' +
+        '<html data-cmp="2 > 1\n3 < 4=" data-x=1"2 3" lang="fr-CA" lang="de-DE">' +
+        '<body><p><a data-cmp="3 > 2\n4 < 5=" href="https://example.com/first" href="https://example.com/second">Read</a></p></body></html>',
+    );
+    const dupResponse = await callProxy();
+    const dupText = await dupResponse.text();
+    expect(dupText).toContain('<!doctype html><html lang="fr-CA">');
+    expect(dupText).toContain('href="https://example.com/first"');
+    expect(dupText).not.toContain('https://example.com/second');
+
+    // Unclosed internal DOCTYPE subset must not leak inner <html lang="ru"> or spoofed markup
+    mockUpstreamHtml(
+      '<!DOCTYPE html [ <!ENTITY test "a > b"> <html lang="ru"><body><p>Spoofed</p></body></html>',
+      { headers: { 'content-language': 'de-DE' } },
+    );
+    const unclosedWithHeader = await (await callProxy()).text();
+    expect(unclosedWithHeader).toContain('<!doctype html><html lang="de-DE">');
+    expect(unclosedWithHeader).not.toContain('Spoofed');
+
+    mockUpstreamHtml(
+      '<!DOCTYPE html [ <!ENTITY test "a > b"> <html lang="ru"><body><p>Spoofed</p></body></html>',
+    );
+    const unclosedFallback = await (await callProxy()).text();
+    expect(unclosedFallback).toContain('<!doctype html><html lang="en">');
+    expect(unclosedFallback).not.toContain('Spoofed');
+  });
+
   it('ignores <html lang> tokens inside <pre>, <script>, or non-root body fragments', async () => {
     mockUpstreamHtml(
       '<div><pre>&lt;html lang="ru"&gt;</pre><script>const tpl = "<html lang=\\"de\\">";</script><html lang="ja"></div>',
