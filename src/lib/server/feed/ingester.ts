@@ -4,31 +4,16 @@ import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
+  getRawFetchedItemBodies,
   type FetchResult,
-  type FetchedItem,
-  type RawFetchedBodies,
 } from '#lib/server/feed/fetcher.ts';
-
-const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
-const MAX_AUTHOR_LENGTH = 512;
-
-function getRawFetchedItemBodies(
-  item: FetchedItem,
-): RawFetchedBodies | undefined {
-  return (item as FetchedItem & { [RAW_FETCHED_BODIES]?: RawFetchedBodies })[
-    RAW_FETCHED_BODIES
-  ];
-}
-import { SafeFetchError } from '#lib/server/network.ts';
+import { isPermanentSafeFetchError } from '#lib/server/network.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
   fetchRedditSource,
 } from '#lib/server/sources/reddit.ts';
-import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
-} from '#lib/server/preferences.ts';
+import * as preferencesMod from '#lib/server/preferences.ts';
 import {
   coerceText,
   parseJsonTextArray,
@@ -40,12 +25,17 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
-  enqueueAiProcess,
-  enqueueArticleCrawl,
-  enqueueJevProcess,
+  enqueueAiProcessBatch,
+  enqueueArticleCrawlBatch,
+  enqueueJevProcessBatch,
 } from '#lib/server/feed/job-queue.ts';
-import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
+import {
+  normalizeFeedUrl,
+  parseRedditSourceMetadata,
+} from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
+
+const MAX_AUTHOR_LENGTH = 512;
 
 interface IngestOptions {
   feedId: string;
@@ -76,6 +66,26 @@ function normalizeGuid(value: string | undefined): string {
   return String(value || '').trim();
 }
 
+function getRedditCanonicalIdSuffix(guid: string): string | null {
+  const match = /^t[13]_([a-z0-9_-]+)$/i.exec(guid.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function getRedditLegacyIdSuffix(guid: string): string | null {
+  const match = /^reddit_([a-z0-9_-]+)$/i.exec(guid.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function areRedditGuidAliases(guidA: string, guidB: string): boolean {
+  if (!guidA || !guidB) return false;
+  const canonicalA = getRedditCanonicalIdSuffix(guidA);
+  const legacyB = getRedditLegacyIdSuffix(guidB);
+  if (canonicalA && legacyB && canonicalA === legacyB) return true;
+  const legacyA = getRedditLegacyIdSuffix(guidA);
+  const canonicalB = getRedditCanonicalIdSuffix(guidB);
+  return Boolean(legacyA && canonicalB && legacyA === canonicalB);
+}
+
 export function generateArticleId(
   feedId: string,
   url: string,
@@ -102,31 +112,68 @@ function legacyArticleId(url: string, title: string, guid?: string): string {
     .substring(0, 32);
 }
 
-function parseSourceMetadata(value: string | null | undefined): {
-  originalUrl?: string;
-} {
-  if (!value) return {};
-  try {
-    return JSON.parse(value) as { originalUrl?: string };
-  } catch {
-    return {};
+const ARTICLE_INSERT_CHUNK_SIZE = 50;
+const ARTICLE_SELECT_CHUNK_SIZE = 400;
+const WEBHOOK_SELECT_CHUNK_SIZE = 500;
+const ALLOWED_WEBHOOK_EVENTS = new Set([
+  'article.saved',
+  'article.read',
+  'article.thumbs_up',
+  'article.ingested',
+]);
+const tableColumnsByDb = new WeakMap<
+  ReturnType<typeof getDb>,
+  Map<string, Set<string>>
+>();
+
+function getTableColumns(table: 'articles' | 'feeds'): Set<string> {
+  const db = getDb();
+  let byTable = tableColumnsByDb.get(db);
+  if (!byTable) {
+    byTable = new Map();
+    tableColumnsByDb.set(db, byTable);
   }
+  let columns = byTable.get(table);
+  if (!columns || columns.size === 0) {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name: string;
+    }>;
+    columns = new Set(rows.map((row) => row.name));
+    if (columns.size > 0) {
+      byTable.set(table, columns);
+    }
+  }
+  return columns;
 }
 
 function hasArticleColumn(column: string): boolean {
-  const columns = getDb()
-    .prepare('PRAGMA table_info(articles)')
-    .all() as Array<{
-    name: string;
-  }>;
-  return columns.some((candidate) => candidate.name === column);
+  return getTableColumns('articles').has(column);
 }
 
 function hasFeedColumn(column: string): boolean {
-  const columns = getDb().prepare('PRAGMA table_info(feeds)').all() as Array<{
-    name: string;
-  }>;
-  return columns.some((candidate) => candidate.name === column);
+  return getTableColumns('feeds').has(column);
+}
+
+function hasEnabledWebhookForEvent(eventType: string): boolean {
+  const rows = getDb()
+    .prepare('SELECT events FROM webhooks WHERE enabled = 1')
+    .all() as Array<{ events: string }>;
+  return rows.some((row) => {
+    try {
+      const parsed: unknown = JSON.parse(row.events);
+      return (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every(
+          (event) =>
+            typeof event === 'string' && ALLOWED_WEBHOOK_EVENTS.has(event),
+        ) &&
+        parsed.includes(eventType)
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function ingestFeed(
@@ -298,7 +345,9 @@ export async function ingestFeed(
 
   const sourceType = feedRecord.source_type || 'rss';
   try {
-    const sourceMetadata = parseSourceMetadata(feedRecord.source_metadata);
+    const sourceMetadata = parseRedditSourceMetadata(
+      feedRecord.source_metadata,
+    );
     const canonicalUrl =
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
@@ -469,9 +518,7 @@ export async function ingestFeed(
       articlesFound: 0,
       articlesNew: 0,
       error: errorMessage,
-      ...(err instanceof SafeFetchError && err.code !== 'dns_failure'
-        ? { permanentFailure: true }
-        : {}),
+      ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
     };
   }
 }
@@ -493,27 +540,30 @@ export function commitFetchedFeedResult(options: {
   const coercedTitle = coerceText(fetchResult.title) || undefined;
   const coercedDescription = coerceText(fetchResult.description) || undefined;
 
-  const updates: string[] = [];
-  const values: (string | number | null)[] = [];
+  const metadataUpdates: string[] = [];
+  const metadataValues: (string | number | null)[] = [];
   if (coercedTitle && !options.customTitle) {
-    updates.push('title = ?');
-    values.push(coercedTitle);
+    metadataUpdates.push('title = ?');
+    metadataValues.push(coercedTitle);
   }
   if (coercedDescription) {
-    updates.push('description = ?');
-    values.push(coercedDescription);
+    metadataUpdates.push('description = ?');
+    metadataValues.push(coercedDescription);
   }
   if (fetchResult.link) {
-    updates.push('site_url = ?');
-    values.push(fetchResult.link);
+    metadataUpdates.push('site_url = ?');
+    metadataValues.push(fetchResult.link);
   }
   if (fetchResult.imageUrl) {
-    updates.push('icon_url = ?');
-    values.push(fetchResult.imageUrl);
+    metadataUpdates.push('icon_url = ?');
+    metadataValues.push(fetchResult.imageUrl);
   }
 
-  updates.push('etag = ?', 'last_modified_header = ?');
-  values.push(fetchResult.etag || null, fetchResult.lastModified || null);
+  metadataUpdates.push('etag = ?', 'last_modified_header = ?');
+  metadataValues.push(
+    fetchResult.etag || null,
+    fetchResult.lastModified || null,
+  );
 
   const newArticleIds: string[] = [];
   const webhookArticles: Record<string, unknown>[] = [];
@@ -522,6 +572,7 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsCommentsUrl = hasArticleColumn('comments_url');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
         .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
@@ -563,6 +614,7 @@ export function commitFetchedFeedResult(options: {
       author: string | null;
       categories: string | null;
       external_url: string | null;
+      comments_url: string | null;
     };
 
     const existingRows = db
@@ -583,7 +635,8 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(rejected, 0) AS rejected,
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
-                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"}
+                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"}
           FROM articles WHERE feed_id = ?
         `,
       )
@@ -593,6 +646,8 @@ export function commitFetchedFeedResult(options: {
     );
     const existingByUrl = new Map<string, ExistingArticle[]>();
     const existingByGuid = new Map<string, ExistingArticle>();
+    const existingByRedditLegacySuffix = new Map<string, ExistingArticle>();
+    const existingCanonicalRedditSuffixes = new Set<string>();
     const existingById = new Map<string, ExistingArticle>();
     const addToUrlIndex = (normalizedUrl: string, row: ExistingArticle) => {
       if (!normalizedUrl) return;
@@ -619,7 +674,17 @@ export function commitFetchedFeedResult(options: {
       existingById.set(row.id, row);
       addToUrlIndex(normalizeArticleUrl(row.url), row);
       const guid = normalizeGuid(row.guid || undefined);
-      if (guid && !existingByGuid.has(guid)) existingByGuid.set(guid, row);
+      if (guid) {
+        if (!existingByGuid.has(guid)) existingByGuid.set(guid, row);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+        const legacySuffix = getRedditLegacyIdSuffix(guid);
+        if (legacySuffix && !existingByRedditLegacySuffix.has(legacySuffix)) {
+          existingByRedditLegacySuffix.set(legacySuffix, row);
+        }
+      }
     }
 
     const guidToUrls = new Map<string, Set<string>>();
@@ -709,6 +774,169 @@ export function commitFetchedFeedResult(options: {
       );
     };
 
+    const findGuidMatch = (guid: string): ExistingArticle | undefined => {
+      const exact = existingByGuid.get(guid);
+      if (exact) return exact;
+
+      const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+      if (
+        canonicalSuffix &&
+        !existingCanonicalRedditSuffixes.has(canonicalSuffix)
+      ) {
+        const legacyRow = existingByRedditLegacySuffix.get(canonicalSuffix);
+        if (
+          legacyRow &&
+          getRedditLegacyIdSuffix(
+            normalizeGuid(legacyRow.guid || undefined),
+          ) === canonicalSuffix
+        ) {
+          return legacyRow;
+        }
+      }
+
+      const legacySuffix = getRedditLegacyIdSuffix(guid);
+      if (legacySuffix) {
+        return (
+          existingByGuid.get(`t3_${legacySuffix}`) ||
+          existingByGuid.get(`t1_${legacySuffix}`)
+        );
+      }
+
+      return undefined;
+    };
+
+    const matchedPairs: Array<{
+      existing: ExistingArticle;
+      prepared: PreparedItem;
+    }> = [];
+    for (const prepared of preparedItems) {
+      const match = prepared.guid
+        ? findGuidMatch(prepared.guid) ||
+          existingById.get(prepared.articleId) ||
+          existingById.get(prepared.legacyId) ||
+          findUrlMatch(
+            prepared.normalizedUrl,
+            prepared.item.title,
+            prepared.guid,
+          )
+        : findUrlMatch(
+            prepared.normalizedUrl,
+            prepared.item.title,
+            prepared.guid,
+          ) ||
+          existingById.get(prepared.articleId) ||
+          existingById.get(prepared.legacyId);
+      if (match) {
+        matchedPairs.push({ existing: match, prepared });
+      }
+    }
+
+    const preloadedCrawlCheckSet = new Set<string>();
+    const priorCrawlIds = new Set<string>();
+    if (queueFullTextCrawl && matchedPairs.length > 0) {
+      const crawlCheckIds = [
+        ...new Set(
+          matchedPairs
+            .filter(
+              ({ existing }) =>
+                !existing.hidden &&
+                !existing.rejected &&
+                !existing.thumbs_down &&
+                !existing.read,
+            )
+            .map(({ existing }) => existing.id),
+        ),
+      ];
+      for (const id of crawlCheckIds) {
+        preloadedCrawlCheckSet.add(id);
+      }
+      if (crawlCheckIds.length > 0) {
+        const crawlRows = db
+          .prepare(
+            `SELECT je.value AS article_id
+             FROM json_each(?) je
+             WHERE EXISTS (
+               SELECT 1 FROM jobs j
+               WHERE j.type = 'article_crawl'
+                 AND CASE WHEN json_valid(j.payload) = 1
+                          THEN json_extract(j.payload, '$.articleId') END = je.value
+             )`,
+          )
+          .all(JSON.stringify(crawlCheckIds)) as Array<{ article_id: string }>;
+        for (const row of crawlRows) {
+          priorCrawlIds.add(row.article_id);
+        }
+      }
+    }
+
+    const storedContentById = new Map<string, string | null>();
+    const contentPreloadIds = new Set<string>();
+    for (const { existing, prepared } of matchedPairs) {
+      if (
+        queueFullTextCrawl &&
+        !existing.hidden &&
+        !existing.rejected &&
+        !existing.thumbs_down &&
+        !existing.read &&
+        !priorCrawlIds.has(existing.id)
+      ) {
+        contentPreloadIds.add(existing.id);
+        continue;
+      }
+      const rawBodies = getRawFetchedItemBodies(prepared.item);
+      const hasCandidateContent = rawBodies
+        ? Boolean(rawBodies.rawContent)
+        : Boolean(prepared.item.content);
+      if (
+        hasCandidateContent &&
+        !(existing.saved && existing.has_content) &&
+        existing.has_content
+      ) {
+        const lowerLength = Number(existing.content_length_lower || 0);
+        const candidateRaw = rawBodies
+          ? rawBodies.rawContent
+          : prepared.item.content!;
+        const tagCount = rawBodies
+          ? candidateRaw.match(/<(?:a|img|source)\b/gi)?.length || 0
+          : 0;
+        const maxPossibleLen = rawBodies
+          ? candidateRaw.length + tagCount * (rawBodies.contentBase.length + 50)
+          : candidateRaw.length;
+        if (
+          maxPossibleLen > lowerLength + 50 ||
+          (candidateRaw.length !== lowerLength &&
+            hasArticleAnalysisText(null, candidateRaw))
+        ) {
+          contentPreloadIds.add(existing.id);
+        }
+      }
+    }
+
+    if (contentPreloadIds.size > 0) {
+      const preloadList = [...contentPreloadIds];
+      for (
+        let offset = 0;
+        offset < preloadList.length;
+        offset += ARTICLE_SELECT_CHUNK_SIZE
+      ) {
+        const chunk = preloadList.slice(
+          offset,
+          offset + ARTICLE_SELECT_CHUNK_SIZE,
+        );
+        const rows = db
+          .prepare(
+            `SELECT id, content FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          )
+          .all(...chunk) as Array<{ id: string; content: string | null }>;
+        for (const row of rows) {
+          storedContentById.set(row.id, row.content ?? null);
+        }
+      }
+    }
+
+    const crawlCandidateIds: string[] = [];
+    const aiCandidateIds: string[] = [];
+
     const reconcileExisting = (
       existing: ExistingArticle,
       prepared: PreparedItem,
@@ -717,10 +945,21 @@ export function commitFetchedFeedResult(options: {
       const rawBodies = getRawFetchedItemBodies(item);
       let needsUpdate = false;
       let rankingInputChanged = false;
+      let upgradedLegacyRedditGuid = false;
       const articleUpdates: string[] = [];
       const params: unknown[] = [];
 
-      const effectiveGuid = normalizeGuid(existing.guid || undefined) || guid;
+      const getStoredContent = (): string | null => {
+        if (!storedContentById.has(existing.id)) {
+          const row = readExistingContent.get(existing.id) as
+            { content: string | null } | undefined;
+          storedContentById.set(existing.id, row?.content ?? null);
+        }
+        return storedContentById.get(existing.id) ?? null;
+      };
+
+      const existingGuidBefore = normalizeGuid(existing.guid || undefined);
+      const effectiveGuid = existingGuidBefore || guid;
       if (existing.url !== normalizedUrl) {
         const urlCollision = effectiveGuid
           ? undefined
@@ -741,12 +980,33 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (!normalizeGuid(existing.guid || undefined) && guid) {
+      if (!existingGuidBefore && guid) {
         articleUpdates.push('guid = ?');
         params.push(guid);
         needsUpdate = true;
         existing.guid = guid;
         existingByGuid.set(guid, existing);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+      } else if (
+        existingGuidBefore &&
+        guid &&
+        getRedditLegacyIdSuffix(existingGuidBefore) &&
+        getRedditCanonicalIdSuffix(guid) &&
+        areRedditGuidAliases(existingGuidBefore, guid)
+      ) {
+        upgradedLegacyRedditGuid = true;
+        const legacySuffix = getRedditLegacyIdSuffix(existingGuidBefore)!;
+        articleUpdates.push('guid = ?');
+        params.push(guid);
+        needsUpdate = true;
+        existingByGuid.delete(existingGuidBefore);
+        existingByRedditLegacySuffix.delete(legacySuffix);
+        existing.guid = guid;
+        existingByGuid.set(guid, existing);
+        existingCanonicalRedditSuffixes.add(legacySuffix);
       }
 
       const isPopulatedGuidMatch =
@@ -768,10 +1028,17 @@ export function commitFetchedFeedResult(options: {
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
-      if (!existing.author && boundedAuthor) {
+      if (
+        (!existing.author && boundedAuthor) ||
+        (upgradedLegacyRedditGuid &&
+          ((boundedAuthor && boundedAuthor !== existing.author) ||
+            (!boundedAuthor &&
+              (existing.author === 'u/[deleted]' ||
+                existing.author === 'u/[removed]'))))
+      ) {
         articleUpdates.push('author = ?');
         params.push(boundedAuthor);
-        existing.author = boundedAuthor;
+        existing.author = boundedAuthor || null;
         needsUpdate = true;
         rankingInputChanged = true;
       }
@@ -780,7 +1047,10 @@ export function commitFetchedFeedResult(options: {
       const hasCandidateContent = rawBodies
         ? Boolean(rawBodies.rawContent)
         : Boolean(item.content);
-      if (hasCandidateContent && !(existing.saved && existing.has_content)) {
+      if (
+        hasCandidateContent &&
+        (upgradedLegacyRedditGuid || !(existing.saved && existing.has_content))
+      ) {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
@@ -795,16 +1065,6 @@ export function commitFetchedFeedResult(options: {
             ? candidateRaw.length +
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
-
-          let storedContent: string | null | undefined;
-          const getStoredContent = () => {
-            if (storedContent === undefined) {
-              const row = readExistingContent.get(existing.id) as
-                { content: string | null } | undefined;
-              storedContent = row?.content ?? null;
-            }
-            return storedContent;
-          };
 
           if (maxPossibleLen > lowerLength + 50) {
             const newContent = item.content || '';
@@ -823,6 +1083,23 @@ export function commitFetchedFeedResult(options: {
               const newTextLen = stripHtml(newContent).length;
               shouldUpgradeContent =
                 newTextLen > existingTextLen || existingTextLen === 0;
+            }
+          }
+
+          if (!shouldUpgradeContent && upgradedLegacyRedditGuid) {
+            const newContent = item.content || '';
+            const stored = getStoredContent() || '';
+            if (newContent && newContent !== stored) {
+              const existingTextLen = stripHtml(stored).length;
+              const newTextLen = stripHtml(newContent).length;
+              const upgradesUnformattedMarkdown =
+                newTextLen >= existingTextLen &&
+                !/<[a-z][\s\S]*>/i.test(stored) &&
+                /<[a-z][\s\S]*>/i.test(newContent);
+              shouldUpgradeContent =
+                newTextLen > existingTextLen ||
+                existingTextLen === 0 ||
+                upgradesUnformattedMarkdown;
             }
           }
 
@@ -850,7 +1127,8 @@ export function commitFetchedFeedResult(options: {
           ? Boolean(rawBodies ? rawSummaryCandidate : item.summary)
           : isPopulatedGuidMatch &&
             Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
-            (!rawBodies ||
+            (upgradedLegacyRedditGuid ||
+              !rawBodies ||
               (rawSummaryCandidate !== (existing.summary || '') &&
                 stripHtml(rawSummaryCandidate || '')
                   .slice(0, 500)
@@ -878,8 +1156,14 @@ export function commitFetchedFeedResult(options: {
 
       const hasExistingCategories =
         parseJsonTextArray(existing.categories).length > 0;
-      if (!hasExistingCategories && item.categories.length > 0) {
-        const serializedCategories = JSON.stringify(item.categories);
+      const serializedCategories =
+        item.categories.length > 0 ? JSON.stringify(item.categories) : '';
+      if (
+        item.categories.length > 0 &&
+        (!hasExistingCategories ||
+          (upgradedLegacyRedditGuid &&
+            serializedCategories !== (existing.categories || '')))
+      ) {
         articleUpdates.push('categories = ?');
         params.push(serializedCategories);
         existing.categories = serializedCategories;
@@ -901,10 +1185,18 @@ export function commitFetchedFeedResult(options: {
         needsUpdate = true;
       }
 
+      if (supportsCommentsUrl && !existing.comments_url && item.commentsUrl) {
+        articleUpdates.push('comments_url = ?');
+        params.push(item.commentsUrl);
+        existing.comments_url = item.commentsUrl;
+        needsUpdate = true;
+      }
+
       if (shouldUpgradeContent) {
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
+        storedContentById.set(existing.id, upgradedContent ?? null);
         existing.has_content = upgradedContent ? 1 : 0;
         existing.content_length_lower = upgradedContent?.length || 0;
         existing.content_length_upper = upgradedContent?.length || 0;
@@ -930,26 +1222,27 @@ export function commitFetchedFeedResult(options: {
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
       if (queueFullTextCrawl && existingVisible && !existing.read) {
-        const hasPriorCrawl = db
-          .prepare(
-            `SELECT 1 FROM jobs
-             WHERE type = 'article_crawl'
-               AND CASE WHEN json_valid(payload) = 1
-                        THEN json_extract(payload, '$.articleId') END = ?
-             LIMIT 1`,
-          )
-          .get(existing.id);
+        const hasPriorCrawl = preloadedCrawlCheckSet.has(existing.id)
+          ? priorCrawlIds.has(existing.id)
+          : Boolean(
+              db
+                .prepare(
+                  `SELECT 1 FROM jobs
+                   WHERE type = 'article_crawl'
+                     AND CASE WHEN json_valid(payload) = 1
+                              THEN json_extract(payload, '$.articleId') END = ?
+                   LIMIT 1`,
+                )
+                .get(existing.id),
+            );
         if (!hasPriorCrawl) {
-          const currentRow = readExistingContent.get(existing.id) as
-            { content: string | null } | undefined;
-          const currentPlainLen = stripHtml(currentRow?.content || '').length;
+          const currentPlainLen = stripHtml(getStoredContent() || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
-            const crawlJob = enqueueArticleCrawl(existing.id, {
-              feedId,
-              now: commitNow,
-            });
-            if (crawlJob) crawlQueuedArticleIds.add(existing.id);
+            crawlCandidateIds.push(existing.id);
+            crawlQueuedArticleIds.add(existing.id);
+            priorCrawlIds.add(existing.id);
+            preloadedCrawlCheckSet.add(existing.id);
           }
         }
       }
@@ -965,8 +1258,8 @@ export function commitFetchedFeedResult(options: {
         db.prepare(
           `DELETE FROM jobs
            WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?`,
         ).run(existing.id);
         if (allowExistingAutomaticAi) {
           db.prepare(
@@ -987,7 +1280,7 @@ export function commitFetchedFeedResult(options: {
           !existing.read &&
           !existing.saved
         ) {
-          applyPreferenceModelToArticle(existing.id);
+          preferencesMod.applyPreferenceModelToArticle(existing.id);
           const refreshedVisibility = db
             .prepare(
               'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
@@ -1004,7 +1297,7 @@ export function commitFetchedFeedResult(options: {
           existing.rejected = refreshedVisibility?.rejected ? 1 : 0;
           existing.thumbs_down = refreshedVisibility?.thumbs_down ? 1 : 0;
         }
-        updateHeuristicScore(existing.id);
+        preferencesMod.updateHeuristicScore(existing.id);
         refreshCombinedScore(existing.id);
         if (existingVisible) rankingArticleIds.add(existing.id);
       }
@@ -1021,7 +1314,7 @@ export function commitFetchedFeedResult(options: {
             rawBodies ? rawBodies.rawContent : item.content,
           ));
       if (shouldQueueAi) {
-        enqueueAiProcess(existing.id, { feedId, now: commitNow });
+        aiCandidateIds.push(existing.id);
         aiQueuedArticleIds.add(existing.id);
       }
     };
@@ -1033,7 +1326,7 @@ export function commitFetchedFeedResult(options: {
         continue;
       }
       const guidMatch =
-        existingByGuid.get(prepared.guid) ||
+        findGuidMatch(prepared.guid) ||
         existingById.get(prepared.articleId) ||
         existingById.get(prepared.legacyId);
       if (guidMatch) {
@@ -1043,6 +1336,44 @@ export function commitFetchedFeedResult(options: {
       }
     }
 
+    const articleColumns = [
+      'id',
+      'feed_id',
+      'guid',
+      'url',
+      'title',
+      'author',
+      'summary',
+      'content',
+      'image_url',
+      ...(supportsExternalUrl ? ['external_url'] : []),
+      ...(supportsCommentsUrl ? ['comments_url'] : []),
+      'categories',
+      'published_at',
+      'fetched_at',
+      'created_at',
+      'updated_at',
+    ];
+    const rowPlaceholder = `(${articleColumns.map(() => '?').join(', ')})`;
+    const pendingInsertRows: Array<Array<string | number | null>> = [];
+    const newlyInsertedMeta: Array<{
+      articleId: string;
+      hasAnalysisText: boolean;
+    }> = [];
+
+    const flushPendingInserts = () => {
+      if (!pendingInsertRows.length) return;
+      const valuesSql = pendingInsertRows.map(() => rowPlaceholder).join(', ');
+      const flatParams: Array<string | number | null> = [];
+      for (const rowValues of pendingInsertRows) {
+        flatParams.push(...rowValues);
+      }
+      db.prepare(
+        `INSERT INTO articles (${articleColumns.join(', ')}) VALUES ${valuesSql}`,
+      ).run(...flatParams);
+      pendingInsertRows.length = 0;
+    };
+
     for (const prepared of deferredItems) {
       const { item, itemIndex, normalizedUrl, guid, articleId, legacyId } =
         prepared;
@@ -1051,6 +1382,7 @@ export function commitFetchedFeedResult(options: {
         existingById.get(articleId) ||
         existingById.get(legacyId);
       if (existing) {
+        flushPendingInserts();
         reconcileExisting(existing, prepared);
         continue;
       }
@@ -1070,82 +1402,37 @@ export function commitFetchedFeedResult(options: {
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
-      const articleValues = supportsExternalUrl
-        ? [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            item.externalUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ]
-        : [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ];
-      db.prepare(
-        `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
-      ).run(...articleValues);
-      applyPreferenceModelToArticle(articleId);
-      const visibility = db
-        .prepare(
-          'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
-        )
-        .get(articleId) as
-        { hidden: number; rejected: number; thumbs_down: number } | undefined;
-      const isVisible =
-        Boolean(visibility) &&
-        !visibility?.hidden &&
-        !visibility?.rejected &&
-        !visibility?.thumbs_down;
-      if (isVisible && queueFullTextCrawl) {
-        const crawlJob = enqueueArticleCrawl(articleId, {
-          feedId,
-          now: commitNow,
-        });
-        if (crawlJob) crawlQueuedArticleIds.add(articleId);
+      pendingInsertRows.push([
+        articleId,
+        feedId,
+        guid,
+        normalizedUrl,
+        item.title,
+        boundedAuthor,
+        sanitizedSummary,
+        sanitizedContent,
+        item.imageUrl || '',
+        ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
+        ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
+        JSON.stringify(item.categories),
+        storedPublishedAt,
+        fetchedAt,
+        batchFetchedAt,
+        batchFetchedAt,
+      ]);
+      if (pendingInsertRows.length >= ARTICLE_INSERT_CHUNK_SIZE) {
+        flushPendingInserts();
       }
-      if (
-        isVisible &&
-        !crawlQueuedArticleIds.has(articleId) &&
-        queueAi &&
-        hasArticleAnalysisText(sanitizedSummary, sanitizedContent)
-      ) {
-        enqueueAiProcess(articleId, { feedId, now: commitNow });
-        aiQueuedArticleIds.add(articleId);
-      }
-
-      const newArticle = db
-        .prepare('SELECT * FROM articles WHERE id = ?')
-        .get(articleId) as Record<string, unknown> | undefined;
-      if (newArticle) webhookArticles.push(newArticle);
 
       newArticleIds.push(articleId);
-      if (isVisible) rankingArticleIds.add(articleId);
+      newlyInsertedMeta.push({
+        articleId,
+        hasAnalysisText:
+          queueAi && hasArticleAnalysisText(sanitizedSummary, sanitizedContent),
+      });
+      storedContentById.set(articleId, sanitizedContent);
+      preloadedCrawlCheckSet.add(articleId);
+
       const inserted: ExistingArticle = {
         id: articleId,
         url: normalizedUrl,
@@ -1159,19 +1446,161 @@ export function commitFetchedFeedResult(options: {
         has_summary: sanitizedSummary ? 1 : 0,
         read: 0,
         saved: 0,
-        hidden: visibility?.hidden ? 1 : 0,
-        rejected: visibility?.rejected ? 1 : 0,
-        thumbs_down: visibility?.thumbs_down ? 1 : 0,
+        hidden: 0,
+        rejected: 0,
+        thumbs_down: 0,
         author: boundedAuthor || null,
         categories: item.categories.length
           ? JSON.stringify(item.categories)
           : '[]',
         external_url: item.externalUrl || null,
+        comments_url: item.commentsUrl || null,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);
-      if (guid) existingByGuid.set(guid, inserted);
+      if (guid) {
+        existingByGuid.set(guid, inserted);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+        const legacySuffix = getRedditLegacyIdSuffix(guid);
+        if (legacySuffix && !existingByRedditLegacySuffix.has(legacySuffix)) {
+          existingByRedditLegacySuffix.set(legacySuffix, inserted);
+        }
+      }
       articlesNew++;
+    }
+
+    flushPendingInserts();
+
+    if (newArticleIds.length > 0) {
+      let batchHiddenIds: Set<string> | null = null;
+      if (
+        'applyPreferenceModelToArticles' in preferencesMod &&
+        typeof preferencesMod.applyPreferenceModelToArticles === 'function'
+      ) {
+        const result = preferencesMod.applyPreferenceModelToArticles(
+          newArticleIds,
+          { db, now: commitNow },
+        );
+        if (result instanceof Set) {
+          batchHiddenIds = result;
+        }
+      } else {
+        for (const articleId of newArticleIds) {
+          preferencesMod.applyPreferenceModelToArticle(articleId, {
+            db,
+            now: commitNow,
+          });
+        }
+      }
+
+      const visibilityById = new Map<
+        string,
+        { hidden: number; rejected: number; thumbs_down: number }
+      >();
+      if (batchHiddenIds === null) {
+        for (
+          let offset = 0;
+          offset < newArticleIds.length;
+          offset += ARTICLE_SELECT_CHUNK_SIZE
+        ) {
+          const chunk = newArticleIds.slice(
+            offset,
+            offset + ARTICLE_SELECT_CHUNK_SIZE,
+          );
+          const rows = db
+            .prepare(
+              `SELECT id, hidden, rejected, thumbs_down
+               FROM articles
+               WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+            )
+            .all(...chunk) as Array<{
+            id: string;
+            hidden: number;
+            rejected: number;
+            thumbs_down: number;
+          }>;
+          for (const row of rows) {
+            visibilityById.set(row.id, row);
+          }
+        }
+      }
+
+      for (const { articleId, hasAnalysisText } of newlyInsertedMeta) {
+        const isVisible =
+          batchHiddenIds !== null
+            ? !batchHiddenIds.has(articleId)
+            : (() => {
+                const visibility = visibilityById.get(articleId);
+                return (
+                  Boolean(visibility) &&
+                  !visibility?.hidden &&
+                  !visibility?.rejected &&
+                  !visibility?.thumbs_down
+                );
+              })();
+        const existingEntry = existingById.get(articleId);
+        if (existingEntry && !isVisible) {
+          existingEntry.hidden = 1;
+        }
+        if (isVisible) {
+          if (queueFullTextCrawl) {
+            crawlCandidateIds.push(articleId);
+            crawlQueuedArticleIds.add(articleId);
+          } else if (queueAi && hasAnalysisText) {
+            aiCandidateIds.push(articleId);
+            aiQueuedArticleIds.add(articleId);
+          }
+          rankingArticleIds.add(articleId);
+        } else {
+          rankingArticleIds.delete(articleId);
+          aiQueuedArticleIds.delete(articleId);
+        }
+      }
+    }
+
+    if (crawlCandidateIds.length > 0) {
+      enqueueArticleCrawlBatch(crawlCandidateIds, {
+        feedId,
+        now: commitNow,
+        db,
+      });
+    }
+    if (aiCandidateIds.length > 0) {
+      enqueueAiProcessBatch(aiCandidateIds, { feedId, now: commitNow, db });
+    }
+
+    if (
+      newArticleIds.length > 0 &&
+      hasEnabledWebhookForEvent('article.ingested')
+    ) {
+      const articlesById = new Map<string, Record<string, unknown>>();
+      for (
+        let offset = 0;
+        offset < newArticleIds.length;
+        offset += WEBHOOK_SELECT_CHUNK_SIZE
+      ) {
+        const chunk = newArticleIds.slice(
+          offset,
+          offset + WEBHOOK_SELECT_CHUNK_SIZE,
+        );
+        const rows = db
+          .prepare(
+            `SELECT * FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          )
+          .all(...chunk) as Array<Record<string, unknown>>;
+        for (const row of rows) {
+          if (typeof row.id === 'string') {
+            articlesById.set(row.id, row);
+          }
+        }
+      }
+      for (const articleId of newArticleIds) {
+        const article = articlesById.get(articleId);
+        if (article) webhookArticles.push(article);
+      }
     }
 
     const completedAt =
@@ -1182,25 +1611,24 @@ export function commitFetchedFeedResult(options: {
       'UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ?',
     ).run('success', fetchResult.items.length, articlesNew, completedAt, logId);
 
+    const feedUpdates: string[] = [
+      "last_fetch_status = 'success'",
+      'last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?)',
+      'error_count = 0',
+      "last_error = ''",
+    ];
+    const feedValues: (string | number | null)[] = [completedAt];
     if (articlesNew > 0) {
-      db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?), error_count = 0, last_error = '', last_changed_at = ?, fetch_count_since_change = 0, updated_at = ? WHERE id = ?",
-      ).run(completedAt, completedAt, completedAt, feedId);
+      feedUpdates.push('last_changed_at = ?', 'fetch_count_since_change = 0');
+      feedValues.push(completedAt);
     } else {
-      db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?), error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
-      ).run(
-        completedAt,
-        (options.fetchCountSinceChange || 0) + 1,
-        completedAt,
-        feedId,
-      );
+      feedUpdates.push('fetch_count_since_change = ?');
+      feedValues.push((options.fetchCountSinceChange || 0) + 1);
     }
-
-    updates.push('updated_at = ?');
-    values.push(completedAt, feedId);
-    db.prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`).run(
-      ...values,
+    feedUpdates.push(...metadataUpdates, 'updated_at = ?');
+    feedValues.push(...metadataValues, completedAt, feedId);
+    db.prepare(`UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ?`).run(
+      ...feedValues,
     );
 
     return articlesNew;
@@ -1230,20 +1658,23 @@ export function commitFetchedFeedResult(options: {
     });
   }
 
+  const jevArticleIds: string[] = [];
   for (const articleId of rankingArticleIds) {
     if (
-      aiQueuedArticleIds.has(articleId) ||
-      crawlQueuedArticleIds.has(articleId)
+      !aiQueuedArticleIds.has(articleId) &&
+      !crawlQueuedArticleIds.has(articleId)
     ) {
-      continue;
+      jevArticleIds.push(articleId);
     }
+  }
+  if (jevArticleIds.length > 0) {
     try {
-      enqueueJevProcess(articleId, { feedId, now: commitNow });
+      enqueueJevProcessBatch(jevArticleIds, { feedId, now: commitNow, db });
     } catch (err) {
       recordAppError({
         source: 'feed.ingester.jev.enqueue',
         error: err,
-        details: { articleId, feedId },
+        details: { articleIds: jevArticleIds, feedId },
       });
     }
   }

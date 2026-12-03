@@ -1,5 +1,8 @@
 import type Database from 'better-sqlite3';
-import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  normalizeFeedInputUrl,
+  normalizeFeedSourceUrl,
+} from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
@@ -26,7 +29,7 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
-const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
+export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
@@ -92,6 +95,8 @@ function parsePollInterval(
     Math.max(MIN_POLL_INTERVAL_MINS, Math.floor(parsed)),
   );
 }
+
+export { normalizeFeedInputUrl };
 
 export function normalizeFeedUrl(value: string): string {
   return normalizeFeedSourceUrl(value);
@@ -269,7 +274,7 @@ function buildFeedHealthFromRow(
     recentErrorCount: Number(feed.recent_error_count || 0),
     lastFetchStatus: feed.last_fetch_status || 'never',
     lastFetchAt: feed.last_fetch_at,
-    lastSuccessAt: feed.last_success_at ?? null,
+    lastSuccessAt,
     lastError: feed.last_error || '',
     activeJob,
   };
@@ -590,23 +595,48 @@ export type DiscoveredFeedCandidate = {
   mimeType?: string;
   siteUrl?: string;
   description?: string;
+  useProxy: boolean;
+  autoEnabledProxy: boolean;
+  hasStreamTitle: boolean;
   fetchResult: FetchResult;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
   /^(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json(?:\s*feed)?|xml|feed)$/i;
 
+export function isGenericFeedFormatLabel(value: string): boolean {
+  return GENERIC_FEED_FORMAT_LABEL.test(value.trim());
+}
+
 function resolveDiscoveredCandidateTitle(
   linkTitle: unknown,
   feedTitle: unknown,
   fallbackUrl: string,
-): string {
+): { title: string; hasStreamTitle: boolean } {
   const trimmedLinkTitle = coerceText(linkTitle);
   const trimmedFeedTitle = coerceText(feedTitle);
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
-    return trimmedLinkTitle;
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: trimmedLinkTitle !== trimmedFeedTitle,
+    };
   }
-  return trimmedFeedTitle || trimmedLinkTitle || fallbackUrl;
+  if (trimmedFeedTitle) {
+    return {
+      title: trimmedFeedTitle,
+      hasStreamTitle: false,
+    };
+  }
+  if (trimmedLinkTitle) {
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: false,
+    };
+  }
+  return {
+    title: fallbackUrl,
+    hasStreamTitle: false,
+  };
 }
 
 export type DiscoveredFeedSource =
@@ -635,12 +665,14 @@ export async function discoverAndValidateFeedSource(input: {
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
+  discover?: boolean;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
+    discover = true,
   } = input;
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
@@ -709,13 +741,16 @@ export async function discoverAndValidateFeedSource(input: {
     !useProxy && allowProxyFallback && proxyBaseUrl,
   );
   let result = await fetchFeed(url, {
-    discover: true,
+    discover,
     proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
-    deadline: canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    fallbackProxyBaseUrl:
+      discover && canFallbackToProxy ? proxyBaseUrl : undefined,
+    deadline:
+      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
-      discover: true,
+      discover,
       proxyBaseUrl,
       deadline: nextAttemptDeadline(),
     });
@@ -743,18 +778,22 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const resolvedTitle = resolveDiscoveredCandidateTitle(
+        entry.linkTitle,
+        entry.fetchResult.title,
+        candidateUrl,
+      );
       candidates.push({
         url: candidateUrl,
-        title: resolveDiscoveredCandidateTitle(
-          entry.linkTitle,
-          entry.fetchResult.title,
-          candidateUrl,
-        ),
+        title: resolvedTitle.title,
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
         description: coerceText(entry.fetchResult.description) || undefined,
+        useProxy: Boolean(useProxy || entry.useProxy),
+        autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
+        hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
       });
     }
@@ -770,6 +809,9 @@ export async function discoverAndValidateFeedSource(input: {
         type: format,
         siteUrl: result.link,
         description: coerceText(result.description) || undefined,
+        useProxy,
+        autoEnabledProxy,
+        hasStreamTitle: false,
         fetchResult: result,
       },
     ];
@@ -782,11 +824,13 @@ export async function discoverAndValidateFeedSource(input: {
     sourceType: 'rss',
     normalizedUrl: primary.url,
     sourceMetadata: '{}',
-    useProxy,
-    autoEnabledProxy,
+    useProxy: primary.useProxy,
+    autoEnabledProxy: primary.autoEnabledProxy,
     fetchResult: primary.fetchResult,
-    defaultTitle:
-      primaryFeedTitle || (primary.title !== primary.url ? primary.title : ''),
+    defaultTitle: primary.hasStreamTitle
+      ? primary.title
+      : primaryFeedTitle ||
+        (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
   };
