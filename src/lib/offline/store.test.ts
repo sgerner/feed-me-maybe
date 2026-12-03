@@ -52,6 +52,7 @@ import {
   applyMutationsToCachedArticles,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
@@ -461,6 +462,112 @@ describe('offline article cache', () => {
           !a.hidden && !a.rejected && !a.thumbs_down && a.hide_reason === null,
       ),
     ).toBe(true);
+  });
+
+  it('handles paging and restores beyond the 100-item cached recovery slice without evicting unread feed items or inserting bodyless stubs', async () => {
+    const unreadFeed = Array.from({ length: 150 }, (_, i) => ({
+      id: `feed-${String(i).padStart(3, '0')}`,
+      url: `https://example.com/feed/${i}`,
+      title: `Feed Article ${i}`,
+      summary: `Summary ${i}`,
+      content: `<p>Full body ${i}</p>`,
+      read: false,
+      saved: false,
+      hidden: false,
+      published_at: 50_000 - i,
+      offline_rank_score: 200 - i,
+    }));
+    const cachedRecovery = Array.from({ length: 100 }, (_, i) => ({
+      id: `rec-${String(i).padStart(3, '0')}`,
+      url: `https://example.com/rec/${i}`,
+      title: `Recovery ${i}`,
+      summary: `Recovery summary ${i}`,
+      content: `<p>Recovery body ${i}</p>`,
+      read: false,
+      saved: false,
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+      state_changed_at: 20_000 - i,
+    }));
+
+    await cacheOfflineSnapshot('reader', {
+      articles: unreadFeed,
+      savedArticles: [],
+      recoveryArticles: cachedRecovery,
+    });
+
+    // Appending page 3 (items 100..149, older state_changed_at) keeps top 100 recovery + all 150 unread
+    const page3MetadataOnly = Array.from({ length: 50 }, (_, idx) => {
+      const i = 100 + idx;
+      return {
+        id: `rec-${String(i).padStart(3, '0')}`,
+        url: `https://example.com/rec/${i}`,
+        title: `Recovery ${i}`,
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'manual_hide' as const,
+        state_changed_at: 20_000 - i,
+      };
+    });
+    await cacheArticles('reader', page3MetadataOnly);
+
+    const afterPage3 = await getCachedArticles('reader');
+    expect(afterPage3).toHaveLength(250);
+    expect(afterPage3.some((a) => a.id === 'rec-100')).toBe(false);
+
+    // Restoring 1 cached item (rec-000) + 25 uncached page-3 items (rec-100..rec-124)
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'rec-000', type: 'restore' },
+      ...page3MetadataOnly
+        .slice(0, 25)
+        .map((item) => ({ articleId: item.id, type: 'restore' as const })),
+    ]);
+
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy.mock.calls[0][1]).toHaveLength(1);
+    putSpy.mockRestore();
+
+    const afterRestore = await getCachedArticles('reader');
+    // Uncached page-3 items are not inserted as bodyless stubs, and all 150 feed items remain intact
+    expect(afterRestore.some((a) => a.id === 'rec-100')).toBe(false);
+    expect(afterRestore.filter((a) => a.id.startsWith('feed-'))).toHaveLength(
+      150,
+    );
+    expect(afterRestore.find((a) => a.id === 'rec-000')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      hide_reason: null,
+      content: '<p>Recovery body 0</p>',
+    });
+
+    // Undoing restore of rec-000 + page-3 items restores rec-000's hide_reason and trims older page-3 items beyond 100
+    await cacheArticles('reader', [
+      {
+        id: 'rec-000',
+        url: 'https://example.com/rec/0',
+        title: 'Recovery 0',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: 20_000,
+      },
+      ...page3MetadataOnly.slice(0, 25),
+    ]);
+
+    const afterUndo = await getCachedArticles('reader');
+    expect(afterUndo.find((a) => a.id === 'rec-000')).toMatchObject({
+      hidden: true,
+      hide_reason: 'preference_model',
+      content: '<p>Recovery body 0</p>',
+    });
+    expect(
+      afterUndo.filter((a) => !a.saved && (a.hidden || a.rejected)),
+    ).toHaveLength(100);
+    expect(afterUndo.some((a) => a.id === 'rec-099')).toBe(true);
+    expect(afterUndo.some((a) => a.id === 'rec-100')).toBe(false);
   });
 
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
