@@ -288,6 +288,68 @@ describe('shared OPML import client helpers', () => {
       { label: 'View errors', run: onInspectErrors },
     );
     expect(onImported).toHaveBeenCalledTimes(2);
+
+    // Sequential re-enable -> re-disable OPML imports reconcile the same feed's enabled + category state in IndexedDB
+    mocks.reconcileCachedFeed.mockClear();
+    mocks.refreshOfflineArticleBodies.mockClear();
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: true,
+          title: 'Flip Client Feed',
+          category: 'Security',
+          openMode: 'tab',
+        },
+      ],
+    });
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: false,
+          title: 'Flip Client Feed',
+          category: '',
+          openMode: 'tab',
+        },
+      ],
+    });
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: true,
+        title: 'Flip Client Feed',
+        category: 'Security',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Flip Client Feed',
+        category: '',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledTimes(2);
+    expect(onImported).toHaveBeenCalledTimes(4);
   });
 
   it('handles HTTP JSON errors, non-JSON HTTP errors, 401 redirects, and network failures in toast mode', async () => {

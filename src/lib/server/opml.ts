@@ -58,7 +58,7 @@ type ExistingOpmlFeedRow = {
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
   const rawTitle = feed.title?.trim() ? feed.title : xmlUrl;
-  const exportTitle = /^https?:\/\//i.test(rawTitle.trim())
+  const exportTitle = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTitle.trim())
     ? redactUrlCredentials(rawTitle.trim())
     : rawTitle;
   const attrs: string[] = [
@@ -750,7 +750,7 @@ export function redactUrlCredentials(rawUrl: string): string {
     parsed.password = '';
     return parsed.href;
   } catch {
-    return rawUrl.replace(/\/\/[^/@]+@/g, '//');
+    return rawUrl.replace(/\/\/[^/\s?#]+@/g, '//');
   }
 }
 

@@ -1194,7 +1194,7 @@ describe('parseOpml', () => {
     expect(fetchJobCount).toBe(1);
   });
 
-  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', () => {
+  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', async () => {
     const db = getDb();
     const now = Date.now();
     const fallbackFeedUrl = 'https://fallback-title.example/feed.xml';
@@ -1525,9 +1525,50 @@ describe('parseOpml', () => {
         .pluck()
         .get(addedFlipRow.id),
     ).toBe(0);
+
+    // 4e. POST /api/opml/import re-enabling then re-disabling the same Reddit feed across URL aliases settles on net changes
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, 'https://www.reddit.com/r/netsec', 'r/netsec', 'Security', 'reddit', '{"originalUrl":"https://www.reddit.com/r/netsec/.rss"}', 0, 1, ?, ?)`,
+    ).run('flip-reddit-feed', flipInitialUpdatedAt, flipInitialUpdatedAt);
+    vi.mocked(wakePoller).mockClear();
+    const routeFlipRes = await importOpmlPost({
+      request: new Request('http://localhost/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opml: `<opml version="1.0"><body>
+            <outline text="Security"><outline text="r/netsec" xmlUrl="https://www.reddit.com/r/netsec/.rss" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+            <outline text="Paused Security"><outline text="r/netsec" xmlUrl="https://old.reddit.com/r/netsec.rss" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+          </body></opml>`,
+        }),
+      }),
+      locals: { sessionId: 'sess-opml-flip' },
+    } as Parameters<typeof importOpmlPost>[0]);
+    expect(routeFlipRes.status).toBe(200);
+    expect(await routeFlipRes.json()).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'flip-reddit-feed',
+          enabled: false,
+          title: 'r/netsec',
+          category: 'Paused Security',
+          openMode: null,
+        },
+      ],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
   });
 
-  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials in imports, URL attributes, and exported fallback labels (#172)', () => {
+  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials in imports, URL attributes, and exported fallback labels (#172)', async () => {
     const publicCreds = ['reader', 'leak-me-not'].join(':');
     const privateCreds = ['admin', 'top-secret-pass'].join(':');
     const opmlWithRulesAndAuth = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1582,6 +1623,9 @@ describe('parseOpml', () => {
     expect(
       redactUrlCredentials(`https://${publicCreds}@example.com/feed.xml`),
     ).toBe('https://example.com/feed.xml');
+    expect(
+      redactUrlCredentials('https://malformed-user:p@ss-secret@[bad]/feed.xml'),
+    ).toBe('https://[bad]/feed.xml');
 
     const summary = importOpml(opmlWithRulesAndAuth);
     expect(summary).toEqual({
@@ -1601,10 +1645,29 @@ describe('parseOpml', () => {
     expect(serializedPayload).not.toContain('top-secret-pass');
     expect(serializedPayload).not.toContain('super-secret-cookie');
 
-    // Verify defense-in-depth redaction on exportOpml() across URL attributes AND exported fallback labels
+    // Verify defense-in-depth redaction on exportOpml() and GET /api/opml/export across URL attributes AND exported fallback labels using distinct secrets
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
     const db = getDb();
     const now = Date.now();
-    const legacySecret = ['legacy-user', 'do-not-export'].join(':');
+    const storedHttpLabelCreds = ['title-http-user', 'title-http-secret'].join(
+      ':',
+    );
+    const storedSchemeLabelCreds = [
+      'title-scheme-user',
+      'title-scheme-secret',
+    ].join(':');
+    const xmlUrlAttrCreds = ['xml-attr-user', 'xml-attr-secret'].join(':');
+    const htmlUrlAttrCreds = ['html-attr-user', 'html-attr-secret'].join(':');
+    const iconUrlAttrCreds = ['icon-attr-user', 'icon-attr-secret'].join(':');
+    const emptyTitleFallbackCreds = [
+      'empty-label-user',
+      'empty-label-secret',
+    ].join(':');
+    const nullTitleFallbackCreds = [
+      'null%40label-user',
+      'null%3Alabel-secret',
+    ].join(':');
     const redditSecret = ['reddit-user', 'reddit-pass'].join(':');
     const insertLegacyFeed = db.prepare(
       `INSERT INTO feeds (
@@ -1612,25 +1675,38 @@ describe('parseOpml', () => {
       ) VALUES (?, ?, ?, ?, ?, 'Private', ?, ?, ?, ?)`,
     );
 
-    // 1. Legacy row with stored URL-derived fallback label containing credentials
+    // 1. Legacy row with clean url but stored https:// fallback label containing credentials
     insertLegacyFeed.run(
-      'legacy-cred-url-title',
-      `https://${legacySecret}@legacy-export.example/url-title.xml`,
-      `https://${legacySecret}@legacy-export.example/url-title.xml`,
-      `https://${legacySecret}@legacy-export.example/home`,
-      `https://${legacySecret}@legacy-export.example/favicon.ico`,
+      'legacy-cred-clean-url-dirty-title',
+      'https://legacy-export.example/clean-feed.xml',
+      `https://${storedHttpLabelCreds}@legacy-export.example/clean-feed.xml`,
+      '',
+      '',
       'rss',
       '{}',
       now,
       now,
     );
 
-    // 2. Legacy row with empty title falling back to xmlUrl for text="..."
+    // 2. Legacy row with stored feed:// scheme fallback label AND distinct credentials in xmlUrl, htmlUrl, and fmmIconUrl
+    insertLegacyFeed.run(
+      'legacy-cred-url-attrs-and-scheme-label',
+      `https://${xmlUrlAttrCreds}@legacy-export.example/url-attrs.xml`,
+      `feed://${storedSchemeLabelCreds}@legacy-export.example/url-attrs.xml`,
+      `https://${htmlUrlAttrCreds}@legacy-export.example/home`,
+      `https://${iconUrlAttrCreds}@legacy-export.example/favicon.ico`,
+      'rss',
+      '{}',
+      now,
+      now,
+    );
+
+    // 3. Legacy row with empty title falling back to credentialed xmlUrl for text="..."
     insertLegacyFeed.run(
       'legacy-cred-empty-title',
-      `https://${legacySecret}@legacy-export.example/empty-title.xml`,
+      `https://${emptyTitleFallbackCreds}@legacy-export.example/empty-title.xml`,
       '',
-      `https://${legacySecret}@legacy-export.example/empty-home`,
+      '',
       '',
       'rss',
       '{}',
@@ -1638,7 +1714,20 @@ describe('parseOpml', () => {
       now,
     );
 
-    // 3. Legacy Reddit row with whitespace title falling back to source_metadata.originalUrl
+    // 4. Legacy row with NULL title falling back to percent-encoded credentialed xmlUrl for text="..."
+    insertLegacyFeed.run(
+      'legacy-cred-null-title',
+      `https://${nullTitleFallbackCreds}@legacy-export.example/null-title.xml`,
+      null,
+      '',
+      '',
+      'rss',
+      '{}',
+      now,
+      now,
+    );
+
+    // 5. Legacy Reddit row with whitespace title falling back to source_metadata.originalUrl
     insertLegacyFeed.run(
       'legacy-cred-reddit-fallback',
       'https://www.reddit.com/r/rust',
@@ -1654,8 +1743,18 @@ describe('parseOpml', () => {
     );
 
     const exported = exportOpml();
+    const exportRouteRes = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-export' },
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(exportRouteRes.status).toBe(200);
+    const exportedViaRoute = await exportRouteRes.text();
+    expect(exportedViaRoute).toBe(exported);
+
     expect(exported).toContain(
-      'text="https://legacy-export.example/url-title.xml" type="rss" xmlUrl="https://legacy-export.example/url-title.xml"',
+      'text="https://legacy-export.example/clean-feed.xml" type="rss" xmlUrl="https://legacy-export.example/clean-feed.xml"',
+    );
+    expect(exported).toContain(
+      'text="feed://legacy-export.example/url-attrs.xml" type="rss" xmlUrl="https://legacy-export.example/url-attrs.xml"',
     );
     expect(exported).toContain('htmlUrl="https://legacy-export.example/home"');
     expect(exported).toContain(
@@ -1665,14 +1764,32 @@ describe('parseOpml', () => {
       'text="https://legacy-export.example/empty-title.xml" type="rss" xmlUrl="https://legacy-export.example/empty-title.xml"',
     );
     expect(exported).toContain(
-      'htmlUrl="https://legacy-export.example/empty-home"',
+      'text="https://legacy-export.example/null-title.xml" type="rss" xmlUrl="https://legacy-export.example/null-title.xml"',
     );
     expect(exported).toContain(
       'text="https://old.reddit.com/r/rust/.rss" type="rss" xmlUrl="https://old.reddit.com/r/rust/.rss"',
     );
-    expect(exported).not.toContain('do-not-export');
-    expect(exported).not.toContain('legacy-user');
-    expect(exported).not.toContain('reddit-pass');
-    expect(exported).not.toContain('reddit-user');
+    for (const secretFragment of [
+      'title-http-user',
+      'title-http-secret',
+      'title-scheme-user',
+      'title-scheme-secret',
+      'xml-attr-user',
+      'xml-attr-secret',
+      'html-attr-user',
+      'html-attr-secret',
+      'icon-attr-user',
+      'icon-attr-secret',
+      'empty-label-user',
+      'empty-label-secret',
+      'null%40label-user',
+      'null@label-user',
+      'null%3Alabel-secret',
+      'null:label-secret',
+      'reddit-user',
+      'reddit-pass',
+    ]) {
+      expect(exported).not.toContain(secretFragment);
+    }
   });
 });
