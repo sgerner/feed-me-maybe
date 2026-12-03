@@ -691,4 +691,149 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       ),
     ).not.toBeNull();
   });
+
+  it('preserves cached preview streams across css_selector validation errors and queues provenance-aware crawls on multi-stream confirmation', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const longTeaser = 'Summary teaser exceeding 500 characters. '.repeat(15);
+
+    const summaryResult = {
+      success: true,
+      subscriptionUrl: 'https://multi.example.com/summary.xml',
+      title: 'Summary Stream',
+      format: 'rss' as const,
+      items: [
+        {
+          guid: 'sum-1',
+          url: 'https://multi.example.com/posts/sum-1',
+          title: 'Long Teaser Entry',
+          summary: longTeaser.slice(0, 500),
+          content: `<p>${longTeaser}</p>`,
+          bodyOrigin: 'summary' as const,
+          categories: [],
+        },
+      ],
+    };
+    const fullResult = {
+      success: true,
+      subscriptionUrl: 'https://multi.example.com/full.atom',
+      title: 'Full Stream',
+      format: 'atom' as const,
+      items: [
+        {
+          guid: 'full-1',
+          url: 'https://multi.example.com/posts/full-1',
+          title: 'Full Body Entry',
+          summary: 'Short abstract.',
+          content:
+            '<p>Short abstract.</p><p>Complete inline body from Atom content.</p>',
+          bodyOrigin: 'full' as const,
+          categories: [],
+        },
+      ],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...summaryResult,
+      discoveredFeeds: [
+        {
+          url: 'https://multi.example.com/summary.xml',
+          linkTitle: 'Summary Stream',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: summaryResult,
+        },
+        {
+          url: 'https://multi.example.com/full.atom',
+          linkTitle: 'Full Stream',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: fullResult,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({ url: 'https://multi.example.com' });
+    expect(previewRes.status).toBe(200);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    const badSelectorRes = await sendCreate({
+      urls: [
+        'https://multi.example.com/summary.xml',
+        'https://multi.example.com/full.atom',
+      ],
+      fetch_full_text: true,
+      css_selector: 'article[unclosed',
+    });
+    expect(badSelectorRes.status).toBe(400);
+    expect(await badSelectorRes.json()).toMatchObject({
+      field: 'css_selector',
+    });
+
+    const createRes = await sendCreate({
+      urls: [
+        'https://multi.example.com/summary.xml',
+        'https://multi.example.com/full.atom',
+      ],
+      category: 'Deep Dives',
+      fetch_full_text: true,
+      css_selector: '  article .post-body [data-label="Foo  Bar"]  ',
+    });
+    expect(createRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    const created = (await createRes.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        fetch_full_text: number;
+        css_selector: string;
+      }>;
+    };
+    expect(created.feeds).toHaveLength(2);
+    expect(created.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://multi.example.com/summary.xml',
+        fetch_full_text: 1,
+        css_selector: 'article .post-body [data-label="Foo  Bar"]',
+      }),
+      expect.objectContaining({
+        url: 'https://multi.example.com/full.atom',
+        fetch_full_text: 1,
+        css_selector: 'article .post-body [data-label="Foo  Bar"]',
+      }),
+    ]);
+
+    const storedArticles = db
+      .prepare('SELECT guid, body_origin FROM articles ORDER BY guid ASC')
+      .all();
+    expect(storedArticles).toEqual([
+      { guid: 'full-1', body_origin: 'full' },
+      { guid: 'sum-1', body_origin: 'summary' },
+    ]);
+
+    const crawlJobs = db
+      .prepare(
+        `SELECT json_extract(payload, '$.cssSelector') AS css_selector,
+                json_extract(payload, '$.force') AS force,
+                status
+         FROM jobs
+         WHERE type = 'article_crawl'
+         ORDER BY COALESCE(force, 0) ASC`,
+      )
+      .all();
+    expect(crawlJobs).toEqual([
+      {
+        css_selector: 'article .post-body [data-label="Foo  Bar"]',
+        force: null,
+        status: 'queued',
+      },
+      {
+        css_selector: 'article .post-body [data-label="Foo  Bar"]',
+        force: 1,
+        status: 'queued',
+      },
+    ]);
+  });
 });

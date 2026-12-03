@@ -423,13 +423,10 @@ export function queueFallbackScoringAfterTerminalCrawl(
         ).run(articleId);
       }
       const aiJob = enqueueAiProcess(articleId, { feedId: row.feed_id, now });
-      if (
-        aiJob ||
-        readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId, db)
-      ) {
+      if (aiJob || readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId)) {
         return;
       }
-    } else if (readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId, db)) {
+    } else if (readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId)) {
       return;
     }
   }
@@ -2358,6 +2355,21 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                            THEN json_extract(jobs.payload, '$.articleId') END
               )
             )
+            AND (
+              type != ?
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs ai
+                WHERE ai.type = ?
+                  AND (
+                    ai.status = 'processing'
+                    OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+                  )
+                  AND CASE WHEN json_valid(ai.payload) = 1
+                           THEN json_extract(ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
           UNION ALL
           SELECT MIN(CASE WHEN ? = 1 THEN MAX(not_before, ?) ELSE ? END) AS scheduled_at
           FROM ranking_refresh_queue
@@ -2371,6 +2383,16 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                 AND crawl.status IN ('queued', 'processing')
                 AND CASE WHEN json_valid(crawl.payload) = 1
                          THEN json_extract(crawl.payload, '$.articleId') END = ranking_refresh_queue.article_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs ai
+              WHERE ai.type = ?
+                AND (
+                  ai.status = 'processing'
+                  OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+                )
+                AND CASE WHEN json_valid(ai.payload) = 1
+                         THEN json_extract(ai.payload, '$.articleId') END = ranking_refresh_queue.article_id
             )
           UNION ALL
           SELECT MIN(
@@ -2397,6 +2419,9 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       AI_PROCESS_JOB_TYPE,
       JEV_PROCESS_JOB_TYPE,
       ARTICLE_CRAWL_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      aiConfigured ? 1 : 0,
       rankingProviderConfigured ? 1 : 0,
       jevCooldown,
       now,
@@ -2404,6 +2429,8 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       JEV_PROCESS_JOB_TYPE,
       DEFAULT_JEV_QUEUE_CAPACITY,
       ARTICLE_CRAWL_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      aiConfigured ? 1 : 0,
       ARTICLE_CRAWL_LEASE_MS,
       AI_PROCESS_LEASE_MS,
       JEV_PROCESS_LEASE_MS,
@@ -2547,6 +2574,21 @@ function claimNextJob(
                            THEN json_extract(jobs.payload, '$.articleId') END
               )
             )
+            AND (
+              type != ?
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs active_ai
+                WHERE active_ai.type = ?
+                  AND (
+                    active_ai.status = 'processing'
+                    OR (? = 1 AND active_ai.status = 'queued' AND active_ai.attempts < active_ai.max_attempts)
+                  )
+                  AND CASE WHEN json_valid(active_ai.payload) = 1
+                           THEN json_extract(active_ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
             AND (type != ? OR NOT EXISTS (
               SELECT 1 FROM ranking_refresh_queue q
               WHERE q.article_id = CASE WHEN json_valid(jobs.payload) = 1
@@ -2592,6 +2634,9 @@ function claimNextJob(
         AI_PROCESS_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
+        JEV_PROCESS_JOB_TYPE,
+        AI_PROCESS_JOB_TYPE,
+        isAiProcessingConfigured() ? 1 : 0,
         JEV_PROCESS_JOB_TYPE,
         now,
         FEED_FETCH_JOB_TYPE,
@@ -3000,6 +3045,17 @@ async function executeJob(
     }
     const { processArticle } = await import('#lib/server/ai/processor.ts');
     const telemetry = await processArticle(articleId);
+    getDb()
+      .prepare(
+        `UPDATE ranking_refresh_queue
+         SET not_before = MIN(not_before, ?)
+         WHERE article_id = ?
+           AND EXISTS (
+             SELECT 1 FROM articles a
+             WHERE a.id = ? AND a.ranking_refreshed_at IS NULL
+           )`,
+      )
+      .run(now, articleId, articleId);
     return {
       articleId,
       processed: true,

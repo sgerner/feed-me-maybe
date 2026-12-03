@@ -3830,4 +3830,57 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('defers ranking_refresh_queue and jev_process behind queued ai_process and expedites initial ranking refresh on AI completion', async () => {
+    const { enqueueAiProcess, getNextQueuedJobAt, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 190_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-ai-jev-stage', 'https://stage.example/rss', 'Stage', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-stage', 'feed-ai-jev-stage', 'https://stage.example/1', 'Stage Post', 'Summary', '<p>Full body text.</p>', 'full', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Queue an initial ranking_refresh_queue entry scheduled in the future alongside a due AI job
+    db.prepare(
+      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
+       VALUES ('art-stage', 1, 1, ?, ?)`,
+    ).run(now + 60_000, now);
+    const aiJob = enqueueAiProcess('art-stage', {
+      feedId: 'feed-ai-jev-stage',
+      now: now + 500,
+    })!;
+    expect(aiJob.status).toBe('queued');
+    expect(getNextQueuedJobAt(now)).toBe(now + 500);
+
+    const sequence: string[] = [];
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      sequence.push(`ai:${articleId}`);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES ('ai-stage', ?, 'completed', ?, ?)`,
+      ).run(articleId, now + 500, now + 500);
+    });
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        sequence.push(`jev:${articleId}`);
+        db.prepare(
+          'UPDATE articles SET jev_score = 4.1, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+        ).run(now + 500, now + 500, articleId);
+      },
+    );
+
+    await runDueJobs({ now: now + 500, maxJobs: 4 });
+    expect(sequence).toEqual(['ai:art-stage', 'jev:art-stage']);
+    expect(
+      db
+        .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
+        .get('art-stage'),
+    ).toBeUndefined();
+  });
 });

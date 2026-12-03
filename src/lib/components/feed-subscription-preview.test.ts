@@ -189,25 +189,21 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     expect(body).toMatch(/id="multi-feed-candidate-1"[^>]*disabled/);
   });
 
-  it(
-    'passes ESLint rules cleanly across all modified Svelte and TypeScript files',
-    async () => {
-      const eslint = new ESLint({ cwd: process.cwd() });
-      const results = await eslint.lintFiles([
-        'src/lib/feed-preview.ts',
-        'src/lib/server/feed-preview.ts',
-        'src/routes/api/feeds/preview/+server.ts',
-        'src/routes/api/feeds/+server.ts',
-        'src/lib/components/FeedSubscriptionForm.svelte',
-        'src/routes/onboarding/+page.svelte',
-        'src/routes/+layout.svelte',
-      ]);
+  it('passes ESLint rules cleanly across all modified Svelte and TypeScript files', async () => {
+    const eslint = new ESLint({ cwd: process.cwd() });
+    const results = await eslint.lintFiles([
+      'src/lib/feed-preview.ts',
+      'src/lib/server/feed-preview.ts',
+      'src/routes/api/feeds/preview/+server.ts',
+      'src/routes/api/feeds/+server.ts',
+      'src/lib/components/FeedSubscriptionForm.svelte',
+      'src/routes/onboarding/+page.svelte',
+      'src/routes/+layout.svelte',
+    ]);
 
-      const messages = results.flatMap((result) =>
-        result.messages.map((m) => `${result.filePath}:${m.line} ${m.message}`),
-      );
-      expect(messages).toEqual([]);
-    },
-    20_000,
-  );
+    const messages = results.flatMap((result) =>
+      result.messages.map((m) => `${result.filePath}:${m.line} ${m.message}`),
+    );
+    expect(messages).toEqual([]);
+  }, 20_000);
 });
