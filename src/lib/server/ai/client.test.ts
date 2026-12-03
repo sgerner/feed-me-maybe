@@ -826,7 +826,7 @@ describe('AI provider network restrictions', () => {
     expect(inlineErr.retryAt).toBe(fixedNow + DEFAULT_MAX_RETRY_DELAY_MS);
   });
 
-  it('treats the same numeric input as a Unix epoch timestamp on provider reset headers and typed fields', async () => {
+  it('treats the same numeric input in X-RateLimit-Reset as a Unix epoch timestamp', async () => {
     const fixedNow = 1_795_375_669_000;
     const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
     vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
@@ -841,12 +841,6 @@ describe('AI provider network restrictions', () => {
           }),
         )
         .mockResolvedValueOnce(
-          new Response('Too many requests', {
-            status: 429,
-            headers: { 'ratelimit-reset': sameNumericInput },
-          }),
-        )
-        .mockResolvedValueOnce(
           Response.json({
             error: {
               code: 429,
@@ -857,6 +851,41 @@ describe('AI provider network restrictions', () => {
                 },
               },
             },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const httpErr = await client
+      .completeChat('System.', 'http x-ratelimit-reset')
+      .catch((caught) => caught);
+    expect(httpErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpErr.retryAt).toBe(fixedNow + 90_000);
+
+    const inlineErr = await client
+      .completeChat('System.', 'inline x-ratelimit-reset')
+      .catch((caught) => caught);
+    expect(inlineErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineErr.retryAt).toBe(fixedNow + 90_000);
+  });
+
+  it('treats the same numeric input in RateLimit-Reset as a Unix epoch timestamp', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too many requests', {
+            status: 429,
+            headers: { 'ratelimit-reset': sameNumericInput },
           }),
         )
         .mockResolvedValueOnce(
@@ -871,13 +900,53 @@ describe('AI provider network restrictions', () => {
               },
             },
           }),
-        )
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const httpErr = await client
+      .completeChat('System.', 'http ratelimit-reset')
+      .catch((caught) => caught);
+    expect(httpErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpErr.retryAt).toBe(fixedNow + 90_000);
+
+    const inlineErr = await client
+      .completeChat('System.', 'inline ratelimit-reset')
+      .catch((caught) => caught);
+    expect(inlineErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineErr.retryAt).toBe(fixedNow + 90_000);
+  });
+
+  it('treats the same numeric input in typed provider fields as a Unix epoch timestamp', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
         .mockResolvedValueOnce(
           Response.json({
             error: {
               code: 429,
               message: 'Typed provider reset_at epoch',
               reset_at: Number(sameNumericInput),
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Typed provider metadata.retryAfter epoch',
+              metadata: {
+                retryAfter: sameNumericInput,
+              },
             },
           }),
         ),
@@ -889,18 +958,16 @@ describe('AI provider network restrictions', () => {
       model: 'openrouter/auto',
     });
 
-    for (const label of [
-      'http x-ratelimit-reset',
-      'http ratelimit-reset',
-      'inline x-ratelimit-reset',
-      'inline ratelimit-reset',
-      'typed reset_at',
-    ]) {
-      const err = await client
-        .completeChat('System.', label)
-        .catch((caught) => caught);
-      expect(err).toBeInstanceOf(ProviderHttpError);
-      expect(err.retryAt).toBe(fixedNow + 90_000);
-    }
+    const resetAtErr = await client
+      .completeChat('System.', 'typed reset_at')
+      .catch((caught) => caught);
+    expect(resetAtErr).toBeInstanceOf(ProviderHttpError);
+    expect(resetAtErr.retryAt).toBe(fixedNow + 90_000);
+
+    const retryAfterFieldErr = await client
+      .completeChat('System.', 'typed metadata.retryAfter')
+      .catch((caught) => caught);
+    expect(retryAfterFieldErr).toBeInstanceOf(ProviderHttpError);
+    expect(retryAfterFieldErr.retryAt).toBe(fixedNow + 90_000);
   });
 });

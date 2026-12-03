@@ -869,51 +869,78 @@ describe('selected ranking provider', () => {
     ]);
   });
 
-  it('distinguishes Retry-After delay-seconds from X-RateLimit-Reset and RateLimit-Reset epochs for the same numeric value', async () => {
-    await insertArticle('jev-header-compare');
+  it('treats a large numeric Retry-After header as delay-seconds and caps it at 1 hour', async () => {
+    await insertArticle('jev-retry-after-delay');
     const { DEFAULT_MAX_RETRY_DELAY_MS, ProviderHttpError } =
       await import('./provider-error');
     const { processJevArticle } = await import('./jev');
 
     const fixedNow = 1_795_375_669_000;
-    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms if epoch
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms if epoch, ~56.9y if delay-seconds
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
     try {
-      vi.spyOn(globalThis, 'fetch')
-        .mockResolvedValueOnce(
-          new Response('Slow down', {
-            status: 429,
-            headers: { 'retry-after': sameNumericInput },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response('Slow down', {
-            status: 429,
-            headers: { 'x-ratelimit-reset': sameNumericInput },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response('Slow down', {
-            status: 429,
-            headers: { 'ratelimit-reset': sameNumericInput },
-          }),
-        );
-
-      const retryAfterErr = await processJevArticle('jev-header-compare').catch(
-        (e) => e,
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Slow down', {
+          status: 429,
+          headers: { 'retry-after': sameNumericInput },
+        }),
       );
+
+      const retryAfterErr = await processJevArticle(
+        'jev-retry-after-delay',
+      ).catch((e) => e);
       expect(retryAfterErr.cause).toBeInstanceOf(ProviderHttpError);
       expect(retryAfterErr.cause.retryAt).toBe(
         fixedNow + DEFAULT_MAX_RETRY_DELAY_MS,
       );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 
-      const xResetErr = await processJevArticle('jev-header-compare').catch(
+  it('treats the same numeric input in X-RateLimit-Reset as a Unix epoch timestamp', async () => {
+    await insertArticle('jev-x-ratelimit-reset');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { processJevArticle } = await import('./jev');
+
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    try {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Slow down', {
+          status: 429,
+          headers: { 'x-ratelimit-reset': sameNumericInput },
+        }),
+      );
+
+      const xResetErr = await processJevArticle('jev-x-ratelimit-reset').catch(
         (e) => e,
       );
       expect(xResetErr.cause).toBeInstanceOf(ProviderHttpError);
       expect(xResetErr.cause.retryAt).toBe(fixedNow + 90_000);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 
-      const resetErr = await processJevArticle('jev-header-compare').catch(
+  it('treats the same numeric input in RateLimit-Reset as a Unix epoch timestamp', async () => {
+    await insertArticle('jev-ratelimit-reset');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { processJevArticle } = await import('./jev');
+
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    try {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Slow down', {
+          status: 429,
+          headers: { 'ratelimit-reset': sameNumericInput },
+        }),
+      );
+
+      const resetErr = await processJevArticle('jev-ratelimit-reset').catch(
         (e) => e,
       );
       expect(resetErr.cause).toBeInstanceOf(ProviderHttpError);
