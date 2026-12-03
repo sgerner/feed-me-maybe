@@ -78,11 +78,14 @@ export function installOfflineSync(
         const result = await replayOfflineMutations(userScope, {
           retryUnauthorized: shouldRetryUnauthorized,
         });
-        sawBlockedReplay = result.blocked > 0;
+        sawBlockedReplay = result.blocked > 0 || result.state === 'blocked';
         options.onReplay?.(result);
         scheduleRetry(result);
         pendingSnapshotForce =
-          pendingSnapshotForce || forceSnapshot || result.synced > 0;
+          pendingSnapshotForce ||
+          forceSnapshot ||
+          result.synced > 0 ||
+          result.conflicts > 0;
         if (isOfflineQueueDrained(result)) {
           const shouldForce = pendingSnapshotForce;
           pendingSnapshotForce = false;
@@ -136,9 +139,16 @@ export function installOfflineSync(
       message.scope === userScope &&
       message.result
     ) {
-      sawBlockedReplay = message.result.blocked > 0;
+      sawBlockedReplay =
+        message.result.blocked > 0 || message.result.state === 'blocked';
       options.onReplay?.(message.result);
       scheduleRetry(message.result);
+      if (
+        (message.result.synced > 0 || message.result.conflicts > 0) &&
+        isOfflineQueueDrained(message.result)
+      ) {
+        refreshSnapshot(true);
+      }
       return;
     }
     if (

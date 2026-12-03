@@ -203,6 +203,14 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function hasActiveLocalIntent(mutation: OfflineMutation): boolean {
+  return (
+    mutation.state === 'pending' ||
+    mutation.state === 'processing' ||
+    (mutation.state === 'blocked' && mutation.blockedStatus === 401)
+  );
+}
+
 function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
@@ -211,7 +219,9 @@ function applyPendingIntent(
   return mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && mutation.articleId === article.id,
+        mutation.scope === scope &&
+        mutation.articleId === article.id &&
+        hasActiveLocalIntent(mutation),
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
@@ -256,6 +266,7 @@ function getPendingSaveKeys(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
+        hasActiveLocalIntent(candidate) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -875,7 +886,10 @@ export async function cacheOfflineSnapshot(
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
-        .filter((mutation) => mutation.scope === scope)
+        .filter(
+          (mutation) =>
+            mutation.scope === scope && hasActiveLocalIntent(mutation),
+        )
         .map((mutation) => scopedKey(scope, mutation.articleId)),
     );
     const existingByKey = new Map(

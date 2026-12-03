@@ -633,4 +633,79 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('clears conflicted optimistic overlays on snapshot refresh while keeping 401 auth-blocked intent', async () => {
+    const conflictedArticle = cachedArticle('conflict-story', 10);
+    conflictedArticle.saved = true;
+    conflictedArticle.hidden = true;
+    const authBlockedArticle = cachedArticle('auth-blocked-story', 10);
+    authBlockedArticle.saved = false;
+    memory.stores
+      .get('articles')!
+      .set(conflictedArticle.key, conflictedArticle);
+    memory.stores
+      .get('articles')!
+      .set(authBlockedArticle.key, authBlockedArticle);
+
+    const conflictMutation: OfflineMutation = {
+      id: 'mutation-conflict',
+      idempotencyKey: 'idempotency-conflict',
+      scope: 'reader',
+      articleId: 'conflict-story',
+      type: 'hide',
+      dedupeKey: 'conflict-story:hide',
+      sequence: 1,
+      queuedAt: 10,
+      attempts: 1,
+      nextAttemptAt: 10,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    const authBlockedMutation: OfflineMutation = {
+      id: 'mutation-401',
+      idempotencyKey: 'idempotency-401',
+      scope: 'reader',
+      articleId: 'auth-blocked-story',
+      type: 'save',
+      dedupeKey: 'auth-blocked-story:save',
+      sequence: 2,
+      queuedAt: 11,
+      attempts: 1,
+      nextAttemptAt: 11,
+      state: 'blocked',
+      blockedStatus: 401,
+    };
+    memory.stores.get('outbox')!.set(conflictMutation.id, conflictMutation);
+    memory.stores
+      .get('outbox')!
+      .set(authBlockedMutation.id, authBlockedMutation);
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'conflict-story',
+            url: 'https://example.com/conflict-story',
+            title: 'Conflict story',
+            hidden: false,
+            saved: false,
+          },
+          {
+            id: 'auth-blocked-story',
+            url: 'https://example.com/auth-blocked-story',
+            title: 'Auth blocked story',
+            hidden: false,
+            saved: false,
+          },
+        ],
+        savedArticles: [],
+      }),
+    );
+
+    const cached = await getCachedArticles('reader');
+    const reconciledConflict = cached.find((a) => a.id === 'conflict-story');
+    const reconciledAuth = cached.find((a) => a.id === 'auth-blocked-story');
+    expect(reconciledConflict).toMatchObject({ hidden: false, saved: false });
+    expect(reconciledAuth).toMatchObject({ saved: true });
+  });
 });

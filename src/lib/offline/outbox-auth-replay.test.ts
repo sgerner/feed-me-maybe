@@ -159,4 +159,72 @@ describe('offline outbox 401 re-authentication replay', () => {
     );
     stop();
   });
+
+  it('halts behind a 401-blocked mutation without spinning retry timers and replays in strict FIFO order after login', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-first',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+    await replayOfflineMutations('admin', {
+      now: 2_000,
+      fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
+    });
+
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-second',
+      type: 'read',
+      queuedAt: 2_500,
+    });
+
+    const unauthStatus = await getOfflineSyncStatus('admin');
+    expect(unauthStatus).toMatchObject({
+      state: 'blocked',
+      needsSignIn: true,
+      pendingCount: 1,
+      nextAttemptAt: null,
+    });
+
+    const prematureCalls: string[] = [];
+    const whileBlocked = await replayOfflineMutations('admin', {
+      now: 3_000,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+        };
+        prematureCalls.push(body.articleId);
+        return Response.json({ success: true });
+      },
+    });
+    expect(prematureCalls).toEqual([]);
+    expect(whileBlocked).toMatchObject({
+      state: 'blocked',
+      synced: 0,
+      remaining: 2,
+      nextAttemptAt: null,
+    });
+
+    const postLoginOrder: string[] = [];
+    const resumed = await replayOfflineMutations('admin', {
+      now: 4_000,
+      retryUnauthorized: true,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          type: string;
+        };
+        postLoginOrder.push(`${body.articleId}:${body.type}`);
+        return Response.json({ success: true });
+      },
+    });
+    expect(postLoginOrder).toEqual([
+      'article-first:save',
+      'article-second:read',
+    ]);
+    expect(resumed).toMatchObject({
+      state: 'idle',
+      synced: 2,
+      remaining: 0,
+    });
+  });
 });

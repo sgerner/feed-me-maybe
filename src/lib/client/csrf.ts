@@ -33,13 +33,38 @@ export function csrfHeaders(headers?: HeadersInit): Headers {
 
 const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
 
-export function fetchWithCsrf(
+export async function fetchWithCsrf(
   input: RequestInfo | URL,
   init: RequestInit = {},
 ): Promise<Response> {
-  return fetch(input, {
+  const initialToken = getCsrfToken();
+  const signal =
+    init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS);
+  const response = await fetch(input, {
     ...init,
     headers: csrfHeaders(init.headers),
-    signal: init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
+    signal,
   });
+
+  if (
+    response.status === 403 &&
+    !signal.aborted &&
+    !(
+      typeof Request !== 'undefined' &&
+      input instanceof Request &&
+      input.bodyUsed
+    )
+  ) {
+    const refreshedToken = getCsrfToken();
+    if (refreshedToken && refreshedToken !== initialToken) {
+      return fetch(input, {
+        ...init,
+        headers: csrfHeaders(init.headers),
+        signal:
+          init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
+      });
+    }
+  }
+
+  return response;
 }

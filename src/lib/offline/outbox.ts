@@ -84,6 +84,13 @@ export function coalesceMutations(
   return kept;
 }
 
+function isAuthBlockedMutation(mutation: OfflineMutation): boolean {
+  return (
+    mutation.state === 'blocked' &&
+    (mutation.blockedStatus === 401 || mutation.blockedStatus === 403)
+  );
+}
+
 function isTransientResponse(response: ReplayResponse): boolean {
   return (
     response.status === 408 ||
@@ -155,7 +162,7 @@ export async function replayMutationBatch(
 
   for (const mutation of recovered) {
     if (ready.length >= maxMutations) break;
-    if (mutation.state === 'processing') {
+    if (mutation.state === 'processing' || isAuthBlockedMutation(mutation)) {
       stopped = true;
       break;
     }
@@ -270,7 +277,10 @@ export function requeueBlockedMutations(
       ? {
           ...mutation,
           ...(mutation.state === 'conflict'
-            ? { idempotencyKey: createId('offline-idempotency') }
+            ? {
+                idempotencyKey: createId('offline-idempotency'),
+                queuedAt: now,
+              }
             : {}),
           attempts: 0,
           nextAttemptAt: now,
@@ -459,6 +469,19 @@ export async function enqueueOfflineMutation(
   });
 }
 
+function onlineActionSupersedesQueuedOpen(type: OfflineMutationType): boolean {
+  return (
+    type === 'open' ||
+    type === 'read' ||
+    type === 'unread' ||
+    type === 'hide' ||
+    type === 'unhide' ||
+    type === 'restore' ||
+    type === 'boost' ||
+    type === 'thumbs_down'
+  );
+}
+
 export async function clearSupersededOfflineMutations(
   userScope: string,
   articleId: string,
@@ -474,7 +497,9 @@ export async function clearSupersededOfflineMutations(
         .filter(
           (mutation) =>
             mutation.articleId === normalizedArticleId &&
-            supersedesMutationType(type, mutation.type),
+            (supersedesMutationType(type, mutation.type) ||
+              (mutation.type === 'open' &&
+                onlineActionSupersedesQueuedOpen(type))),
         )
         .map((mutation) => mutation.id);
       if (removedIds.length === 0) return 0;
@@ -625,19 +650,29 @@ async function replayScopedMutations(
   if (synced > 0) {
     await putMetaValue(`outbox-last-synced:${scope}`, lastBatchTime);
   }
+  const hasAuthBlock = remaining.some(isAuthBlockedMutation);
+  const hasAnyBlocked = remaining.some(
+    (mutation) => mutation.state === 'blocked',
+  );
+  const hasAnyConflict = remaining.some(
+    (mutation) => mutation.state === 'conflict',
+  );
   const hasPending = remaining.some(
     (mutation) =>
       mutation.state === 'pending' || mutation.state === 'processing',
   );
-  const nextAttemptAt =
-    remaining
-      .filter((mutation) => mutation.state === 'pending')
-      .map((mutation) => mutation.nextAttemptAt)
-      .sort((a, b) => a - b)[0] ?? null;
+  const nextAttemptAt = hasAuthBlock
+    ? null
+    : (remaining
+        .filter((mutation) => mutation.state === 'pending')
+        .map((mutation) => mutation.nextAttemptAt)
+        .sort((a, b) => a - b)[0] ?? null);
 
   let state: OfflineSyncStatus['state'] = 'idle';
-  if (retried > 0 || hasPending) state = 'retrying';
-  else if (blocked > 0 || conflicts > 0) state = 'blocked';
+  if (hasAuthBlock) state = 'blocked';
+  else if (retried > 0 || hasPending) state = 'retrying';
+  else if (blocked > 0 || conflicts > 0 || hasAnyBlocked || hasAnyConflict)
+    state = 'blocked';
   else if (synced > 0) state = 'idle';
 
   return {
@@ -675,6 +710,7 @@ export async function getOfflineSyncStatus(
     (mutation) =>
       mutation.state === 'pending' || mutation.state === 'processing',
   );
+  const hasAuthBlock = mutations.some(isAuthBlockedMutation);
   const blocked = mutations.some(
     (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
   );
@@ -689,10 +725,11 @@ export async function getOfflineSyncStatus(
     ),
     pendingCount: pending.length,
     lastSyncedAt: typeof lastSyncedAt === 'number' ? lastSyncedAt : null,
-    nextAttemptAt:
-      pending
-        .map((mutation) => mutation.nextAttemptAt)
-        .sort((a, b) => a - b)[0] ?? null,
+    nextAttemptAt: hasAuthBlock
+      ? null
+      : (pending
+          .map((mutation) => mutation.nextAttemptAt)
+          .sort((a, b) => a - b)[0] ?? null),
     lastError:
       mutations.find((mutation) => mutation.lastError)?.lastError ?? null,
   };

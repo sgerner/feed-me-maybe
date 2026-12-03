@@ -15,6 +15,7 @@ export const DEFAULT_OFFLINE_LIMITS = {
 } as const;
 
 export type OfflineMutationType =
+  | 'open'
   | 'read'
   | 'unread'
   | 'save'

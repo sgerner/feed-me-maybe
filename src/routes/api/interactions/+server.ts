@@ -110,6 +110,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   // those requests through the versioned state API for exactly-once behavior.
   if (hasOfflineProtocol && offlineKey) {
     const actions: Partial<Record<string, ArticleStateAction>> = {
+      open: 'read',
       read: 'read',
       unread: 'unread',
       save: 'save',
@@ -141,6 +142,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             : {}
           : {}),
       });
+      if (type === 'open' && !result.idempotent) {
+        recordInteraction(articleId, 'open');
+      }
       return Response.json({ success: true, ...result });
     } catch (caught) {
       const message =

@@ -22,16 +22,18 @@ export function mutationDedupeKey(
   type: OfflineMutationType,
 ): string {
   const group =
-    type === 'read' || type === 'unread'
-      ? 'read'
-      : type === 'save' || type === 'unsave'
-        ? 'save'
-        : type === 'hide' ||
-            type === 'unhide' ||
-            type === 'restore' ||
-            type === 'thumbs_down'
-          ? 'hide'
-          : 'thumbs_up';
+    type === 'open'
+      ? 'open'
+      : type === 'read' || type === 'unread'
+        ? 'read'
+        : type === 'save' || type === 'unsave'
+          ? 'save'
+          : type === 'hide' ||
+              type === 'unhide' ||
+              type === 'restore' ||
+              type === 'thumbs_down'
+            ? 'hide'
+            : 'thumbs_up';
   return `${articleId}:${group}`;
 }
 
@@ -64,8 +66,15 @@ export function supersedesMutationType(
 export function applyMutationToArticle(
   article: OfflineArticle,
   type: OfflineMutationType,
+  options?: { hideOnOpen?: boolean },
 ): OfflineArticle {
   switch (type) {
+    case 'open':
+      return {
+        ...article,
+        read: true,
+        ...(options?.hideOnOpen && !article.saved ? { hidden: true } : {}),
+      };
     case 'read':
       return { ...article, read: true };
     case 'unread':

@@ -150,4 +150,46 @@ describe('interaction API freshness context', () => {
       expect(recordInteractionMock).not.toHaveBeenCalled();
     },
   );
+
+  it('replays offline open idempotently with queuedAt guard and records open once', async () => {
+    applyArticleStateMock.mockReturnValueOnce({
+      updatedCount: 1,
+      idempotent: false,
+    } as unknown as { updatedCount: number });
+    const first = await post(
+      { articleId: 'article-open-1', type: 'open', queuedAt: 54321 },
+      'session-1',
+      {
+        'x-offline-idempotency-key': 'key-open-1',
+        [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      },
+    );
+    expect(first.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-open-1'],
+      action: 'read',
+      idempotencyKey: 'offline:key-open-1',
+      queuedAt: 54321,
+    });
+    expect(recordInteractionMock).toHaveBeenCalledWith(
+      'article-open-1',
+      'open',
+    );
+
+    recordInteractionMock.mockClear();
+    applyArticleStateMock.mockReturnValueOnce({
+      updatedCount: 0,
+      idempotent: true,
+    } as unknown as { updatedCount: number });
+    const duplicate = await post(
+      { articleId: 'article-open-1', type: 'open', queuedAt: 54321 },
+      'session-1',
+      {
+        'x-offline-idempotency-key': 'key-open-1',
+        [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      },
+    );
+    expect(duplicate.status).toBe(200);
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+  });
 });

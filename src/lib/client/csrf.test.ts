@@ -59,4 +59,35 @@ describe('fetchWithCsrf', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
   });
+
+  it('retries once on HTTP 403 only when the feed-me-maybe-csrf cookie rotated', async () => {
+    const doc = { cookie: 'feed-me-maybe-csrf=stale-token' };
+    vi.stubGlobal('document', doc);
+
+    fetchMock
+      .mockImplementationOnce(async () => {
+        doc.cookie = 'feed-me-maybe-csrf=fresh-token';
+        return new Response('CSRF mismatch', { status: 403 });
+      })
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+
+    const res = await fetchWithCsrf('/api/article-state', { method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('stale-token');
+    expect(
+      new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('fresh-token');
+
+    // Unchanged cookie on 403 does not retry
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response('Forbidden', { status: 403 }));
+    const unchanged = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+    });
+    expect(unchanged.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

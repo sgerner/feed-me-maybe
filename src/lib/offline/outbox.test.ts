@@ -760,5 +760,43 @@ describe('offline mutation outbox', () => {
       const remaining = await getOfflineMutations('user-1');
       expect(remaining.map((item) => item.type)).toEqual(['read']);
     });
+
+    it('clears stale queued open mutations on live online triage and advances queuedAt when retrying conflicts', async () => {
+      vi.stubGlobal('navigator', { onLine: false });
+
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-open',
+        type: 'open',
+        queuedAt: 100,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-open',
+        type: 'save',
+        queuedAt: 150,
+      });
+
+      const cleared = await clearSupersededOfflineMutations(
+        'user-1',
+        'article-open',
+        'unread',
+      );
+      expect(cleared).toBe(1);
+      expect(
+        (await getOfflineMutations('user-1')).map((item) => item.type),
+      ).toEqual(['save']);
+
+      const conflicted = mutation(4, 'article-conflict', 'hide', {
+        state: 'conflict',
+        queuedAt: 1_000,
+        idempotencyKey: 'old-conflict-key',
+      });
+      const [retried] = requeueBlockedMutations([conflicted], 9_500);
+      expect(retried).toMatchObject({
+        state: 'pending',
+        queuedAt: 9_500,
+        nextAttemptAt: 9_500,
+      });
+      expect(retried.idempotencyKey).not.toBe('old-conflict-key');
+    });
   });
 });

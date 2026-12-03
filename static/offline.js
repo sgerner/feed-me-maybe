@@ -23,6 +23,7 @@
   const processingLeaseMs = 2 * 60 * 1000;
   const retryBaseMs = 1000;
   const retryMaxMs = 5 * 60 * 1000;
+  const heading = document.getElementById('heading');
   const status = document.getElementById('status');
   const reconnect = document.getElementById('reconnect');
   /** @type {IDBDatabase | null} */
@@ -38,9 +39,140 @@
     retryTimer = undefined;
   };
 
+  /**
+   * @param {Element | null | undefined} activeElement
+   * @returns {boolean}
+   */
+  function isBodyOrMissingFocus(activeElement) {
+    if (!activeElement || typeof activeElement !== 'object') return true;
+    if (
+      activeElement === document.body ||
+      activeElement === document.documentElement
+    ) {
+      return true;
+    }
+    if (activeElement.isConnected === false) return true;
+    if (
+      typeof document.contains === 'function' &&
+      !document.contains(activeElement)
+    ) {
+      return true;
+    }
+    if (typeof activeElement.tagName === 'string') {
+      const upper = activeElement.tagName.toUpperCase();
+      if (upper === 'BODY' || upper === 'HTML') return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {Element | null | undefined} container
+   * @param {Element | null | undefined} [candidate]
+   * @returns {boolean}
+   */
+  function isNodeWithin(container, candidate) {
+    if (!container || !candidate) return false;
+    if (candidate === container) return true;
+    return (
+      typeof container.contains === 'function' &&
+      Boolean(container.contains(candidate))
+    );
+  }
+
+  /**
+   * @param {Element | null | undefined} origin
+   * @returns {boolean}
+   */
+  function isFocusWithin(origin) {
+    const active = document.activeElement;
+    if (isBodyOrMissingFocus(active)) return false;
+    return isNodeWithin(origin, active);
+  }
+
+  /**
+   * @param {Element | null | undefined} target
+   * @returns {boolean}
+   */
+  function focusElement(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isConnected === false || target.hidden) return false;
+    if ('disabled' in target && Boolean(target.disabled)) return false;
+    target.focus({ preventScroll: true });
+    return true;
+  }
+
+  /**
+   * @param {Element | null | undefined} origin
+   */
+  function createFocusGuard(origin) {
+    const hadFocus = isFocusWithin(origin);
+    return {
+      hadFocus,
+      shouldRestore() {
+        if (!hadFocus) return false;
+        const active = document.activeElement;
+        if (isBodyOrMissingFocus(active)) return true;
+        return isFocusWithin(origin);
+      },
+      /**
+       * @param {ReadonlyArray<Element | null | undefined>} targets
+       * @returns {boolean}
+       */
+      restore(targets) {
+        if (!this.shouldRestore()) return false;
+        for (const target of targets) {
+          if (focusElement(target)) {
+            return true;
+          }
+        }
+        return false;
+      },
+    };
+  }
+
+  /**
+   * @param {Element | null | undefined} active
+   * @param {Element | null | undefined} boundary
+   * @returns {string | null}
+   */
+  function findActionName(active, boundary) {
+    /** @type {Element | null} */
+    let current = active instanceof Element ? active : null;
+    while (current && current !== boundary) {
+      const action = current.getAttribute('data-action');
+      if (action) return action;
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  /**
+   * @param {ParentNode} root
+   * @param {string} selector
+   * @param {string} attribute
+   * @param {string | null} value
+   * @returns {HTMLElement | null}
+   */
+  function findByAttribute(root, selector, attribute, value) {
+    if (!value) return null;
+    for (const element of root.querySelectorAll(selector)) {
+      if (
+        element instanceof HTMLElement &&
+        element.getAttribute(attribute) === value
+      ) {
+        return element;
+      }
+    }
+    return null;
+  }
+
   const updateConnection = () => {
-    if (reconnect) {
-      reconnect.hidden = !navigator.onLine;
+    if (!reconnect) return;
+    const shouldHide = !navigator.onLine;
+    const reconnectHadFocus = isFocusWithin(reconnect);
+    reconnect.hidden = shouldHide;
+    if (shouldHide && reconnectHadFocus) {
+      focusElement(heading);
     }
   };
 
@@ -213,6 +345,12 @@
       const ready = [];
       for (const item of all) {
         if (item.state === 'processing') break;
+        if (
+          item.state === 'blocked' &&
+          (item.blockedStatus === 401 || item.blockedStatus === 403)
+        ) {
+          break;
+        }
         if (item.state !== 'pending') continue;
         if (item.nextAttemptAt > now) break;
         ready.push(item);
@@ -353,13 +491,25 @@
       );
 
       const pending = remaining.filter((item) => item.state === 'pending');
-      const nextAttemptAt =
-        pending.map((item) => item.nextAttemptAt).sort((a, b) => a - b)[0] ??
-        null;
+      const hasAuthBlock = remaining.some(
+        (item) =>
+          item.state === 'blocked' &&
+          (item.blockedStatus === 401 || item.blockedStatus === 403),
+      );
+      const hasAnyBlocked = remaining.some((item) => item.state === 'blocked');
+      const hasAnyConflict = remaining.some(
+        (item) => item.state === 'conflict',
+      );
+      const nextAttemptAt = hasAuthBlock
+        ? null
+        : (pending.map((item) => item.nextAttemptAt).sort((a, b) => a - b)[0] ??
+          null);
       /** @type {OfflineSyncStatus['state']} */
       let state = 'idle';
-      if (retried > 0 || pending.length > 0) state = 'retrying';
-      else if (blocked > 0 || conflicts > 0) state = 'blocked';
+      if (hasAuthBlock) state = 'blocked';
+      else if (retried > 0 || pending.length > 0) state = 'retrying';
+      else if (blocked > 0 || conflicts > 0 || hasAnyBlocked || hasAnyConflict)
+        state = 'blocked';
 
       return {
         state,
@@ -422,8 +572,12 @@
 
   /**
    * @param {boolean} [resetTimers]
+   * @param {boolean} [announceIdleOnline]
    */
-  async function syncOnReconnect(resetTimers = true) {
+  async function syncOnReconnect(
+    resetTimers = true,
+    announceIdleOnline = false,
+  ) {
     if (navigator.onLine === false) return;
     const database = activeDatabase || (await openDatabase().catch(() => null));
     if (!database) return;
@@ -451,7 +605,7 @@
       if (status) {
         status.textContent = 'Back online — syncing queued actions…';
       }
-    } else if (syncedSinceOnline === 0 && status) {
+    } else if (announceIdleOnline && syncedSinceOnline === 0 && status) {
       status.textContent = 'Back online. Reload online to refresh your feeds.';
     }
     const delegatedToWorker = await requestOfflineSync(scope);
@@ -465,7 +619,7 @@
     syncedSinceOnline = 0;
     clearRetryTimer();
     updateConnection();
-    void syncOnReconnect(true);
+    void syncOnReconnect(true, true);
   };
   const handleOffline = () => {
     clearRetryTimer();
@@ -728,12 +882,49 @@
 
   /**
    * @param {OfflineMutationType} type
-   * @returns {'read' | 'save' | 'hide'}
+   * @returns {'open' | 'read' | 'save' | 'hide' | 'thumbs_up'}
    */
   function dedupeGroupForType(type) {
+    if (type === 'open') return 'open';
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
-    return 'hide';
+    if (
+      type === 'hide' ||
+      type === 'unhide' ||
+      type === 'restore' ||
+      type === 'thumbs_down'
+    ) {
+      return 'hide';
+    }
+    return 'thumbs_up';
+  }
+
+  /**
+   * @param {OfflineMutationType} incoming
+   * @param {OfflineMutationType} prior
+   * @returns {boolean}
+   */
+  function supersedesOfflineType(incoming, prior) {
+    if (dedupeGroupForType(incoming) === dedupeGroupForType(prior)) {
+      return true;
+    }
+    if (incoming === 'boost') {
+      return (
+        prior === 'hide' ||
+        prior === 'unhide' ||
+        prior === 'restore' ||
+        prior === 'thumbs_down'
+      );
+    }
+    if (incoming === 'thumbs_down') {
+      return (
+        prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+      );
+    }
+    if (incoming === 'thumbs_up') {
+      return prior === 'thumbs_down';
+    }
+    return false;
   }
 
   /**
@@ -741,14 +932,27 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
-    if (type === 'read') article.read = true;
+    if (type === 'open' || type === 'read') article.read = true;
     else if (type === 'unread') article.read = false;
     else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
     else if (type === 'hide') article.hidden = true;
-    else if (type === 'restore') {
+    else if (type === 'unhide' || type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
+    } else if (type === 'thumbs_up') {
+      article.thumbs_up = true;
+      article.thumbs_down = false;
+    } else if (type === 'unthumbs_up') {
+      article.thumbs_up = false;
+    } else if (type === 'boost') {
+      article.thumbs_up = true;
+      article.thumbs_down = false;
+      article.hidden = false;
+    } else if (type === 'thumbs_down') {
+      article.thumbs_down = true;
+      article.thumbs_up = false;
+      article.hidden = true;
     }
     article.updatedAt = Date.now();
   }
@@ -788,7 +992,11 @@
           );
           const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
           for (const item of existing) {
-            if (item.dedupeKey === dedupeKey) {
+            if (
+              item.articleId === article.id &&
+              (item.dedupeKey === dedupeKey ||
+                supersedesOfflineType(type, item.type))
+            ) {
               outboxStore.delete(item.id);
             }
           }
@@ -853,6 +1061,7 @@
 
     const readBtn = document.createElement('button');
     readBtn.type = 'button';
+    readBtn.setAttribute('data-action', 'read');
     readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
     readBtn.addEventListener('click', () => {
       const nextType = article.read ? 'unread' : 'read';
@@ -866,6 +1075,7 @@
 
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
+    saveBtn.setAttribute('data-action', 'save');
     saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
     saveBtn.addEventListener('click', () => {
       const nextType = article.saved ? 'unsave' : 'save';
@@ -879,6 +1089,7 @@
 
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
+    hideBtn.setAttribute('data-action', 'hide');
     const isHidden = Boolean(article.hidden || article.thumbs_down);
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
@@ -896,7 +1107,6 @@
   }
 
   const path = window.location.pathname;
-  const heading = document.getElementById('heading');
   const results = document.getElementById('results');
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
@@ -953,15 +1163,35 @@
    */
   function renderArticles(articles, database, scope, rerender) {
     if (!results) return;
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const previousCards = guard.hadFocus
+      ? Array.from(results.querySelectorAll('article'))
+      : [];
+    const previousIndex = active
+      ? previousCards.findIndex((card) => isNodeWithin(card, active))
+      : -1;
+    const focusedCard =
+      previousIndex >= 0 ? previousCards[previousIndex] : null;
+    const focusedArticleId = focusedCard
+      ? focusedCard.getAttribute('data-article-id')
+      : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
     results.replaceChildren();
     if (!articles.length) {
       const empty = document.createElement('p');
+      empty.tabIndex = -1;
       empty.textContent = 'No cached stories in this view.';
       results.append(empty);
+      guard.restore([empty, heading]);
       return;
     }
+    /** @type {HTMLElement[]} */
+    const renderedCards = [];
     for (const article of articles) {
       const card = document.createElement('article');
+      card.setAttribute('data-article-id', article.id);
       const title = document.createElement('h2');
       title.append(makeArticleLink(article));
       card.append(title);
@@ -978,6 +1208,35 @@
       card.append(excerpt);
       card.append(createActionBar(database, scope, article, rerender));
       results.append(card);
+      renderedCards.push(card);
+    }
+
+    if (guard.shouldRestore()) {
+      const keptCard = findByAttribute(
+        results,
+        'article',
+        'data-article-id',
+        focusedArticleId,
+      );
+      if (keptCard) {
+        const matchingButton = findByAttribute(
+          keptCard,
+          'button',
+          'data-action',
+          focusedAction,
+        );
+        guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
+      } else {
+        const neighborIndex =
+          previousIndex >= 0
+            ? Math.min(previousIndex, renderedCards.length - 1)
+            : 0;
+        const neighborCard = renderedCards[neighborIndex] || null;
+        guard.restore([
+          neighborCard ? neighborCard.querySelector('a') : null,
+          heading,
+        ]);
+      }
     }
   }
 
@@ -985,9 +1244,14 @@
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
+   * @param {boolean} [autoRead]
    */
-  function renderReader(articles, database, scope) {
+  function renderReader(articles, database, scope, autoRead = true) {
     if (!results) return;
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
     results.replaceChildren();
     const id = decodeURIComponent(path.slice('/articles/'.length));
     const article = articles.find((item) => item.id === id);
@@ -995,12 +1259,16 @@
       if (status) {
         status.textContent = 'This article is unavailable offline.';
       }
+      guard.restore([heading]);
       return;
     }
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (!article.read) {
+    if (autoRead && !article.read) {
+      if (scope) {
+        article.read = true;
+      }
       queueOfflineAction(database, scope, article, 'read').catch(
         () => undefined,
       );
@@ -1008,11 +1276,16 @@
     const body = document.createElement('div');
     body.className = 'article-body';
     renderRichBody(body, article.content || article.summary, article.url);
-    const rerenderReader = () => renderReader(articles, database, scope);
-    results.append(
-      body,
-      createActionBar(database, scope, article, rerenderReader),
+    const rerenderReader = () => renderReader(articles, database, scope, false);
+    const actionBar = createActionBar(database, scope, article, rerenderReader);
+    results.append(body, actionBar);
+    const matchingButton = findByAttribute(
+      actionBar,
+      'button',
+      'data-action',
+      focusedAction,
     );
+    guard.restore([matchingButton, heading]);
   }
 
   /**
@@ -1184,7 +1457,7 @@
       }
       renderCurrentRoute();
       if (navigator.onLine !== false && scope) {
-        void syncOnReconnect(true);
+        void syncOnReconnect(true, false);
       }
     })
     .catch(() => {
