@@ -1013,7 +1013,6 @@ describe('ranking freshness after explicit feedback', () => {
       expect(queuedIds).not.toContain('unscored-ai-queued');
       expect(queuedIds).not.toContain('unscored-ai-processing');
 
-      // Disabling AI immediately releases active ai_process holds while preserving article_crawl holds
       db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('ai_enabled', 'false', ?)
@@ -1072,7 +1071,6 @@ describe('ranking freshness after explicit feedback', () => {
         ).run(`job-${id}`, JSON.stringify({ articleId: id }), now);
       }
 
-      // While all 4 have active ai_process jobs, flushRankingRefreshQueue defers all 4 and retains their queue rows
       expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(0);
       expect(
         db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
@@ -1084,7 +1082,6 @@ describe('ranking freshness after explicit feedback', () => {
           .get(),
       ).toBe(0);
 
-      // 1) AI enrichment finishes ('ready') and marks refresh -> dispatches 1 jev_process
       db.prepare(
         `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
          VALUES ('m-ready', 'rf-ai-ready', 'ready', ?, ?)`,
@@ -1094,7 +1091,6 @@ describe('ranking freshness after explicit feedback', () => {
         "UPDATE jobs SET status = 'completed' WHERE id = 'job-rf-ai-ready'",
       ).run();
 
-      // 2) AI enrichment fails terminally ('failed') -> retained row dispatches 1 jev_process
       db.prepare(
         `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
          VALUES ('m-failed', 'rf-ai-failed', 'failed', 'Boom', ?, ?)`,
@@ -1103,7 +1099,6 @@ describe('ranking freshness after explicit feedback', () => {
         "UPDATE jobs SET status = 'failed' WHERE id = 'job-rf-ai-failed'",
       ).run();
 
-      // 3) AI enrichment marks metadata 'skipped' -> retained row dispatches 1 jev_process
       db.prepare(
         `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
          VALUES ('m-skipped', 'rf-ai-skipped', 'skipped', 'Empty text', ?, ?)`,
@@ -1124,7 +1119,6 @@ describe('ranking freshness after explicit feedback', () => {
         'rf-ai-ready',
         'rf-ai-skipped',
       ]);
-      // rf-ai-disabled is still retained while AI remains configured
       expect(
         db
           .prepare('SELECT article_id FROM ranking_refresh_queue')
@@ -1132,7 +1126,6 @@ describe('ranking freshness after explicit feedback', () => {
           .all(),
       ).toEqual(['rf-ai-disabled']);
 
-      // 4) Turning AI off releases rf-ai-disabled immediately
       db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('ai_enabled', 'false', ?)

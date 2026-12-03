@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
+  cancelActiveFetchLogsForFeeds,
   discoverAndValidateFeedSource,
   getFeedHealth,
   isGenericFeedFormatLabel,
@@ -96,6 +97,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
   let fullTextDisabledNow = false;
+  let fullTextEnabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
   const discover = body.discover !== false;
@@ -170,6 +172,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
+    fullTextEnabledNow =
+      !existing.fetch_full_text && Boolean(body.fetch_full_text);
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
@@ -465,12 +469,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         if (!result.changes) return 0;
 
         if (disabledNow) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
         }
 
         if (urlChanged) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           // Retry delays belong to the previous subscription URL.
           db.prepare(
             `UPDATE jobs SET status = 'completed', completed_at = ?
@@ -534,7 +540,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
   }
 
-  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
+  if (
+    (urlChanged || useProxyChanged || reEnabled || fullTextEnabledNow) &&
+    nextEnabled
+  ) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();

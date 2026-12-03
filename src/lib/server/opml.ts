@@ -9,6 +9,7 @@ import {
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -1098,6 +1099,8 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             const reEnabled = !existingEnabled && Boolean(nextEnabled);
             const disabledNow = Boolean(existingEnabled) && !nextEnabled;
             const useProxyChanged = nextUseProxy !== existingUseProxy;
+            const fullTextEnabledNow =
+              !existingFetchFullText && Boolean(nextFetchFullText);
             const fullTextDisabledNow =
               Boolean(existingFetchFullText) && !nextFetchFullText;
 
@@ -1124,15 +1127,21 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             }
 
             if (disabledNow) {
+              cancelActiveFetchLogsForFeeds([existing.id], now, db);
               cancelQueuedArticleWorkForFeeds([existing.id], db);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }
 
             const needsPollerWake =
-              (useProxyChanged || reEnabled) && Boolean(nextEnabled);
+              (useProxyChanged || reEnabled || fullTextEnabledNow) &&
+              Boolean(nextEnabled);
             if (useProxyChanged && !reEnabled && Boolean(nextEnabled)) {
-              enqueueFeedFetch(existing.id, { force: true, now });
+              enqueueFeedFetch(existing.id, {
+                force: true,
+                resetAttempts: true,
+                now,
+              });
             }
 
             return {
@@ -1259,7 +1268,10 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
     }
 
     if (needsResumeReconcile.size > 0) {
-      reconcileResumedFeeds([...needsResumeReconcile], { now: Date.now(), db });
+      reconcileResumedFeeds([...needsResumeReconcile], {
+        now: Date.now(),
+        db,
+      });
       shouldWakePoller = true;
     }
   });

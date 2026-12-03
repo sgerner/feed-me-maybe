@@ -1413,6 +1413,103 @@ describe('article state foundation', () => {
     });
   });
 
+  it('undoes unread and unsave triage actions without false conflicts after automatic preference_model hides while still rejecting manual hide conflicts', async () => {
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const { getDb } = await import('./db');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('undo-autohide-feed', 'https://undo-autohide.example/rss', 'Undo AutoHide Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'undo-autohide-feed', ?, ?, 'Clickbait token giveaway', '["scam_giveaway","crypto_promo"]', ?, ?, ?)`,
+      ).run(
+        `undo-neg-train-${i}`,
+        `https://undo-autohide.example/train-${i}`,
+        `Crypto Token Giveaway Spam ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`undo-neg-train-${i}`, 'thumbs_down');
+    }
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, categories, read, read_at, saved, saved_at, hidden, state_version, fetched_at, created_at, updated_at)
+       VALUES
+        ('undo-unread-target', 'undo-autohide-feed', 'https://undo-autohide.example/unread', 'Crypto Token Giveaway Analysis', 'Clickbait token giveaway', '["scam_giveaway","crypto_promo"]', 1, ?, 0, NULL, 0, 2, ?, ?, ?),
+        ('undo-unsave-target', 'undo-autohide-feed', 'https://undo-autohide.example/unsave', 'Crypto Token Giveaway Bookmark', 'Clickbait token giveaway', '["scam_giveaway","crypto_promo"]', 0, NULL, 1, ?, 0, 2, ?, ?, ?),
+        ('undo-manual-conflict', 'undo-autohide-feed', 'https://undo-autohide.example/manual', 'Crypto Token Giveaway Manual', 'Clickbait token giveaway', '["scam_giveaway","crypto_promo"]', 1, ?, 0, NULL, 0, 2, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    const unreadMutation = applyArticleState({
+      articleIds: ['undo-unread-target'],
+      action: 'unread',
+      idempotencyKey: 'undo-unread-before-autohide',
+    });
+    const versionAfterUnread =
+      getArticleState('undo-unread-target')!.stateVersion;
+    applyPreferenceModelToArticle('undo-unread-target');
+    const stateAfterAutoHide = getArticleState('undo-unread-target')!;
+    expect(stateAfterAutoHide.hidden).toBe(true);
+    expect(stateAfterAutoHide.stateVersion).toBe(versionAfterUnread + 1);
+
+    const undoneUnread = undoArticleState({
+      operationId: unreadMutation.operationId,
+    });
+    expect(undoneUnread.conflicts).toEqual([]);
+    expect(undoneUnread.restoredArticleIds).toEqual(['undo-unread-target']);
+    expect(getArticleState('undo-unread-target')).toMatchObject({
+      read: true,
+      hidden: false,
+      hiddenAt: null,
+    });
+
+    const unsaveMutation = applyArticleState({
+      articleIds: ['undo-unsave-target'],
+      action: 'unsave',
+      idempotencyKey: 'undo-unsave-before-autohide',
+    });
+    applyPreferenceModelToArticle('undo-unsave-target');
+    expect(getArticleState('undo-unsave-target')?.hidden).toBe(true);
+
+    const undoneUnsave = undoArticleState({
+      operationId: unsaveMutation.operationId,
+    });
+    expect(undoneUnsave.conflicts).toEqual([]);
+    expect(undoneUnsave.restoredArticleIds).toEqual(['undo-unsave-target']);
+    expect(getArticleState('undo-unsave-target')).toMatchObject({
+      saved: true,
+      hidden: false,
+      hiddenAt: null,
+    });
+
+    const manualTargetUnread = applyArticleState({
+      articleIds: ['undo-manual-conflict'],
+      action: 'unread',
+      idempotencyKey: 'undo-unread-before-manual-hide',
+    });
+    applyArticleState({
+      articleIds: ['undo-manual-conflict'],
+      action: 'hide',
+      idempotencyKey: 'manual-hide-after-unread',
+    });
+    const manualConflictUndo = undoArticleState({
+      operationId: manualTargetUnread.operationId,
+    });
+    expect(manualConflictUndo.restoredArticleIds).toEqual([]);
+    expect(manualConflictUndo.conflicts).toEqual(['undo-manual-conflict']);
+  });
+
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState } =
