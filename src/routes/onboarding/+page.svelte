@@ -366,7 +366,7 @@
           <button
             type="button"
             class="btn preset-filled-primary-500 min-h-11 px-5"
-            onclick={() => finishFeeds(Boolean(feedImportStatus))}
+            onclick={() => finishFeeds(Boolean(feedImportResult))}
             disabled={loading || importing}
           >
             {addedFeeds.length > 0
