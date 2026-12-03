@@ -827,7 +827,6 @@ export function importOpml(xml: string): OpmlImportSummary {
   const unchangedFeedIds = new Set<string>();
   const initialExistingFeeds = new Map<string, ExistingOpmlFeedRow>();
   const sawDisableTransition = new Set<string>();
-  const netDisabledFeedIds = new Set<string>();
   const needsResumeReconcile = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
@@ -1234,6 +1233,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         shouldWakePoller = true;
       } else if (sawDisableTransition.has(addedId)) {
         cancelQueuedArticleWorkForFeeds([addedId], db);
+        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1290,10 +1290,8 @@ export function importOpml(xml: string): OpmlImportSummary {
       }
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
-        if (netDisabledNow) {
-          netDisabledFeedIds.add(feedId);
-        }
         cancelQueuedArticleWorkForFeeds([feedId], db);
+        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       }
@@ -1321,10 +1319,6 @@ export function importOpml(xml: string): OpmlImportSummary {
         category: final.category ?? '',
         openMode: final.open_mode ?? null,
       });
-    }
-
-    if (netDisabledFeedIds.size > 0) {
-      cancelActiveFetchLogsForFeeds([...netDisabledFeedIds], reconcileNow, db);
     }
 
     if (needsResumeReconcile.size > 0) {

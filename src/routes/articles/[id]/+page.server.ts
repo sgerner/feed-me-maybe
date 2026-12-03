@@ -4,16 +4,28 @@ import {
   isArticleOpenMode,
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   crawlAndSaveArticleFullText,
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
 import {
+  ARTICLE_CRAWL_JOB_TYPE,
+  enqueueAiProcess,
   settleArticleCrawlJob,
   shouldExtractArticleCrawlInAppMode,
 } from '#lib/server/feed/job-queue.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  hasExplicitHide,
+  updateHeuristicScore,
+} from '#lib/server/preferences.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -90,10 +102,41 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
-  if (
+  const shouldExtractInApp =
     effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
+    shouldExtractImmediatelyInAppMode(db, article, params.id);
+
+  // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
+  // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
+  const { neighbors, returnPath } = resolveStreamNeighbors(
+    db,
+    {
+      id: String(article.id),
+      feed_id: String(article.feed_id),
+      published_at: (article.published_at as number | null) ?? null,
+      fetched_at: (article.fetched_at as number | null) ?? null,
+    },
+    url.searchParams.get('from'),
+  );
+
+  const wasOpenable =
+    !article.hidden && !article.rejected && !article.thumbs_down;
+  if (wasOpenable) {
+    recordInteraction(params.id, 'open');
+  }
+
+  // Read state and explicit-hide flag after `open` so hidden, state_version,
+  // and read flags reflect any hide-on-open / open updates immediately.
+  const readerState = db
+    .prepare(
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+    )
+    .get(params.id);
+  if (readerState) Object.assign(article, readerState);
+  article.explicitly_hidden = hasExplicitHide(params.id);
+
+  let upgradedInApp = false;
+  if (shouldExtractInApp) {
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
     });
@@ -119,40 +162,66 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       },
     );
     if (outcome.status === 'upgraded') {
+      upgradedInApp = true;
       article.content = outcome.content;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
+      const postExtractRow = db
+        .prepare(
+          `SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
+                  am.summary AS ai_summary
+           FROM articles a
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
+           WHERE a.id = ?`,
+        )
+        .get(params.id);
+      if (postExtractRow) Object.assign(article, postExtractRow);
     }
     wakePoller();
   }
 
-  // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
-  // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  const { neighbors, returnPath } = resolveStreamNeighbors(
-    db,
-    {
-      id: String(article.id),
-      feed_id: String(article.feed_id),
-      published_at: (article.published_at as number | null) ?? null,
-      fetched_at: (article.fetched_at as number | null) ?? null,
-    },
-    url.searchParams.get('from'),
-  );
-
-  if (!article.hidden && !article.rejected && !article.thumbs_down) {
-    recordInteraction(params.id, 'open');
+  if (
+    !upgradedInApp &&
+    effectiveMode === 'app' &&
+    wasOpenable &&
+    Boolean(article.hidden) &&
+    isAiProcessingConfigured() &&
+    hasArticleAnalysisText(
+      (article.summary as string | null) ?? null,
+      (article.content as string | null) ?? null,
+    ) &&
+    isArticleEligibleForInteractiveAi(params.id, db)
+  ) {
+    const hasActiveCrawl = db
+      .prepare(
+        `SELECT 1 FROM jobs
+         WHERE type = ?
+           AND status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?
+         LIMIT 1`,
+      )
+      .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+    if (!hasActiveCrawl) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending',
+             analysis_error = '',
+             processed_at = NULL
+         WHERE article_id = ?
+           AND analysis_status IN ('failed', 'skipped')`,
+      ).run(params.id);
+      if (
+        enqueueAiProcess(params.id, {
+          feedId: String(article.feed_id || ''),
+          interactive: true,
+        })
+      ) {
+        wakePoller();
+      }
+    }
   }
-
-  // Read state and explicit-hide flag after `open` so hidden, state_version,
-  // and read flags reflect any hide-on-open / open updates immediately.
-  const readerState = db
-    .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
-    )
-    .get(params.id);
-  if (readerState) Object.assign(article, readerState);
-  article.explicitly_hidden = hasExplicitHide(params.id);
 
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
@@ -172,6 +241,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
+        const previousTitle = String(article.title || '');
         article.title = archived.title || article.title;
         const previousContent = article.content;
         article.content = archived.content;
@@ -183,14 +253,82 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             existingLength,
           )
         ) {
-          updateArticleExtractedContent(
+          const promptChanged = !areArticlePromptInputsEquivalent(
+            {
+              title: previousTitle,
+              author: (article.author as string | null) ?? null,
+              categories: (article.categories as string | null) ?? null,
+              summary: (article.summary as string | null) ?? null,
+              content: (previousContent as string | null) ?? null,
+            },
+            {
+              title: String(article.title || ''),
+              author: (article.author as string | null) ?? null,
+              categories: (article.categories as string | null) ?? null,
+              summary: (article.summary as string | null) ?? null,
+              content: archived.content,
+            },
+          );
+          const applied = updateArticleExtractedContent(
             params.id,
             {
               content: archived.content,
               imageUrl: archived.imageUrl,
+              deleteQueuedJevJobs: Boolean(article.hidden),
+              markReadyAiStale:
+                promptChanged && (!article.hidden || Boolean(article.saved)),
             },
             db,
           );
+          if (applied) {
+            const feedId = String(article.feed_id || '');
+            settleArticleCrawlJob(params.id, 'completed', {
+              feedId,
+              recordIfMissing: true,
+              result: {
+                upgraded: true,
+                status: 'upgraded',
+                source: 'archive',
+              },
+            });
+            updateHeuristicScore(params.id);
+            refreshCombinedScore(params.id);
+            const archiveAiStatus = db
+              .prepare(
+                'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+              )
+              .pluck()
+              .get(params.id) as string | undefined;
+            const keepArchiveReadyAi =
+              archiveAiStatus === 'ready' && !promptChanged;
+            if (
+              !keepArchiveReadyAi &&
+              isAiProcessingConfigured() &&
+              hasArticleAnalysisText(
+                (article.summary as string | null) ?? null,
+                archived.content,
+              ) &&
+              isArticleEligibleForInteractiveAi(params.id, db)
+            ) {
+              db.prepare(
+                `UPDATE article_ai_metadata
+                 SET analysis_status = 'pending',
+                     analysis_error = '',
+                     processed_at = NULL
+                 WHERE article_id = ?
+                   AND analysis_status IN ('failed', 'skipped')`,
+              ).run(params.id);
+              if (enqueueAiProcess(params.id, { feedId, interactive: true })) {
+                wakePoller();
+              }
+            }
+            const refreshedScores = db
+              .prepare(
+                'SELECT heuristic_score, jev_score, combined_score, updated_at FROM articles WHERE id = ?',
+              )
+              .get(params.id);
+            if (refreshedScores) Object.assign(article, refreshedScores);
+          }
         }
       } else {
         archiveFailed = true;

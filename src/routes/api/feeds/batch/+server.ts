@@ -137,8 +137,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `UPDATE feeds SET enabled = 0, updated_at = ? WHERE id IN (${placeholders})`,
           )
           .run(now, ...feedIds).changes;
-        cancelQueuedArticleWorkForFeeds(feedIds, db);
         cancelActiveFetchLogsForFeeds(feedIds, now, db);
+        cancelQueuedArticleWorkForFeeds(feedIds, db);
         return changes;
       }
 

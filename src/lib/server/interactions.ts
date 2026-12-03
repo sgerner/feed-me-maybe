@@ -1,5 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
@@ -345,29 +348,51 @@ export function recordInteraction(
         );
       }
 
+      let shouldWakePoller = false;
       if (
         type === 'open' ||
         type === 'read' ||
         (type === 'unhide' && reversedFeatures.length === 0)
       ) {
-        refreshRankingAfterProfileMutation(articleId);
+        shouldWakePoller =
+          refreshRankingAfterProfileMutation(articleId, { wakePoller: false })
+            .enabledArticleIds.length > 0;
       } else if (reversedFeatures.length > 0) {
-        refreshRankingAfterReversal({
-          articleIds: [articleId],
-          changedFeatureKeys: reversedFeatures,
-          visibleArticleIds: options.visibleArticleIds,
-          includeFeedSiblings:
-            supersededTypes.includes('thumbs_down') ||
-            supersededTypes.includes('hide'),
-        });
+        shouldWakePoller =
+          refreshRankingAfterReversal({
+            articleIds: [articleId],
+            changedFeatureKeys: reversedFeatures,
+            visibleArticleIds: options.visibleArticleIds,
+            includeFeedSiblings:
+              supersededTypes.includes('thumbs_down') ||
+              supersededTypes.includes('hide'),
+            wakePoller: false,
+          }).enabledArticleIds.length > 0;
       } else {
         updateHeuristicScore(articleId);
       }
-      return { skipped: false as const };
+      return { skipped: false as const, shouldWakePoller };
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (outcome.skipped) return;
+  let shouldWakePoller = outcome.shouldWakePoller;
+  if (type === 'hide' || type === 'thumbs_down' || type === 'unsave') {
+    settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
+  } else if (
+    type === 'save' ||
+    type === 'unhide' ||
+    type === 'boost' ||
+    type === 'thumbs_up'
+  ) {
+    if (enqueueAiForEligibleArticles([articleId], { now }) > 0) {
+      shouldWakePoller = true;
+    }
+  }
+  if (shouldWakePoller) {
+    wakePoller();
+  }
+  if (!pendingWebhook) return;
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;

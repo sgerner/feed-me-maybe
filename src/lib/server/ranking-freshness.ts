@@ -400,8 +400,11 @@ export function refreshRankingAfterProfileMutations(
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
-export function refreshRankingAfterProfileMutation(articleId: string): void {
-  refreshRankingAfterProfileMutations([articleId]);
+export function refreshRankingAfterProfileMutation(
+  articleId: string,
+  options: { wakePoller?: boolean } = {},
+) {
+  return refreshRankingAfterProfileMutations([articleId], options);
 }
 
 function refreshCohortTargets(input: {
