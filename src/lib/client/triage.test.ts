@@ -33,6 +33,11 @@ import {
 describe('shared client triage helper', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.goto.mockImplementation(async () => undefined);
+    mocks.applyMutationToCachedArticle.mockImplementation(
+      async () => undefined,
+    );
+    mocks.cacheArticles.mockImplementation(async () => undefined);
     vi.stubGlobal('navigator', { onLine: true });
   });
 
@@ -223,8 +228,24 @@ describe('shared client triage helper', () => {
       articleId: 'art-save-1',
       action: 'save',
       scope: 'user-save',
+      cacheSnapshot: {
+        id: 'art-save-1',
+        url: 'https://www.reddit.com/r/rust/comments/abc/post',
+        external_url: 'https://publisher.example/post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc/post/',
+        title: 'Saved Linkpost',
+      },
       onUndo,
     });
+
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-save', [
+      expect.objectContaining({
+        id: 'art-save-1',
+        saved: true,
+        external_url: 'https://publisher.example/post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc/post/',
+      }),
+    ]);
 
     // Protected against stale snapshots taken at or before serverSavedAt, but not newer snapshots
     expect(

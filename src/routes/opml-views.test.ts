@@ -343,7 +343,7 @@ describe('OPML structured summary and full error disclosure across /settings and
                 }
                 if (args.path === '#lib/client/csrf.ts') {
                   return {
-                    contents: `export const fetchWithCsrf = (...a) => globalThis.__opmlViewsTestMocks.fetchWithCsrf(...a);`,
+                    contents: `export const FEED_DISCOVERY_TIMEOUT_MS = 30000; export const fetchWithCsrf = (...a) => globalThis.__opmlViewsTestMocks.fetchWithCsrf(...a);`,
                     loader: 'js',
                   };
                 }
