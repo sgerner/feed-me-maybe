@@ -736,7 +736,7 @@ function recoverProcessingJobsInternal(
                       SELECT status FROM feed_fetch_logs
                       WHERE feed_id = feeds.id
                         AND status IN ('success', 'error')
-                      ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, id DESC
+                      ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, rowid DESC
                       LIMIT 1
                     ),
                     'never'
@@ -759,7 +759,7 @@ function recoverProcessingJobsInternal(
             SELECT id, status, created_at, error_message FROM feed_fetch_logs
             WHERE feed_id = ?
               AND (? IS NULL OR created_at >= ?)
-            ORDER BY created_at DESC, id DESC
+            ORDER BY created_at DESC, rowid DESC
             LIMIT 1
           `,
           )
@@ -772,7 +772,12 @@ function recoverProcessingJobsInternal(
             }
           | undefined;
 
-        if (logAfterStart?.status === 'success') continue;
+        if (
+          logAfterStart?.status === 'success' ||
+          logAfterStart?.status === 'canceled'
+        ) {
+          continue;
+        }
 
         const recoveredLog =
           Boolean(logAfterStart) && staleFetchLogIds.has(logAfterStart!.id);

@@ -132,17 +132,19 @@ export const articles = sqliteTable(
         .on(table.read, readOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.read} = 1`),
       index('idx_articles_effective_publication').on(effectivePublicationExpr),
-      index('idx_articles_search_counts').on(
-        table.read,
-        table.hidden,
-        table.rejected,
-        table.thumbsDown,
-        table.saved,
-        table.feedId,
-        effectivePublicationExpr,
-        table.categories,
-        table.id,
-      ),
+      index('idx_articles_search_counts')
+        .on(
+          table.read,
+          table.hidden,
+          table.rejected,
+          table.thumbsDown,
+          table.saved,
+          table.feedId,
+          effectivePublicationExpr,
+          table.categories,
+          table.id,
+        )
+        .where(sql`${table.read} = 0`),
       uniqueIndex('idx_articles_feed_url_noguid')
         .on(table.feedId, table.url)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),

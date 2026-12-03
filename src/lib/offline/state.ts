@@ -7,6 +7,11 @@ import type {
 export type OfflineVisibilityFilter =
   'visible' | 'history' | 'searchable' | 'hidden' | 'rejected';
 
+export type OfflineVisibilityOptions = {
+  filter?: OfflineVisibilityFilter;
+  category?: string | null;
+};
+
 export function isValidOfflineHideReason(
   value: unknown,
 ): value is OfflineHideReason {
@@ -46,15 +51,33 @@ export function matchesOfflineVisibility(
     | 'thumbs_down'
     | 'rejected'
     | 'feed_enabled'
+    | 'feed_category'
     | 'cleared_at'
     | 'saved'
     | 'read'
     | 'hide_on_open'
     | 'hide_reason'
   >,
-  filter: OfflineVisibilityFilter = 'visible',
+  filterOrOptions:
+    OfflineVisibilityFilter | OfflineVisibilityOptions = 'visible',
 ): boolean {
+  const filter =
+    typeof filterOrOptions === 'string'
+      ? filterOrOptions
+      : (filterOrOptions.filter ?? 'visible');
+  const category =
+    typeof filterOrOptions === 'string'
+      ? ''
+      : (filterOrOptions.category?.trim().toLowerCase() ?? '');
+
   if (article.cleared_at != null && article.saved !== true) return false;
+  if (
+    category &&
+    article.feed_category !== undefined &&
+    (article.feed_category?.trim().toLowerCase() ?? '') !== category
+  ) {
+    return false;
+  }
   if (filter === 'hidden') return article.hidden === true;
   if (filter === 'rejected') {
     return article.rejected === true || article.thumbs_down === true;

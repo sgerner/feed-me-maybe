@@ -1624,8 +1624,10 @@
         if (seen.has(article.id)) return false;
         if (
           !savedOnly &&
-          !isHistoryView &&
-          !matchesOfflineVisibility(article)
+          !matchesOfflineVisibility(article, {
+            filter: isHistoryView ? 'history' : 'visible',
+            category: categoryFilter,
+          })
         ) {
           return false;
         }

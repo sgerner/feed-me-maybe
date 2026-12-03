@@ -1117,6 +1117,10 @@ const migrations: Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_articles_read_order
           ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
           WHERE read = 1;
+        DROP INDEX IF EXISTS idx_articles_search_counts;
+        CREATE INDEX IF NOT EXISTS idx_articles_search_counts
+          ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id)
+          WHERE read = 0;
       `);
     },
   },
@@ -1277,7 +1281,7 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id)',
+    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
   ).run();
   db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
