@@ -16,8 +16,8 @@ type ProviderConfigRow = {
   custom_base_url: string | null;
 };
 
-export function isAiProcessingConfigured(): boolean {
-  const config = getProviderConfig();
+export function isAiProcessingConfigured(db = getDb()): boolean {
+  const config = getProviderConfig(db);
   return Boolean(
     config &&
     hasUsableProviderAuth(
@@ -28,8 +28,7 @@ export function isAiProcessingConfigured(): boolean {
   );
 }
 
-function getProviderConfig() {
-  const db = getDb();
+function getProviderConfig(db = getDb()) {
   const setting = db
     .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
     .get() as { value: string } | undefined;
