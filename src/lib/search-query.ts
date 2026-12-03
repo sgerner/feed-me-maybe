@@ -901,6 +901,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
     query?: string;
     sort?: SearchSort;
     feeds?: readonly SearchFeedMetadata[];
+    constrainToVisibleStream?: boolean;
   } = {},
 ): {
   parsed: ParsedSearchQuery;
@@ -908,6 +909,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
   articles: T[];
 } {
   const rawQuery = options.query ?? '';
+  const constrainToVisibleStream = options.constrainToVisibleStream !== false;
   const parsed = parseSearchQuery(rawQuery);
   const sort = resolveSearchSort(parsed, options.sort);
   const { textTerms } = extractSearchTokens(rawQuery);
@@ -944,23 +946,25 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
       continue;
     }
 
-    if (
-      !filters.feed &&
-      !filters.saved &&
-      !filters.hidden &&
-      !filters.rejected &&
-      !isFeedEnabled
-    ) {
-      continue;
-    }
+    if (constrainToVisibleStream) {
+      if (
+        !filters.feed &&
+        !filters.saved &&
+        !filters.hidden &&
+        !filters.rejected &&
+        !isFeedEnabled
+      ) {
+        continue;
+      }
 
-    if (
-      !filters.hidden &&
-      !filters.rejected &&
-      !filters.saved &&
-      (isHidden || isRejected)
-    ) {
-      continue;
+      if (
+        !filters.hidden &&
+        !filters.rejected &&
+        !filters.saved &&
+        (isHidden || isRejected)
+      ) {
+        continue;
+      }
     }
 
     if (filters.unread && isRead) continue;
@@ -1022,13 +1026,15 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
     let score = 0;
     if (hasTextClauses) {
       const fields: TokenizedArticleFields = {
-        title: tokenizeNormalizedWords(article.title || ''),
-        author: tokenizeNormalizedWords(article.author || ''),
+        title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
+        author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
         summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
         content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
-        feedTitle: tokenizeNormalizedWords(resolvedFeedTitle),
+        feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
         category: tokenizeNormalizedWords(
-          `${resolvedFeedCategory} ${article.categories ?? ''}`.trim(),
+          stripSearchHtml(
+            `${resolvedFeedCategory} ${article.categories ?? ''}`,
+          ),
         ),
       };
 

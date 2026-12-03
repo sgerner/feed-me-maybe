@@ -2222,9 +2222,17 @@ export function listRecoveryArticles(
   }
 
   const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
+  const baseRowCondition = buildRecoveryBaseRowCondition(
+    'a',
+    effectiveReason,
+    options.kind,
+  );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    buildRecoveryBaseRowCondition('a', effectiveReason, options.kind),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

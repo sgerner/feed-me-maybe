@@ -1760,4 +1760,403 @@ describe('article state foundation', () => {
       hide_on_open: 3,
     });
   });
+
+  it('maintains 100% query parity across listRecoveryArticles, projectOfflineRecovery, and #211 searchCachedArticles while using master partial indexes without #187 migrations', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { listRecoveryArticles } = await import('./article-state');
+    const { GET: getOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const { projectOfflineRecovery } = await import('#lib/client/recovery.ts');
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+
+    const db = getDb();
+    const now = Date.parse('2026-06-15T12:00:00Z');
+
+    // Verify no #187 index migration was added to master's schema
+    const indexRows = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
+      )
+      .all() as Array<{ name: string }>;
+    const indexNames = indexRows.map((row) => row.name);
+    expect(indexNames).toContain('idx_articles_recovery_order');
+    expect(indexNames).toContain('idx_articles_feed_recovery_order');
+    expect(indexNames).not.toContain('idx_articles_recovery_active_order');
+
+    // Verify EXPLAIN QUERY PLAN uses master's partial recovery indexes across all reason filters (including rejected) with zero temp B-tree sort
+    const stateChangedExpr =
+      'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
+    const indexPred = '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
+    const planCases: Array<{
+      label: string;
+      where: string;
+      params: Array<string | number>;
+      expectedIndex: string;
+    }> = [
+      {
+        label: 'actionable',
+        where: `a.cleared_at IS NULL AND ${indexPred}`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_order',
+      },
+      {
+        label: 'preference_model',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.hidden = 1 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0)`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_order',
+      },
+      {
+        label: 'rejected',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1)`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_order',
+      },
+      {
+        label: 'feed_scoped_rejected',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1) AND a.feed_id = ?`,
+        params: ['feed-sys'],
+        expectedIndex: 'idx_articles_feed_recovery_order',
+      },
+      {
+        label: 'cursor_seek',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND ${stateChangedExpr} <= ? AND (${stateChangedExpr} < ? OR a.id < ?)`,
+        params: [now, now, 'rec-50'],
+        expectedIndex: 'idx_articles_recovery_order',
+      },
+    ];
+
+    for (const planCase of planCases) {
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id FROM (
+             SELECT a.id, ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE ${planCase.where}
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           LIMIT 51`,
+        )
+        .all(...planCase.params) as Array<{ detail: string }>;
+      const details = plan.map((step) => step.detail).join(' | ');
+      expect(details, planCase.label).toContain(planCase.expectedIndex);
+      expect(details, planCase.label).not.toContain('USE TEMP B-TREE');
+    }
+
+    // Seed diverse corpus for side-by-side search parity across SQLite FTS5, offline recovery, and #211 searchCachedArticles
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, site_url, category, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertFeed.run(
+      'feed-sys',
+      'https://systems.example/feed.xml',
+      'Systems Café',
+      'https://systems.example',
+      'Distributed Systems',
+      1,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-paused-ml',
+      'https://ml.example/rss.xml',
+      'Paused ML Digest',
+      'https://ml.example',
+      'Machine Learning',
+      0,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-untitled',
+      'https://untitled.example/atom.xml',
+      '',
+      'https://untitled.example',
+      null,
+      1,
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, hidden_at,
+         rejected, thumbs_down, rejected_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Auto-hidden unread article with HTML entities, <script> noise, and diacritics
+    insertArticle.run(
+      'par-1',
+      'feed-sys',
+      'https://systems.example/1',
+      'Naïve Raft &amp; Paxos latency',
+      'Leslie Lamport',
+      '<script>window.secret = "ghosttoken";</script><p>Résumé of <strong>zero&mdash;copy</strong> consensus.</p>',
+      '<p>Detailed quorum analysis.</p>',
+      '["Consensus","Storage"]',
+      Date.parse('2026-05-20T00:00:00Z'),
+      Date.parse('2026-05-20T01:00:00Z'),
+      0,
+      0,
+      1,
+      now - 100,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run(
+      'int-par-1',
+      'par-1',
+      'hide',
+      now - 100,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // 2. Paused-feed saved manual-hidden article
+    insertArticle.run(
+      'par-2',
+      'feed-paused-ml',
+      'https://ml.example/2',
+      'Transformer quantization benchmark',
+      'Ada Lovelace',
+      '<style>.ad{content:"ghosttoken"}</style><p>FP8 inference kernels.</p>',
+      '<p>GPU memory bandwidth notes.</p>',
+      '["GPUs","Inference"]',
+      Date.parse('2026-04-05T00:00:00Z'),
+      Date.parse('2026-04-05T02:00:00Z'),
+      0,
+      1,
+      1,
+      now - 200,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run('int-par-2', 'par-2', 'hide', now - 200, '{}');
+
+    // 3. Standalone rejected (rejected=1, thumbs_down=0, hidden=0) read article on untitled feed
+    insertArticle.run(
+      'par-3',
+      'feed-untitled',
+      'https://untitled.example/3',
+      'Cryptographic hash constructions',
+      'Satoshi',
+      '<p>Merkle tree proofs &amp; benchmarks.</p>',
+      null,
+      '["Security"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      Date.parse('2026-06-01T00:00:00Z'),
+      1,
+      0,
+      0,
+      null,
+      1,
+      0,
+      now - 300,
+      now,
+      now,
+    );
+
+    // 4. Hidden-on-open read article
+    insertArticle.run(
+      'par-4',
+      'feed-sys',
+      'https://systems.example/4',
+      'Daily systems changelog',
+      'Ops Team',
+      '<p>Routine maintenance notes.</p>',
+      null,
+      '["Changelog"]',
+      Date.parse('2026-03-10T00:00:00Z'),
+      Date.parse('2026-03-10T00:00:00Z'),
+      1,
+      0,
+      1,
+      now - 400,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run(
+      'int-par-4',
+      'par-4',
+      'hide',
+      now - 400,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    // 5. Visible unread article (must NEVER appear in recovery, even for broad queries)
+    insertArticle.run(
+      'par-visible',
+      'feed-sys',
+      'https://systems.example/visible',
+      'Visible Raft Paxos story',
+      'Leslie Lamport',
+      '<p>Visible summary</p>',
+      null,
+      '["Consensus"]',
+      Date.parse('2026-06-10T00:00:00Z'),
+      Date.parse('2026-06-10T00:00:00Z'),
+      0,
+      0,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+
+    const offlineRes = await getOfflineArticles({
+      locals: { sessionId: 'sess-parity' },
+    } as never);
+    const snapshot = (await offlineRes.json()) as {
+      articles: import('#lib/offline/types.ts').OfflineArticle[];
+      savedArticles: import('#lib/offline/types.ts').OfflineArticle[];
+      recoveryArticles: import('#lib/offline/types.ts').OfflineArticle[];
+    };
+    const cachedCorpus = [
+      ...snapshot.savedArticles,
+      ...snapshot.recoveryArticles,
+      ...snapshot.articles,
+    ];
+
+    // Also test layout feedMetadata fallback when feed_category/feed_title/feed_url are stripped from cached records
+    const strippedFeedCorpus = cachedCorpus.map((item) => ({
+      ...item,
+      feed_title: undefined,
+      feed_category: undefined,
+      feed_url: undefined,
+      feed_site_url: undefined,
+    }));
+
+    const layoutFeedMetadata = [
+      {
+        id: 'feed-sys',
+        title: 'Systems Café',
+        category: 'Distributed Systems',
+        url: 'https://systems.example/feed.xml',
+        site_url: 'https://systems.example',
+        enabled: true,
+      },
+      {
+        id: 'feed-paused-ml',
+        title: 'Paused ML Digest',
+        category: 'Machine Learning',
+        url: 'https://ml.example/rss.xml',
+        site_url: 'https://ml.example',
+        enabled: false,
+      },
+      {
+        id: 'feed-untitled',
+        title: '',
+        category: null,
+        url: 'https://untitled.example/atom.xml',
+        site_url: 'https://untitled.example',
+        enabled: true,
+      },
+    ];
+
+    const parityQueries = [
+      'naive "zero copy"',
+      'cafe',
+      'ghosttoken',
+      '(quorum OR quantization) -changelog',
+      'NOT maintenance',
+      'category:"Distributed Systems"',
+      'category:"Machine Learning"',
+      'category:Security',
+      'feed:"Systems Café"',
+      'from:https://ml.example',
+      'from:https://untitled.example/atom.xml',
+      'Unknown',
+      'feed:unknown',
+      'before:2026-05-01',
+      'after:2026-05-01',
+      'after:2026-04-01 before:2026-06-01',
+      'is:unread',
+      'is:read',
+      'is:saved',
+      'is:hidden',
+      'is:rejected',
+      'is:unread,rejected',
+    ];
+
+    const recoveryOnlyCached = cachedCorpus.filter(
+      (item) =>
+        item.cleared_at == null &&
+        Boolean(item.hidden || item.rejected || item.thumbs_down),
+    );
+
+    for (const q of parityQueries) {
+      const online = listRecoveryArticles({
+        reason: 'all',
+        q,
+        limit: 50,
+      });
+      const offlineFull = projectOfflineRecovery(
+        cachedCorpus,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        layoutFeedMetadata,
+      );
+      const offlineFallbackMeta = projectOfflineRecovery(
+        strippedFeedCorpus,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        layoutFeedMetadata,
+      );
+      const sharedEvaluator = searchCachedArticles(recoveryOnlyCached, {
+        query: q,
+        sort: 'recent',
+        feeds: layoutFeedMetadata,
+        constrainToVisibleStream: false,
+      });
+
+      const onlineIds = online.articles.map((item) => item.id);
+      expect(
+        offlineFull.articles.map((item) => item.id),
+        `offlineFull parity for q=${q}`,
+      ).toEqual(onlineIds);
+      expect(
+        offlineFallbackMeta.articles.map((item) => item.id),
+        `feedMetadata fallback parity for q=${q}`,
+      ).toEqual(onlineIds);
+      expect(
+        new Set(sharedEvaluator.articles.map((item) => String(item.id))),
+        `#211 searchCachedArticles set parity for q=${q}`,
+      ).toEqual(new Set(onlineIds));
+      expect(online.reasonCounts, `reasonCounts parity for q=${q}`).toEqual(
+        offlineFull.reasonCounts,
+      );
+    }
+
+    // Punctuation-only query returns empty results on both online and offline recovery without error
+    expect(listRecoveryArticles({ reason: 'all', q: '???' }).articles).toEqual(
+      [],
+    );
+    const punctOffline = projectOfflineRecovery(cachedCorpus, {
+      reason: 'all',
+      feedId: '',
+      appliedQuery: '???',
+    });
+    expect(punctOffline.articles).toEqual([]);
+    expect(punctOffline.errorMessage).toBeUndefined();
+  });
 });

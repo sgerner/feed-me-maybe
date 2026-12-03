@@ -2,13 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const dbMemory = vi.hoisted(() => {
   const outbox = new Map<string, OfflineMutation>();
+  const articles = new Map<string, Record<string, unknown>>();
   const meta = new Map<string, string | number>();
   return {
     outbox,
+    articles,
     meta,
+    outboxWrites: 0,
+    articleWrites: 0,
     reset() {
       outbox.clear();
+      articles.clear();
       meta.clear();
+      this.outboxWrites = 0;
+      this.articleWrites = 0;
     },
   };
 });
@@ -19,6 +26,7 @@ vi.mock('./db', async (importOriginal) => {
     ...actual,
     async getAllRecords(name: string) {
       if (name === 'outbox') return [...dbMemory.outbox.values()];
+      if (name === 'articles') return [...dbMemory.articles.values()];
       return [];
     },
     async getMetaValue(key: string) {
@@ -26,6 +34,44 @@ vi.mock('./db', async (importOriginal) => {
     },
     async putMetaValue(key: string, value: string | number) {
       dbMemory.meta.set(key, value);
+    },
+    async putRecords(name: string, records: Array<Record<string, unknown>>) {
+      if (name === 'outbox') {
+        dbMemory.outboxWrites += 1;
+        for (const item of records) {
+          dbMemory.outbox.set(
+            String(item.id),
+            item as unknown as OfflineMutation,
+          );
+        }
+      } else if (name === 'articles') {
+        dbMemory.articleWrites += 1;
+        for (const item of records) {
+          dbMemory.articles.set(String(item.key), item);
+        }
+      }
+    },
+    async replaceRecords(
+      name: string,
+      records: Array<Record<string, unknown>>,
+      removedKeys: string[],
+    ) {
+      if (name === 'outbox') {
+        dbMemory.outboxWrites += 1;
+        for (const id of removedKeys) dbMemory.outbox.delete(id);
+        for (const item of records) {
+          dbMemory.outbox.set(
+            String(item.id),
+            item as unknown as OfflineMutation,
+          );
+        }
+      } else if (name === 'articles') {
+        dbMemory.articleWrites += 1;
+        for (const key of removedKeys) dbMemory.articles.delete(key);
+        for (const item of records) {
+          dbMemory.articles.set(String(item.key), item);
+        }
+      }
     },
     async settleOutboxReplay(updated: OfflineMutation[], removedIds: string[]) {
       for (const id of removedIds) dbMemory.outbox.delete(id);
@@ -40,6 +86,7 @@ import {
   buildInteractionRequest,
   calculateRetryDelay,
   coalesceMutations,
+  enqueueOfflineMutations,
   replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
@@ -335,5 +382,60 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('batches 200 offline restores across cached and uncached page-boundary IDs in 1 outbox write and 1 articles write', async () => {
+    // Seed 100 cached recovery items (rec-001..rec-100); rec-101..rec-200 represent uncached page-boundary items
+    for (let i = 1; i <= 100; i += 1) {
+      const id = `rec-${String(i).padStart(3, '0')}`;
+      dbMemory.articles.set(`test-user\u0000${id}`, {
+        key: `test-user\u0000${id}`,
+        scope: 'test-user',
+        cacheVersion: 'v1',
+        id,
+        url: `https://example.com/${id}`,
+        title: `Recovery ${id}`,
+        read: false,
+        saved: false,
+        hidden: i % 2 === 1,
+        rejected: i % 2 === 0,
+        thumbs_down: false,
+        hide_reason: i % 2 === 1 ? 'preference_model' : 'rejected',
+        cachedAt: 1_000,
+        updatedAt: 1_000,
+      });
+    }
+    // Pre-seed a superseded 'hide' mutation on rec-050 to verify dedupe replacement in the same single outbox pass
+    const prior = mutation(1, 'rec-050', 'hide');
+    dbMemory.outbox.set(prior.id, prior);
+
+    const inputs = Array.from({ length: 200 }, (_, index) => ({
+      articleId: `rec-${String(index + 1).padStart(3, '0')}`,
+      type: 'restore' as const,
+      queuedAt: 5_000 + index,
+    }));
+
+    const queued = await enqueueOfflineMutations('test-user', inputs);
+
+    expect(queued).toHaveLength(200);
+    expect(dbMemory.outboxWrites).toBe(1);
+    expect(dbMemory.articleWrites).toBe(1);
+    expect(dbMemory.outbox.size).toBe(200);
+    expect(dbMemory.outbox.has(prior.id)).toBe(false);
+
+    // Cached items (1..100) have hidden/rejected/hide_reason cleared, while uncached IDs (101..200) did not create stub cache entries
+    expect(dbMemory.articles.size).toBe(100);
+    expect(dbMemory.articles.get('test-user\u0000rec-001')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: null,
+    });
+    expect(dbMemory.articles.get('test-user\u0000rec-002')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: null,
+    });
   });
 });

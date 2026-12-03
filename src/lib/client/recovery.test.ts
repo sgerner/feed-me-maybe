@@ -3,10 +3,13 @@ import {
   buildRecoveryUrlSearch,
   describeRecoveryEmptyState,
   effectiveHideReason,
+  mapCachedToRecoveryArticle,
+  matchesOfflineRecoveryQuery,
   parseRecoveryUrlFilters,
   projectOfflineRecovery,
   toOfflineCacheArticle,
 } from './recovery';
+import { searchCachedArticles } from '#lib/search-query.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 
 describe('recovery client helpers', () => {
@@ -343,5 +346,131 @@ describe('recovery client helpers', () => {
         appliedQuery: '"overview Ada"',
       }).articles,
     ).toHaveLength(0);
+  });
+
+  it('matches #211 searchCachedArticles on null timestamps, untitled feeds, standalone rejected items, and modal query updates', () => {
+    const cached: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'untitled-null-date',
+        url: 'https://untitled.example/1',
+        title: 'Kernel scheduler notes',
+        feed_id: 'feed-untitled',
+        feed_title: '',
+        published_at: null,
+        fetched_at: null,
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: Date.parse('2026-01-10T00:00:00Z'),
+        updatedAt: Date.parse('2026-01-10T00:00:00Z'),
+      },
+      {
+        id: 'standalone-rejected-dated',
+        url: 'https://alpha.example/2',
+        title: 'Async io_uring benchmarks',
+        feed_id: 'feed-alpha',
+        feed_title: 'Alpha Kernel',
+        published_at: Date.parse('2026-05-01T00:00:00Z'),
+        fetched_at: Date.parse('2026-05-01T00:00:00Z'),
+        read: false,
+        saved: false,
+        hidden: false,
+        rejected: true,
+        thumbs_down: false,
+        hide_reason: 'rejected',
+        state_changed_at: Date.parse('2026-05-02T00:00:00Z'),
+        updatedAt: Date.parse('2026-05-02T00:00:00Z'),
+      },
+    ];
+    const feeds = [
+      {
+        id: 'feed-untitled',
+        title: '',
+        category: 'Kernel',
+        url: 'https://untitled.example/rss.xml',
+        enabled: true,
+      },
+      {
+        id: 'feed-alpha',
+        title: 'Alpha Kernel',
+        category: 'Kernel',
+        url: 'https://alpha.example/rss.xml',
+        enabled: true,
+      },
+    ];
+
+    // Untitled feed renders 'Unknown source' in UI but NEVER falsely matches q=Unknown or feed:unknown
+    const allProjected = projectOfflineRecovery(
+      cached,
+      { reason: 'all', feedId: '', appliedQuery: '' },
+      [],
+      feeds,
+    );
+    expect(
+      allProjected.articles.find((item) => item.id === 'untitled-null-date')
+        ?.feedTitle,
+    ).toBe('Unknown source');
+    expect(
+      projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: 'Unknown' },
+        [],
+        feeds,
+      ).articles,
+    ).toEqual([]);
+    expect(
+      projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: 'feed:unknown' },
+        [],
+        feeds,
+      ).articles,
+    ).toEqual([]);
+
+    // Null published_at/fetched_at never falsely matches before: even when state_changed_at is in the past
+    for (const q of [
+      'before:2026-06-01',
+      'after:2026-04-01',
+      'is:rejected',
+      'is:hidden',
+      'category:Kernel is:unread',
+    ]) {
+      const recoveryIds = projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        feeds,
+      ).articles.map((item) => item.id);
+      const searchIds = searchCachedArticles(cached, {
+        query: q,
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((item) => item.id);
+      expect(new Set(recoveryIds), `parity for ${q}`).toEqual(
+        new Set(searchIds),
+      );
+    }
+
+    // Modal update helper uses the same #211 evaluator
+    const mapped = mapCachedToRecoveryArticle(
+      { ...cached[0], read: true },
+      new Map(feeds.map((f) => [f.id, f])),
+    );
+    expect(
+      matchesOfflineRecoveryQuery(
+        mapped,
+        { feedId: '', appliedQuery: 'category:Kernel is:unread' },
+        feeds,
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineRecoveryQuery(
+        mapped,
+        { feedId: 'feed-untitled', appliedQuery: 'category:Kernel is:read' },
+        feeds,
+      ),
+    ).toBe(true);
   });
 });

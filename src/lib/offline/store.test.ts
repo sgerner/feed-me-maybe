@@ -779,4 +779,188 @@ describe('offline article cache', () => {
       hide_reason: null,
     });
   });
+
+  it('handles restoring across the 100-item cached recovery boundary with online page refill, Undo hide_reason fidelity, and offline outbox intent', async () => {
+    const { applyMutationsToCachedArticles, cacheOfflineSnapshot } =
+      await import('./store');
+    const { projectOfflineRecovery, toOfflineCacheArticle } =
+      await import('#lib/client/recovery.ts');
+
+    const reasonForIndex = (
+      index: number,
+    ): 'preference_model' | 'manual_hide' | 'rejected' => {
+      if (index % 3 === 1) return 'preference_model';
+      if (index % 3 === 2) return 'manual_hide';
+      return 'rejected';
+    };
+
+    // Build a 130-item recovery corpus (ordered newest first: bnd-001 .. bnd-130)
+    // Pages of 50: Page 1 = bnd-001..bnd-050, Page 2 = bnd-051..bnd-100 (cached boundary), Page 3 = bnd-101..bnd-130 (initially uncached!)
+    const allRecoveryItems = Array.from({ length: 130 }, (_, idx) => {
+      const n = idx + 1;
+      const id = `bnd-${String(n).padStart(3, '0')}`;
+      const reason = reasonForIndex(n);
+      const isRejected = reason === 'rejected';
+      return {
+        id,
+        url: `https://example.com/${id}`,
+        title: `Boundary Item ${id}`,
+        feed_id: n % 2 === 0 ? 'feed-a' : 'feed-b',
+        feed_title: n % 2 === 0 ? 'Feed Alpha' : 'Feed Beta',
+        feed_enabled: n % 2 === 0,
+        read: false,
+        saved: false,
+        hidden: !isRejected,
+        rejected: isRejected,
+        thumbs_down: false, // standalone rejected=true with thumbs_down=false
+        hide_reason: reason,
+        state_changed_at: 500_000 - n * 100,
+      };
+    });
+
+    const unreadFeedItems = Array.from({ length: 150 }, (_, idx) => ({
+      id: `unread-${String(idx + 1).padStart(3, '0')}`,
+      url: `https://example.com/u-${idx + 1}`,
+      title: `Unread ${idx + 1}`,
+      feed_id: 'feed-a',
+      feed_title: 'Feed Alpha',
+      feed_enabled: true,
+      read: false,
+      saved: false,
+      hidden: false,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: null,
+      offline_rank_score: 1_000 - idx,
+    }));
+
+    // Initial background snapshot caches 150 unread + first 100 recovery items (bnd-001..bnd-100)
+    await cacheOfflineSnapshot('reader', {
+      articles: unreadFeedItems,
+      savedArticles: [],
+      recoveryArticles: allRecoveryItems.slice(0, 100),
+    });
+
+    const initialCached = await getCachedArticles('reader');
+    expect(initialCached.some((item) => item.id === 'bnd-100')).toBe(true);
+    expect(initialCached.some((item) => item.id === 'bnd-101')).toBe(false);
+
+    // 1. Online cross-boundary restore: user pages across Page 2 & Page 3, selects bnd-076..bnd-115 (25 cached + 15 uncached),
+    //    restores them online (await applyMutationsToCachedArticles), and auto-refill caches remaining Page 3 items (bnd-116..bnd-130).
+    const crossBoundaryIds = allRecoveryItems
+      .slice(75, 115)
+      .map((item) => item.id);
+    await applyMutationsToCachedArticles(
+      'reader',
+      crossBoundaryIds.map((articleId) => ({
+        articleId,
+        type: 'restore' as const,
+      })),
+    );
+    await cacheArticles('reader', allRecoveryItems.slice(115, 130));
+
+    const afterOnlineRestore = await getCachedArticles('reader');
+    const projectedAfterRestore = projectOfflineRecovery(afterOnlineRestore, {
+      reason: 'actionable',
+      feedId: '',
+      appliedQuery: '',
+    });
+    // Remaining recovery items in IndexedDB are bnd-001..bnd-075 (75 items) + refilled bnd-116..bnd-130 (15 items) = 90 items!
+    expect(projectedAfterRestore.articles).toHaveLength(90);
+    expect(
+      projectedAfterRestore.articles.some((item) => item.id === 'bnd-076'),
+    ).toBe(false);
+    expect(
+      projectedAfterRestore.articles.some((item) => item.id === 'bnd-100'),
+    ).toBe(false);
+    expect(
+      projectedAfterRestore.articles.some((item) => item.id === 'bnd-116'),
+    ).toBe(true);
+    expect(
+      projectedAfterRestore.articles.some((item) => item.id === 'bnd-130'),
+    ).toBe(true);
+
+    // Verify hide_reason fidelity on refilled items from Page 3 (including standalone rejected with thumbs_down=false)
+    expect(
+      projectedAfterRestore.articles.find((item) => item.id === 'bnd-118'),
+    ).toMatchObject({
+      hideReason: 'preference_model',
+      stateChangedAt: 500_000 - 118 * 100,
+    });
+    expect(
+      projectedAfterRestore.articles.find((item) => item.id === 'bnd-119'),
+    ).toMatchObject({
+      hideReason: 'manual_hide',
+      stateChangedAt: 500_000 - 119 * 100,
+    });
+    expect(
+      projectedAfterRestore.articles.find((item) => item.id === 'bnd-120'),
+    ).toMatchObject({
+      rejected: true,
+      thumbsDown: false,
+      hideReason: 'rejected',
+      stateChangedAt: 500_000 - 120 * 100,
+    });
+
+    // 2. Undo of the cross-boundary restore re-caches snapshot items with exact original hide_reason and state_changed_at,
+    //    and ensures undone items do NOT appear as visible unread feed items.
+    const undoneSnapshot = allRecoveryItems.slice(75, 85).map((raw) =>
+      toOfflineCacheArticle({
+        id: raw.id,
+        title: raw.title,
+        url: raw.url,
+        feedId: raw.feed_id,
+        feedTitle: raw.feed_title,
+        read: raw.read,
+        saved: raw.saved,
+        hidden: raw.hidden,
+        rejected: raw.rejected,
+        thumbsDown: raw.thumbs_down,
+        hideReason: raw.hide_reason,
+        stateChangedAt: raw.state_changed_at,
+      }),
+    );
+    await cacheArticles('reader', undoneSnapshot);
+
+    const afterUndo = await getCachedArticles('reader');
+    const projectedAfterUndo = projectOfflineRecovery(afterUndo, {
+      reason: 'actionable',
+      feedId: '',
+      appliedQuery: '',
+    });
+    expect(projectedAfterUndo.articles).toHaveLength(100);
+    expect(
+      projectedAfterUndo.articles.find((item) => item.id === 'bnd-076'),
+    ).toMatchObject({
+      hideReason: 'preference_model',
+      stateChangedAt: 500_000 - 76 * 100,
+    });
+    expect(
+      projectedAfterUndo.articles.find((item) => item.id === 'bnd-078'),
+    ).toMatchObject({
+      rejected: true,
+      thumbsDown: false,
+      hideReason: 'rejected',
+      stateChangedAt: 500_000 - 78 * 100,
+    });
+
+    // Partial update (omitting hide_reason) preserves existing hide_reason and state_changed_at
+    await cacheArticles('reader', [
+      {
+        id: 'bnd-076',
+        url: 'https://example.com/bnd-076',
+        title: 'Boundary Item bnd-076',
+        read: true,
+        saved: false,
+        hidden: true,
+      },
+    ]);
+    const afterPartial = await getCachedArticles('reader');
+    expect(afterPartial.find((item) => item.id === 'bnd-076')).toMatchObject({
+      read: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+      state_changed_at: 500_000 - 76 * 100,
+    });
+  });
 });

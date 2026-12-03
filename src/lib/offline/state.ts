@@ -36,29 +36,25 @@ export function resolveOfflineHideReason(
 }
 
 export function matchesOfflineVisibility(
-  article: Pick<
-    OfflineArticle,
-    | 'hidden'
-    | 'rejected'
-    | 'thumbs_down'
-    | 'feed_enabled'
-    | 'cleared_at'
-    | 'saved'
-  >,
+  article: {
+    hidden?: boolean | number | null;
+    rejected?: boolean | number | null;
+    thumbs_down?: boolean | number | null;
+    feed_enabled?: boolean | number | null;
+    cleared_at?: number | null;
+    saved?: boolean | number | null;
+  },
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
-  if (article.cleared_at != null && article.saved !== true) return false;
-  if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') {
-    return article.thumbs_down === true || article.rejected === true;
-  }
+  const isSaved = Boolean(article.saved);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  if (article.cleared_at != null && !isSaved) return false;
+  if (filter === 'hidden') return isHidden;
+  if (filter === 'rejected') return isRejected;
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
-  return (
-    article.hidden !== true &&
-    article.thumbs_down !== true &&
-    article.rejected !== true
-  );
+  return !isHidden && !isRejected;
 }
 
 export function mutationDedupeKey(

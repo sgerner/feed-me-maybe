@@ -376,4 +376,124 @@ describe('offline search evaluator and parser edge cases', () => {
     });
     expect(hiddenResult.articles.map((a) => a.id)).toEqual(['hidden-hit']);
   });
+
+  it('enforces #211 parity for null-timestamp date filters, constrainToVisibleStream, standalone/combined negations, OR groups, HTML entities, and paused feeds', () => {
+    const articles: CachedSearchableArticle[] = [
+      {
+        id: 'null-dates-hidden',
+        url: 'https://example.com/null-dates',
+        title: 'Café &amp; compiler telemetry',
+        author: '<b>Grace</b> Hopper',
+        summary: '<script>evil("secret")</script><p>Zero-copy pipeline</p>',
+        categories: '["Compilers","Telemetry"]',
+        feed_id: 'feed-paused',
+        published_at: null,
+        fetched_at: null,
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+      {
+        id: 'dated-rejected',
+        url: 'https://example.com/dated-rejected',
+        title: 'Distributed consensus notes',
+        summary: '<style>.x{content:"secret"}</style><p>Raft &mdash; Paxos</p>',
+        feed_id: 'feed-active',
+        published_at: Date.parse('2026-05-15T00:00:00Z'),
+        fetched_at: Date.parse('2026-05-15T01:00:00Z'),
+        read: true,
+        saved: false,
+        hidden: false,
+        rejected: true,
+        thumbs_down: false,
+      },
+      {
+        id: 'dated-saved-hidden',
+        url: 'https://example.com/dated-saved',
+        title: 'Saved kernel trace',
+        feed_id: 'feed-paused',
+        published_at: null,
+        fetched_at: Date.parse('2026-04-10T00:00:00Z'),
+        read: false,
+        saved: true,
+        hidden: true,
+      },
+    ];
+    const feeds = [
+      {
+        id: 'feed-active',
+        title: 'Consensus Weekly',
+        category: 'Distributed Systems',
+        url: 'https://consensus.example/rss.xml',
+        site_url: 'https://consensus.example',
+        enabled: true,
+      },
+      {
+        id: 'feed-paused',
+        title: 'Paused Kernel Lab',
+        category: 'Kernel',
+        url: 'https://kernel.example/rss.xml',
+        site_url: 'https://kernel.example',
+        enabled: false,
+      },
+    ];
+
+    // Null published_at + fetched_at NEVER falsely matches before: or after:
+    expect(
+      searchCachedArticles(articles, {
+        query: 'before:2026-06-01',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected', 'dated-saved-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'after:2026-05-01',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected']);
+
+    // Visible stream (/search default) hides paused/hidden/rejected items unless scoped, whereas recovery (constrainToVisibleStream: false) includes them
+    expect(
+      searchCachedArticles(articles, {
+        query: 'cafe OR raft',
+        feeds,
+      }).articles,
+    ).toEqual([]);
+    expect(
+      searchCachedArticles(articles, {
+        query: '(cafe OR "raft paxos") -secret',
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected', 'null-dates-hidden']);
+
+    // Standalone negation and multi-value is: operators (AND semantics across comma-separated states)
+    expect(
+      searchCachedArticles(articles, {
+        query: 'NOT consensus is:unread,saved',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-saved-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'NOT consensus is:unread',
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-saved-hidden', 'null-dates-hidden']);
+
+    expect(
+      searchCachedArticles(articles, {
+        query: 'is:rejected',
+        feeds,
+      }).articles.map((a) => a.id),
+    ).toEqual(['dated-rejected']);
+  });
 });

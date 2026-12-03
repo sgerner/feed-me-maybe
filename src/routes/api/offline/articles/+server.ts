@@ -15,11 +15,13 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   const db = getDb();
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
+  const rejectedExpr =
+    'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
   const columns = `a.id, a.feed_id, a.url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    (${hideReasonExpr}) AS hide_reason,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
@@ -32,6 +34,7 @@ export const GET: RequestHandler = async ({ locals }) => {
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
                 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+                ELSE NULL
               END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
