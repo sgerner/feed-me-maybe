@@ -66,6 +66,7 @@ export interface OfflineArticle {
   cleared_at?: number | null;
   read?: boolean | null;
   saved?: boolean | null;
+  saved_at?: number | null;
   hidden?: boolean | null;
   rejected?: boolean | null;
   thumbs_up?: boolean | null;

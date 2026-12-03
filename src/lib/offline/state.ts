@@ -1,3 +1,4 @@
+import { normalizeCategoryKey } from '#lib/category.ts';
 import type {
   OfflineArticle,
   OfflineHideReason,
@@ -23,12 +24,12 @@ export function isValidOfflineHideReason(
   );
 }
 
-export function resolveOfflineHideReason(
-  article: Pick<
-    OfflineArticle,
-    'hide_reason' | 'thumbs_down' | 'rejected' | 'hidden'
-  >,
-): OfflineHideReason | null {
+export function resolveOfflineHideReason(article: {
+  hide_reason?: OfflineHideReason | string | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hidden?: boolean | number | null;
+}): OfflineHideReason | null {
   if (!article.hidden && !article.thumbs_down && !article.rejected) {
     return null;
   }
@@ -42,16 +43,15 @@ export function resolveOfflineHideReason(
 }
 
 export function matchesOfflineVisibility(
-  article: Pick<
-    OfflineArticle,
-    | 'hidden'
-    | 'rejected'
-    | 'thumbs_down'
-    | 'feed_enabled'
-    | 'feed_category'
-    | 'cleared_at'
-    | 'saved'
-  >,
+  article: {
+    hidden?: boolean | number | null;
+    rejected?: boolean | number | null;
+    thumbs_down?: boolean | number | null;
+    feed_enabled?: boolean | number | null;
+    feed_category?: string | null;
+    cleared_at?: number | null;
+    saved?: boolean | number | null;
+  },
   filterOrOptions:
     OfflineVisibilityFilter | OfflineVisibilityOptions = 'visible',
 ): boolean {
@@ -59,30 +59,25 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? filterOrOptions
       : (filterOrOptions.filter ?? 'visible');
-  const category =
+  const categoryKey =
     typeof filterOrOptions === 'string'
       ? ''
-      : (filterOrOptions.category?.trim().toLowerCase() ?? '');
-
-  if (article.cleared_at != null && article.saved !== true) return false;
+      : normalizeCategoryKey(filterOrOptions.category);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  if (article.cleared_at != null && !article.saved) return false;
   if (
-    category &&
+    categoryKey &&
     article.feed_category !== undefined &&
-    (article.feed_category?.trim().toLowerCase() ?? '') !== category
+    normalizeCategoryKey(article.feed_category) !== categoryKey
   ) {
     return false;
   }
-  if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') {
-    return article.thumbs_down === true || article.rejected === true;
-  }
+  if (filter === 'hidden') return isHidden;
+  if (filter === 'rejected') return isRejected;
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
-  return (
-    article.hidden !== true &&
-    article.thumbs_down !== true &&
-    article.rejected !== true
-  );
+  return !isHidden && !isRejected;
 }
 
 export function mutationDedupeKey(

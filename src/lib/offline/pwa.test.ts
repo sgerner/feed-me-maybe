@@ -1583,6 +1583,115 @@ describe('offline PWA contract', () => {
       );
     });
 
+    it('matches category: and is:unread saved-search operators on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=category%3A%22Engineering+%26+Infra%22+is%3Aunread',
+        articles: [
+          {
+            id: 'eng-unread',
+            title: 'Distributed Consensus Notes',
+            feed_category: 'Engineering & Infra',
+            read: false,
+            offline_rank_score: 20,
+          },
+          {
+            id: 'eng-read',
+            title: 'Already Read Infra Post',
+            feed_category: 'Engineering & Infra',
+            read: true,
+            offline_rank_score: 15,
+          },
+          {
+            id: 'design-unread',
+            title: 'Typography Systems',
+            feed_category: 'Design',
+            read: false,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      expect(cards.length).toBe(1);
+      expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
+    });
+
+    it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
+      // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
+      const feedEnv = await bootOfflinePage({
+        pathname: '/',
+        articles: [
+          {
+            id: 'rej-only',
+            title: 'Standalone Rejected Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: true,
+            hide_reason: 'rejected',
+            offline_rank_score: 50,
+          },
+          {
+            id: 'visible-ok',
+            title: 'Visible Feed Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: false,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const feedCards = feedEnv.results.querySelectorAll('article');
+      expect(feedCards.length).toBe(1);
+      expect(feedCards[0].getAttribute('data-article-id')).toBe('visible-ok');
+
+      // Hiding visible-ok sets hide_reason = 'manual_hide'
+      const hideVisibleBtn = feedCards[0].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(hideVisibleBtn.textContent).toBe('Hide');
+      hideVisibleBtn.click();
+      await feedEnv.flush();
+      expect(feedEnv.articleStore.get('admin\u0000visible-ok')).toMatchObject({
+        hidden: true,
+        hide_reason: 'manual_hide',
+      });
+
+      // On /recovery, standalone rejected=true appears with Restore and clears rejected + hide_reason when restored
+      const recEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'rej-only',
+            title: 'Standalone Rejected Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: true,
+            hide_reason: 'rejected',
+            offline_rank_score: 50,
+          },
+        ],
+      });
+
+      const recCards = recEnv.results.querySelectorAll('article');
+      expect(recCards.length).toBe(1);
+      const restoreBtn = recCards[0].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(restoreBtn.textContent).toBe('Restore');
+      restoreBtn.click();
+      await recEnv.flush();
+
+      expect(recEnv.articleStore.get('admin\u0000rej-only')).toMatchObject({
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+        hide_reason: null,
+      });
+      expect(recEnv.results.querySelectorAll('article').length).toBe(0);
+    });
+
     it('resolves legacy <a name> focus without removing <a href> from Tab order and skips initial hash scroll on triage rerender', async () => {
       const env = await bootOfflinePage({
         pathname: '/articles/art-hash-focus',
