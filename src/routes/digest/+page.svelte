@@ -22,12 +22,17 @@
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
-    EMPTY_DIGEST_INCLUSION_COUNTS,
-    inferDigestSynthesisStatus,
     type DigestArticle,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
+  import {
+    briefingFromLegacy,
+    createBriefingRequestSignal,
+    createBriefingRequestTracker,
+    findMatchingCachedBriefing,
+    formatFeedTitle,
+  } from '#lib/client/digest.ts';
 
   const INCLUDED_PAGE_SIZE = 60;
 
@@ -52,8 +57,7 @@
     articleIds: string[];
   } | null>(null);
   let includedPagination = $state({ key: '', pages: 1 });
-  let requestId = 0;
-  let abortController: AbortController | null = null;
+  const requestTracker = createBriefingRequestTracker();
   let usingCachedFallback = $state(false);
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
@@ -187,13 +191,6 @@
     rankedStories.map((story) => story.article.id),
   );
 
-  function formatFeedTitle(
-    value: string | null | undefined,
-    fallback = 'Unknown feed',
-  ): string {
-    return value?.trim() || fallback;
-  }
-
   const activeFeedLabel = $derived.by(() => {
     if (!activeFeedId) return '';
     const matched = digest.activeFeeds.find(
@@ -285,53 +282,11 @@
     });
   }
   function formatError(value: unknown): string {
-    return value instanceof Error
+    return value instanceof Error && value.message
       ? value.message
-      : typeof value === 'string'
+      : typeof value === 'string' && value
         ? value
         : 'Unable to load the calm daily briefing.';
-  }
-
-  function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
-    const activeFeeds = (data.activeFeeds || []).map((feed, index) => ({
-      ...feed,
-      title: formatFeedTitle(feed.title, 'Unknown Feed'),
-      feedId:
-        typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
-          ? feed.feedId
-          : `${feed.title}-${index}`,
-    }));
-    const synthesisStatus = inferDigestSynthesisStatus(data);
-    if (data.briefing) {
-      return {
-        ...data,
-        activeFeeds,
-        aiEnabled: Boolean(data.aiEnabled),
-        aiGenerated: Boolean(data.aiGenerated),
-        synthesisStatus,
-      };
-    }
-    return {
-      ...data,
-      activeFeeds,
-      aiEnabled: Boolean(data.aiEnabled),
-      aiGenerated: Boolean(data.aiGenerated),
-      synthesisStatus,
-      briefing: {
-        headline: data.headline,
-        summary: data.summary,
-        topSignal: data.topStories || [],
-        worthYourTime: data.missedStories || [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-      inclusionCounts: data.inclusionCounts || {
-        ...EMPTY_DIGEST_INCLUSION_COUNTS,
-      },
-      allArticles: data.allArticles || [],
-      history: data.history || [],
-      deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
-    };
   }
 
   function filterByCluster(story: DigestStory) {
@@ -386,9 +341,14 @@
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
-    const currentRequest = ++requestId;
-    abortController?.abort();
-    abortController = new AbortController();
+    const requestedDays = Number(selectedDays) || 7;
+    const {
+      requestId: currentRequest,
+      controller: requestController,
+      release,
+    } = requestTracker.begin(requestedDays);
+    const { signal, cleanup: clearRequestTimeout } =
+      createBriefingRequestSignal(requestController.signal);
     if (!hasLoaded) loading = true;
     else refreshing = true;
     statusAnnouncement = hasLoaded
@@ -397,83 +357,116 @@
     errorMessage = '';
     try {
       if (options.sync) await syncFeeds({ silent: true });
-      const params = new SvelteURLSearchParams({ days: String(selectedDays) });
+      if (requestController.signal.aborted || selectedDays !== requestedDays) {
+        return;
+      }
+      const params = new SvelteURLSearchParams({
+        days: String(requestedDays),
+      });
       if (options.force) params.set('refresh', '1');
       const res = await fetch(`/api/digest?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.any([
-          abortController.signal,
-          AbortSignal.timeout(15_000),
-        ]),
+        signal,
       });
       if (!res.ok)
         throw new Error(
           res.status === 401 ? 'Unauthorized' : 'Failed to load the briefing.',
         );
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
-      if (currentRequest !== requestId) return;
-      const nextDays = data.windowDays || selectedDays;
-      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+      if (
+        requestController.signal.aborted ||
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
+      ) {
+        return;
+      }
+      if (
+        typeof data.windowDays === 'number' &&
+        data.windowDays > 0 &&
+        data.windowDays !== requestedDays
+      ) {
+        throw new Error('Failed to load the briefing for the selected window.');
+      }
+      const normalizedData: WeeklyDigest =
+        data.windowDays === requestedDays
+          ? data
+          : { ...data, windowDays: requestedDays };
+      if (
+        normalizedData.synthesisStatus !== 'empty' &&
+        normalizedData.totalArticles > 0
+      ) {
         void cacheDigest(offlineScope(), {
-          id: `briefing-${nextDays}-${data.generatedAt}`,
-          generatedAt: data.generatedAt,
-          payload: data as unknown as OfflineJsonValue,
+          id: `briefing-${requestedDays}-${normalizedData.generatedAt}`,
+          generatedAt: normalizedData.generatedAt,
+          payload: normalizedData as unknown as OfflineJsonValue,
         }).catch(() => undefined);
       }
       usingCachedFallback = false;
       resetIncludedPagination();
-      digest = data;
-      selectedDays = nextDays;
+      digest = normalizedData;
+      selectedDays = requestedDays;
       hasLoaded = true;
-      if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
+      if (
+        normalizedData.synthesisStatus === 'empty' ||
+        normalizedData.totalArticles === 0
+      ) {
         statusAnnouncement =
           'No eligible stories arrived in the selected window.';
-      } else if (data.synthesisStatus === 'fallback') {
-        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else if (normalizedData.synthesisStatus === 'fallback') {
+        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
             'AI synthesis unavailable — showing heuristic fallback briefing.',
             'warning',
           );
         }
-      } else if (data.synthesisStatus === 'ai' && data.aiGenerated) {
-        statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else if (
+        normalizedData.synthesisStatus === 'ai' &&
+        normalizedData.aiGenerated
+      ) {
+        statusAnnouncement = `AI briefing ready. ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
       } else {
-        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
       }
     } catch (err) {
-      if (abortController?.signal.aborted) return;
-      if (currentRequest !== requestId) return;
+      if (requestController.signal.aborted) return;
+      if (
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
+      ) {
+        return;
+      }
       const cached = await getCachedDigests(offlineScope(), 8).catch(() => []);
-      const cachedBriefing =
-        cached.find((item) => {
-          const payload = item.payload as Partial<WeeklyDigest>;
-          return (
-            payload.windowDays === selectedDays &&
-            (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
-          );
-        }) ??
-        cached.find((item) => {
-          const payload = item.payload as Partial<WeeklyDigest>;
-          return payload.windowDays === selectedDays;
-        }) ??
-        cached[0];
+      if (
+        requestController.signal.aborted ||
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
+      ) {
+        return;
+      }
+      const cachedBriefing = findMatchingCachedBriefing(cached, requestedDays);
       if (cachedBriefing) {
         resetIncludedPagination();
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
-        selectedDays = digest.windowDays || selectedDays;
+        selectedDays = requestedDays;
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
         statusAnnouncement = `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
         return;
       }
+      selectedDays = requestedDays;
       errorMessage = formatError(err);
       statusAnnouncement = '';
     } finally {
-      if (currentRequest === requestId) {
+      clearRequestTimeout();
+      release();
+      if (
+        requestTracker.isCurrent(currentRequest) &&
+        selectedDays === requestedDays
+      ) {
         loading = false;
         refreshing = false;
         hasLoaded = true;
@@ -483,15 +476,14 @@
 
   onMount(() => {
     void loadDigest();
-    return () => abortController?.abort();
+    return () => requestTracker.abortAll();
   });
   function handleRefresh() {
     void loadDigest({ force: true });
   }
-  function handleWindowChange(event: Event) {
+  function handleWindowChange() {
     resetIncludedPagination();
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
+    selectedDays = Number(selectedDays) || 7;
     void loadDigest();
   }
 </script>
@@ -537,11 +529,24 @@
         Briefing unavailable
       </p>
       <p class="section-subtitle" role="alert">{errorMessage}</p>
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 mt-6"
-        onclick={handleRefresh}>Retry</button
-      >
+      <div class="mt-6 flex flex-wrap items-center justify-center gap-2">
+        <label class="sr-only" for="briefing-window">Briefing window</label
+        ><select
+          id="briefing-window"
+          class="input w-auto min-w-36"
+          bind:value={selectedDays}
+          onchange={handleWindowChange}
+          ><option value={1}>Past day</option><option value={3}
+            >Past 3 days</option
+          ><option value={7}>Past 7 days</option><option value={14}
+            >Past 14 days</option
+          ><option value={30}>Past 30 days</option></select
+        ><button
+          type="button"
+          class="btn preset-filled-surface-200-800"
+          onclick={handleRefresh}>Retry</button
+        >
+      </div>
     </div>
   {:else}
     <header
@@ -572,13 +577,13 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          bind:value={selectedDays}
           onchange={handleWindowChange}
-          ><option value="1">Past day</option><option value="3"
+          ><option value={1}>Past day</option><option value={3}
             >Past 3 days</option
-          ><option value="7">Past 7 days</option><option value="14"
+          ><option value={7}>Past 7 days</option><option value={14}
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value={30}>Past 30 days</option></select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"

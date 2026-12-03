@@ -598,43 +598,58 @@ export function createAiClient(config: AiClientConfig) {
       if (supportsTemperature) requestBody.temperature = 0.1;
     }
 
-    const timeoutSignal = AbortSignal.timeout(30_000);
+    const timeoutController = new AbortController();
+    const timeoutTimer = setTimeout(() => {
+      timeoutController.abort(
+        new DOMException(
+          'The operation was aborted due to timeout',
+          'TimeoutError',
+        ),
+      );
+    }, 30_000);
     const signal = options.signal
-      ? AbortSignal.any([timeoutSignal, options.signal])
-      : timeoutSignal;
+      ? AbortSignal.any([timeoutController.signal, options.signal])
+      : timeoutController.signal;
 
-    const { response: res } = await fetchSafe(
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          ...defaultHeaders,
+    let res: Response;
+    let rawBody: string;
+    try {
+      ({ response: res } = await fetchSafe(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            ...defaultHeaders,
+          },
+          body: JSON.stringify(requestBody),
+          signal,
         },
-        body: JSON.stringify(requestBody),
-        signal,
-      },
-      { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
-    );
+        { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
+      ));
 
-    if (!res.ok) {
-      const rawError = await readResponseText(res, ERROR_BODY_MAX_BYTES).catch(
-        () => '',
-      );
-      const detail = redactSecrets(
-        rawError.slice(0, 300).replace(/\s+/g, ' '),
-        [apiKey],
-      );
-      const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-      throw new ProviderHttpError(
-        message,
-        res.status,
-        retryAtFromHeader(res.headers.get('retry-after')),
-      );
+      if (!res.ok) {
+        const rawError = await readResponseText(
+          res,
+          ERROR_BODY_MAX_BYTES,
+        ).catch(() => '');
+        const detail = redactSecrets(
+          rawError.slice(0, 300).replace(/\s+/g, ' '),
+          [apiKey],
+        );
+        const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
+        throw new ProviderHttpError(
+          message,
+          res.status,
+          retryAtFromHeader(res.headers.get('retry-after')),
+        );
+      }
+
+      rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+    } finally {
+      clearTimeout(timeoutTimer);
     }
-
-    const rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
     let parsedBody: unknown;
     try {
       parsedBody = JSON.parse(rawBody);
