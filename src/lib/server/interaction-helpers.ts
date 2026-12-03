@@ -8,10 +8,23 @@ export type InteractionMetadataField =
   | 'undo_operation_id'
   | 'auto'
   | 'reason'
-  | 'queued_at';
+  | 'queued_at'
+  | 'training_reset_at'
+  | 'preference_deltas';
 
 export type HideDecisionAction =
   'hide' | 'unhide' | 'restore' | 'unreject' | 'boost';
+
+export const HIDE_DECISION_ACTIONS: readonly HideDecisionAction[] = [
+  'hide',
+  'unhide',
+  'restore',
+  'unreject',
+  'boost',
+];
+
+export type ArticleHideReason =
+  'rejected' | 'manual_hide' | 'preference_model' | 'hide_on_open';
 
 export type HideInteractionManualFilter = 'non_auto' | 'auto_is_null' | 'any';
 
@@ -68,6 +81,41 @@ export function interactionActiveSql(
   return mode === 'is_null'
     ? `${undoneAtExpr} IS NULL`
     : `COALESCE(${undoneAtExpr}, 0) = 0`;
+}
+
+export function interactionNotTrainingResetSql(column = 'metadata'): string {
+  return `${interactionMetadataFieldSql('training_reset_at', column)} IS NULL`;
+}
+
+export function buildArticleHideReasonSql(
+  articleAlias: string,
+  options?: { fallbackForUnmatched?: boolean },
+): string {
+  const prefix = articleAlias ? `${articleAlias}.` : '';
+  const articleIdExpr = `${prefix}id`;
+  const latestExplicitHideSubquery = buildLatestHideInteractionSubquery({
+    articleIdExpr,
+    actions: HIDE_DECISION_ACTIONS,
+    manualHideFilter: 'non_auto',
+  });
+  const latestClassifiedHideSubquery = buildLatestHideInteractionSubquery({
+    articleIdExpr,
+    actions: HIDE_DECISION_ACTIONS,
+    manualHideFilter: 'any',
+    selectExpr: `CASE
+      WHEN ui.interaction_type != 'hide' OR COALESCE(${interactionMetadataFieldSql('auto', 'ui.metadata')}, 0) = 0 THEN 'manual_hide'
+      WHEN ${interactionMetadataFieldSql('reason', 'ui.metadata')} = 'preference_model' THEN 'preference_model'
+      ELSE 'hide_on_open'
+    END`,
+  });
+  const notHiddenBranch = options?.fallbackForUnmatched
+    ? ''
+    : `\n    WHEN COALESCE(${prefix}hidden, 0) = 0 THEN NULL`;
+  return `CASE
+    WHEN COALESCE(${prefix}rejected, 0) = 1 OR COALESCE(${prefix}thumbs_down, 0) = 1 THEN 'rejected'${notHiddenBranch}
+    WHEN COALESCE((${latestExplicitHideSubquery}), '') = 'hide' THEN 'manual_hide'
+    ELSE COALESCE((${latestClassifiedHideSubquery}), 'manual_hide')
+  END`;
 }
 
 export function interactionSetMetadataSql(

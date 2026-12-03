@@ -1044,4 +1044,264 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['save', 'Go 1.24'],
+    ['thumbs_up', 'Go 1.24'],
+    ['boost', '東京ニュース速報'],
+    ['reject', 'Go 1.24'],
+    ['thumbs_down', '東京ニュース速報'],
+    ['hide', 'Go 1.24'],
+  ] as const)(
+    'bumps revision, clears cohort scores including feed siblings, and excludes paused feeds on zero-feature explicit %s (%s)',
+    async (action, title) => {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { applyArticleState } = await import('./article-state');
+      const { recordInteraction } = await import('./interactions');
+      const { getRankingFeedbackRevision } =
+        await import('./ranking-freshness');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('other-feed', 'https://other.example.com/rss', 'Other', now, now);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+      ).run('paused-zf', 'https://paused.example.com/rss', 'Paused', now, now);
+
+      await article('zf-target', { title, score: 0.85 });
+      await article('zf-sibling', { title: 'AI v2', score: 0.75 });
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-visible', 'other-feed', 'https://other.example.com/v', '99%', 0.7, 50, 69, ?, ?, ?)`,
+      ).run(now - 90 * 86400000, now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-paused', 'paused-zf', 'https://paused.example.com/p', 'Go 1.24', 0.65, 50, 65, ?, ?, ?)`,
+      ).run(now, now, now);
+
+      const beforeRev = getRankingFeedbackRevision();
+      if (action === 'thumbs_down') {
+        recordInteraction('zf-target', 'thumbs_down', {
+          visibleArticleIds: ['zf-visible', 'zf-paused'],
+        });
+      } else {
+        applyArticleState({
+          articleIds: ['zf-target'],
+          action,
+          visibleArticleIds: ['zf-visible', 'zf-paused'],
+        });
+      }
+
+      expect(getRankingFeedbackRevision()).toBe(beforeRev + 1);
+      expect(
+        db.prepare('SELECT COUNT(*) AS n FROM user_preference_memory').get(),
+      ).toEqual({ n: 0 });
+
+      for (const id of ['zf-target', 'zf-sibling', 'zf-visible']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('zf-paused'),
+      ).toEqual({ jev_score: 0.65 });
+
+      const queuedIds = new Set(
+        (
+          db
+            .prepare('SELECT article_id FROM ranking_refresh_queue')
+            .all() as Array<{ article_id: string }>
+        ).map((r) => r.article_id),
+      );
+      expect(queuedIds).toEqual(
+        new Set(['zf-target', 'zf-sibling', 'zf-visible']),
+      );
+    },
+  );
+
+  it('refreshes target and visible cohort on zero-feature read, unread, and first open while reserving sibling invalidation for explicit actions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    ).run('hide_on_open', 'false', now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('vis-feed', 'https://vis.example.com/rss', 'Vis Feed', now, now);
+
+    await article('rss-item', { title: 'Go 1.24', score: 0.8 });
+    await article('rss-sibling', { title: 'AI v2', score: 0.75 });
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('rss-visible', 'vis-feed', 'https://vis.example.com/1', 'OS 19', 0.7, 50, 69, ?, ?, ?)`,
+    ).run(now - 90 * 86400000, now, now);
+
+    // 1. State API read -> unread refreshes target + visible cohort, while preserving non-visible feed sibling jev_score
+    const rev0 = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: ['rss-item'],
+      action: 'read',
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 1);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ jev_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.75 });
+
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.82, combined_score = 72',
+    ).run();
+    applyArticleState({
+      articleIds: ['rss-item'],
+      action: 'unread',
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 2);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ jev_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.82 });
+
+    // 2. First open refreshes target + visible cohort; repeat open is a revision no-op
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
+    ).run();
+    recordInteraction('rss-item', 'open', {
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 3);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ jev_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.79 });
+
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
+    ).run();
+    recordInteraction('rss-item', 'open', {
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 3);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-visible'),
+    ).toEqual({ jev_score: 0.79 });
+  });
+
+  it('aborts in-flight processJevArticle persistence after concurrent zero-feature vote or reversal', async () => {
+    await article('zf-vote-item', { title: 'Go 1.24', score: 0.6 });
+    await article('zf-inflight-sibling', { title: 'AI v2', score: null });
+
+    let resolveFirst!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    const { processJevArticle } = await import('./ai/jev');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const pendingVoteRace = processJevArticle('zf-inflight-sibling');
+    await vi.waitFor(() => expect(resolveFirst).toBeTypeOf('function'));
+
+    const saved = applyArticleState({
+      articleIds: ['zf-vote-item'],
+      action: 'save',
+    });
+    const revAfterSave = getRankingFeedbackRevision();
+    expect(revAfterSave).toBe(1);
+
+    resolveFirst(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.95 } } }),
+        { status: 200 },
+      ),
+    );
+    expect(await pendingVoteRace).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('zf-inflight-sibling'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('zf-inflight-sibling'),
+    ).toEqual({ requested_revision: revAfterSave });
+
+    let resolveSecond!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    const pendingUndoRace = processJevArticle('zf-inflight-sibling');
+    await vi.waitFor(() => expect(resolveSecond).toBeTypeOf('function'));
+
+    undoArticleState({ operationId: saved.operationId });
+    const revAfterUndo = getRankingFeedbackRevision();
+    expect(revAfterUndo).toBe(2);
+
+    resolveSecond(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+        { status: 200 },
+      ),
+    );
+    expect(await pendingUndoRace).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('zf-inflight-sibling'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('zf-inflight-sibling'),
+    ).toEqual({ requested_revision: revAfterUndo });
+  });
 });

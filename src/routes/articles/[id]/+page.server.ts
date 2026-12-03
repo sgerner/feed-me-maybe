@@ -13,7 +13,10 @@ import {
   ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  getArticleHideReason,
+  hasExplicitHide,
+} from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -158,10 +161,11 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   // and read flags reflect any hide-on-open / open updates immediately.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
+  article.hide_reason = getArticleHideReason(params.id);
   article.explicitly_hidden = hasExplicitHide(params.id);
 
   let archiveFailed = false;

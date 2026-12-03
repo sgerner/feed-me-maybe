@@ -2,22 +2,29 @@ import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import {
   buildActiveModelAutoHidePredicateSql,
+  buildArticleHideReasonSql,
   buildLatestHideInteractionSubquery,
   forEachChunk,
+  HIDE_DECISION_ACTIONS,
+  insertInteractionsBatch,
   interactionActiveSql,
   interactionMetadataFieldSql,
   interactionSetMetadataSql,
   markInteractionsUndone,
   parseInteractionMetadata,
   selectByIdsInChunks,
+  type ArticleHideReason,
 } from '#lib/server/interaction-helpers.ts';
 import crypto from 'node:crypto';
 import { parseJsonTextArray } from '#lib/server/normalization.ts';
 import {
+  clamp,
   computeCombinedScoreFromRow,
   DEFAULT_HEURISTIC_SCORE,
   refreshCombinedScore,
 } from '#lib/server/scoring.ts';
+
+export type { ArticleHideReason };
 
 export const HEURISTIC_BASE_SCORE = DEFAULT_HEURISTIC_SCORE;
 export const HEURISTIC_READ_BONUS = 2;
@@ -45,7 +52,7 @@ type Feature = {
   weight: number;
 };
 
-type PreferenceState = {
+export type PreferenceState = {
   adjustment: number;
   totalNegativeEvidence: number;
 };
@@ -63,11 +70,41 @@ type PreferenceUpsertResult = {
   delta: number;
 };
 
+export type PreferenceMemoryInputRow = {
+  id?: string;
+  type: string;
+  label: string;
+  polarity: string;
+  strength: number | null;
+  raw_mass?: number | null;
+  evidence_count: number | null;
+  last_reinforced: number | null;
+  explanation?: string | null;
+  created_at?: number | null;
+};
+
+export type ResolvedNetPreference = {
+  id: string;
+  type: string;
+  label: string;
+  polarity: 'positive' | 'negative';
+  strength: number;
+  raw_mass: number;
+  net_mass: number;
+  evidence_count: number;
+  opposing_evidence_count: number;
+  effective_evidence: number;
+  last_reinforced: number;
+  explanation: string;
+  created_at: number;
+};
+
 type StoredPreferenceRow = {
   type: string;
   label: string;
   polarity: string;
   strength: number;
+  raw_mass: number | null;
   evidence_count: number;
   last_reinforced: number;
 };
@@ -81,6 +118,7 @@ type PersistedPreferenceRow = StoredPreferenceRow & {
 const TITLE_PHRASE_LIMIT = 8;
 const MAX_AUTHOR_LENGTH = 512;
 const DECAY_HALF_LIFE_DAYS = 45;
+const NET_MASS_EPSILON = 1e-9;
 const SIGNAL_WEIGHTS: Record<string, number> = {
   official_announcement: 1.25,
   primary_source: 1.25,
@@ -496,10 +534,6 @@ function getArticleContexts(articleIds: string[]): Map<string, ArticleContext> {
   return new Map(rows.map((row) => [row.id, row]));
 }
 
-function getArticleContext(articleId: string): ArticleContext | undefined {
-  return getArticleContexts([articleId]).get(articleId);
-}
-
 /** Return normalized preference feature keys for a bounded set of articles. */
 export function getPreferenceFeatureKeysForArticles(
   articleIds: string[],
@@ -518,7 +552,7 @@ export function getPreferenceFeatureKeysForArticles(
   return result;
 }
 
-function getDecayMultiplier(
+export function getDecayMultiplier(
   lastReinforced: number,
   now = Date.now(),
   decayMissingFromEpoch = false,
@@ -533,39 +567,209 @@ function getDecayMultiplier(
   return Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
 }
 
-function getUnclampedDecayedStrength(
+export function getUnclampedDecayedStrength(
   strength: number,
   lastReinforced: number,
   now = Date.now(),
 ): number {
+  const numeric = Number.isFinite(strength) ? strength : 0;
   if (!lastReinforced || !Number.isFinite(lastReinforced)) {
-    return Math.max(0, strength);
+    return Math.max(0, numeric);
   }
-  return Math.max(0, strength * getDecayMultiplier(lastReinforced, now));
+  return Math.max(0, numeric * getDecayMultiplier(lastReinforced, now));
 }
 
 export function getDecayedStrength(
   strength: number,
   lastReinforced: number,
-  options?: { decayMissingFromEpoch?: boolean },
+  nowOrOptions?: number | { now?: number; decayMissingFromEpoch?: boolean },
 ): number {
-  const decayMissingFromEpoch = Boolean(options?.decayMissingFromEpoch);
+  const options =
+    typeof nowOrOptions === 'number'
+      ? { now: nowOrOptions, decayMissingFromEpoch: false }
+      : {
+          now: nowOrOptions?.now ?? Date.now(),
+          decayMissingFromEpoch: Boolean(nowOrOptions?.decayMissingFromEpoch),
+        };
+  const normalizedStrength = Number.isFinite(strength) ? strength : 0;
   if (
-    !decayMissingFromEpoch &&
+    !options.decayMissingFromEpoch &&
     (!lastReinforced || !Number.isFinite(lastReinforced))
   ) {
-    return strength;
+    return clamp(normalizedStrength, 0, 1);
   }
-  const normalizedStrength =
-    decayMissingFromEpoch && !Number.isFinite(strength) ? 0 : strength;
-  return Math.max(
+  return clamp(
+    normalizedStrength *
+      getDecayMultiplier(
+        lastReinforced,
+        options.now,
+        options.decayMissingFromEpoch,
+      ),
     0,
-    Math.min(
-      1,
-      normalizedStrength *
-        getDecayMultiplier(lastReinforced, Date.now(), decayMissingFromEpoch),
-    ),
+    1,
   );
+}
+
+export function readStoredStrengthAndMass(row: {
+  strength: number | null | undefined;
+  raw_mass?: number | null | undefined;
+}): { strength: number; rawMass: number } {
+  const numericStrength = Number(row.strength ?? 0);
+  const rawStrength = Number.isFinite(numericStrength) ? numericStrength : 0;
+  const boundedStrength = clamp(rawStrength, 0, 1);
+  const numericMass = row.raw_mass == null ? NaN : Number(row.raw_mass);
+  const rawMass = Number.isFinite(numericMass)
+    ? Math.max(0, numericMass)
+    : Math.max(0, rawStrength);
+  return {
+    strength: boundedStrength,
+    rawMass: Math.max(boundedStrength, rawMass),
+  };
+}
+
+export function resolveNetPreferences(
+  rows: PreferenceMemoryInputRow[],
+  options: { now?: number; decayMissingFromEpoch?: boolean } = {},
+): ResolvedNetPreference[] {
+  const now = options.now ?? Date.now();
+  const decayMissingFromEpoch = Boolean(options.decayMissingFromEpoch);
+
+  type PolarityBucket = {
+    id: string;
+    bestDecayedMass: number;
+    decayedMass: number;
+    decayedStrength: number;
+    rawEvidence: number;
+    decayedEvidence: number;
+    lastReinforced: number;
+    explanation: string;
+    createdAt: number;
+  };
+
+  const emptyBucket = (): PolarityBucket => ({
+    id: '',
+    bestDecayedMass: -1,
+    decayedMass: 0,
+    decayedStrength: 0,
+    rawEvidence: 0,
+    decayedEvidence: 0,
+    lastReinforced: 0,
+    explanation: '',
+    createdAt: 0,
+  });
+
+  const grouped = new Map<
+    string,
+    {
+      type: string;
+      label: string;
+      positive: PolarityBucket;
+      negative: PolarityBucket;
+    }
+  >();
+
+  for (const row of rows) {
+    if (row.polarity !== 'positive' && row.polarity !== 'negative') continue;
+    const key = `${row.type}\0${row.label}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = {
+        type: row.type,
+        label: row.label,
+        positive: emptyBucket(),
+        negative: emptyBucket(),
+      };
+      grouped.set(key, entry);
+    }
+
+    const stored = readStoredStrengthAndMass(row);
+    const lastReinforced = Number(row.last_reinforced || 0);
+    const decayMultiplier = getDecayMultiplier(
+      lastReinforced,
+      now,
+      decayMissingFromEpoch,
+    );
+    const decayedMass = stored.rawMass * decayMultiplier;
+    const decayedStrength = clamp(stored.strength * decayMultiplier, 0, 1);
+    const rawEvidence = Math.max(
+      0,
+      Math.trunc(Number(row.evidence_count || 0)),
+    );
+    const decayedEvidence =
+      Math.max(0, Number(row.evidence_count || 0)) * decayMultiplier;
+    const createdAt = Number(row.created_at || 0);
+
+    const bucket =
+      row.polarity === 'positive' ? entry.positive : entry.negative;
+    bucket.decayedMass += decayedMass;
+    bucket.decayedStrength = clamp(
+      bucket.decayedStrength + decayedStrength,
+      0,
+      1,
+    );
+    bucket.rawEvidence += rawEvidence;
+    bucket.decayedEvidence += decayedEvidence;
+    if (lastReinforced > bucket.lastReinforced) {
+      bucket.lastReinforced = lastReinforced;
+    }
+    if (!bucket.createdAt || (createdAt > 0 && createdAt < bucket.createdAt)) {
+      bucket.createdAt = createdAt;
+    }
+    if (decayedMass > bucket.bestDecayedMass) {
+      bucket.bestDecayedMass = decayedMass;
+      bucket.id = row.id || '';
+      if (row.explanation) {
+        bucket.explanation = row.explanation;
+      }
+    } else if (!bucket.explanation && row.explanation) {
+      bucket.explanation = row.explanation;
+    }
+  }
+
+  const resolved: ResolvedNetPreference[] = [];
+  for (const entry of grouped.values()) {
+    const netMass = entry.positive.decayedMass - entry.negative.decayedMass;
+    if (Math.abs(netMass) <= NET_MASS_EPSILON) continue;
+
+    const polarity: 'positive' | 'negative' =
+      netMass > 0 ? 'positive' : 'negative';
+    const dominant = polarity === 'positive' ? entry.positive : entry.negative;
+    const opposing = polarity === 'positive' ? entry.negative : entry.positive;
+    const absNetMass = Math.abs(netMass);
+    const strength = clamp(
+      Math.min(dominant.decayedStrength, absNetMass),
+      0,
+      1,
+    );
+    if (strength <= NET_MASS_EPSILON) continue;
+
+    resolved.push({
+      id: dominant.id || `${entry.type}:${entry.label}:${polarity}`,
+      type: entry.type,
+      label: entry.label,
+      polarity,
+      strength,
+      raw_mass: absNetMass,
+      net_mass: netMass,
+      evidence_count: Math.max(1, dominant.rawEvidence),
+      opposing_evidence_count: opposing.rawEvidence,
+      effective_evidence: Math.max(
+        0,
+        dominant.decayedEvidence - opposing.decayedEvidence,
+      ),
+      last_reinforced: dominant.lastReinforced,
+      explanation: dominant.explanation || opposing.explanation || '',
+      created_at: dominant.createdAt || dominant.lastReinforced,
+    });
+  }
+
+  resolved.sort(
+    (a, b) =>
+      b.strength - a.strength ||
+      b.raw_mass - a.raw_mass ||
+      b.last_reinforced - a.last_reinforced,
+  );
+  return resolved;
 }
 
 function interactionPolarityDeltas(type: InteractionType): {
@@ -593,6 +797,7 @@ function batchUpdatePreferenceRows(
   rows: Array<{
     id: string;
     strength: number;
+    raw_mass: number | null;
     evidence_count: number;
     last_reinforced: number;
   }>,
@@ -600,23 +805,65 @@ function batchUpdatePreferenceRows(
   if (!rows.length) return;
   const db = getDb();
   forEachChunk(rows, 150, (chunk) => {
-    const valuesSql = chunk.map(() => '(?, ?, ?, ?)').join(', ');
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
     const params = chunk.flatMap((row) => [
       row.id,
-      row.strength,
+      clamp(row.strength, 0, 1),
+      Math.max(0, row.raw_mass ?? row.strength),
       row.evidence_count,
       row.last_reinforced,
     ]);
     db.prepare(
-      `WITH updates(id, strength, evidence_count, last_reinforced) AS (
+      `WITH updates(id, strength, raw_mass, evidence_count, last_reinforced) AS (
          VALUES ${valuesSql}
        )
        UPDATE user_preference_memory
        SET strength = updates.strength,
+           raw_mass = updates.raw_mass,
            evidence_count = updates.evidence_count,
            last_reinforced = updates.last_reinforced
        FROM updates
        WHERE user_preference_memory.id = updates.id`,
+    ).run(...params);
+  });
+}
+
+function batchInsertPreferenceRows(
+  rows: Array<{
+    id: string;
+    label: string;
+    type: string;
+    polarity: 'positive' | 'negative';
+    strength: number;
+    raw_mass: number;
+    evidence_count: number;
+    last_reinforced: number;
+    explanation?: string;
+    created_at: number;
+  }>,
+): void {
+  if (!rows.length) return;
+  const db = getDb();
+  forEachChunk(rows, 80, (chunk) => {
+    const valuesSql = chunk
+      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .join(', ');
+    const params = chunk.flatMap((row) => [
+      row.id,
+      row.label,
+      row.type,
+      row.polarity,
+      clamp(row.strength, 0, 1),
+      Math.max(0, row.raw_mass),
+      row.evidence_count,
+      row.last_reinforced,
+      row.explanation ?? '',
+      row.created_at,
+    ]);
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ${valuesSql}`,
     ).run(...params);
   });
 }
@@ -704,23 +951,26 @@ export function updatePreferenceMemoryFromInteractions(
   if (!featurePairMap.size) return { changedFeatureKeys: [], deltasByItem };
 
   type MutablePrefRow = PersistedPreferenceRow & {
+    raw_mass: number;
     isNew: boolean;
     isDirty: boolean;
   };
 
-  const db = getDb();
   const now = Date.now();
   const prefByTriple = new Map<string, MutablePrefRow>();
   const storedRows = queryPreferenceRowsByFeaturePairs<PersistedPreferenceRow>(
-    'id, type, label, polarity, strength, evidence_count, last_reinforced, created_at',
+    'id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at',
     [...featurePairMap.values()],
-    'ORDER BY strength DESC',
+    'ORDER BY COALESCE(raw_mass, strength) DESC, strength DESC',
   );
   for (const row of storedRows) {
     const tripleKey = `${row.type}\0${row.label}\0${row.polarity}`;
     if (!prefByTriple.has(tripleKey)) {
+      const stored = readStoredStrengthAndMass(row);
       prefByTriple.set(tripleKey, {
         ...row,
+        strength: stored.strength,
+        raw_mass: stored.rawMass,
         isNew: false,
         isDirty: false,
       });
@@ -736,20 +986,25 @@ export function updatePreferenceMemoryFromInteractions(
     const tripleKey = `${type}\0${label}\0${polarity}`;
     const existing = prefByTriple.get(tripleKey);
     if (existing) {
-      const decayed = getUnclampedDecayedStrength(
-        existing.strength || 0,
-        existing.last_reinforced,
-        now,
-      );
-      const strength = Math.max(0, decayed + delta);
-      existing.strength = strength;
+      const stored = readStoredStrengthAndMass(existing);
+      const decayFactor = getDecayMultiplier(existing.last_reinforced, now);
+      const decayedStrength = clamp(stored.strength * decayFactor, 0, 1);
+      const decayedMass = Math.max(0, stored.rawMass * decayFactor);
+      const nextMass = Math.max(0, decayedMass + delta);
+      const nextStrength = clamp(decayedStrength + delta, 0, 1);
+      existing.strength = nextStrength;
+      existing.raw_mass = Math.max(nextStrength, nextMass);
       existing.evidence_count = (existing.evidence_count || 0) + 1;
       existing.last_reinforced = now;
       existing.isDirty = true;
-      return { preferenceId: existing.id, delta: strength - decayed };
+      return {
+        preferenceId: existing.id,
+        delta: Math.max(0, existing.raw_mass - decayedMass),
+      };
     }
 
-    const strength = Math.max(0.02, delta);
+    const rawMass = Math.max(0.02, delta);
+    const strength = clamp(rawMass, 0, 1);
     const preferenceId = crypto.randomUUID();
     prefByTriple.set(tripleKey, {
       id: preferenceId,
@@ -757,13 +1012,14 @@ export function updatePreferenceMemoryFromInteractions(
       label,
       polarity,
       strength,
+      raw_mass: rawMass,
       evidence_count: 1,
       last_reinforced: now,
       created_at: now,
       isNew: true,
       isDirty: true,
     });
-    return { preferenceId, delta: strength };
+    return { preferenceId, delta: rawMass };
   };
 
   const changedFeatureKeys = new Set<string>();
@@ -822,29 +1078,38 @@ export function updatePreferenceMemoryFromInteractions(
     else toUpdate.push(entry);
   }
 
-  forEachChunk(toInsert, 80, (chunk) => {
-    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-    const params = chunk.flatMap((row) => [
-      row.id,
-      row.label,
-      row.type,
-      row.polarity,
-      row.strength,
-      row.evidence_count,
-      row.last_reinforced,
-      '',
-      row.created_at,
-    ]);
-    db.prepare(
-      `INSERT INTO user_preference_memory
-         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
-       VALUES ${valuesSql}`,
-    ).run(...params);
-  });
-
+  batchInsertPreferenceRows(toInsert);
   batchUpdatePreferenceRows(toUpdate);
 
   return { changedFeatureKeys: [...changedFeatureKeys], deltasByItem };
+}
+
+function parseValidPreferenceDeltas(value: unknown): PreferenceMemoryDelta[] {
+  if (!Array.isArray(value)) return [];
+  const valid: PreferenceMemoryDelta[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const delta = item as Partial<PreferenceMemoryDelta>;
+    if (
+      typeof delta.preferenceId !== 'string' ||
+      typeof delta.type !== 'string' ||
+      typeof delta.label !== 'string' ||
+      (delta.polarity !== 'positive' && delta.polarity !== 'negative') ||
+      typeof delta.delta !== 'number' ||
+      !Number.isFinite(delta.delta) ||
+      delta.delta < 0
+    ) {
+      continue;
+    }
+    valid.push({
+      preferenceId: delta.preferenceId,
+      type: delta.type,
+      label: delta.label,
+      polarity: delta.polarity,
+      delta: delta.delta,
+    });
+  }
+  return valid;
 }
 
 /** Remove the preference contribution captured on one operation's interaction. */
@@ -953,32 +1218,11 @@ export function reversePreferenceMemoryDeltasBatch(
   const candidateIds = new Set<string>();
 
   for (const event of events) {
-    if (!Array.isArray(event.deltas)) continue;
-    const valid: PreferenceMemoryDelta[] = [];
-    for (const item of event.deltas) {
-      if (!item || typeof item !== 'object') continue;
-      const delta = item as Partial<PreferenceMemoryDelta>;
-      if (
-        typeof delta.preferenceId !== 'string' ||
-        typeof delta.type !== 'string' ||
-        typeof delta.label !== 'string' ||
-        (delta.polarity !== 'positive' && delta.polarity !== 'negative') ||
-        typeof delta.delta !== 'number' ||
-        !Number.isFinite(delta.delta) ||
-        delta.delta < 0
-      ) {
-        continue;
-      }
-      valid.push({
-        preferenceId: delta.preferenceId,
-        type: delta.type,
-        label: delta.label,
-        polarity: delta.polarity,
-        delta: delta.delta,
-      });
-      candidateIds.add(delta.preferenceId);
-    }
+    const valid = parseValidPreferenceDeltas(event.deltas);
     if (valid.length > 0) {
+      for (const delta of valid) {
+        candidateIds.add(delta.preferenceId);
+      }
       parsedEvents.push({ deltas: valid, timestamp: event.timestamp });
     }
   }
@@ -992,7 +1236,7 @@ export function reversePreferenceMemoryDeltasBatch(
   const rows = selectByIdsInChunks<StoredRowWithId>(
     [...candidateIds],
     (placeholders) => `
-      SELECT id, type, label, polarity, strength, evidence_count, last_reinforced
+      SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
       FROM user_preference_memory
       WHERE id IN (${placeholders})
     `,
@@ -1000,7 +1244,12 @@ export function reversePreferenceMemoryDeltasBatch(
     SQLITE_IN_CHUNK_SIZE,
   );
   for (const row of rows) {
-    existingById.set(row.id, { ...row });
+    const stored = readStoredStrengthAndMass(row);
+    existingById.set(row.id, {
+      ...row,
+      strength: stored.strength,
+      raw_mass: stored.rawMass,
+    });
   }
 
   const reversedFeatureKeys = new Set<string>();
@@ -1008,11 +1257,7 @@ export function reversePreferenceMemoryDeltasBatch(
   const idsToUpdate = new Set<string>();
 
   for (const event of parsedEvents) {
-    const ageDays = Math.max(
-      0,
-      (now - event.timestamp) / (24 * 60 * 60 * 1000),
-    );
-    const decayFactor = Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
+    const decayFactor = getDecayMultiplier(event.timestamp, now);
 
     for (const delta of event.deltas) {
       const existing = existingById.get(delta.preferenceId);
@@ -1027,21 +1272,25 @@ export function reversePreferenceMemoryDeltasBatch(
 
       reversedFeatureKeys.add(`${delta.type}|${delta.label}`);
       const remainingEvidence = Math.max(0, existing.evidence_count - 1);
-      const currentStrength = getUnclampedDecayedStrength(
-        existing.strength || 0,
-        existing.last_reinforced,
-        now,
-      );
-      const remainingStrength = Math.max(
+      const stored = readStoredStrengthAndMass(existing);
+      const rowDecay = getDecayMultiplier(existing.last_reinforced, now);
+      const currentStrength = clamp(stored.strength * rowDecay, 0, 1);
+      const currentMass = Math.max(0, stored.rawMass * rowDecay);
+      const remainingMass = Math.max(
         0,
-        currentStrength - delta.delta * decayFactor,
+        currentMass - delta.delta * decayFactor,
       );
+
       if (remainingEvidence === 0) {
         existingById.delete(existing.id);
         idsToUpdate.delete(existing.id);
         idsToDelete.add(existing.id);
       } else {
-        existing.strength = Math.max(0.02, remainingStrength);
+        const nextMass =
+          remainingMass > 0 ? remainingMass : Math.min(currentMass, 0.02);
+        const nextStrength = clamp(Math.min(currentStrength, nextMass), 0, 1);
+        existing.strength = nextStrength;
+        existing.raw_mass = Math.max(nextStrength, nextMass);
         existing.evidence_count = remainingEvidence;
         existing.last_reinforced = now;
         idsToUpdate.add(existing.id);
@@ -1063,110 +1312,278 @@ export function reversePreferenceMemoryDeltasBatch(
   return [...reversedFeatureKeys];
 }
 
+/**
+ * Restore preference memory deltas that were previously reversed when a later
+ * superseding operation (e.g. unthumbs_up, unsave, unhide) is itself undone.
+ */
+export function restorePreferenceMemoryDeltasBatch(
+  events: Array<{ deltas: unknown; timestamp: number }>,
+): {
+  changedFeatureKeys: string[];
+  restoredDeltasByEvent: Array<PreferenceMemoryDelta[] | null>;
+} {
+  const restoredDeltasByEvent: Array<PreferenceMemoryDelta[] | null> =
+    events.map(() => null);
+  const parsedByIndex = new Map<number, PreferenceMemoryDelta[]>();
+  const candidateIds = new Set<string>();
+  const featurePairMap = new Map<string, [string, string]>();
+
+  events.forEach((event, idx) => {
+    const valid = parseValidPreferenceDeltas(event.deltas);
+    if (valid.length > 0) {
+      parsedByIndex.set(idx, valid);
+      for (const delta of valid) {
+        candidateIds.add(delta.preferenceId);
+        featurePairMap.set(`${delta.type}\0${delta.label}`, [
+          delta.type,
+          delta.label,
+        ]);
+      }
+    }
+  });
+
+  if (!parsedByIndex.size) {
+    return { changedFeatureKeys: [], restoredDeltasByEvent };
+  }
+
+  const now = Date.now();
+  type MutableRow = PersistedPreferenceRow & {
+    raw_mass: number;
+    isNew: boolean;
+    isDirty: boolean;
+  };
+  const byId = new Map<string, MutableRow>();
+  const byTriple = new Map<string, MutableRow>();
+
+  const registerExisting = (row: PersistedPreferenceRow) => {
+    if (byId.has(row.id)) return;
+    const stored = readStoredStrengthAndMass(row);
+    const mutable: MutableRow = {
+      ...row,
+      strength: stored.strength,
+      raw_mass: stored.rawMass,
+      isNew: false,
+      isDirty: false,
+    };
+    byId.set(row.id, mutable);
+    const tripleKey = `${row.type}\0${row.label}\0${row.polarity}`;
+    if (!byTriple.has(tripleKey)) {
+      byTriple.set(tripleKey, mutable);
+    }
+  };
+
+  for (const row of selectByIdsInChunks<PersistedPreferenceRow>(
+    [...candidateIds],
+    (placeholders) => `
+      SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+      FROM user_preference_memory
+      WHERE id IN (${placeholders})
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  )) {
+    registerExisting(row);
+  }
+
+  for (const row of queryPreferenceRowsByFeaturePairs<PersistedPreferenceRow>(
+    'id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at',
+    [...featurePairMap.values()],
+    'ORDER BY COALESCE(raw_mass, strength) DESC, strength DESC',
+  )) {
+    registerExisting(row);
+  }
+
+  const changedFeatureKeys = new Set<string>();
+
+  for (const [eventIndex, deltas] of parsedByIndex) {
+    const eventTimestamp = events[eventIndex].timestamp;
+    const eventDecay = getDecayMultiplier(eventTimestamp, now);
+    const restoredDeltas: PreferenceMemoryDelta[] = [];
+
+    for (const delta of deltas) {
+      changedFeatureKeys.add(`${delta.type}|${delta.label}`);
+      const scaledDelta = Math.max(0, delta.delta * eventDecay);
+      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const idMatch = byId.get(delta.preferenceId);
+      const existing =
+        idMatch &&
+        idMatch.type === delta.type &&
+        idMatch.label === delta.label &&
+        idMatch.polarity === delta.polarity
+          ? idMatch
+          : byTriple.get(tripleKey);
+
+      if (existing) {
+        const stored = readStoredStrengthAndMass(existing);
+        const rowDecay = getDecayMultiplier(existing.last_reinforced, now);
+        const decayedStrength = clamp(stored.strength * rowDecay, 0, 1);
+        const decayedMass = Math.max(0, stored.rawMass * rowDecay);
+        const nextMass = Math.max(0, decayedMass + scaledDelta);
+        const nextStrength = clamp(decayedStrength + scaledDelta, 0, 1);
+        existing.strength = nextStrength;
+        existing.raw_mass = Math.max(nextStrength, nextMass);
+        existing.evidence_count = (existing.evidence_count || 0) + 1;
+        existing.last_reinforced = now;
+        existing.isDirty = true;
+        restoredDeltas.push({
+          preferenceId: existing.id,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: scaledDelta,
+        });
+      } else {
+        const idAvailable =
+          delta.preferenceId && !byId.has(delta.preferenceId)
+            ? delta.preferenceId
+            : crypto.randomUUID();
+        const createdAt =
+          Number.isFinite(eventTimestamp) && eventTimestamp > 0
+            ? eventTimestamp
+            : now;
+        const rawMass = Math.max(0.02, scaledDelta);
+        const strength = clamp(rawMass, 0, 1);
+        const created: MutableRow = {
+          id: idAvailable,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          strength,
+          raw_mass: rawMass,
+          evidence_count: 1,
+          last_reinforced: now,
+          created_at: createdAt,
+          isNew: true,
+          isDirty: true,
+        };
+        byId.set(idAvailable, created);
+        byTriple.set(tripleKey, created);
+        restoredDeltas.push({
+          preferenceId: idAvailable,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: rawMass,
+        });
+      }
+    }
+
+    restoredDeltasByEvent[eventIndex] = restoredDeltas;
+  }
+
+  const toInsert: MutableRow[] = [];
+  const toUpdate: MutableRow[] = [];
+  for (const row of byId.values()) {
+    if (!row.isDirty) continue;
+    if (row.isNew) toInsert.push(row);
+    else toUpdate.push(row);
+  }
+
+  batchInsertPreferenceRows(toInsert);
+  batchUpdatePreferenceRows(toUpdate);
+
+  return {
+    changedFeatureKeys: [...changedFeatureKeys],
+    restoredDeltasByEvent,
+  };
+}
+
 function computePreferenceStateFromFeatures(
   features: Feature[],
-  prefRowsByKey: Map<string, StoredPreferenceRow[]>,
-  now: number,
+  resolvedByKey: Map<string, ResolvedNetPreference>,
 ): PreferenceState {
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
-  const byFeature = new Map<
-    string,
-    {
-      posContribution: number;
-      negContribution: number;
-      posDecayedEvidence: number;
-      negDecayedEvidence: number;
-    }
-  >();
-
-  for (const feature of features) {
-    const key = `${feature.type}|${feature.label}`;
-    const weight = feature.weight;
-    if (!weight) continue;
-    const rows = prefRowsByKey.get(key);
-    if (!rows?.length) continue;
-
-    const current = byFeature.get(key) || {
-      posContribution: 0,
-      negContribution: 0,
-      posDecayedEvidence: 0,
-      negDecayedEvidence: 0,
-    };
-    for (const row of rows) {
-      const decayMultiplier = getDecayMultiplier(row.last_reinforced || 0, now);
-      const decayedStrength = Math.max(
-        0,
-        Math.min(1, Number(row.strength || 0) * decayMultiplier),
-      );
-      const decayedEvidence =
-        Math.max(0, Number(row.evidence_count || 0)) * decayMultiplier;
-      const contribution = weight * decayedStrength;
-      if (row.polarity === 'negative') {
-        current.negContribution += contribution;
-        current.negDecayedEvidence += decayedEvidence;
-      } else if (row.polarity === 'positive') {
-        current.posContribution += contribution;
-        current.posDecayedEvidence += decayedEvidence;
-      }
-    }
-    byFeature.set(key, current);
-  }
-
   let signal = 0;
   let totalNegativeEvidence = 0;
-  for (const item of byFeature.values()) {
-    signal += item.posContribution - item.negContribution;
-    if (item.negContribution > item.posContribution) {
-      const effectiveNegativeEvidence = Math.max(
-        0,
-        item.negDecayedEvidence - item.posDecayedEvidence,
-      );
+
+  for (const feature of features) {
+    if (!feature.weight) continue;
+    const resolved = resolvedByKey.get(`${feature.type}|${feature.label}`);
+    if (!resolved) continue;
+
+    const contribution = feature.weight * resolved.strength;
+    if (resolved.polarity === 'positive') {
+      signal += contribution;
+    } else if (resolved.polarity === 'negative') {
+      signal -= contribution;
       totalNegativeEvidence = Math.max(
         totalNegativeEvidence,
-        effectiveNegativeEvidence,
+        resolved.effective_evidence,
       );
     }
   }
 
-  const adjustment = Math.max(-25, Math.min(25, Math.round(signal * 8)));
+  const adjustment = clamp(Math.round(signal * 8), -25, 25);
   return { adjustment, totalNegativeEvidence };
 }
 
-function loadPreferenceRowsByFeaturePairs(
+function loadResolvedPreferencesByFeaturePairs(
   pairs: Array<[string, string]>,
-): Map<string, StoredPreferenceRow[]> {
-  const prefRowsByKey = new Map<string, StoredPreferenceRow[]>();
-  const rows = queryPreferenceRowsByFeaturePairs<StoredPreferenceRow>(
-    'type, label, polarity, strength, evidence_count, last_reinforced',
+  now = Date.now(),
+): Map<string, ResolvedNetPreference> {
+  const rows = queryPreferenceRowsByFeaturePairs<
+    StoredPreferenceRow & {
+      id: string;
+      explanation: string | null;
+      created_at: number;
+    }
+  >(
+    'id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at',
     pairs,
   );
-  for (const row of rows) {
-    const key = `${row.type}|${row.label}`;
-    const list = prefRowsByKey.get(key);
-    if (list) list.push(row);
-    else prefRowsByKey.set(key, [row]);
+  const resolved = resolveNetPreferences(rows, { now });
+  return new Map(resolved.map((item) => [`${item.type}|${item.label}`, item]));
+}
+
+export function getPreferenceStatesForArticles(
+  articleIds: string[],
+  now = Date.now(),
+): Map<string, PreferenceState> {
+  const result = new Map<string, PreferenceState>();
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return result;
+
+  const contexts = getArticleContexts(uniqueIds);
+  const featuresByArticle = new Map<string, Feature[]>();
+  const pairMap = new Map<string, [string, string]>();
+
+  for (const id of uniqueIds) {
+    const ctx = contexts.get(id);
+    if (!ctx) {
+      result.set(id, { adjustment: 0, totalNegativeEvidence: 0 });
+      continue;
+    }
+    const features = extractFeatures(ctx);
+    featuresByArticle.set(id, features);
+    for (const feature of features) {
+      pairMap.set(`${feature.type}|${feature.label}`, [
+        feature.type,
+        feature.label,
+      ]);
+    }
   }
-  return prefRowsByKey;
+
+  const resolvedByKey = pairMap.size
+    ? loadResolvedPreferencesByFeaturePairs([...pairMap.values()], now)
+    : new Map<string, ResolvedNetPreference>();
+
+  for (const id of uniqueIds) {
+    if (result.has(id)) continue;
+    const features = featuresByArticle.get(id) || [];
+    result.set(id, computePreferenceStateFromFeatures(features, resolvedByKey));
+  }
+  return result;
 }
 
 export function getPreferenceStateForArticle(
   articleId: string,
 ): PreferenceState {
-  const ctx = getArticleContext(articleId);
-  if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
-
-  const features = extractFeatures(ctx);
-  if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
-
-  const prefRowsByKey = loadPreferenceRowsByFeaturePairs(
-    features.map((feature) => [feature.type, feature.label]),
-  );
-
-  return computePreferenceStateFromFeatures(
-    features,
-    prefRowsByKey,
-    Date.now(),
+  return (
+    getPreferenceStatesForArticles([articleId]).get(articleId) ?? {
+      adjustment: 0,
+      totalNegativeEvidence: 0,
+    }
   );
 }
 
@@ -1181,129 +1598,405 @@ function shouldAutoHideFromPreferenceState(
   );
 }
 
-export function isArticleExemptFromAutoHide(articleId: string): boolean {
-  const db = getDb();
-  const article = db
-    .prepare(
-      'SELECT saved, hidden, rejected, thumbs_up, thumbs_down FROM articles WHERE id = ?',
-    )
-    .get(articleId) as
-    | {
-        saved: number;
-        hidden: number;
-        rejected: number;
-        thumbs_up: number;
-        thumbs_down: number;
-      }
-    | undefined;
-  if (
-    !article ||
-    article.saved ||
-    article.hidden ||
-    article.rejected ||
-    article.thumbs_up ||
-    article.thumbs_down
-  ) {
-    return true;
+function getAutoHideExemptArticleIds(articleIds: string[]): Set<string> {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return new Set();
+
+  const existingRows = selectByIdsInChunks<{
+    id: string;
+    read: number;
+    saved: number;
+    hidden: number;
+    rejected: number;
+    thumbs_up: number;
+    thumbs_down: number;
+    cleared_at: number | null;
+  }>(
+    uniqueIds,
+    (placeholders) => `
+      SELECT id, read, saved, hidden, rejected, thumbs_up, thumbs_down, cleared_at
+      FROM articles
+      WHERE id IN (${placeholders})
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  );
+
+  const existingIds = new Set(existingRows.map((row) => row.id));
+  const exemptIds = new Set<string>();
+  const remainingIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    if (!existingIds.has(id)) exemptIds.add(id);
+  }
+  for (const row of existingRows) {
+    if (
+      row.read ||
+      row.saved ||
+      row.hidden ||
+      row.rejected ||
+      row.thumbs_up ||
+      row.thumbs_down ||
+      row.cleared_at !== null
+    ) {
+      exemptIds.add(row.id);
+    } else {
+      remainingIds.push(row.id);
+    }
   }
 
-  const restoredInteraction = db
-    .prepare(
-      `SELECT 1 FROM user_interactions
-       WHERE article_id = ?
-         AND interaction_type IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
-         AND ${interactionActiveSql()}
-       LIMIT 1`,
-    )
-    .get(articleId);
-  if (restoredInteraction) return true;
+  if (!remainingIds.length) return exemptIds;
 
-  const restoredHistory = db
+  for (const row of selectByIdsInChunks<{ article_id: string }>(
+    remainingIds,
+    (placeholders) => `
+      SELECT DISTINCT article_id
+      FROM user_interactions
+      WHERE article_id IN (${placeholders})
+        AND interaction_type IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+        AND ${interactionActiveSql()}
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  )) {
+    exemptIds.add(row.article_id);
+  }
+
+  const stillRemaining = remainingIds.filter((id) => !exemptIds.has(id));
+  if (!stillRemaining.length) return exemptIds;
+
+  for (const row of selectByIdsInChunks<{ article_id: string }>(
+    stillRemaining,
+    (placeholders) => `
+      SELECT DISTINCT article_id
+      FROM article_state_history
+      WHERE article_id IN (${placeholders})
+        AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+        AND undone_at IS NULL
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  )) {
+    exemptIds.add(row.article_id);
+  }
+
+  return exemptIds;
+}
+
+export function isArticleExemptFromAutoHide(articleId: string): boolean {
+  return getAutoHideExemptArticleIds([articleId]).has(articleId);
+}
+
+/**
+ * Recompute local heuristic/combined scores across a batch of articles and
+ * auto-hide any non-exempt articles matching strong negative preference memory.
+ * Returns the IDs of articles newly auto-hidden during this pass.
+ */
+export function applyPreferenceModelToArticles(
+  articleIds: string[],
+  options: { skipHeuristicUpdate?: boolean } = {},
+): string[] {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return [];
+
+  if (!options.skipHeuristicUpdate) {
+    updateHeuristicScores(uniqueIds);
+  }
+
+  const db = getDb();
+  const hasNegativeMemory = db
     .prepare(
-      `SELECT 1 FROM article_state_history
-       WHERE article_id = ?
-         AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
-         AND undone_at IS NULL
-       LIMIT 1`,
+      "SELECT 1 FROM user_preference_memory WHERE polarity = 'negative' LIMIT 1",
     )
-    .get(articleId);
-  return Boolean(restoredHistory);
+    .get();
+  if (!hasNegativeMemory) return [];
+
+  const exemptIds = getAutoHideExemptArticleIds(uniqueIds);
+  const candidateIds = uniqueIds.filter((id) => !exemptIds.has(id));
+  if (!candidateIds.length) return [];
+
+  const now = Date.now();
+  const prefStates = getPreferenceStatesForArticles(candidateIds, now);
+  const targets = candidateIds.filter((id) => {
+    const state = prefStates.get(id);
+    return state ? shouldAutoHideFromPreferenceState(state) : false;
+  });
+  if (!targets.length) return [];
+
+  const applyAutoHide = (): string[] => {
+    const newlyHiddenIds: string[] = [];
+    forEachChunk(targets, SQLITE_IN_CHUNK_SIZE, (chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const updatedRows = db
+        .prepare(
+          `UPDATE articles
+           SET hidden = 1,
+               hidden_at = COALESCE(hidden_at, ?),
+               state_version = state_version + 1,
+               updated_at = ?
+           WHERE id IN (${placeholders})
+             AND hidden = 0
+           RETURNING id`,
+        )
+        .all(now, now, ...chunk) as Array<{ id: string }>;
+      for (const row of updatedRows) {
+        newlyHiddenIds.push(row.id);
+      }
+    });
+
+    if (newlyHiddenIds.length > 0) {
+      insertInteractionsBatch(
+        newlyHiddenIds.map((articleId) => ({
+          articleId,
+          interactionType: 'hide',
+          timestamp: now,
+          metadata: '{"auto":true,"reason":"preference_model"}',
+        })),
+      );
+      forEachChunk(newlyHiddenIds, SQLITE_IN_CHUNK_SIZE, (chunk) => {
+        db.prepare(
+          `DELETE FROM ranking_refresh_queue
+           WHERE article_id IN (${chunk.map(() => '?').join(', ')})`,
+        ).run(...chunk);
+      });
+    }
+    return newlyHiddenIds;
+  };
+
+  return db.inTransaction
+    ? applyAutoHide()
+    : db.transaction(applyAutoHide).immediate();
 }
 
 export function applyPreferenceModelToArticle(articleId: string): void {
-  const db = getDb();
-  updateHeuristicScore(articleId);
-  if (isArticleExemptFromAutoHide(articleId)) return;
-  const prefState = getPreferenceStateForArticle(articleId);
-
-  if (shouldAutoHideFromPreferenceState(prefState)) {
-    const now = Date.now();
-    const updated = db
-      .prepare(
-        'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
-      )
-      .run(now, now, articleId);
-    if (updated.changes > 0) {
-      db.prepare(
-        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-      ).run(
-        crypto.randomUUID(),
-        articleId,
-        'hide',
-        now,
-        '{"auto":true,"reason":"preference_model"}',
-      );
-    }
-  }
+  applyPreferenceModelToArticles([articleId]);
 }
 
-export function reconcileAutoHiddenArticles(): number {
+export function reconcileAutoHiddenArticlesWithDetails(options?: {
+  featureKeys?: Iterable<string>;
+  excludeArticleIds?: Iterable<string>;
+  allowUnhide?: boolean;
+}): {
+  unhiddenArticleIds: string[];
+  retractedProtectedArticleIds: string[];
+} {
+  const filterFeatures =
+    options?.featureKeys !== undefined ? new Set(options.featureKeys) : null;
+  if (filterFeatures !== null && filterFeatures.size === 0) {
+    return { unhiddenArticleIds: [], retractedProtectedArticleIds: [] };
+  }
+
   const db = getDb();
-  const candidates = db
+  const allowUnhide = options?.allowUnhide ?? true;
+  const excludeIds = new Set(options?.excludeArticleIds ?? []);
+
+  const rawCandidates = db
     .prepare(
       `
-      SELECT a.id
+      SELECT a.id, a.read, a.saved, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at
       FROM articles a
-      WHERE a.hidden = 1
-        AND COALESCE(a.rejected, 0) = 0
-        AND COALESCE(a.thumbs_down, 0) = 0
-        AND EXISTS (
-          SELECT 1 FROM user_interactions ui
-          WHERE ui.article_id = a.id
-            AND ${buildActiveModelAutoHidePredicateSql('ui')}
-        )
+      WHERE EXISTS (
+        SELECT 1 FROM user_interactions ui
+        WHERE ui.article_id = a.id
+          AND ${buildActiveModelAutoHidePredicateSql('ui')}
+      )
     `,
     )
-    .all() as Array<{ id: string }>;
+    .all() as Array<{
+    id: string;
+    read: number;
+    saved: number;
+    hidden: number;
+    rejected: number;
+    thumbs_up: number;
+    thumbs_down: number;
+    cleared_at: number | null;
+  }>;
 
-  if (!candidates.length) return 0;
+  if (!rawCandidates.length) {
+    return { unhiddenArticleIds: [], retractedProtectedArticleIds: [] };
+  }
+
+  let candidates = rawCandidates;
+  if (filterFeatures !== null) {
+    const candidateFeatures = getPreferenceFeatureKeysForArticles(
+      rawCandidates.map((row) => row.id),
+    );
+    candidates = rawCandidates.filter((row) =>
+      [...(candidateFeatures.get(row.id) || [])].some((key) =>
+        filterFeatures.has(key),
+      ),
+    );
+    if (!candidates.length) {
+      return { unhiddenArticleIds: [], retractedProtectedArticleIds: [] };
+    }
+  }
+
+  const candidateIds = candidates.map((row) => row.id);
+  const explicitlyHidden = getExplicitlyHiddenArticleIds(candidateIds);
+  const openHidden = getOpenHiddenArticleIds(candidateIds);
+
+  const restoreHistoryProtected = new Set<string>();
+  for (const row of selectByIdsInChunks<{ article_id: string }>(
+    candidateIds,
+    (placeholders) => `
+      SELECT DISTINCT article_id
+      FROM user_interactions
+      WHERE article_id IN (${placeholders})
+        AND interaction_type IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+        AND ${interactionActiveSql()}
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  )) {
+    restoreHistoryProtected.add(row.article_id);
+  }
+  for (const row of selectByIdsInChunks<{ article_id: string }>(
+    candidateIds,
+    (placeholders) => `
+      SELECT DISTINCT article_id
+      FROM article_state_history
+      WHERE article_id IN (${placeholders})
+        AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+        AND undone_at IS NULL
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  )) {
+    restoreHistoryProtected.add(row.article_id);
+  }
+
+  const retractedProtectedArticleIds: string[] = [];
+  const protectedEvalIds: string[] = [];
+  const evalIds: string[] = [];
+  const forceUnhideIds: string[] = [];
+
+  for (const row of candidates) {
+    // Already-visible articles cannot remain model-hidden; retract stale markers.
+    if (!row.hidden) {
+      retractedProtectedArticleIds.push(row.id);
+      continue;
+    }
+
+    // If hide attribution is currently overlaid by rejection, feed clear,
+    // manual hide, or hide-on-open, never unhide the article here; only
+    // retract the underlying preference_model marker when unhiding is allowed
+    // and the model would no longer auto-hide it (so undoing an overlaid hide
+    // preserves preference_model attribution when still warranted).
+    if (
+      row.rejected ||
+      row.thumbs_down ||
+      row.cleared_at !== null ||
+      explicitlyHidden.has(row.id) ||
+      openHidden.has(row.id)
+    ) {
+      if (allowUnhide && !excludeIds.has(row.id)) {
+        if (
+          row.read ||
+          row.saved ||
+          row.thumbs_up ||
+          restoreHistoryProtected.has(row.id)
+        ) {
+          retractedProtectedArticleIds.push(row.id);
+        } else {
+          protectedEvalIds.push(row.id);
+        }
+      }
+      continue;
+    }
+
+    if (!allowUnhide || excludeIds.has(row.id)) {
+      continue;
+    }
+
+    if (
+      row.read ||
+      row.saved ||
+      row.thumbs_up ||
+      restoreHistoryProtected.has(row.id)
+    ) {
+      forceUnhideIds.push(row.id);
+      continue;
+    }
+
+    evalIds.push(row.id);
+  }
 
   const now = Date.now();
-  const unhideArticle = db.prepare(
-    'UPDATE articles SET hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-  );
-  const markAutoHideUndone = db.prepare(
-    `UPDATE user_interactions
-     SET metadata = ${interactionSetMetadataSql(['undone_at'])}
-     WHERE article_id = ?
-       AND ${buildActiveModelAutoHidePredicateSql()}`,
-  );
-
-  let unhidden = 0;
-  for (const { id } of candidates) {
-    if (hasExplicitHide(id)) continue;
-    const prefState = getPreferenceStateForArticle(id);
-    if (shouldAutoHideFromPreferenceState(prefState)) continue;
-    unhideArticle.run(now, id);
-    markAutoHideUndone.run(now, id);
-    unhidden += 1;
+  const stateLookupIds = [...evalIds, ...protectedEvalIds];
+  const prefStates = stateLookupIds.length
+    ? getPreferenceStatesForArticles(stateLookupIds, now)
+    : new Map<string, PreferenceState>();
+  for (const id of protectedEvalIds) {
+    const state = prefStates.get(id);
+    if (!state || !shouldAutoHideFromPreferenceState(state)) {
+      retractedProtectedArticleIds.push(id);
+    }
   }
-  return unhidden;
+  const unhiddenArticleIds = [
+    ...forceUnhideIds,
+    ...evalIds.filter((id) => {
+      const state = prefStates.get(id);
+      return !state || !shouldAutoHideFromPreferenceState(state);
+    }),
+  ];
+
+  if (!unhiddenArticleIds.length && !retractedProtectedArticleIds.length) {
+    return { unhiddenArticleIds: [], retractedProtectedArticleIds: [] };
+  }
+
+  const applyReconciliation = () => {
+    forEachChunk(unhiddenArticleIds, SQLITE_IN_CHUNK_SIZE, (chunk) => {
+      db.prepare(
+        `UPDATE articles
+         SET hidden = 0,
+             hidden_at = NULL,
+             state_version = state_version + 1,
+             updated_at = ?
+         WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+      ).run(now, ...chunk);
+    });
+
+    const allRetractArticleIds = [
+      ...unhiddenArticleIds,
+      ...retractedProtectedArticleIds,
+    ];
+    forEachChunk(allRetractArticleIds, SQLITE_IN_CHUNK_SIZE, (chunk) => {
+      db.prepare(
+        `UPDATE user_interactions
+         SET metadata = ${interactionSetMetadataSql(['undone_at'])}
+         WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+           AND ${buildActiveModelAutoHidePredicateSql()}`,
+      ).run(now, ...chunk);
+    });
+
+    if (unhiddenArticleIds.length > 0) {
+      updateHeuristicScores(unhiddenArticleIds);
+    }
+  };
+
+  if (db.inTransaction) {
+    applyReconciliation();
+  } else {
+    db.transaction(applyReconciliation).immediate();
+  }
+
+  return { unhiddenArticleIds, retractedProtectedArticleIds };
+}
+
+export function reconcileAutoHiddenArticles(options?: {
+  featureKeys?: Iterable<string>;
+  excludeArticleIds?: Iterable<string>;
+  allowUnhide?: boolean;
+}): number {
+  return reconcileAutoHiddenArticlesWithDetails(options).unhiddenArticleIds
+    .length;
 }
 
 export function getExplicitlyHiddenArticleIds(
   articleIds: string[],
 ): Set<string> {
+  const actionList = HIDE_DECISION_ACTIONS.map((a) => `'${a}'`).join(', ');
   const rows = selectByIdsInChunks<{
     article_id: string;
     interaction_type: string;
@@ -1319,7 +2012,7 @@ export function getExplicitlyHiddenArticleIds(
                ) AS rn
         FROM user_interactions
         WHERE article_id IN (${placeholders})
-          AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND interaction_type IN (${actionList})
           AND (interaction_type != 'hide' OR COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0)
           AND ${interactionActiveSql()}
       )
@@ -1341,12 +2034,154 @@ export function hasExplicitHide(articleId: string): boolean {
     .prepare(
       buildLatestHideInteractionSubquery({
         articleIdExpr: '?',
-        actions: ['hide', 'unhide', 'restore', 'boost'],
+        actions: HIDE_DECISION_ACTIONS,
       }),
     )
     .get(articleId) as { interaction_type: string } | undefined;
 
   return state?.interaction_type === 'hide';
+}
+
+export function getArticleHideReasonsMap(
+  articleIds: string[],
+): Map<string, ArticleHideReason> {
+  const rows = selectByIdsInChunks<{
+    id: string;
+    hide_reason: ArticleHideReason | null;
+  }>(
+    articleIds,
+    (placeholders) => `
+      SELECT a.id, ${buildArticleHideReasonSql('a')} AS hide_reason
+      FROM articles a
+      WHERE a.id IN (${placeholders})
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  );
+  const reasons = new Map<string, ArticleHideReason>();
+  for (const row of rows) {
+    if (row.hide_reason) {
+      reasons.set(row.id, row.hide_reason);
+    }
+  }
+  return reasons;
+}
+
+export function getArticleHideReason(
+  articleId: string,
+): ArticleHideReason | null {
+  return getArticleHideReasonsMap([articleId]).get(articleId) ?? null;
+}
+
+export function getOpenHiddenArticleIds(articleIds: string[]): Set<string> {
+  const actionList = HIDE_DECISION_ACTIONS.map((a) => `'${a}'`).join(', ');
+  const rows = selectByIdsInChunks<{
+    article_id: string;
+    interaction_type: string;
+    is_auto: number;
+    reason: string | null;
+  }>(
+    articleIds,
+    (placeholders) => `
+      SELECT article_id, interaction_type, is_auto, reason
+      FROM (
+        SELECT article_id, interaction_type,
+               COALESCE(${interactionMetadataFieldSql('auto')}, 0) AS is_auto,
+               ${interactionMetadataFieldSql('reason')} AS reason,
+               ROW_NUMBER() OVER (
+                 PARTITION BY article_id
+                 ORDER BY timestamp DESC, rowid DESC
+               ) AS rn
+        FROM user_interactions
+        WHERE article_id IN (${placeholders})
+          AND interaction_type IN (${actionList})
+          AND (
+            interaction_type != 'hide'
+            OR COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0
+            OR COALESCE(${interactionMetadataFieldSql('reason')}, '') != 'preference_model'
+          )
+          AND ${interactionActiveSql()}
+      )
+      WHERE rn = 1
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  );
+  return new Set(
+    rows
+      .filter(
+        (row) =>
+          row.interaction_type === 'hide' &&
+          Number(row.is_auto) !== 0 &&
+          row.reason !== 'preference_model',
+      )
+      .map((row) => row.article_id),
+  );
+}
+
+export function hasActiveHideOnOpen(articleId: string): boolean {
+  return getOpenHiddenArticleIds([articleId]).has(articleId);
+}
+
+/**
+ * Return article IDs whose hidden state is backed by feed clearing, an active
+ * manual hide, or an active hide-on-open (as opposed to model-only auto-hide,
+ * rejection-only hide, or stale hidden=1 without an active hide decision).
+ */
+export function getActivelyHiddenArticleIds(articleIds: string[]): Set<string> {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return new Set();
+
+  const clearedRows = selectByIdsInChunks<{ id: string }>(
+    uniqueIds,
+    (placeholders) => `
+      SELECT id FROM articles
+      WHERE id IN (${placeholders}) AND cleared_at IS NOT NULL
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  );
+  const activelyHidden = new Set(clearedRows.map((row) => row.id));
+
+  const actionList = HIDE_DECISION_ACTIONS.map((a) => `'${a}'`).join(', ');
+  const decisionRows = selectByIdsInChunks<{
+    article_id: string;
+    interaction_type: string;
+  }>(
+    uniqueIds,
+    (placeholders) => `
+      SELECT article_id, interaction_type
+      FROM (
+        SELECT article_id, interaction_type,
+               ROW_NUMBER() OVER (
+                 PARTITION BY article_id
+                 ORDER BY timestamp DESC, rowid DESC
+               ) AS rn
+        FROM user_interactions
+        WHERE article_id IN (${placeholders})
+          AND interaction_type IN (${actionList})
+          AND (
+            interaction_type != 'hide'
+            OR COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0
+            OR COALESCE(${interactionMetadataFieldSql('reason')}, '') != 'preference_model'
+          )
+          AND ${interactionActiveSql()}
+      )
+      WHERE rn = 1
+    `,
+    [],
+    SQLITE_IN_CHUNK_SIZE,
+  );
+  for (const row of decisionRows) {
+    if (row.interaction_type === 'hide') {
+      activelyHidden.add(row.article_id);
+    }
+  }
+  return activelyHidden;
+}
+
+export function hasActiveHide(articleId: string): boolean {
+  return getActivelyHiddenArticleIds([articleId]).has(articleId);
 }
 
 function computeHeuristicScoreValue(
@@ -1367,7 +2202,7 @@ function computeHeuristicScoreValue(
     (article.thumbs_down ? HEURISTIC_THUMBS_DOWN_PENALTY : 0) -
     (explicitlyHidden ? HEURISTIC_EXPLICIT_HIDE_PENALTY : 0) +
     adjustment;
-  return Math.max(0, Math.min(100, score));
+  return clamp(score, 0, 100);
 }
 
 export function calculateHeuristicScore(articleId: string): number {
@@ -1405,17 +2240,24 @@ export function updateHeuristicScore(articleId: string): void {
   refreshCombinedScore(articleId);
 }
 
-/** Batch-recompute heuristic_score and combined_score for a set of articles. */
-export function updateHeuristicScores(articleIds: string[]): void {
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return;
-  if (uniqueIds.length === 1) {
-    updateHeuristicScore(uniqueIds[0]);
-    return;
-  }
+export type CalculatedArticleScore = {
+  id: string;
+  heuristicScore: number;
+  combinedScore: number | null;
+};
 
-  const db = getDb();
-  const now = Date.now();
+/**
+ * Compute heuristic_score and combined_score for a batch of articles without
+ * mutating the database, allowing callers to combine or persist updates in one pass.
+ */
+export function calculateHeuristicScoresForArticles(
+  articleIds: string[],
+  options: { interactionsCleared?: boolean; now?: number } = {},
+): CalculatedArticleScore[] {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return [];
+
+  const now = options.now ?? Date.now();
 
   type BatchScoringRow = ArticleContext & {
     read: number;
@@ -1450,11 +2292,11 @@ export function updateHeuristicScores(articleIds: string[]): void {
     [],
     SQLITE_IN_CHUNK_SIZE,
   );
-  if (!rows.length) return;
+  if (!rows.length) return [];
 
-  const explicitlyHidden = getExplicitlyHiddenArticleIds(
-    rows.map((row) => row.id),
-  );
+  const explicitlyHidden = options.interactionsCleared
+    ? new Set<string>()
+    : getExplicitlyHiddenArticleIds(rows.map((row) => row.id));
 
   const extractedById = new Map(
     rows.map((row) => [row.id, extractFeatures(row)] as const),
@@ -1469,21 +2311,19 @@ export function updateHeuristicScores(articleIds: string[]): void {
     }
   }
 
-  const prefRowsByKey = loadPreferenceRowsByFeaturePairs([
-    ...scoringFeaturePairs.values(),
-  ]);
+  const resolvedByKey = scoringFeaturePairs.size
+    ? loadResolvedPreferencesByFeaturePairs(
+        [...scoringFeaturePairs.values()],
+        now,
+      )
+    : new Map<string, ResolvedNetPreference>();
 
-  const updates: Array<{
-    id: string;
-    heuristicScore: number;
-    combinedScore: number | null;
-  }> = [];
+  const updates: CalculatedArticleScore[] = [];
   for (const row of rows) {
     const features = extractedById.get(row.id) || [];
     const preferenceState = computePreferenceStateFromFeatures(
       features,
-      prefRowsByKey,
-      now,
+      resolvedByKey,
     );
     const heuristicScore = computeHeuristicScoreValue(
       row,
@@ -1493,7 +2333,22 @@ export function updateHeuristicScores(articleIds: string[]): void {
     const combinedScore = computeCombinedScoreFromRow(heuristicScore, row);
     updates.push({ id: row.id, heuristicScore, combinedScore });
   }
+  return updates;
+}
 
+/** Batch-recompute heuristic_score and combined_score for a set of articles. */
+export function updateHeuristicScores(articleIds: string[]): void {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return;
+  if (uniqueIds.length === 1) {
+    updateHeuristicScore(uniqueIds[0]);
+    return;
+  }
+
+  const updates = calculateHeuristicScoresForArticles(uniqueIds);
+  if (!updates.length) return;
+
+  const db = getDb();
   forEachChunk(updates, 200, (chunk) => {
     const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
     const params = chunk.flatMap((u) => [

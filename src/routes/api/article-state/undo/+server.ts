@@ -29,6 +29,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       undoArticleState({
         operationId: operationId as string | undefined,
         idempotencyKey: idempotencyKey as string | undefined,
+        visibleArticleIds: values.visibleArticleIds,
       }),
     );
   } catch (error: unknown) {

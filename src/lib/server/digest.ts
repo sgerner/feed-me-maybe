@@ -17,6 +17,7 @@ import {
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
+import { HIDE_DECISION_ACTIONS } from '#lib/server/interaction-helpers.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import {
   rankingOrderExpression,
@@ -1546,7 +1547,7 @@ function getExplicitlyHiddenArticleIds(
           ) AS rn
         FROM json_each(?) AS target
         CROSS JOIN user_interactions ui ON ui.article_id = target.value
-        WHERE ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+        WHERE ui.interaction_type IN (${HIDE_DECISION_ACTIONS.map((a) => `'${a}'`).join(', ')})
           AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
             CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
             '$.auto'
@@ -2146,13 +2147,17 @@ export function getCachedDigestNeighbors(
       windowStart,
       windowEnd,
     );
+    const explicitlyHiddenIds = getExplicitlyHiddenArticleIds(
+      db,
+      windowArticles,
+    );
     const allArticles = windowArticles.filter(
       (article) =>
         !article.cleared_at &&
         !article.thumbs_down &&
         !article.rejected &&
         (!article.hidden ||
-          (Boolean(article.read) && !hasExplicitHide(article.id))),
+          (Boolean(article.read) && !explicitlyHiddenIds.has(article.id))),
     );
     const { representatives, clusters } =
       deduplicateDigestArticles(allArticles);
@@ -2160,6 +2165,7 @@ export function getCachedDigestNeighbors(
       windowArticles,
       allArticles,
       representatives.length,
+      explicitlyHiddenIds,
     );
     const digestResult = buildDigestResult(
       cached.raw,

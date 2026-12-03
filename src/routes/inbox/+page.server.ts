@@ -16,7 +16,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const snapshotAt = Date.now();
   const parameters = category ? [category, snapshotAt] : [snapshotAt];
   const whereClause =
-    'f.enabled = 1 AND a.hidden = 0 AND a.read = 0 AND a.thumbs_down = 0' +
+    'f.enabled = 1 AND a.hidden = 0 AND a.read = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0' +
     conditions +
     ' AND a.fetched_at <= ?';
 

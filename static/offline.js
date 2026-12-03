@@ -407,13 +407,26 @@
    */
   function applyActionToRecord(article, type) {
     if (type === 'read') article.read = true;
-    else if (type === 'unread') article.read = false;
-    else if (type === 'save') article.saved = true;
+    else if (type === 'unread') {
+      article.read = false;
+      if (article.hide_reason === 'hide_on_open') {
+        article.hidden = false;
+        article.hide_reason = null;
+      }
+    } else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
-    else if (type === 'hide') article.hidden = true;
-    else if (type === 'restore') {
+    else if (type === 'hide') {
+      article.hidden = true;
+      if (!article.rejected && !article.thumbs_down) {
+        article.explicitly_hidden = true;
+        article.hide_reason = 'manual_hide';
+      }
+    } else if (type === 'restore') {
       article.hidden = false;
+      article.explicitly_hidden = false;
       article.thumbs_down = false;
+      article.rejected = false;
+      article.hide_reason = null;
     }
     article.updatedAt = Date.now();
   }
@@ -545,7 +558,9 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const isHidden = Boolean(article.hidden || article.thumbs_down);
+    const isHidden = Boolean(
+      article.hidden || article.rejected || article.thumbs_down,
+    );
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = isHidden ? 'restore' : 'hide';
@@ -607,7 +622,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.rejected && !article.thumbs_down;
   }
 
   /**
@@ -720,7 +735,13 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (autoRead && !article.read) {
+    if (
+      autoRead &&
+      !article.read &&
+      !article.hidden &&
+      !article.rejected &&
+      !article.thumbs_down
+    ) {
       if (scope) {
         article.read = true;
       }
@@ -747,7 +768,7 @@
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
+    const rawPayload = [...digests].sort(
       (left, right) => right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
@@ -874,7 +895,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.rejected || article.thumbs_down),
             ),
             database,
             scope,

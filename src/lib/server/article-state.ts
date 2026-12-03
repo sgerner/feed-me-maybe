@@ -1,28 +1,29 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
-import { wakePoller } from '#lib/server/poller.ts';
 import {
   articleWebhookEventForAction,
-  buildLatestHideInteractionSubquery,
+  buildArticleHideReasonSql,
   dispatchArticleWebhooks,
   forEachChunk,
   insertInteractionsBatch,
   interactionActiveSql,
   interactionMetadataFieldSql,
+  markInteractionsUndone,
   parseInteractionMetadata,
   selectByIdsInChunks,
-  type HideDecisionAction,
 } from '#lib/server/interaction-helpers.ts';
 import {
   refreshRankingAfterFeedback,
-  refreshRankingAfterProfileMutations,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
+  getActivelyHiddenArticleIds,
+  getArticleHideReasonsMap,
   getExplicitlyHiddenArticleIds,
+  restorePreferenceMemoryDeltasBatch,
   retractInteractionEvents,
-  updateHeuristicScores,
   updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
 import {
@@ -59,6 +60,7 @@ export type ArticleState = {
   hidden: boolean;
   hiddenAt: number | null;
   thumbsUp: boolean;
+  boosted: boolean;
   thumbsDown: boolean;
   rejected: boolean;
   rejectedAt: number | null;
@@ -111,6 +113,7 @@ type RawArticleState = {
   hidden: number;
   hidden_at: number | null;
   thumbs_up: number;
+  boosted: number;
   thumbs_down: number;
   rejected: number;
   rejected_at: number | null;
@@ -137,12 +140,14 @@ type InteractionFeedbackRow = {
   metadata: string | null;
   op_id: string;
   is_auto: number;
+  reason: string;
 };
 
 const SELECT_IN_CHUNK_SIZE = 500;
 const UPDATE_IN_CHUNK_SIZE = 400;
 const HISTORY_INSERT_CHUNK_SIZE = 100;
 const ARTICLE_UPDATE_CHUNK_SIZE = 60;
+
 function interactionMetadata(
   operationId: string,
   idempotencyKey: string,
@@ -156,7 +161,7 @@ function interactionMetadata(
 }
 
 type ReversibleAction =
-  'hide' | 'reject' | 'save' | 'read' | 'thumbs_up' | 'boost';
+  'hide' | 'reject' | 'save' | 'read' | 'open' | 'thumbs_up' | 'boost';
 
 function interactionTypeForAction(action: ReversibleAction): string {
   return action === 'reject' ? 'thumbs_down' : action;
@@ -178,11 +183,13 @@ function actionChangedState(
     case 'save':
       return !before.saved && after.saved;
     case 'read':
+    case 'open':
       return !before.read && after.read;
     case 'thumbs_up':
       return !before.thumbsUp && after.thumbsUp;
     case 'boost':
       return (
+        (!before.boosted && after.boosted) ||
         (!before.thumbsUp && after.thumbsUp) ||
         (before.hidden && !after.hidden) ||
         (before.rejected && !after.rejected)
@@ -193,6 +200,7 @@ function actionChangedState(
 function actionsSupersededByAction(
   action: ArticleStateAction,
   before: ArticleState,
+  after: ArticleState,
 ): ReversibleAction[] {
   const actions: ReversibleAction[] = [];
   if (action === 'unhide' || action === 'unreject' || action === 'restore') {
@@ -200,17 +208,18 @@ function actionsSupersededByAction(
     if (before.rejected || before.thumbsDown) actions.push('reject');
   } else if (action === 'unsave' && before.saved) {
     actions.push('save');
-  } else if (action === 'unread' && before.read) {
-    actions.push('read');
-  } else if (action === 'unthumbs_up' && before.thumbsUp) {
+  } else if (action === 'unread') {
+    if (before.read) actions.push('read', 'open');
+  } else if (action === 'unthumbs_up' && (before.thumbsUp || before.boosted)) {
     actions.push('thumbs_up', 'boost');
-  } else if (action === 'thumbs_up' && (before.rejected || before.thumbsDown)) {
-    actions.push('reject');
+  } else if (action === 'thumbs_up') {
+    if (before.rejected || before.thumbsDown) actions.push('reject');
+    if (before.hidden && !after.hidden) actions.push('hide');
   } else if (action === 'boost') {
     if (before.rejected || before.thumbsDown) actions.push('reject');
     if (before.hidden) actions.push('hide');
-    if (before.thumbsUp) actions.push('thumbs_up');
-  } else if (action === 'reject' && before.thumbsUp) {
+    if (before.thumbsUp && !before.boosted) actions.push('thumbs_up');
+  } else if (action === 'reject' && (before.thumbsUp || before.boosted)) {
     actions.push('thumbs_up', 'boost');
   }
   return [...new Set(actions)];
@@ -224,7 +233,8 @@ function fetchActiveInteractionsForArticles(
     (placeholders) => `
       SELECT id, article_id, interaction_type, timestamp, metadata,
              COALESCE(${interactionMetadataFieldSql('operation_id')}, '') AS op_id,
-             COALESCE(${interactionMetadataFieldSql('auto')}, 0) AS is_auto
+             COALESCE(${interactionMetadataFieldSql('auto')}, 0) AS is_auto,
+             COALESCE(${interactionMetadataFieldSql('reason')}, '') AS reason
       FROM user_interactions
       WHERE article_id IN (${placeholders})
         AND ${interactionActiveSql('metadata', 'is_null')}
@@ -232,6 +242,34 @@ function fetchActiveInteractionsForArticles(
     [],
     SELECT_IN_CHUNK_SIZE,
   );
+}
+
+function batchMarkOpenAutoHideUndone(
+  articleIds: string[],
+  undoOperationId: string,
+  now: number,
+): void {
+  if (!articleIds.length) return;
+  const rows = selectByIdsInChunks<{ id: string }>(
+    articleIds,
+    (placeholders) => `
+      SELECT id FROM user_interactions
+      WHERE article_id IN (${placeholders})
+        AND interaction_type = 'hide'
+        AND COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 1
+        AND COALESCE(${interactionMetadataFieldSql('reason')}, '') != 'preference_model'
+        AND ${interactionActiveSql()}
+    `,
+    [],
+    SELECT_IN_CHUNK_SIZE,
+  );
+  if (rows.length > 0) {
+    markInteractionsUndone(
+      rows.map((row) => row.id),
+      now,
+      undoOperationId,
+    );
+  }
 }
 
 function reverseSupersededInteractionsBatch(
@@ -249,32 +287,34 @@ function reverseSupersededInteractionsBatch(
   }
 
   const targetArticleIds = [...supersededByArticle.keys()];
-  const allActions = [
-    ...new Set([...supersededByArticle.values()].flat()),
+  const historyActions = [
+    ...new Set(
+      [...supersededByArticle.values()]
+        .flat()
+        .filter((action) => action !== 'open'),
+    ),
   ] as ReversibleAction[];
-  if (!allActions.length) {
-    return { undoneOperations, reversedFeatures };
-  }
 
-  const actionPlaceholders = allActions.map(() => '?').join(', ');
-  const historyRows = selectByIdsInChunks<{
-    article_id: string;
-    action: ReversibleAction;
-    operation_id: string;
-    before_state: string;
-    after_state: string;
-  }>(
-    targetArticleIds,
-    (placeholders) => `
-      SELECT article_id, action, operation_id, before_state, after_state
-      FROM article_state_history
-      WHERE article_id IN (${placeholders})
-        AND action IN (${actionPlaceholders})
-        AND undone_at IS NULL
-      ORDER BY created_at DESC, id DESC`,
-    allActions,
-    SELECT_IN_CHUNK_SIZE,
-  );
+  const historyRows = historyActions.length
+    ? selectByIdsInChunks<{
+        article_id: string;
+        action: ReversibleAction;
+        operation_id: string;
+        before_state: string;
+        after_state: string;
+      }>(
+        targetArticleIds,
+        (placeholders) => `
+          SELECT article_id, action, operation_id, before_state, after_state
+          FROM article_state_history
+          WHERE article_id IN (${placeholders})
+            AND action IN (${historyActions.map(() => '?').join(', ')})
+            AND undone_at IS NULL
+          ORDER BY created_at DESC, id DESC`,
+        historyActions,
+        SELECT_IN_CHUNK_SIZE,
+      )
+    : [];
   const historyRowsByKey = new Map<string, typeof historyRows>();
   for (const row of historyRows) {
     const key = `${row.article_id}\0${row.action}`;
@@ -303,6 +343,7 @@ function reverseSupersededInteractionsBatch(
     const undoOperationIds: string[] = [];
     const seenOps = new Set<string>();
     for (const priorAction of superseded) {
+      if (priorAction === 'open') continue;
       const candidates =
         historyRowsByKey.get(`${articleId}\0${priorAction}`) || [];
       const interactionType = interactionTypeForAction(priorAction);
@@ -345,11 +386,19 @@ function reverseSupersededInteractionsBatch(
       superseded.map((action) => interactionTypeForAction(action)),
     );
     for (const event of articleEvents) {
-      if (
-        !markedInteractionIds.has(event.id) &&
+      const isMatchingManualUnscoped =
         event.op_id === '' &&
         Number(event.is_auto) === 0 &&
-        unscopedTypes.has(event.interaction_type)
+        unscopedTypes.has(event.interaction_type);
+      const isMatchingModelAutoHide =
+        event.op_id === '' &&
+        Number(event.is_auto) !== 0 &&
+        event.interaction_type === 'hide' &&
+        event.reason === 'preference_model' &&
+        unscopedTypes.has('hide');
+      if (
+        !markedInteractionIds.has(event.id) &&
+        (isMatchingManualUnscoped || isMatchingModelAutoHide)
       ) {
         markedInteractionIds.add(event.id);
         eventsToReverse.push(event);
@@ -369,6 +418,9 @@ function reverseSupersededInteractionsBatch(
 }
 
 function toState(row: RawArticleState): ArticleState {
+  const thumbsUp = Boolean(row.thumbs_up);
+  const thumbsDown = Boolean(row.thumbs_down);
+  const rejected = Boolean(row.rejected) || thumbsDown;
   return {
     read: Boolean(row.read),
     readAt: row.read_at === null ? null : Number(row.read_at),
@@ -376,9 +428,10 @@ function toState(row: RawArticleState): ArticleState {
     savedAt: row.saved_at === null ? null : Number(row.saved_at),
     hidden: Boolean(row.hidden),
     hiddenAt: row.hidden_at === null ? null : Number(row.hidden_at),
-    thumbsUp: Boolean(row.thumbs_up),
-    thumbsDown: Boolean(row.thumbs_down),
-    rejected: Boolean(row.rejected) || Boolean(row.thumbs_down),
+    thumbsUp,
+    boosted: Boolean(row.boosted) && thumbsUp && !rejected,
+    thumbsDown,
+    rejected,
     rejectedAt: row.rejected_at === null ? null : Number(row.rejected_at),
     stateVersion: Number(row.state_version || 0),
   };
@@ -389,7 +442,7 @@ function getStatesMap(articleIds: string[]): Map<string, ArticleState> {
     articleIds,
     (placeholders) => `
       SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, thumbs_down, rejected, rejected_at, state_version
+             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version
       FROM articles WHERE id IN (${placeholders})
     `,
     [],
@@ -404,7 +457,7 @@ function getState(articleId: string): ArticleState {
     .prepare(
       `
       SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, thumbs_down, rejected, rejected_at, state_version
+             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version
       FROM articles WHERE id = ?
     `,
     )
@@ -431,6 +484,7 @@ function sameState(a: ArticleState, b: ArticleState): boolean {
     a.hidden === b.hidden &&
     a.hiddenAt === b.hiddenAt &&
     a.thumbsUp === b.thumbsUp &&
+    a.boosted === b.boosted &&
     a.thumbsDown === b.thumbsDown &&
     a.rejected === b.rejected &&
     a.rejectedAt === b.rejectedAt
@@ -480,6 +534,7 @@ function stateAfterAction(
       break;
     case 'reject':
       after.thumbsUp = false;
+      after.boosted = false;
       after.thumbsDown = true;
       after.rejected = true;
       after.rejectedAt ??= now;
@@ -494,9 +549,11 @@ function stateAfterAction(
       break;
     case 'unthumbs_up':
       after.thumbsUp = false;
+      after.boosted = false;
       break;
     case 'boost':
       after.thumbsUp = true;
+      after.boosted = true;
       clearNegativeState(after);
       break;
     case 'state_change':
@@ -516,6 +573,10 @@ function stateAfterAction(
         after.rejected = patch.rejected;
         after.thumbsDown = patch.rejected;
         after.rejectedAt = patch.rejected ? (after.rejectedAt ?? now) : null;
+        if (patch.rejected) {
+          after.thumbsUp = false;
+          after.boosted = false;
+        }
       }
       break;
   }
@@ -544,6 +605,13 @@ function parseState(value: string): ArticleState {
       hidden: parsed.hidden,
       hiddenAt: parsed.hiddenAt ?? null,
       thumbsUp: parsed.thumbsUp,
+      boosted:
+        typeof parsed.boosted === 'boolean' &&
+        parsed.thumbsUp &&
+        !parsed.rejected &&
+        !parsed.thumbsDown
+          ? parsed.boosted
+          : false,
       thumbsDown: parsed.thumbsDown,
       rejected: parsed.rejected,
       rejectedAt: parsed.rejectedAt ?? null,
@@ -721,7 +789,7 @@ function batchUpdateArticles(
   const db = getDb();
   forEachChunk(updates, ARTICLE_UPDATE_CHUNK_SIZE, (chunk) => {
     const valuesSql = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .join(', ');
     const params: Array<string | number | null> = chunk.flatMap((item) => [
       item.id,
@@ -732,6 +800,7 @@ function batchUpdateArticles(
       item.state.hidden ? 1 : 0,
       item.state.hiddenAt,
       item.state.thumbsUp ? 1 : 0,
+      item.state.boosted ? 1 : 0,
       item.state.thumbsDown ? 1 : 0,
       item.state.rejected ? 1 : 0,
       item.state.rejectedAt,
@@ -741,7 +810,7 @@ function batchUpdateArticles(
     db.prepare(
       `WITH state_updates(
          id, read, read_at, saved, saved_at, hidden, hidden_at,
-         thumbs_up, thumbs_down, rejected, rejected_at, clear_cleared_at
+         thumbs_up, boosted, thumbs_down, rejected, rejected_at, clear_cleared_at
        ) AS (
          VALUES ${valuesSql}
        )
@@ -753,6 +822,7 @@ function batchUpdateArticles(
          hidden = state_updates.hidden,
          hidden_at = state_updates.hidden_at,
          thumbs_up = state_updates.thumbs_up,
+         boosted = state_updates.boosted,
          thumbs_down = state_updates.thumbs_down,
          rejected = state_updates.rejected,
          rejected_at = state_updates.rejected_at,
@@ -823,46 +893,6 @@ function insertOperationInteractions(input: {
       }),
     })),
   );
-}
-
-function refreshAfterStateReversal(input: {
-  changedItems: StateChange[];
-  reversedFeatures: Set<string>;
-  visibleArticleIds?: unknown;
-  includeFeedSiblings: boolean;
-  isProfileMutation: (change: StateChange) => boolean;
-}): boolean {
-  if (!input.changedItems.length) return false;
-  if (input.reversedFeatures.size > 0) {
-    const refresh = refreshRankingAfterReversal({
-      articleIds: input.changedItems.map((change) => change.articleId),
-      changedFeatureKeys: [...input.reversedFeatures],
-      visibleArticleIds: input.visibleArticleIds,
-      includeFeedSiblings: input.includeFeedSiblings,
-      wakePoller: false,
-    });
-    return refresh.enabledArticleIds.length > 0;
-  }
-  const profileMutatedIds: string[] = [];
-  const heuristicOnlyIds: string[] = [];
-  for (const change of input.changedItems) {
-    if (input.isProfileMutation(change)) {
-      profileMutatedIds.push(change.articleId);
-    } else {
-      heuristicOnlyIds.push(change.articleId);
-    }
-  }
-  let shouldWake = false;
-  if (profileMutatedIds.length > 0) {
-    const refresh = refreshRankingAfterProfileMutations(profileMutatedIds, {
-      wakePoller: false,
-    });
-    shouldWake = refresh.enabledArticleIds.length > 0;
-  }
-  if (heuristicOnlyIds.length > 0) {
-    updateHeuristicScores(heuristicOnlyIds);
-  }
-  return shouldWake;
 }
 
 export function applyArticleState(
@@ -957,12 +987,28 @@ export function applyArticleState(
       }
     }
 
+    const hiddenArticleIds = articleIds.filter(
+      (id) => beforeStates.get(id)?.hidden,
+    );
     const explicitlyHiddenIds =
-      input.action === 'hide'
-        ? getExplicitlyHiddenArticleIds(
-            articleIds.filter((id) => beforeStates.get(id)?.hidden),
-          )
+      input.action === 'hide' && hiddenArticleIds.length > 0
+        ? getExplicitlyHiddenArticleIds(hiddenArticleIds)
         : new Set<string>();
+    const activelyHiddenIds =
+      input.action === 'thumbs_up' && hiddenArticleIds.length > 0
+        ? getActivelyHiddenArticleIds(hiddenArticleIds)
+        : new Set<string>();
+    const isUnreadRollbackCandidate =
+      input.action === 'unread' ||
+      (input.action === 'state_change' &&
+        input.patch?.read === false &&
+        input.patch?.hidden === undefined);
+    const hideReasons =
+      isUnreadRollbackCandidate && hiddenArticleIds.length > 0
+        ? getArticleHideReasonsMap(hiddenArticleIds)
+        : new Map<string, string>();
+
+    const openHideClearedIds: string[] = [];
 
     const planned = articleIds.map((articleId) => {
       const before = beforeStates.get(articleId)!;
@@ -974,13 +1020,38 @@ export function applyArticleState(
       );
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
-      // delta and heuristic penalty are recorded independently.
+      // delta and heuristic penalty are recorded independently, unless the
+      // article is already rejected.
       if (
         input.action === 'hide' &&
         before.hidden &&
+        !before.rejected &&
+        !before.thumbsDown &&
         !explicitlyHiddenIds.has(articleId)
       ) {
         next.hiddenAt = Math.max(stateTimestamp, (before.hiddenAt ?? 0) + 1);
+      }
+      // Thumbs-up clears hidden state when it came solely from rejection,
+      // preference-model auto-hide, or stale state, while preserving manual
+      // hides, hide-on-open, and feed-cleared hides.
+      if (
+        input.action === 'thumbs_up' &&
+        before.hidden &&
+        !activelyHiddenIds.has(articleId)
+      ) {
+        next.hidden = false;
+        next.hiddenAt = null;
+      }
+      // Marking an open-hidden article unread rolls back the automatic
+      // hide-on-open so the unread article returns to the visible feed.
+      if (
+        isUnreadRollbackCandidate &&
+        before.hidden &&
+        hideReasons.get(articleId) === 'hide_on_open'
+      ) {
+        next.hidden = false;
+        next.hiddenAt = null;
+        openHideClearedIds.push(articleId);
       }
       const changed = !sameState(before, next);
       return { articleId, before, next, changed };
@@ -999,6 +1070,9 @@ export function applyArticleState(
     }
 
     batchUpdateArticles(pendingUpdates, now);
+    if (openHideClearedIds.length > 0) {
+      batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
+    }
 
     // Compatibility triggers can fill missing timestamps on older rows.
     const afterStates =
@@ -1042,7 +1116,11 @@ export function applyArticleState(
       const actionName = input.action as ArticleStateAction;
       for (const change of output) {
         if (!change.changed) continue;
-        const superseded = actionsSupersededByAction(actionName, change.before);
+        const superseded = actionsSupersededByAction(
+          actionName,
+          change.before,
+          change.after,
+        );
         if (!superseded.length) continue;
         if (superseded.includes('reject') || superseded.includes('hide')) {
           reversedNegativeFeedback = true;
@@ -1062,7 +1140,8 @@ export function applyArticleState(
         : input.action === 'thumbs_up' ||
             input.action === 'boost' ||
             input.action === 'save' ||
-            input.action === 'hide'
+            input.action === 'hide' ||
+            input.action === 'read'
           ? input.action
           : null;
     if (feedbackType && changedArticleIds.length) {
@@ -1076,36 +1155,15 @@ export function applyArticleState(
         idempotencyKey,
         queuedAt: input.queuedAt,
         extraFeatureKeys: [...reversedFeatures],
-        includeFeedSiblings: reversedNegativeFeedback,
+        includeFeedSiblings: feedbackType !== 'read',
+        allowAutoHideReconcileUnhide:
+          reversedNegativeFeedback ||
+          feedbackType === 'thumbs_up' ||
+          feedbackType === 'boost' ||
+          feedbackType === 'save',
         wakePoller: false,
       });
       shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
-    }
-
-    if (input.action === 'read') {
-      if (changedItems.length) {
-        const { deltasByItem } = updatePreferenceMemoryFromInteractions(
-          changedArticleIds.map((articleId) => ({
-            articleId,
-            type: 'read',
-          })),
-        );
-        insertOperationInteractions({
-          items: changedItems,
-          interactionType: input.action,
-          operationId,
-          idempotencyKey,
-          now,
-          queuedAt: input.queuedAt,
-          extraForIndex: (_, index) => ({
-            preference_deltas: deltasByItem[index] || [],
-          }),
-        });
-        const refresh = refreshRankingAfterProfileMutations(changedArticleIds, {
-          wakePoller: false,
-        });
-        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
-      }
     } else if (
       input.action === 'unread' ||
       input.action === 'unsave' ||
@@ -1126,17 +1184,15 @@ export function applyArticleState(
             undo_of_operation_ids: undoneOperations.get(change.articleId) || [],
           }),
         });
-        const isVisibilityRestore =
-          input.action === 'unhide' ||
-          input.action === 'unreject' ||
-          input.action === 'restore';
-        shouldWakePoller ||= refreshAfterStateReversal({
-          changedItems,
-          reversedFeatures,
+        const refresh = refreshRankingAfterReversal({
+          articleIds: changedArticleIds,
+          changedFeatureKeys: [...reversedFeatures],
           visibleArticleIds: input.visibleArticleIds,
-          includeFeedSiblings: reversedNegativeFeedback,
-          isProfileMutation: () => isVisibilityRestore,
+          includeFeedSiblings: input.action !== 'unread',
+          allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+          wakePoller: false,
         });
+        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
     } else if (input.action === 'state_change') {
       if (changedItems.length) {
@@ -1150,8 +1206,11 @@ export function applyArticleState(
           if (change.before.saved && !change.after.saved)
             patchActions.push('save');
           if (change.before.read && !change.after.read)
-            patchActions.push('read');
-          if (change.before.thumbsUp && !change.after.thumbsUp) {
+            patchActions.push('read', 'open');
+          if (
+            (change.before.thumbsUp || change.before.boosted) &&
+            !change.after.thumbsUp
+          ) {
             patchActions.push('thumbs_up', 'boost');
           }
           if (
@@ -1172,15 +1231,76 @@ export function applyArticleState(
         for (const key of patchReversal.reversedFeatures) {
           reversedFeatures.add(key);
         }
-        shouldWakePoller ||= refreshAfterStateReversal({
-          changedItems,
-          reversedFeatures,
-          visibleArticleIds: input.visibleArticleIds,
-          includeFeedSiblings: reversedNegativeFeedback,
-          isProfileMutation: (change) =>
-            (change.before.hidden && !change.after.hidden) ||
-            (change.before.rejected && !change.after.rejected),
-        });
+
+        const positiveFeedbackByType = new Map<
+          'read' | 'save' | 'hide' | 'thumbs_down',
+          StateChange[]
+        >();
+        const pushFeedback = (
+          type: 'read' | 'save' | 'hide' | 'thumbs_down',
+          change: StateChange,
+        ) => {
+          const list = positiveFeedbackByType.get(type);
+          if (list) list.push(change);
+          else positiveFeedbackByType.set(type, [change]);
+        };
+        for (const change of changedItems) {
+          if (!change.before.rejected && change.after.rejected) {
+            pushFeedback('thumbs_down', change);
+          } else if (!change.before.hidden && change.after.hidden) {
+            pushFeedback('hide', change);
+          }
+          if (!change.before.saved && change.after.saved) {
+            pushFeedback('save', change);
+          }
+          if (!change.before.read && change.after.read) {
+            pushFeedback('read', change);
+          }
+        }
+
+        const hasExplicitPatchMutation = changedItems.some(
+          (change) =>
+            change.before.saved !== change.after.saved ||
+            change.before.hidden !== change.after.hidden ||
+            change.before.rejected !== change.after.rejected ||
+            change.before.thumbsUp !== change.after.thumbsUp ||
+            change.before.thumbsDown !== change.after.thumbsDown ||
+            change.before.boosted !== change.after.boosted,
+        );
+
+        if (positiveFeedbackByType.size > 0) {
+          for (const [fbType, fbChanges] of positiveFeedbackByType) {
+            const refresh = refreshRankingAfterFeedback({
+              articleIds: fbChanges.map((item) => item.articleId),
+              type: fbType,
+              visibleArticleIds: input.visibleArticleIds,
+              operationId,
+              idempotencyKey,
+              queuedAt: input.queuedAt,
+              extraFeatureKeys: [...reversedFeatures],
+              includeFeedSiblings:
+                fbType !== 'read' || hasExplicitPatchMutation,
+              allowAutoHideReconcileUnhide:
+                reversedNegativeFeedback || fbType === 'save',
+              wakePoller: false,
+            });
+            shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+          }
+        } else {
+          const preserveHiddenIds = changedItems
+            .filter((change) => change.after.hidden)
+            .map((change) => change.articleId);
+          const refresh = refreshRankingAfterReversal({
+            articleIds: changedArticleIds,
+            changedFeatureKeys: [...reversedFeatures],
+            visibleArticleIds: input.visibleArticleIds,
+            includeFeedSiblings: hasExplicitPatchMutation,
+            preserveHiddenArticleIds: preserveHiddenIds,
+            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+            wakePoller: false,
+          });
+          shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        }
       }
     }
     return output;
@@ -1227,12 +1347,13 @@ function restoreInteractionsUndoneByBatch(
     id: string;
     article_id: string;
     interaction_type: string;
+    timestamp: number;
     metadata: string | null;
     undo_op_id: string;
   }>(
     articleIds,
     (placeholders) => `
-      SELECT id, article_id, interaction_type, metadata,
+      SELECT id, article_id, interaction_type, timestamp, metadata,
              COALESCE(${interactionMetadataFieldSql('undo_operation_id')}, '') AS undo_op_id
       FROM user_interactions
       WHERE article_id IN (${placeholders})
@@ -1254,34 +1375,79 @@ function restoreInteractionsUndoneByBatch(
     'thumbs_down',
     'save',
     'read',
+    'open',
     'thumbs_up',
     'boost',
   ]);
-  const learnableIndices: number[] = [];
-  const learnableItems: Array<{ articleId: string; type: InteractionType }> =
-    [];
+
+  const parsedMetas = matchedRows.map((row) =>
+    parseInteractionMetadata(row.metadata),
+  );
+  const deltaRestoreIndices: number[] = [];
+  const deltaRestoreEvents: Array<{ deltas: unknown; timestamp: number }> = [];
+  const fallbackLearnIndices: number[] = [];
+  const fallbackLearnItems: Array<{
+    articleId: string;
+    type: InteractionType;
+  }> = [];
+
   matchedRows.forEach((row, index) => {
-    if (reversibleTypes.has(row.interaction_type as InteractionType)) {
-      learnableIndices.push(index);
-      learnableItems.push({
+    const metadata = parsedMetas[index];
+    if (
+      Boolean(metadata.auto) ||
+      Boolean(metadata.training_reset_at) ||
+      !reversibleTypes.has(row.interaction_type as InteractionType)
+    ) {
+      return;
+    }
+    if (Array.isArray(metadata.preference_deltas)) {
+      deltaRestoreIndices.push(index);
+      deltaRestoreEvents.push({
+        deltas: metadata.preference_deltas,
+        timestamp: Number(row.timestamp),
+      });
+    } else {
+      fallbackLearnIndices.push(index);
+      fallbackLearnItems.push({
         articleId: row.article_id,
         type: row.interaction_type as InteractionType,
       });
     }
   });
 
-  const { changedFeatureKeys, deltasByItem } =
-    updatePreferenceMemoryFromInteractions(learnableItems);
+  const changedFeatureKeys = new Set<string>();
   const deltasByRowIndex = new Map<number, unknown>();
-  learnableIndices.forEach((rowIndex, itemIdx) => {
-    deltasByRowIndex.set(rowIndex, deltasByItem[itemIdx] || []);
-  });
+
+  if (deltaRestoreEvents.length > 0) {
+    const restored = restorePreferenceMemoryDeltasBatch(deltaRestoreEvents);
+    for (const key of restored.changedFeatureKeys) {
+      changedFeatureKeys.add(key);
+    }
+    deltaRestoreIndices.forEach((rowIndex, eventIdx) => {
+      deltasByRowIndex.set(
+        rowIndex,
+        restored.restoredDeltasByEvent[eventIdx] ?? [],
+      );
+    });
+  }
+
+  if (fallbackLearnItems.length > 0) {
+    const learned = updatePreferenceMemoryFromInteractions(fallbackLearnItems);
+    for (const key of learned.changedFeatureKeys) {
+      changedFeatureKeys.add(key);
+    }
+    fallbackLearnIndices.forEach((rowIndex, itemIdx) => {
+      deltasByRowIndex.set(rowIndex, learned.deltasByItem[itemIdx] || []);
+    });
+  }
 
   const metadataUpdates = matchedRows.map((row, index) => {
-    const metadata = parseInteractionMetadata(row.metadata);
+    const metadata = parsedMetas[index];
     delete metadata.undone_at;
     delete metadata.undo_operation_id;
-    if (deltasByRowIndex.has(index)) {
+    if (Boolean(metadata.auto) || Boolean(metadata.training_reset_at)) {
+      delete metadata.preference_deltas;
+    } else if (deltasByRowIndex.has(index)) {
       metadata.preference_deltas = deltasByRowIndex.get(index);
     }
     return {
@@ -1305,21 +1471,30 @@ function restoreInteractionsUndoneByBatch(
     ).run(...params);
   }
 
-  return changedFeatureKeys;
+  return [...changedFeatureKeys];
 }
 
 export function undoArticleState(input: {
   operationId?: string;
   idempotencyKey?: string;
+  visibleArticleIds?: unknown;
 }): UndoResult;
 export function undoArticleState(operationId: string): UndoResult;
 export function undoArticleState(
-  input: { operationId?: string; idempotencyKey?: string } | string,
+  input:
+    | {
+        operationId?: string;
+        idempotencyKey?: string;
+        visibleArticleIds?: unknown;
+      }
+    | string,
 ): UndoResult {
   const operationId =
     typeof input === 'string' ? input.trim() : input.operationId?.trim();
   const idempotencyKey =
     typeof input === 'string' ? undefined : input.idempotencyKey?.trim();
+  const visibleArticleIds =
+    typeof input === 'string' ? undefined : input.visibleArticleIds;
   if (!operationId && !idempotencyKey) {
     throw new ArticleStateError('operationId or idempotencyKey is required');
   }
@@ -1358,11 +1533,13 @@ export function undoArticleState(
 
     const restored: string[] = [];
     const changedRestored: string[] = [];
+    const preserveHiddenArticleIds: string[] = [];
     const historyIdsToMarkUndone: string[] = [];
     const pendingArticleRestores: ArticleStateUpdateRow[] = [];
     const operationsByArticle = new Map<string, string>();
     const reversedFeatures = new Set<string>();
-    let includeFeedSiblings = false;
+    let canUnhideSiblings = false;
+    let hasExplicitPreferenceUndo = false;
 
     for (const row of activeRows) {
       const before = parseState(row.before_state);
@@ -1388,13 +1565,35 @@ export function undoArticleState(
         state: before,
         clearClearedAt: before.hidden ? 0 : 1,
       });
+      if (before.hidden) {
+        preserveHiddenArticleIds.push(row.article_id);
+      }
       currentStates.set(row.article_id, {
         ...before,
         stateVersion: current.stateVersion + 1,
       });
       historyIdsToMarkUndone.push(row.id);
-      if (row.action === 'reject' || row.action === 'hide') {
-        includeFeedSiblings = true;
+      if (
+        row.action !== 'read' &&
+        row.action !== 'unread' &&
+        (row.action !== 'state_change' ||
+          before.saved !== after.saved ||
+          before.hidden !== after.hidden ||
+          before.rejected !== after.rejected ||
+          before.thumbsUp !== after.thumbsUp ||
+          before.thumbsDown !== after.thumbsDown ||
+          before.boosted !== after.boosted)
+      ) {
+        hasExplicitPreferenceUndo = true;
+      }
+      if (
+        row.action === 'reject' ||
+        row.action === 'hide' ||
+        (row.action === 'state_change' &&
+          ((!before.hidden && after.hidden) ||
+            (!before.rejected && after.rejected)))
+      ) {
+        canUnhideSiblings = true;
       }
       operationsByArticle.set(row.article_id, row.operation_id);
       restored.push(row.article_id);
@@ -1431,20 +1630,16 @@ export function undoArticleState(
     }
 
     if (changedRestored.length) {
-      if (reversedFeatures.size > 0 || includeFeedSiblings) {
-        const refresh = refreshRankingAfterReversal({
-          articleIds: changedRestored,
-          changedFeatureKeys: [...reversedFeatures],
-          includeFeedSiblings,
-          wakePoller: false,
-        });
-        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
-      } else {
-        const refresh = refreshRankingAfterProfileMutations(changedRestored, {
-          wakePoller: false,
-        });
-        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
-      }
+      const refresh = refreshRankingAfterReversal({
+        articleIds: changedRestored,
+        changedFeatureKeys: [...reversedFeatures],
+        visibleArticleIds,
+        includeFeedSiblings: hasExplicitPreferenceUndo,
+        preserveHiddenArticleIds,
+        allowAutoHideReconcileUnhide: canUnhideSiblings,
+        wakePoller: false,
+      });
+      shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
     }
     return restored;
   })();
@@ -1629,38 +1824,6 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
-const RECOVERY_HIDE_ACTIONS: readonly HideDecisionAction[] = [
-  'hide',
-  'unhide',
-  'restore',
-  'unreject',
-  'boost',
-];
-
-function buildRecoveryHideReasonExpression(alias: string): string {
-  const latestExplicitSubquery = buildLatestHideInteractionSubquery({
-    articleIdExpr: `${alias}.id`,
-    actions: RECOVERY_HIDE_ACTIONS,
-  });
-  const latestAnyReasonSubquery = buildLatestHideInteractionSubquery({
-    articleIdExpr: `${alias}.id`,
-    actions: RECOVERY_HIDE_ACTIONS,
-    manualHideFilter: 'any',
-    selectExpr: `CASE
-          WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
-          WHEN ${interactionMetadataFieldSql('reason', 'ui.metadata')} = 'preference_model' THEN 'preference_model'
-          ELSE 'hide_on_open'
-        END`,
-  });
-  return `
-    CASE
-      WHEN ${alias}.rejected = 1 OR ${alias}.thumbs_down = 1 THEN 'rejected'
-      WHEN COALESCE((${latestExplicitSubquery}), '') = 'hide' THEN 'manual_hide'
-      ELSE COALESCE((${latestAnyReasonSubquery}), 'manual_hide')
-    END
-  `;
-}
-
 export function listRecoveryArticles(
   options: {
     limit?: number;
@@ -1803,9 +1966,9 @@ export function listRecoveryArticles(
     WITH classified AS (
       SELECT a.id, a.title, a.url, a.feed_id, COALESCE(f.title, '') AS feed_title,
              a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
-             a.thumbs_up, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
+             a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
              COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at,
-             ${buildRecoveryHideReasonExpression('a')} AS hide_reason
+             ${buildArticleHideReasonSql('a', { fallbackForUnmatched: true })} AS hide_reason
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       ${searchJoin}
@@ -1876,7 +2039,7 @@ export function listRecoveryArticles(
       ${classifiedCte}
       SELECT id, title, url, feed_id, feed_title,
              read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, thumbs_down, rejected, rejected_at, state_version,
+             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version,
              state_changed_at, hide_reason
       FROM classified
       ${filterWhere}

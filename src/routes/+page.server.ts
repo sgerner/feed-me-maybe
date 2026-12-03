@@ -25,7 +25,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const offset = (page - 1) * limit;
   const snapshotAt = Date.now();
   const whereClause =
-    'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0' +
+    'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0' +
     conditions +
     ' AND a.fetched_at <= ?';
 

@@ -21,8 +21,8 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
+  applyPreferenceModelToArticles,
+  updateHeuristicScores,
 } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
@@ -352,16 +352,6 @@ export function reconcileResumedFeeds(
       failedJevCooldownCutoff,
     ) as ResumeArticleCandidateRow[];
 
-  const readVisibility = db.prepare(
-    `
-      SELECT COALESCE(hidden, 0) AS hidden,
-             COALESCE(rejected, 0) AS rejected,
-             COALESCE(thumbs_down, 0) AS thumbs_down,
-             cleared_at
-      FROM articles
-      WHERE id = ?
-    `,
-  );
   const resetSkippedAiMetadata = db.prepare(
     `
       UPDATE article_ai_metadata
@@ -401,29 +391,24 @@ export function reconcileResumedFeeds(
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
 
+  if (candidates.length > 0) {
+    updateHeuristicScores(candidates.map((row) => row.id));
+  }
+  const unreadCandidateIds = candidates
+    .filter((row) => row.read === 0)
+    .map((row) => row.id);
+  const newlyHiddenIds = new Set(
+    unreadCandidateIds.length > 0
+      ? applyPreferenceModelToArticles(unreadCandidateIds, {
+          skipHeuristicUpdate: true,
+        })
+      : [],
+  );
+
   for (const row of candidates) {
-    if (row.read === 0) {
-      applyPreferenceModelToArticle(row.id);
-      const visibility = readVisibility.get(row.id) as
-        | {
-            hidden: number;
-            rejected: number;
-            thumbs_down: number;
-            cleared_at: number | null;
-          }
-        | undefined;
-      if (
-        !visibility ||
-        visibility.hidden ||
-        visibility.rejected ||
-        visibility.thumbs_down ||
-        visibility.cleared_at != null
-      ) {
-        articlesHidden += 1;
-        continue;
-      }
-    } else {
-      updateHeuristicScore(row.id);
+    if (row.read === 0 && newlyHiddenIds.has(row.id)) {
+      articlesHidden += 1;
+      continue;
     }
 
     if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {

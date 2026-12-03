@@ -256,10 +256,35 @@ export function isUnreadOnlyStream(options: {
 
 export function shouldRemoveArticleFromStream(
   action: string,
-  options: { unreadOnly?: boolean; savedOnly?: boolean },
+  options: {
+    unreadOnly?: boolean;
+    savedOnly?: boolean;
+    showHidden?: boolean;
+    searchStateFilter?: SearchStateFilter | null;
+    explicitlyHidden?: boolean;
+    hideReason?: string | null;
+  },
 ): boolean {
-  if (options.savedOnly) {
+  if (options.savedOnly || options.searchStateFilter === 'saved') {
     return action === 'unsave';
+  }
+  if (options.searchStateFilter === 'hidden') {
+    return (
+      action === 'restore' ||
+      action === 'unhide' ||
+      action === 'boost' ||
+      (action === 'thumbs_up' && !options.explicitlyHidden) ||
+      (action === 'unread' && options.hideReason === 'hide_on_open')
+    );
+  }
+  if (options.searchStateFilter === 'rejected') {
+    return action === 'restore' || action === 'boost' || action === 'thumbs_up';
+  }
+  if (options.searchStateFilter === 'read') {
+    return action === 'unread' || action === 'hide' || action === 'thumbs_down';
+  }
+  if (options.showHidden) {
+    return action === 'read' && Boolean(options.unreadOnly);
   }
   return (
     action === 'hide' ||
@@ -275,12 +300,32 @@ export function shouldRemoveOfflineUpdatedArticle(
     saved?: boolean | null;
     hidden?: boolean | null;
     thumbs_down?: boolean | null;
+    rejected?: boolean | null;
   },
-  options: { unreadOnly?: boolean; savedOnly?: boolean },
+  options: {
+    unreadOnly?: boolean;
+    savedOnly?: boolean;
+    showHidden?: boolean;
+    searchStateFilter?: SearchStateFilter | null;
+  },
 ): boolean {
-  return Boolean(
-    (!options.savedOnly && (updated.hidden || updated.thumbs_down)) ||
-    (options.savedOnly && !updated.saved) ||
-    (options.unreadOnly && !options.savedOnly && updated.read),
-  );
+  const isRejected = Boolean(updated.rejected || updated.thumbs_down);
+  const isHiddenOrRejected = Boolean(updated.hidden || isRejected);
+
+  if (options.savedOnly || options.searchStateFilter === 'saved') {
+    return !updated.saved;
+  }
+  if (options.searchStateFilter === 'hidden') {
+    return !updated.hidden;
+  }
+  if (options.searchStateFilter === 'rejected') {
+    return !isRejected;
+  }
+  if (options.searchStateFilter === 'read') {
+    return !updated.read || isHiddenOrRejected;
+  }
+  if (options.showHidden) {
+    return Boolean(options.unreadOnly && updated.read);
+  }
+  return Boolean(isHiddenOrRejected || (options.unreadOnly && updated.read));
 }

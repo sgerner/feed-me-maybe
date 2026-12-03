@@ -143,8 +143,12 @@ function hasCachedArticleChanged(
     Boolean(previous.read) !== Boolean(next.read) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    Boolean(previous.explicitly_hidden) !== Boolean(next.explicitly_hidden) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
+    Boolean(previous.boosted) !== Boolean(next.boosted) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    Boolean(previous.rejected) !== Boolean(next.rejected) ||
+    (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -152,16 +156,35 @@ function hasCachedArticleChanged(
 }
 
 function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
+  const hidden = Boolean(article.hidden);
+  const thumbsDown = Boolean(article.thumbs_down);
+  const rejected = Boolean(article.rejected || thumbsDown);
+  const thumbsUp = Boolean(article.thumbs_up || article.boosted);
+  const boosted = Boolean(article.boosted && thumbsUp && !rejected);
+  const hideReason =
+    !hidden && !rejected
+      ? null
+      : rejected
+        ? 'rejected'
+        : (article.hide_reason ??
+          (article.explicitly_hidden ? 'manual_hide' : undefined));
   return {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
       : {}),
+    ...(article.explicitly_hidden !== undefined &&
+    article.explicitly_hidden !== null
+      ? { explicitly_hidden: Boolean(article.explicitly_hidden) }
+      : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    hidden: Boolean(article.hidden),
-    thumbs_up: Boolean(article.thumbs_up),
-    thumbs_down: Boolean(article.thumbs_down),
+    hidden,
+    thumbs_up: thumbsUp,
+    boosted,
+    thumbs_down: thumbsDown,
+    rejected,
+    ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
   };
 }
 
@@ -1052,15 +1075,23 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  fallbackArticle?: OfflineArticle,
 ): Promise<void> {
   return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
+    const scope = fallbackArticle
+      ? await activateOfflineUserInternal(userScope)
+      : normalizeOfflineScope(userScope);
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
+    const base = article
+      ? fallbackArticle?.hide_reason !== undefined
+        ? { ...article, hide_reason: fallbackArticle.hide_reason }
+        : article
+      : fallbackArticle;
+    if (!base) return;
     const updated = makeCachedArticle(
       scope,
-      applyMutationToArticle(article, type),
+      applyMutationToArticle(base, type),
       article,
     );
     if (updated === article) return;

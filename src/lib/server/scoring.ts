@@ -22,7 +22,7 @@ export type ScoreSignals = {
   hasAiAnalysis: boolean;
 };
 
-function clamp(value: number, min: number, max: number): number {
+export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
@@ -124,4 +124,51 @@ export function refreshCombinedScore(articleId: string): number | null {
     articleId,
   );
   return combined;
+}
+
+/**
+ * Clear persisted provider ranking scores across all articles and recompute
+ * legacy combined scores in a single SQL pass when switching ranking providers.
+ */
+export function clearProviderScoresAndRefreshCombinedScores(
+  db = getDb(),
+): void {
+  db.prepare(
+    `
+      WITH ready_ai AS MATERIALIZED (
+        SELECT
+          article_id,
+          COALESCE(ai_relevance_score, 0) * ${AI_RELEVANCE_SCORE_WEIGHT} +
+            COALESCE(quality_score, 0) * ${AI_QUALITY_SCORE_WEIGHT} +
+            COALESCE(novelty_score, 0) * ${AI_NOVELTY_SCORE_WEIGHT} AS ai_composite
+        FROM article_ai_metadata
+        WHERE analysis_status = 'ready'
+      )
+      UPDATE articles
+      SET jev_score = NULL,
+          jev_processed_at = NULL,
+          jev_error = '',
+          ranking_refreshed_at = NULL,
+          combined_score = (
+            SELECT CAST(
+              ROUND(
+                MAX(
+                  0,
+                  MIN(
+                    100,
+                    MAX(0, MIN(100, COALESCE(articles.heuristic_score, ${DEFAULT_HEURISTIC_SCORE}))) * ${LEGACY_HEURISTIC_SCORE_WEIGHT} +
+                      MAX(0, MIN(1, ready_ai.ai_composite)) * 100 * ${LEGACY_AI_COMPOSITE_WEIGHT}
+                  )
+                )
+              ) AS INTEGER
+            )
+            FROM ready_ai
+            WHERE ready_ai.article_id = articles.id
+          )
+      WHERE jev_score IS NOT NULL
+         OR jev_processed_at IS NOT NULL
+         OR jev_error != ''
+         OR ranking_refreshed_at IS NOT NULL
+    `,
+  ).run();
 }

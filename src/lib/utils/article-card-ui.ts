@@ -17,7 +17,7 @@ export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
 
-export type CardSwipeAction = 'save' | 'hide' | 'thumbs_down';
+export type CardSwipeAction = 'save' | 'hide' | 'restore' | 'thumbs_down';
 
 export type CardSwipeIndicator =
   | {
@@ -29,8 +29,8 @@ export type CardSwipeIndicator =
     }
   | {
       direction: 'left';
-      label: 'Hide' | 'Dislike + Hide';
-      background: 'var(--color-error-500)';
+      label: 'Hide' | 'Restore' | 'Dislike + Hide';
+      background: 'var(--color-error-500)' | 'var(--color-success-500)';
       willUnsave: false;
       opacity: number;
     };
@@ -233,9 +233,12 @@ export function canSwipeCardLeft(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
   } = {},
 ): boolean {
-  return !options.savedOnly && !options.isBoostReview;
+  return (
+    !options.savedOnly && !options.isBoostReview && options.canHide !== false
+  );
 }
 
 export function clampCardSwipeOffset(
@@ -243,9 +246,14 @@ export function clampCardSwipeOffset(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
+    canSave?: boolean;
   } = {},
 ): number {
   if (!canSwipeCardLeft(options) && dx <= 0) {
+    return 0;
+  }
+  if (options.canSave === false && dx >= 0) {
     return 0;
   }
 
@@ -259,6 +267,12 @@ export function resolveCardSwipeAction(input: {
   swipeDirection: CardSwipeDirection;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
+  hidden?: boolean | number | null;
+  rejected?: boolean | number | null;
+  thumbsDown?: boolean | number | null;
 }): CardSwipeAction | null {
   if (
     input.swipeDirection !== 'horizontal' ||
@@ -268,15 +282,17 @@ export function resolveCardSwipeAction(input: {
   }
 
   if (canSwipeCardLeft(input)) {
-    if (input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
-      return 'thumbs_down';
+    const isRejected = Boolean(input.rejected || input.thumbsDown);
+    const isHiddenOrRejected = Boolean(input.hidden || isRejected);
+    if (input.canDislike !== false && input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
+      return isRejected ? 'restore' : 'thumbs_down';
     }
     if (input.dx < -SWIPE_ACTION_THRESHOLD) {
-      return 'hide';
+      return isHiddenOrRejected ? 'restore' : 'hide';
     }
   }
 
-  if (input.dx > SWIPE_ACTION_THRESHOLD) {
+  if (input.canSave !== false && input.dx > SWIPE_ACTION_THRESHOLD) {
     return 'save';
   }
 
@@ -288,8 +304,14 @@ export function getCardSwipeIndicator(input: {
   saved?: boolean | number | null;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
+  hidden?: boolean | number | null;
+  rejected?: boolean | number | null;
+  thumbsDown?: boolean | number | null;
 }): CardSwipeIndicator | null {
-  if (input.swipeOffset > 0) {
+  if (input.swipeOffset > 0 && input.canSave !== false) {
     const willUnsave = Boolean(input.savedOnly || input.saved);
     return {
       direction: 'right',
@@ -306,13 +328,19 @@ export function getCardSwipeIndicator(input: {
   }
 
   if (input.swipeOffset < 0 && canSwipeCardLeft(input)) {
+    const isRejected = Boolean(input.rejected || input.thumbsDown);
+    const isHiddenOrRejected = Boolean(input.hidden || isRejected);
+    const willDislike =
+      input.canDislike !== false &&
+      input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD &&
+      !isRejected;
+    const willRestore = !willDislike && isHiddenOrRejected;
     return {
       direction: 'left',
-      label:
-        input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD
-          ? 'Dislike + Hide'
-          : 'Hide',
-      background: 'var(--color-error-500)',
+      label: willDislike ? 'Dislike + Hide' : willRestore ? 'Restore' : 'Hide',
+      background: willRestore
+        ? 'var(--color-success-500)'
+        : 'var(--color-error-500)',
       willUnsave: false,
       opacity: Math.min(
         Math.abs(input.swipeOffset) / SWIPE_ACTION_THRESHOLD,

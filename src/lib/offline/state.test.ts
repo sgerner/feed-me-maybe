@@ -64,14 +64,86 @@ describe('offline article visibility', () => {
       read: false,
     });
     const liked = applyMutationToArticle(base, 'thumbs_up');
-    expect(liked).toMatchObject({ thumbs_up: true, thumbs_down: false });
-    expect(applyMutationToArticle(liked, 'unthumbs_up')).toMatchObject({
-      thumbs_up: false,
-    });
-    expect(applyMutationToArticle(base, 'boost')).toMatchObject({
+    expect(liked).toMatchObject({
       thumbs_up: true,
+      boosted: false,
       thumbs_down: false,
       hidden: false,
+    });
+    expect(applyMutationToArticle(liked, 'unthumbs_up')).toMatchObject({
+      thumbs_up: false,
+      boosted: false,
+    });
+    const boosted = applyMutationToArticle(base, 'boost');
+    expect(boosted).toMatchObject({
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      hidden: false,
+    });
+    // Repeat thumbs_up on boosted article preserves boosted=true, while thumbs_down clears it
+    expect(applyMutationToArticle(boosted, 'thumbs_up')).toMatchObject({
+      thumbs_up: true,
+      boosted: true,
+    });
+    expect(applyMutationToArticle(boosted, 'thumbs_down')).toMatchObject({
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      hidden: true,
+      hide_reason: 'rejected',
+    });
+
+    // Unread rolls back hide_on_open but preserves manual_hide
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hide_reason: 'hide_on_open' as const,
+        },
+        'unread',
+      ),
+    ).toMatchObject({ read: false, hidden: false, hide_reason: null });
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hide_reason: 'manual_hide' as const,
+        },
+        'unread',
+      ),
+    ).toMatchObject({ read: false, hidden: true, hide_reason: 'manual_hide' });
+
+    // Thumbs-up clears preference_model hide but preserves manual_hide
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hide_reason: 'preference_model' as const,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({ thumbs_up: true, hidden: false, hide_reason: null });
+    expect(
+      applyMutationToArticle(
+        {
+          ...base,
+          thumbs_down: false,
+          rejected: false,
+          hide_reason: 'manual_hide' as const,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      thumbs_up: true,
+      hidden: true,
+      hide_reason: 'manual_hide',
     });
 
     expect(mutationDedupeKey('article-1', 'thumbs_up')).toBe(

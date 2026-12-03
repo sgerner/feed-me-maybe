@@ -5,6 +5,11 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { buildAutoHiddenWhereClause } from '#lib/server/feed/articles.ts';
+import {
+  buildActiveModelAutoHidePredicateSql,
+  interactionSetMetadataSql,
+} from '#lib/server/interaction-helpers.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
@@ -355,6 +360,20 @@ export function clearFeedArticles(feedId: string): {
          WHERE feed_id = ? AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
       )
       .run(now, now, now, now, feedId);
+    db.prepare(
+      `UPDATE articles
+       SET read = 1, read_at = COALESCE(read_at, ?),
+           cleared_at = COALESCE(cleared_at, ?), updated_at = ?, state_version = state_version + 1
+       WHERE feed_id = ? AND COALESCE(saved, 0) = 0 AND (${buildAutoHiddenWhereClause('articles')})`,
+    ).run(now, now, now, feedId);
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = ${interactionSetMetadataSql(['undone_at'])}
+       WHERE article_id IN (
+         SELECT id FROM articles WHERE feed_id = ? AND cleared_at IS NOT NULL
+       )
+         AND ${buildActiveModelAutoHidePredicateSql()}`,
+    ).run(now, feedId);
     cancelQueuedWorkForClearedArticles(feedId, db);
     db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(now, feedId);
     return {

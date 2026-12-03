@@ -16,9 +16,17 @@ export {
   retryUnauthorizedMutations,
 } from './outbox';
 export { installOfflineSync } from './sync';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  canRecordArticleOpen,
+  isHiddenOrRejectedOfflineArticle,
+  isRejectedOfflineArticle,
+  matchesOfflineVisibility,
+} from './state';
 export type {
   OfflineArticle,
+  OfflineArticleHideReason,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';
