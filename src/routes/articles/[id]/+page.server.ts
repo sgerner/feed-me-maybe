@@ -4,6 +4,9 @@ import {
   isArticleOpenMode,
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   commitArticleContentUpgrade,
@@ -11,6 +14,7 @@ import {
 } from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
+  enqueueAiProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -124,6 +128,15 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
 
+  const effectiveMode = resolveEffectiveOpenMode(
+    db,
+    url.searchParams.get('mode'),
+    article.feed_open_mode,
+  );
+  const shouldExtractInApp =
+    effectiveMode === 'app' &&
+    shouldExtractImmediatelyInAppMode(db, article, params.id);
+
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   const { neighbors, returnPath } = resolveStreamNeighbors(
@@ -137,7 +150,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('from'),
   );
 
-  if (!article.hidden && !article.rejected && !article.thumbs_down) {
+  const wasOpenable =
+    !article.hidden && !article.rejected && !article.thumbs_down;
+  if (wasOpenable) {
     recordInteraction(params.id, 'open');
   }
 
@@ -152,15 +167,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
 
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
+  let upgradedInApp = false;
+  if (shouldExtractInApp) {
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
       source: 'app_open',
@@ -184,8 +192,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             : {}),
         },
       );
-    }
-    if (outcome.status === 'upgraded') {
+    } else {
+      upgradedInApp = true;
       article.content = outcome.content;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
@@ -193,6 +201,54 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       refreshArticleUpgradeState(db, article, params.id);
     }
     wakePoller();
+  }
+
+  if (
+    !upgradedInApp &&
+    effectiveMode === 'app' &&
+    wasOpenable &&
+    Boolean(article.hidden) &&
+    isAiProcessingConfigured() &&
+    hasArticleAnalysisText(
+      (article.summary as string | null) ?? null,
+      (article.content as string | null) ?? null,
+    ) &&
+    isArticleEligibleForInteractiveAi(params.id, db)
+  ) {
+    const existingAiStatus = db
+      .prepare(
+        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .pluck()
+      .get(params.id) as string | undefined;
+    const hasActiveCrawl = db
+      .prepare(
+        `SELECT 1 FROM jobs
+         WHERE type = ?
+           AND status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?
+         LIMIT 1`,
+      )
+      .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+    if (!hasActiveCrawl && existingAiStatus !== 'ready') {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending',
+             analysis_error = '',
+             processed_at = NULL
+         WHERE article_id = ?
+           AND analysis_status IN ('failed', 'skipped')`,
+      ).run(params.id);
+      if (
+        enqueueAiProcess(params.id, {
+          feedId: String(article.feed_id || ''),
+          interactive: true,
+        })
+      ) {
+        wakePoller();
+      }
+    }
   }
 
   let archiveFailed = false;
@@ -219,6 +275,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           params.id,
           {
             content: archived.content,
+            title: String(article.title || ''),
             imageUrl: archived.imageUrl,
             allowFootnoteIdRestore: true,
             interactive: true,

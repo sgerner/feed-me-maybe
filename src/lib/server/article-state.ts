@@ -1534,6 +1534,12 @@ export function applyArticleState(
         }
       }
     }
+    const changedForAi = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (changedForAi.length > 0) {
+      settleIneligibleArticleAiWork(changedForAi, { now, db });
+    }
     if (
       input.action === 'save' ||
       input.action === 'unhide' ||
@@ -1562,27 +1568,6 @@ export function applyArticleState(
         if (aiQueued > 0) {
           shouldWakePoller = true;
         }
-      }
-    }
-    if (
-      input.action === 'hide' ||
-      input.action === 'unsave' ||
-      input.action === 'reject' ||
-      input.action === 'state_change'
-    ) {
-      const settleIds = output
-        .filter(
-          (change) =>
-            change.changed &&
-            (input.action !== 'state_change' ||
-              change.after.hidden ||
-              change.after.rejected ||
-              change.after.thumbsDown ||
-              (change.before.saved && !change.after.saved)),
-        )
-        .map((change) => change.articleId);
-      if (settleIds.length) {
-        settleIneligibleArticleAiWork(settleIds, { now, db });
       }
     }
     return output;
@@ -1943,8 +1928,6 @@ export function undoArticleState(
         });
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
-    }
-    if (changedRestored.length) {
       settleIneligibleArticleAiWork(changedRestored, { now, db });
       const crawlQueued = enqueueCrawlForRecoveredArticles(changedRestored, {
         now,
@@ -2492,13 +2475,12 @@ export function listRecoveryArticles(
     effectiveReason,
     options.kind,
   );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
-    ...(baseRowCondition !==
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
-      ? [baseRowCondition]
-      : []),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

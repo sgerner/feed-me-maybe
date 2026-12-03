@@ -12,31 +12,84 @@ import {
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 const { defaultGetProvider } = vi.hoisted(() => ({
-  defaultGetProvider: async (id: string) =>
-    id === 'test-provider'
-      ? {
-          id,
-          name: 'Test Provider',
-          baseUrl: 'https://api.test-provider.example/v1',
-          requiredEnvVars: ['TEST_API_KEY'],
-          models: [
-            {
-              id: 'test-model',
-              name: 'Test Model',
-              contextWindow: 16_000,
-              inputPrice: 0,
-              outputPrice: 0,
-            },
-            {
-              id: 'test-model-v2',
-              name: 'Test Model v2',
-              contextWindow: 16_000,
-              inputPrice: 0,
-              outputPrice: 0,
-            },
-          ],
-        }
-      : undefined,
+  defaultGetProvider: async (id: string) => {
+    if (id === 'test-provider') {
+      return {
+        id,
+        name: 'Test Provider',
+        baseUrl: 'https://api.test-provider.example/v1',
+        requiredEnvVars: ['TEST_API_KEY'],
+        models: [
+          {
+            id: 'test-model',
+            name: 'Test Model',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+          {
+            id: 'test-model-v2',
+            name: 'Test Model v2',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
+      };
+    }
+    if (id === 'openrouter') {
+      return {
+        id,
+        name: 'OpenRouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        requiredEnvVars: ['OPENROUTER_API_KEY'],
+        models: [
+          {
+            id: 'openrouter/auto',
+            name: 'OpenRouter Auto',
+            contextWindow: 128_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
+      };
+    }
+    if (id === 'deepseek') {
+      return {
+        id,
+        name: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        requiredEnvVars: ['DEEPSEEK_API_KEY'],
+        models: [
+          {
+            id: 'deepseek-chat',
+            name: 'DeepSeek Chat',
+            contextWindow: 64_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
+      };
+    }
+    if (id === 'multi-field') {
+      return {
+        id,
+        name: 'Multi Field Provider',
+        baseUrl: 'https://api.multi-field.example/v1',
+        requiredEnvVars: ['ORG_ID', 'PRIMARY_API_KEY', 'BACKUP_TOKEN'],
+        models: [
+          {
+            id: 'multi-v1',
+            name: 'Multi V1',
+            contextWindow: 32_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
+      };
+    }
+    return undefined;
+  },
 }));
 
 vi.mock('#lib/server/ai/models-dev.ts', () => ({
@@ -48,7 +101,9 @@ vi.mock('#lib/server/network.ts', async (importOriginal) => {
     await importOriginal<typeof import('#lib/server/network.ts')>();
   return {
     ...actual,
-    assertPublicNetworkUrl: vi.fn(async (value: string) => new URL(value)),
+    assertPublicNetworkUrl: vi.fn(async (value: string | URL) =>
+      actual.validatePublicUrl(value),
+    ),
   };
 });
 
@@ -67,7 +122,7 @@ describe('AI configuration API', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'provider_cooldown_ai_process')",
+        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process', 'provider_cooldown_ai_digest') OR key LIKE 'weekly_digest_cache%'",
       )
       .run();
     const { getProvider } = await import('#lib/server/ai/models-dev.ts');
@@ -332,7 +387,27 @@ describe('AI configuration API', () => {
     ).toBe(1);
   });
 
-  it('accepts a custom model ID only with a validated custom endpoint', async () => {
+  it('accepts custom model IDs with default, public HTTPS, and loopback HTTP/HTTPS endpoints while rejecting unsafe URLs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+
+    // Accepts custom model ID on the provider default baseUrl (blank customBaseUrl)
+    const defaultEndpointCustomModel = await post({
+      providerId: 'test-provider',
+      modelId: 'ft:gpt-4o-mini:org:custom:1',
+      config: { TEST_API_KEY: 'secret-key' },
+    });
+    expect(defaultEndpointCustomModel.status).toBe(200);
+    expect(
+      getDb()
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'ft:gpt-4o-mini:org:custom:1',
+      custom_base_url: null,
+    });
+
     const response = await post({
       providerId: 'test-provider',
       modelId: 'local-llama:8b',
@@ -341,7 +416,6 @@ describe('AI configuration API', () => {
     });
     expect(response.status).toBe(200);
 
-    const { getDb } = await import('#lib/server/db/index.ts');
     const row = getDb()
       .prepare(
         'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
@@ -360,9 +434,11 @@ describe('AI configuration API', () => {
     });
     expect(invalid.status).toBe(400);
 
-    // Rejects arbitrary http://, query strings, and fragments, while normalizing trailing slashes and allowing loopback http://
+    // Rejects arbitrary http://, private non-loopback LAN IPs, query strings, and fragments
     for (const badBaseUrl of [
       'http://public.example/v1',
+      'http://192.168.1.25:11434/v1',
+      'https://10.0.0.8:8443/v1',
       'https://public.example/v1?key=1',
       'https://public.example/v1#frag',
     ]) {
@@ -390,20 +466,26 @@ describe('AI configuration API', () => {
         .get(),
     ).toEqual({ custom_base_url: 'https://public.example/v1' });
 
-    const loopback = await post({
-      providerId: 'test-provider',
-      modelId: 'local-llama:8b',
-      config: { TEST_API_KEY: 'secret-key' },
-      customBaseUrl: 'http://127.0.0.1:11434/v1/',
-    });
-    expect(loopback.status).toBe(200);
-    expect(
-      getDb()
-        .prepare(
-          'SELECT custom_base_url FROM provider_configs WHERE enabled = 1',
-        )
-        .get(),
-    ).toEqual({ custom_base_url: 'http://127.0.0.1:11434/v1' });
+    for (const [rawLoopback, normalizedLoopback] of [
+      ['http://127.0.0.1:11434/v1/', 'http://127.0.0.1:11434/v1'],
+      ['https://localhost:8443/v1/', 'https://localhost:8443/v1'],
+      ['http://[::1]:1234/v1/', 'http://[::1]:1234/v1'],
+    ] as const) {
+      const loopback = await post({
+        providerId: 'test-provider',
+        modelId: 'local-llama:8b',
+        config: { TEST_API_KEY: 'secret-key' },
+        customBaseUrl: rawLoopback,
+      });
+      expect(loopback.status).toBe(200);
+      expect(
+        getDb()
+          .prepare(
+            'SELECT custom_base_url FROM provider_configs WHERE enabled = 1',
+          )
+          .get(),
+      ).toEqual({ custom_base_url: normalizedLoopback });
+    }
   });
 
   it('allows retryFailed when the saved model was removed from models.dev catalog', async () => {
@@ -910,5 +992,647 @@ describe('AI configuration API', () => {
       analysis_status: 'ready',
       processed_at: null,
     });
+  });
+
+  it('supports keyless loopback save, status, retryFailed, and clear while retaining stored keys on blank loopback edits', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Keyless non-loopback customBaseUrl (including non-loopback IPv4-mapped IPv6) is rejected
+    const keylessPublic = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: {},
+      customBaseUrl: 'https://public.example/v1',
+    });
+    expect(keylessPublic.status).toBe(400);
+
+    const mappedPublicHttp = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: {},
+      customBaseUrl: 'http://[::ffff:8.8.8.8]:11434/v1',
+    });
+    expect(mappedPublicHttp.status).toBe(400);
+
+    // Keyless IPv4-mapped IPv6 loopback customBaseUrl succeeds and stores empty credential columns
+    const mappedLoopback = await post({
+      providerId: 'test-provider',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://[::ffff:127.0.0.1]:11434/v1/',
+    });
+    expect(mappedLoopback.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT api_key_encrypted, api_key_nonce, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      api_key_encrypted: '',
+      api_key_nonce: '',
+      custom_base_url: 'http://[::ffff:7f00:1]:11434/v1',
+    });
+
+    // Keyless loopback customBaseUrl succeeds
+    const keylessLoopback = await post({
+      providerId: 'test-provider',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://127.0.0.1:11434/v1/',
+    });
+    expect(keylessLoopback.status).toBe(200);
+
+    const statusPayload = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusPayload.aiConfigured).toBe(true);
+    expect(statusPayload.configs).toEqual([
+      expect.objectContaining({
+        provider_id: 'test-provider',
+        model_id: 'llama3.2:latest',
+        custom_base_url: 'http://127.0.0.1:11434/v1',
+        has_api_key: false,
+        model_available: true,
+      }),
+    ]);
+
+    // retryFailed works for keyless loopback configs
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('loop-feed', 'https://example.com/loop', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, fetched_at, created_at, updated_at)
+       VALUES ('loop-art', 'loop-feed', 'https://example.com/loop/1', 'Loop Story', 'Summary text', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('loop-meta', 'loop-art', 'failed', 'Connection refused', ?, ?)`,
+    ).run(now, now);
+
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 1 });
+
+    // Clearing a keyless loopback config when customBaseUrl is removed without a key is rejected
+    const clearUrlWithoutKey = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: {},
+      customBaseUrl: '',
+    });
+    expect(clearUrlWithoutKey.status).toBe(400);
+
+    // Saving a key on loopback and then updating the model with blank credentials retains the stored key
+    expect(
+      (
+        await post({
+          providerId: 'test-provider',
+          modelId: 'llama3.2:latest',
+          config: { TEST_API_KEY: 'local-gateway-token' },
+          customBaseUrl: 'http://127.0.0.1:11434/v1',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await post({
+          providerId: 'test-provider',
+          modelId: 'qwen2.5:14b',
+          config: {},
+          customBaseUrl: 'http://localhost:11434/v1',
+        })
+      ).status,
+    ).toBe(200);
+
+    const savedRow = db
+      .prepare(
+        'SELECT api_key_encrypted, api_key_nonce, custom_base_url FROM provider_configs WHERE enabled = 1',
+      )
+      .get() as {
+      api_key_encrypted: string;
+      api_key_nonce: string;
+      custom_base_url: string | null;
+    };
+    expect(savedRow.custom_base_url).toBe('http://localhost:11434/v1');
+    expect(
+      decryptProviderCredentials(
+        savedRow.api_key_encrypted,
+        savedRow.api_key_nonce,
+      ),
+    ).toEqual({ TEST_API_KEY: 'local-gateway-token' });
+  });
+
+  it('strips unconfirmed customBaseUrl on provider switches unless confirmCustomBaseUrl is true, preserves saved inactive provider rows, and rotates canonical multi-field credentials', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const db = getDb();
+
+    // 1. Save OpenRouter with a custom gateway URL
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: { OPENROUTER_API_KEY: 'or-key-1' },
+          customBaseUrl: 'https://or-gateway.example/v1',
+        })
+      ).status,
+    ).toBe(200);
+    const rev1 = getAiConfigRevision(db);
+    expect(rev1).toBeGreaterThanOrEqual(1);
+
+    // 2. Switch to DeepSeek sending stale customBaseUrl WITHOUT confirmCustomBaseUrl -> stripped to null & OpenRouter row preserved as enabled = 0
+    expect(
+      (
+        await post({
+          providerId: 'deepseek',
+          modelId: 'deepseek-chat',
+          config: { DEEPSEEK_API_KEY: 'ds-key-1' },
+          customBaseUrl: 'https://or-gateway.example/v1',
+        })
+      ).status,
+    ).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(rev1 + 1);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, model_id, custom_base_url, enabled FROM provider_configs ORDER BY provider_id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        provider_id: 'deepseek',
+        model_id: 'deepseek-chat',
+        custom_base_url: null,
+        enabled: 1,
+      },
+      {
+        provider_id: 'openrouter',
+        model_id: 'openrouter/auto',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 0,
+      },
+    ]);
+
+    // Switching back to OpenRouter without re-entering credentials reactivates its preserved key and custom_base_url
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: {},
+        })
+      ).status,
+    ).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(rev1 + 2);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, custom_base_url, enabled FROM provider_configs WHERE enabled = 1',
+        )
+        .all(),
+    ).toEqual([
+      {
+        provider_id: 'openrouter',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 1,
+      },
+    ]);
+
+    // 3. Switch to Multi Field Provider WITH confirmCustomBaseUrl: true -> persists new customBaseUrl & preserves ORG_ID across bearer rotation
+    expect(
+      (
+        await post({
+          providerId: 'multi-field',
+          modelId: 'multi-v1',
+          config: {
+            ORG_ID: 'org-acme',
+            PRIMARY_API_KEY: 'primary-v1',
+          },
+          customBaseUrl: 'https://multi-proxy.example/v1',
+          confirmCustomBaseUrl: true,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Rotate bearer credential via BACKUP_TOKEN while leaving ORG_ID blank -> ORG_ID retained, PRIMARY_API_KEY replaced
+    expect(
+      (
+        await post({
+          providerId: 'multi-field',
+          modelId: 'multi-v1',
+          config: { BACKUP_TOKEN: 'backup-v2' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const multiRow = db
+      .prepare(
+        'SELECT custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
+      )
+      .get() as {
+      custom_base_url: string | null;
+      api_key_encrypted: string;
+      api_key_nonce: string;
+    };
+    expect(multiRow.custom_base_url).toBe('https://multi-proxy.example/v1');
+    expect(
+      decryptProviderCredentials(
+        multiRow.api_key_encrypted,
+        multiRow.api_key_nonce,
+      ),
+    ).toEqual({
+      ORG_ID: 'org-acme',
+      BACKUP_TOKEN: 'backup-v2',
+    });
+
+    // Switching back to OpenRouter while sending Multi Field Provider's unconfirmed customBaseUrl strips the foreign URL and preserves OpenRouter's saved custom_base_url
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: {},
+          customBaseUrl: 'https://multi-proxy.example/v1',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, custom_base_url, enabled FROM provider_configs WHERE enabled = 1',
+        )
+        .all(),
+    ).toEqual([
+      {
+        provider_id: 'openrouter',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 1,
+      },
+    ]);
+  });
+
+  it('proves stale in-flight Provider A workers (200 OK and 401/429) cannot overwrite new Provider B config, set cooldowns, or persist stale summaries or digests', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 2, 15, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('f-race', 'https://example.com/race.xml', 'Race Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('art-race-ok', 'f-race', 'https://example.com/race-ok', 'Race OK Story', 'Summary one.', 'Detailed article body for race ok story.', ?, ?, 90, 90, ?, ?),
+         ('art-race-err', 'f-race', 'https://example.com/race-err', 'Race Error Story', 'Summary two.', 'Detailed article body for race error story.', ?, ?, 85, 85, ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+
+    // 1. Configure Provider A (openrouter)
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: { OPENROUTER_API_KEY: 'sk-provider-a' },
+        })
+      ).status,
+    ).toBe(200);
+    // Clear auto-backfill jobs so we control exact queued jobs
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+
+    const jobOk = enqueueAiProcess('art-race-ok', { now })!;
+    const jobErr = enqueueAiProcess('art-race-err', { now: now + 1 })!;
+
+    let notifyPhase1InFlight!: () => void;
+    const phase1AllInFlight = new Promise<void>((resolve) => {
+      notifyPhase1InFlight = resolve;
+    });
+    let releasePhase1!: () => void;
+    const phase1Gate = new Promise<void>((resolve) => {
+      releasePhase1 = resolve;
+    });
+
+    let notifyPhase2InFlight!: () => void;
+    const phase2InFlight = new Promise<void>((resolve) => {
+      notifyPhase2InFlight = resolve;
+    });
+    let releasePhase2!: () => void;
+    const phase2Gate = new Promise<void>((resolve) => {
+      releasePhase2 = resolve;
+    });
+
+    let providerACalls = 0;
+    const observedProviderBAuth: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const auth = new Headers(init?.headers).get('authorization') ?? '';
+        const bodyText = String(init?.body ?? '');
+
+        if (url.startsWith('https://openrouter.ai/')) {
+          providerACalls += 1;
+          if (providerACalls === 2) {
+            notifyPhase1InFlight();
+          }
+          await phase1Gate;
+          if (bodyText.includes('topSignal')) {
+            return Response.json({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      headline: 'Stale Provider A Digest',
+                      summary: 'Should be discarded.',
+                      takeaways: ['Stale takeaway.'],
+                      themes: [
+                        {
+                          name: 'Stale Theme',
+                          summary: 'Stale summary.',
+                          articleIds: ['art-race-ok'],
+                        },
+                      ],
+                      topSignal: [
+                        { articleId: 'art-race-ok', reason: 'Stale reason.' },
+                      ],
+                      worthYourTime: [],
+                      whatChanged: [],
+                      uncertainty: [],
+                    }),
+                  },
+                },
+              ],
+            });
+          }
+          return Response.json({
+            model: 'openrouter/auto',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Stale Provider A article summary',
+                    topics: ['stale'],
+                    entities: [],
+                    contentType: 'news',
+                    relevanceScore: 0.5,
+                    noveltyScore: 0.5,
+                    qualityScore: 0.5,
+                    signals: ['concrete_update'],
+                  }),
+                },
+              },
+            ],
+          });
+        }
+
+        if (url.startsWith('https://api.test-provider.example/')) {
+          notifyPhase2InFlight();
+          await phase2Gate;
+          return new Response('Old key revoked / rate limited', {
+            status: 429,
+            headers: { 'retry-after': '300' },
+          });
+        }
+
+        // Final Provider B (deepseek)
+        observedProviderBAuth.push(auth);
+        if (bodyText.includes('topSignal')) {
+          return Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    headline: 'Fresh Provider B Digest',
+                    summary: 'Grounded synthesis from Provider B.',
+                    takeaways: ['Fresh Provider B takeaway.'],
+                    themes: [
+                      {
+                        name: 'Fresh Systems',
+                        summary: 'Provider B theme.',
+                        articleIds: ['art-race-ok', 'art-race-err'],
+                      },
+                    ],
+                    topSignal: [
+                      {
+                        articleId: 'art-race-ok',
+                        reason: 'Fresh Provider B top story.',
+                      },
+                    ],
+                    worthYourTime: [],
+                    whatChanged: [],
+                    uncertainty: [],
+                  }),
+                },
+              },
+            ],
+          });
+        }
+        const isOkStory = bodyText.includes('Race OK Story');
+        return Response.json({
+          model: 'deepseek-chat',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: isOkStory
+                    ? 'Fresh Provider B summary for OK'
+                    : 'Fresh Provider B summary for Error',
+                  topics: ['fresh-b'],
+                  entities: [],
+                  contentType: 'analysis',
+                  relevanceScore: 0.92,
+                  noveltyScore: 0.85,
+                  qualityScore: 0.9,
+                  signals: ['technical_depth'],
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    // Phase 1: Start one in-flight AI enrichment job (200 OK) + one in-flight AI digest (200 OK) under Provider A (openrouter)
+    const phase1WorkerPromise = runDueJobs({ now, maxJobs: 1 });
+    const phase1DigestPromise = getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+
+    await phase1AllInFlight;
+
+    // Switch active config while Provider A 200 OK worker + digest are in flight
+    expect(
+      (
+        await post({
+          providerId: 'test-provider',
+          modelId: 'test-model',
+          config: { TEST_API_KEY: 'sk-interim' },
+        })
+      ).status,
+    ).toBe(200);
+
+    releasePhase1();
+    await Promise.all([phase1WorkerPromise, phase1DigestPromise]);
+
+    // Stale 200 OK article summary and digest were both discarded, and jobOk was requeued
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_ai_metadata').pluck().get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(getJob(jobOk.id)).toMatchObject({ status: 'queued', attempts: 0 });
+
+    // Phase 2: Start one in-flight AI enrichment job (429) under test-provider, then switch to Provider B (deepseek) mid-flight
+    const phase2WorkerPromise = runDueJobs({ now: now + 10, maxJobs: 1 });
+    await phase2InFlight;
+
+    const switchRes = await post({
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      config: { DEEPSEEK_API_KEY: 'sk-provider-b' },
+    });
+    expect(switchRes.status).toBe(200);
+
+    releasePhase2();
+    await phase2WorkerPromise;
+
+    // Verify Provider B active config & credentials remain completely intact while preserving prior saved provider rows as disabled
+    const activeRows = db
+      .prepare(
+        'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
+      )
+      .all() as Array<{
+      provider_id: string;
+      model_id: string;
+      custom_base_url: string | null;
+      api_key_encrypted: string;
+      api_key_nonce: string;
+    }>;
+    expect(activeRows).toHaveLength(1);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, enabled FROM provider_configs ORDER BY provider_id',
+        )
+        .all(),
+    ).toEqual([
+      { provider_id: 'deepseek', enabled: 1 },
+      { provider_id: 'openrouter', enabled: 0 },
+      { provider_id: 'test-provider', enabled: 0 },
+    ]);
+    expect(activeRows[0]).toMatchObject({
+      provider_id: 'deepseek',
+      model_id: 'deepseek-chat',
+      custom_base_url: null,
+    });
+    expect(
+      decryptProviderCredentials(
+        activeRows[0]!.api_key_encrypted,
+        activeRows[0]!.api_key_nonce,
+      ),
+    ).toEqual({ DEEPSEEK_API_KEY: 'sk-provider-b' });
+
+    // Verify neither cooldown was set and no Provider A summary or digest cache was persisted
+    expect(
+      db
+        .prepare(
+          "SELECT key FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+        )
+        .all(),
+    ).toEqual([]);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, analysis_status, summary FROM article_ai_metadata',
+        )
+        .all(),
+    ).toEqual([]);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    // Both interrupted jobs were requeued with attempts = 0 for immediate execution under Provider B
+    expect(getJob(jobOk.id)).toMatchObject({ status: 'queued', attempts: 0 });
+    expect(getJob(jobErr.id)).toMatchObject({ status: 'queued', attempts: 0 });
+
+    // 4. Next worker tick and digest call enrich cleanly with Provider B
+    const providerBBatch = await runDueJobs({
+      now: Date.now() + 50,
+      maxJobs: 2,
+    });
+    expect(providerBBatch).toMatchObject({ processed: 2, completed: 2 });
+
+    const freshDigest = await getWeeklyDigestArticles({
+      now: now + 5_000,
+      windowDays: 7,
+    });
+    expect(freshDigest.cacheHit).toBe(false);
+    expect(freshDigest.aiGenerated).toBe(true);
+    expect(freshDigest.headline).toBe('Fresh Provider B Digest');
+
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, analysis_status, summary FROM article_ai_metadata ORDER BY article_id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'art-race-err',
+        analysis_status: 'ready',
+        summary: 'Fresh Provider B summary for Error',
+      },
+      {
+        article_id: 'art-race-ok',
+        analysis_status: 'ready',
+        summary: 'Fresh Provider B summary for OK',
+      },
+    ]);
+    expect(
+      observedProviderBAuth.every(
+        (header) => header === 'Bearer sk-provider-b',
+      ),
+    ).toBe(true);
   });
 });

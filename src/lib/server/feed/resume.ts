@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
+  canAnalyzeExistingArticle,
+  hasInteractiveCrawlUpgrade,
+} from '#lib/server/ai/eligibility.ts';
+import {
   isRankingProviderConfigured,
   wasArticleScoredAtFeedbackState,
 } from '#lib/server/ai/jev.ts';
+import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -222,6 +227,9 @@ export function reconcileResumedFeeds(
   const rankingConfigured = isRankingProviderConfigured(
     rankingProviderSnapshot.provider,
   );
+  if (aiConfigured) {
+    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+  }
 
   // Restore decayed preference_model auto-hides before selection and scoring.
   // Skip immediate score writes here because reconcileFeedArticlesPreferences
@@ -440,8 +448,10 @@ export function reconcileResumedFeeds(
     if (hiddenIds.has(row.id)) {
       continue;
     }
-
     const isHidden = row.hidden === 1;
+    if (isHidden && row.saved === 0) {
+      continue;
+    }
 
     if (row.allow_enrichment === 1) {
       const canCrawlHiddenSavedLinkpost =
@@ -488,9 +498,13 @@ export function reconcileResumedFeeds(
         row.ai_analysis_status === 'pending' ||
         row.ai_analysis_status === 'skipped' ||
         row.ai_needs_upgrade_reanalysis === 1;
+      const interactiveUpgrade =
+        row.read === 1 && row.saved === 0
+          ? hasInteractiveCrawlUpgrade(row.id, db)
+          : false;
       if (
         aiConfigured &&
-        (row.read === 0 || row.saved === 1) &&
+        (row.read === 0 || row.saved === 1 || interactiveUpgrade) &&
         (!isHidden || row.saved === 1) &&
         row.has_active_or_blocking_ai_job === 0 &&
         needsInitialOrRetryAi &&
@@ -507,6 +521,7 @@ export function reconcileResumedFeeds(
           payload: JSON.stringify({
             articleId: row.id,
             feedId: row.feed_id,
+            ...(interactiveUpgrade ? { interactive: true } : {}),
           } satisfies AiProcessJobPayload),
           maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
           scheduledAt: now,
@@ -520,7 +535,8 @@ export function reconcileResumedFeeds(
     const shouldQueueRefresh =
       !isHidden &&
       (staleScoredIds.has(row.id) ||
-        (effectiveJevScore == null &&
+        ((row.read === 0 || row.saved === 1) &&
+          effectiveJevScore == null &&
           row.has_active_or_blocked_jev_job === 0 &&
           (row.has_completed_jev_job === 1 ||
             rankingConfigured ||
@@ -541,6 +557,77 @@ export function reconcileResumedFeeds(
         createdAt: now,
       });
       refreshesQueued += 1;
+    }
+  }
+
+  if (aiConfigured) {
+    const interactiveHiddenCandidates = db
+      .prepare(
+        `
+          SELECT a.id,
+                 a.feed_id,
+                 a.summary,
+                 a.content,
+                 am.analysis_status AS ai_analysis_status
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+          WHERE a.feed_id IN (SELECT value FROM json_each(?))
+            AND f.enabled = 1
+            AND a.cleared_at IS NULL
+            AND COALESCE(a.hidden, 0) = 1
+            AND COALESCE(a.saved, 0) = 0
+            AND COALESCE(a.read, 0) = 1
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+            AND a.fetched_at >= ?
+            AND (am.article_id IS NULL OR am.analysis_status IN ('pending', 'skipped'))
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs ai
+              WHERE ai.type = 'ai_process'
+                AND ai.status IN ('queued', 'processing', 'failed')
+                AND (am.article_id IS NULL OR ai.status != 'failed')
+                AND CASE WHEN json_valid(ai.payload) = 1
+                         THEN json_extract(ai.payload, '$.articleId') END = +a.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs crawl
+              WHERE crawl.type = 'article_crawl'
+                AND crawl.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(crawl.payload) = 1
+                         THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+            )
+          ORDER BY a.fetched_at DESC, a.id DESC
+          LIMIT 50
+        `,
+      )
+      .all(serializedFeedIds, recentCutoff) as Array<{
+      id: string;
+      feed_id: string;
+      summary: string | null;
+      content: string | null;
+      ai_analysis_status: string | null;
+    }>;
+
+    for (const row of interactiveHiddenCandidates) {
+      if (!hasArticleAnalysisText(row.summary, row.content)) continue;
+      if (!canAnalyzeExistingArticle(row.id, { db })) continue;
+      if (row.ai_analysis_status === 'skipped') {
+        skippedAiArticleIds.push(row.id);
+      }
+      queuedJobsToInsert.push({
+        id: crypto.randomUUID(),
+        type: AI_PROCESS_JOB_TYPE,
+        payload: JSON.stringify({
+          articleId: row.id,
+          feedId: row.feed_id,
+          interactive: true,
+        } satisfies AiProcessJobPayload),
+        maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+        scheduledAt: now,
+        createdAt: now,
+      });
+      aiJobsQueued += 1;
     }
   }
 

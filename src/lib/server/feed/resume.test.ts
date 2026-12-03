@@ -2177,4 +2177,301 @@ describe('synchronous feed resume reconciliation', () => {
       rmSync(planDir, { recursive: true, force: true });
     }
   });
+
+  it('distinguishes ordinary read archives from interactive hide_on_open opens and resets changed-prompt ready items on feed resume', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { canAnalyzeExistingArticle } =
+      await import('#lib/server/ai/eligibility.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('pref-train-feed', 'https://pref-train.example/rss', 'Pref Train Feed', 1, 0, ?, ?),
+              ('resume-read-vs-hoo', 'https://read-vs-hoo.example/rss', 'Read vs HOO Feed', 0, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    for (let i = 1; i <= 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'pref-train-feed', ?, ?, 'Speculative token launch coverage', '["cryptocurrency","nft"]', 50, ?, ?, ?)`,
+      ).run(
+        `hoo-neg-${i}`,
+        `https://pref-train.example/neg-${i}`,
+        `Crypto NFT Token Mania ${i}`,
+        now - i * 1000,
+        now,
+        now,
+      );
+      recordInteraction(`hoo-neg-${i}`, 'thumbs_down');
+    }
+
+    const prose =
+      'Detailed engineering writeup with sufficient prose for AI enrichment.';
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, guid, url, title, summary, content, categories, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES (?, 'resume-read-vs-hoo', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // Seed 60 newer ordinary visible read archives ahead of older interactive hide_on_open item so non_saved_rank > 50 cannot starve hide_on_open recovery
+    for (let i = 0; i < 60; i += 1) {
+      const id = `ord-read-vis-${i.toString().padStart(2, '0')}`;
+      insertArticle.run(
+        id,
+        `g-${id}`,
+        `https://read-vs-hoo.example/${id}`,
+        `Ordinary Read Archive ${i}`,
+        prose,
+        `<p>${prose}</p>`,
+        1,
+        0,
+        0,
+        now - i,
+        now,
+        now,
+      );
+    }
+
+    // Read + auto-hidden by active preference_model dislike (NOT hide_on_open) -> stays hidden & ineligible
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, guid, url, title, summary, content, categories, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('ord-read-pref-hide', 'resume-read-vs-hoo', 'g-pref-hide', 'https://read-vs-hoo.example/pref-hide', 'Crypto NFT Token Mania Archive', 'Speculative token launch coverage', '<p>Speculative token launch coverage</p>', '["cryptocurrency","nft"]', 1, 0, 1, ?, ?, ?)`,
+    ).run(now - 70, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-pref-hide', 'ord-read-pref-hide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(now);
+
+    // Read + decayed preference_model auto-hide -> unhides to ordinary visible read archive on resume, still skipped for AI/crawl
+    insertArticle.run(
+      'ord-read-decayed-pref-hide',
+      'g-decayed-pref-hide',
+      'https://read-vs-hoo.example/decayed-pref-hide',
+      'Decayed Preference Read Archive',
+      prose,
+      `<p>${prose}</p>`,
+      1,
+      0,
+      1,
+      now - 69,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-decayed-pref-hide', 'ord-read-decayed-pref-hide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(now);
+
+    // Read + explicitly hidden -> ineligible
+    insertArticle.run(
+      'ord-read-manual-hide',
+      'g-manual-hide',
+      'https://read-vs-hoo.example/manual-hide',
+      'Explicitly Hidden Read Item',
+      prose,
+      `<p>${prose}</p>`,
+      1,
+      0,
+      1,
+      now - 71,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-manual-hide', 'ord-read-manual-hide', 'hide', ?, '{}')`,
+    ).run(now);
+
+    // Interactive hide_on_open open (unanalyzed) -> eligible & recovered on resume with interactive: true
+    insertArticle.run(
+      'hoo-unready',
+      'g-hoo-unready',
+      'https://read-vs-hoo.example/hoo-unready',
+      'Unanalyzed Hide-On-Open Item',
+      prose,
+      `<p>${prose}</p>`,
+      1,
+      0,
+      1,
+      now - 80,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-hoo-unready', 'hoo-unready', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now);
+
+    // Interactive hide_on_open open that is ALREADY ready -> preserves ready summary without re-queueing
+    insertArticle.run(
+      'hoo-ready',
+      'g-hoo-ready',
+      'https://read-vs-hoo.example/hoo-ready',
+      'Already Ready Hide-On-Open Item',
+      prose,
+      `<p>${prose}</p>`,
+      1,
+      0,
+      1,
+      now - 81,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-hoo-ready', 'hoo-ready', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-ready', 'hoo-ready', 'Preserved HOO summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    // Visible read item with a completed interactive crawl upgrade -> eligible & queued on resume
+    insertArticle.run(
+      'read-interactive-crawl',
+      'g-read-icrawl',
+      'https://read-vs-hoo.example/read-icrawl',
+      'Interactively Upgraded Read Item',
+      prose,
+      `<p>${prose} Full extracted body.</p>`,
+      1,
+      0,
+      0,
+      now - 10,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('crawl-icrawl', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"manual"}', 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'read-interactive-crawl',
+        feedId: 'resume-read-vs-hoo',
+      }),
+      now,
+      now,
+    );
+
+    // Unread visible ready item whose prompt snapshot hash diverged while feed was paused -> marked stale & queued on resume
+    insertArticle.run(
+      'unread-prompt-changed',
+      'g-unread-prompt',
+      'https://read-vs-hoo.example/unread-prompt',
+      'Updated Prompt Unread Item',
+      prose,
+      '<p>Substantively updated article body while feed was paused.</p>',
+      0,
+      0,
+      0,
+      now - 5,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-unread-prompt', 'unread-prompt-changed', 'Last-good unread summary', 'ready', ?, ?)`,
+    ).run(now, now);
+    recordPromptSnapshot(
+      db,
+      'unread-prompt-changed',
+      {
+        metadataId: 'meta-unread-prompt',
+        createdAt: now,
+        revision: 0,
+        modelScope: { providerId: 'openai', modelId: 'gpt-4o-mini' },
+        promptInput: normalizeArticlePromptInput({
+          title: 'Updated Prompt Unread Item',
+          summary: prose,
+          content: '<p>Old body prior to edit.</p>',
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Updated Prompt Unread Item',
+          summary: prose,
+          aiSummary: 'Last-good unread summary',
+          content: '<p>Old body prior to edit.</p>',
+        }),
+      },
+      now,
+    );
+
+    // While feed is disabled, all articles on the feed are ineligible
+    expect(canAnalyzeExistingArticle('hoo-unready', { db })).toBe(false);
+
+    // Re-enable feed -> reconcileResumedFeeds runs synchronously
+    const enableRes = await PATCH(
+      feedPatchEvent('resume-read-vs-hoo', { enabled: true }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    // Direct post-resume eligibility assertions
+    expect(canAnalyzeExistingArticle('ord-read-pref-hide', { db })).toBe(false);
+    expect(canAnalyzeExistingArticle('ord-read-manual-hide', { db })).toBe(
+      false,
+    );
+    expect(canAnalyzeExistingArticle('hoo-unready', { db })).toBe(true);
+    expect(canAnalyzeExistingArticle('hoo-ready', { db })).toBe(false);
+
+    const queuedAiRows = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.interactive') AS interactive
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all() as Array<{ article_id: string; interactive: number | null }>;
+
+    expect(queuedAiRows).toEqual([
+      { article_id: 'hoo-unready', interactive: 1 },
+      { article_id: 'read-interactive-crawl', interactive: 1 },
+      { article_id: 'unread-prompt-changed', interactive: null },
+    ]);
+
+    // Prompt-changed unread item kept its last-good summary readable with processed_at reset to null, while hoo-ready stayed fresh
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('unread-prompt-changed'),
+    ).toEqual({
+      summary: 'Last-good unread summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('hoo-ready'),
+    ).toEqual({
+      summary: 'Preserved HOO summary',
+      analysis_status: 'ready',
+      processed_at: now,
+    });
+
+    // Ordinary read archives were not queued for crawl, AI, or Jev, and enqueueAiBackfill also skips them
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['unread-prompt-changed']);
+    expect(enqueueAiBackfill({ now: now + 1_000 })).toBe(0);
+  });
 });
