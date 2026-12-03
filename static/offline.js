@@ -422,6 +422,15 @@
   }
 
   /**
+   * @param {string} prefix
+   * @returns {string}
+   */
+  function createId(prefix) {
+    const uuid = globalThis.crypto?.randomUUID?.();
+    return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+  }
+
+  /**
    * @param {IDBDatabase | null | undefined} database
    * @param {string | null | undefined} scope
    * @param {CachedArticle | null | undefined} article
@@ -467,11 +476,10 @@
               ...existing.map((item) => Number(item.sequence) || 0),
             ) + 1;
           const now = Date.now();
-          const rand = Math.random().toString(36).slice(2);
           /** @type {OfflineMutation} */
           const mutation = {
-            id: `offline-mutation-${now}-${rand}`,
-            idempotencyKey: `offline-idempotency-${now}-${rand}`,
+            id: createId('offline-mutation'),
+            idempotencyKey: createId('offline-idempotency'),
             scope,
             articleId: article.id,
             type,
