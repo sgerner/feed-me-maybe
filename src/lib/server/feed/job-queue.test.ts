@@ -4621,10 +4621,14 @@ describe('feed job queue', () => {
   it('advances bounded >25-stub feed crawl backfill across restart without re-crawling settled unchanged stubs', async () => {
     const {
       DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+      enqueueUnreadStubCrawlsForFeed,
+      getJob,
       reclaimInterruptedProcessingJobs,
       requeueUnreadArticleCrawlsForFeed,
       runDueJobs,
+      stampLegacyCrawlJobSettingsForFeed,
     } = await import('./job-queue');
+    const { pollFeeds } = await import('#lib/server/poller.ts');
     const articleCrawlModule =
       await import('#lib/server/feed/article-crawl.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -4636,11 +4640,12 @@ describe('feed job queue', () => {
     const totalStubs = 34;
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
     ).run(
       'feed-backfill-34',
       'https://backfill-34.example/rss.xml',
       'Thirty Four Stubs Feed',
+      now,
       now,
       now,
     );
@@ -4678,7 +4683,7 @@ describe('feed job queue', () => {
         );
         const index = Number(articleId.slice(-2));
         if (index % 2 === 0) {
-          // Leave even-numbered stubs unchanged (short teaser + feed_summary) so tombstone behavior is verified
+          // Leave even-numbered stubs unchanged (short teaser + summary) so tombstone behavior is verified
           return {
             status: 'unchanged' as const,
             upgraded: false,
@@ -4721,7 +4726,9 @@ describe('feed job queue', () => {
       await runDueJobs({ now: now + 30_000, maxJobs: 15 });
       expect(attemptsByArticle.size).toBe(15);
 
-      // Simulate an in-flight crawl interrupted by server restart
+      // Simulate an in-flight crawl interrupted by server restart AND verify
+      // restart backfill still advances past 25 stubs via pollFeeds() even if
+      // app_settings crawl_backfill_pending was absent (e.g. seeded/OPML feed).
       const nextQueuedId = db
         .prepare(
           "SELECT id FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC, id ASC LIMIT 1",
@@ -4731,6 +4738,9 @@ describe('feed job queue', () => {
       db.prepare(
         "UPDATE jobs SET status = 'processing', attempts = 1, started_at = ? WHERE id = ?",
       ).run(now + 35_000, nextQueuedId);
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'crawl_backfill_pending:feed-backfill-34'",
+      ).run();
 
       const restartAt = now + 40_000;
       expect(reclaimInterruptedProcessingJobs(restartAt)).toMatchObject({
@@ -4738,9 +4748,9 @@ describe('feed job queue', () => {
         jobsFailed: 0,
       });
 
-      // Post-restart worker cycles advance past the initial 25 stubs to complete all 34
-      await runDueJobs({ now: restartAt + 30_000, maxJobs: 15 });
-      await runDueJobs({ now: restartAt + 60_000, maxJobs: 15 });
+      // Post-restart poller cycle + worker drain advance past the initial 25 stubs to complete all 34
+      await pollFeeds(restartAt + 30_000);
+      await runDueJobs({ now: restartAt + 60_000, maxJobs: 20 });
 
       expect(attemptsByArticle.size).toBe(totalStubs);
       for (let i = 1; i <= totalStubs; i++) {
@@ -4762,6 +4772,124 @@ describe('feed job queue', () => {
       ).toMatchObject({
         processed: 0,
       });
+
+      // Simulate legacy pre-provenance payloads (missing $.cssSelector / $.useProxy) on all 34 settled jobs,
+      // one >30d pruned crawled article (no job row) that must NOT re-crawl when css_selector changes,
+      // and one active publisher Retry-After floor on stub-34-02 that must be preserved on same-proxy selector edits.
+      const selectorEditAt = restartAt + 180_000;
+      const activeRetryFloor = selectorEditAt + 90_000;
+      db.prepare(
+        `UPDATE jobs
+         SET payload = json_object('articleId', json_extract(payload, '$.articleId'), 'feedId', 'feed-backfill-34')
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-backfill-34'`,
+      ).run();
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'failed',
+             result = ?,
+             completed_at = ?
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'stub-34-02'`,
+      ).run(
+        JSON.stringify({
+          retryable: true,
+          permanent: false,
+          httpStatus: 429,
+          retryAt: activeRetryFloor,
+        }),
+        selectorEditAt - 1_000,
+      );
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content, body_origin,
+           published_at, fetched_at, created_at, updated_at
+         ) VALUES (
+           'pruned-crawled-40d', 'feed-backfill-34', 'https://backfill-34.example/pruned-old',
+           'Pruned 40d Crawled', 'Teaser', '<p>40-day-old crawled body with pruned job row.</p>', 'crawled',
+           ?, ?, ?, ?
+         )`,
+      ).run(
+        now - 40 * 86_400_000,
+        now - 40 * 86_400_000,
+        now - 40 * 86_400_000,
+        now - 40 * 86_400_000,
+      );
+
+      expect(
+        stampLegacyCrawlJobSettingsForFeed('feed-backfill-34', {
+          cssSelector: '',
+          useProxy: false,
+        }),
+      ).toBe(totalStubs);
+      db.prepare(
+        "UPDATE feeds SET css_selector = 'article.v2-body' WHERE id = 'feed-backfill-34'",
+      ).run();
+
+      attemptsByArticle.clear();
+      crawlSpy.mockImplementation(async (articleId: string) => {
+        attemptsByArticle.set(
+          articleId,
+          (attemptsByArticle.get(articleId) ?? 0) + 1,
+        );
+        const v2Html = `<p>Clean selector-v2 body extracted for ${articleId} replacing older Readability chrome.</p>`;
+        db.prepare(
+          "UPDATE articles SET content = ?, body_origin = 'crawled', updated_at = ? WHERE id = ?",
+        ).run(v2Html, selectorEditAt + 100, articleId);
+        return {
+          status: 'upgraded' as const,
+          upgraded: true,
+          content: v2Html,
+          imageUrl: '',
+          extractedLength: v2Html.length,
+          previousLength: 13,
+        };
+      });
+
+      expect(
+        enqueueUnreadStubCrawlsForFeed('feed-backfill-34', {
+          now: selectorEditAt,
+          clearTombstones: true,
+          reextractCrawledWithSelector: true,
+        }),
+      ).toBe(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
+
+      // stub-34-02 preserved its publisher Retry-After floor across same-proxy selector change
+      const rateLimitedRow = db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'stub-34-02'",
+        )
+        .get() as { id: string } | undefined;
+      expect(rateLimitedRow).toBeDefined();
+      expect(getJob(rateLimitedRow!.id)?.scheduledAt).toBeGreaterThanOrEqual(
+        activeRetryFloor,
+      );
+
+      // Drain across bounded batches + restart after Retry-After elapses: all 34 items re-extract,
+      // reusing settled rows (still 34 crawl jobs total), while pruned-crawled-40d stays untouched.
+      await runDueJobs({ now: selectorEditAt + 30_000, maxJobs: 20 });
+      expect(reclaimInterruptedProcessingJobs(activeRetryFloor)).toMatchObject({
+        jobsFailed: 0,
+      });
+      await runDueJobs({ now: activeRetryFloor + 30_000, maxJobs: 20 });
+      await runDueJobs({ now: activeRetryFloor + 60_000, maxJobs: 20 });
+
+      expect(attemptsByArticle.size).toBe(totalStubs);
+      expect(attemptsByArticle.has('pruned-crawled-40d')).toBe(false);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-backfill-34'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(totalStubs);
+      expect(
+        db
+          .prepare(
+            "SELECT content FROM articles WHERE id = 'pruned-crawled-40d'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('<p>40-day-old crawled body with pruned job row.</p>');
     } finally {
       crawlSpy.mockRestore();
     }

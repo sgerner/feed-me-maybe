@@ -745,8 +745,15 @@ describe('Database initialization', () => {
     expect(ftsHit).toEqual([{ article_id: 'mig-inline-full' }]);
 
     // Verify pruneOperationalHistory classifies ambiguous legacy rows before deleting 30-day-old crawl jobs
+    // and retains unread stub + custom-selector full markers so post-prune backfill does not re-crawl
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { enqueueArticleCrawlBackfill } =
+      await import('#lib/server/feed/job-queue.ts');
     const oldCompletedAt = now - 35 * 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('f-mig-selector', 'https://selector.example/rss', 'Selector Feed', 1, 1, 'article.prose', ?, ?)`,
+    ).run(now, now);
     insertLegacy.run(
       'mig-prune-upgraded',
       'https://example.com/4',
@@ -767,17 +774,41 @@ describe('Database initialization', () => {
       now,
       now,
     );
+    insertLegacy.run(
+      'mig-prune-iframe',
+      'https://example.com/6',
+      'Embedded Video Post',
+      '',
+      '<iframe src="https://video.example/embed/1"></iframe>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('mig-prune-selector-full', 'f-mig-selector', 'https://selector.example/1', 'Selector Full', 'Intro.', '<p>Intro.</p><p>Multi-paragraph inline feed body already checked against custom selector.</p>', '', 0, ?, ?, ?)`,
+    ).run(now, now, now);
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
        VALUES
          ('job-prune-up', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?),
-         ('job-prune-teaser', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+         ('job-prune-teaser', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?),
+         ('job-prune-selector-full', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
     ).run(
       JSON.stringify({ articleId: 'mig-prune-upgraded', feedId: 'f-mig' }),
       JSON.stringify({ upgraded: true }),
       oldCompletedAt,
       oldCompletedAt,
       JSON.stringify({ articleId: 'mig-prune-teaser', feedId: 'f-mig' }),
+      JSON.stringify({ upgraded: false }),
+      oldCompletedAt,
+      oldCompletedAt,
+      JSON.stringify({
+        articleId: 'mig-prune-selector-full',
+        feedId: 'f-mig-selector',
+        cssSelector: 'article.prose',
+        useProxy: false,
+      }),
       JSON.stringify({ upgraded: false }),
       oldCompletedAt,
       oldCompletedAt,
@@ -788,21 +819,24 @@ describe('Database initialization', () => {
     expect(
       db
         .prepare(
-          "SELECT id, body_origin FROM articles WHERE id IN ('mig-prune-upgraded', 'mig-prune-teaser') ORDER BY id",
+          "SELECT id, body_origin FROM articles WHERE id IN ('mig-prune-upgraded', 'mig-prune-teaser', 'mig-prune-iframe', 'mig-prune-selector-full') ORDER BY id",
         )
         .all(),
     ).toEqual([
+      { id: 'mig-prune-iframe', body_origin: 'full' },
+      { id: 'mig-prune-selector-full', body_origin: 'full' },
       { id: 'mig-prune-teaser', body_origin: 'summary' },
       { id: 'mig-prune-upgraded', body_origin: 'crawled' },
     ]);
-    // Upgraded crawl job can be pruned now that body_origin='crawled' is persisted; unread summary crawl marker is retained
+    // Upgraded crawl job can be pruned now that body_origin='crawled' is persisted; unread summary and custom-selector full markers are retained
     expect(
       db
         .prepare(
-          "SELECT id FROM jobs WHERE id IN ('job-prune-up', 'job-prune-teaser')",
+          "SELECT id FROM jobs WHERE id IN ('job-prune-up', 'job-prune-teaser', 'job-prune-selector-full') ORDER BY id",
         )
         .pluck()
         .all(),
-    ).toEqual(['job-prune-teaser']);
+    ).toEqual(['job-prune-selector-full', 'job-prune-teaser']);
+    expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
   });
 });

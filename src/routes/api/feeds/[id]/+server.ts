@@ -30,6 +30,7 @@ import {
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
   requeueUnreadArticleCrawlsForFeed,
+  stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -185,6 +186,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
+  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
@@ -203,6 +205,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     const normalizedExisting = existingValidation.valid
       ? existingValidation.normalized
       : (existing.css_selector ?? '').trim();
+    nextCssSelector = validation.normalized;
     cssSelectorChanged = validation.normalized !== normalizedExisting;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
@@ -490,12 +493,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
           clearFailedCrawlWorkForFeed(params.id, db);
-        } else if (
-          useProxyChanged ||
-          cssSelectorChanged ||
-          fullTextEnabledNow
-        ) {
-          clearFailedCrawlWorkForFeed(params.id, db);
+        } else if (cssSelectorChanged || useProxyChanged) {
+          stampLegacyCrawlJobSettingsForFeed(
+            params.id,
+            {
+              cssSelector: existing.css_selector,
+              useProxy: existing.use_proxy,
+            },
+            db,
+          );
         }
 
         if (urlChanged) {
@@ -537,6 +543,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           requeueUnreadArticleCrawlsForFeed(params.id, {
             now,
             limit: DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+            clearFinishedTombstones: true,
+            reextractCrawledWithSelector: Boolean(
+              cssSelectorChanged && nextCssSelector,
+            ),
             db,
           });
         }

@@ -2246,4 +2246,79 @@ describe('parseOpml', () => {
       db.exec('DROP TRIGGER IF EXISTS fail_single_outline_savepoint;');
     }
   });
+
+  it('surfaces warnings when active OPML outlines have invalid CSS selectors and backfills >25 unread stubs in bounded waves when OPML enables full text (#161, #166, #188)', async () => {
+    const { DEFAULT_FEED_CRAWL_BACKFILL_LIMIT, enqueueArticleCrawlBackfill } =
+      await import('./feed/job-queue');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('existing-opml-stub-feed', 'https://opml-backfill.example/rss', 'OPML Backfill', 1, 0, '', ?, ?)`,
+    ).run(now, now);
+    const insertStub = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'existing-opml-stub-feed', ?, ?, 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 30; i += 1) {
+      const ts = now - i * 1_000;
+      insertStub.run(
+        `opml-unread-stub-${i}`,
+        `https://opml-backfill.example/${i}`,
+        `Unread Stub ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="OPML Backfill" xmlUrl="https://opml-backfill.example/rss" fmmFetchFullText="true" fmmCssSelector="article .entry-content" />
+    <outline text="Broken Selector Feed" xmlUrl="https://broken-selector.example/rss" crawler="true" scraper_rules="div[" />
+  </body>
+</opml>`;
+
+    const result = importOpml(xml);
+    expect(result.imported).toBe(2);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings?.[0]).toContain('Broken Selector Feed');
+
+    // Broken selector outline still imported with fetch_full_text=1 and fallback css_selector=''
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://broken-selector.example/rss'),
+    ).toEqual({ fetch_full_text: 1, css_selector: '' });
+
+    // Existing 30-stub feed queued a bounded initial wave of 25 crawls with the imported selector
+    const initialWave = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.cssSelector') AS css_selector
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+           AND json_extract(payload, '$.feedId') = 'existing-opml-stub-feed'`,
+      )
+      .all() as Array<{ article_id: string; css_selector: string }>;
+    expect(initialWave).toHaveLength(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
+    expect(
+      initialWave.every((row) => row.css_selector === 'article .entry-content'),
+    ).toBe(true);
+
+    // Once the first wave settles, enqueueArticleCrawlBackfill advances the remaining 5 stubs
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed', result = '{"upgraded":false}', completed_at = ?
+       WHERE type = 'article_crawl' AND status = 'queued'
+         AND json_extract(payload, '$.feedId') = 'existing-opml-stub-feed'`,
+    ).run(now + 1_000);
+    expect(enqueueArticleCrawlBackfill({ now: now + 2_000 })).toBe(5);
+  });
 });

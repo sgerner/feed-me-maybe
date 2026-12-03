@@ -1305,10 +1305,54 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(queuedIds).not.toContain('bf-read-item');
     expect(queuedIds).not.toContain('bf-hidden-item');
 
-    // Simulate jobs finishing with an old selector, then edit css_selector -> clears tombstones, re-queues, and wakes poller
+    // Simulate jobs finishing (including one legacy crawled item without $.cssSelector, one >30d pruned crawled item,
+    // and one publisher 429 Retry-After floor), then edit css_selector -> stamps legacy payloads, re-extracts crawled + stub items,
+    // skips >30d pruned crawled item, preserves Retry-After floor, and wakes poller
+    const retryFloor = now + 90_000;
     db.prepare(
-      "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'article_crawl' AND status = 'queued'",
+      `UPDATE jobs
+       SET status = 'completed',
+           payload = json_object('articleId', json_extract(payload, '$.articleId'), 'feedId', 'feed-backfill'),
+           result = CASE
+             WHEN json_extract(payload, '$.articleId') = 'bf-unread-0' THEN '{"upgraded":true}'
+             ELSE '{"upgraded":false}'
+           END,
+           completed_at = ?
+       WHERE type = 'article_crawl' AND status = 'queued'`,
     ).run(now + 100);
+    db.prepare(
+      "UPDATE articles SET body_origin = 'crawled', content = '<p>Old Readability full body</p>' WHERE id = 'bf-unread-0'",
+    ).run();
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed',
+           payload = '{"articleId":"bf-unread-1","feedId":"feed-backfill","cssSelector":"","useProxy":false}',
+           result = ?,
+           completed_at = ?
+       WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'bf-unread-1'`,
+    ).run(
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        httpStatus: 429,
+        retryAt: retryFloor,
+      }),
+      now + 100,
+    );
+    insertArticle.run(
+      'bf-pruned-crawled',
+      'https://backfill.example/pruned-crawled',
+      'Old Pruned Crawled',
+      0,
+      0,
+      now - 40 * 86_400_000,
+      now - 40 * 86_400_000,
+      now - 40 * 86_400_000,
+      now - 40 * 86_400_000,
+    );
+    db.prepare(
+      "UPDATE articles SET body_origin = 'crawled', content = '<p>Pruned 40d crawled body</p>' WHERE id = 'bf-pruned-crawled'",
+    ).run();
     vi.mocked(wakePoller).mockClear();
 
     const selectorRes = await PATCH(
@@ -1320,14 +1364,32 @@ describe('feed settings, refresh, and batch APIs', () => {
     );
     expect(selectorRes.status).toBe(200);
     expect(wakePoller).toHaveBeenCalledTimes(1);
+    const selectorQueued = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.force') AS force_flag,
+                scheduled_at
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .all() as Array<{
+      article_id: string;
+      force_flag: number | boolean | null;
+      scheduled_at: number | null;
+    }>;
+    expect(selectorQueued).toHaveLength(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
     expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
+      selectorQueued.find((row) => row.article_id === 'bf-unread-0'),
+    ).toMatchObject({
+      article_id: 'bf-unread-0',
+      force_flag: 1,
+    });
+    expect(
+      selectorQueued.find((row) => row.article_id === 'bf-unread-1')
+        ?.scheduled_at ?? 0,
+    ).toBeGreaterThanOrEqual(retryFloor);
+    expect(
+      selectorQueued.some((row) => row.article_id === 'bf-pruned-crawled'),
+    ).toBe(false);
   });
 
   it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {

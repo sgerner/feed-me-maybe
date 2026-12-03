@@ -100,11 +100,11 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare(
       `UPDATE articles
        SET body_origin = CASE
+         WHEN body_origin = 'extracted' THEN 'crawled'
          WHEN EXISTS (
            SELECT 1 FROM jobs j
            WHERE j.type = 'article_crawl'
              AND j.status = 'completed'
-             AND j.completed_at < ?
              AND json_valid(j.payload) = 1
              AND json_extract(j.payload, '$.articleId') = articles.id
              AND json_valid(j.result) = 1
@@ -113,14 +113,88 @@ export function pruneOperationalHistory(now: number): void {
          THEN 'crawled'
          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
-          AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
          THEN 'empty'
-         WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
-              length(TRIM(strip_html(COALESCE(summary, ''))))
+         WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+         WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+         WHEN EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'article_crawl'
+             AND j.status = 'completed'
+             AND json_valid(j.payload) = 1
+             AND json_extract(j.payload, '$.articleId') = articles.id
+             AND json_valid(j.result) = 1
+             AND json_extract(j.result, '$.upgraded') = 0
+         )
+          AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+          AND (
+            length(TRIM(strip_html(COALESCE(content, '')))) <
+              length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+            OR (
+              LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+         THEN 'summary'
+         WHEN (
+           length(TRIM(strip_html(COALESCE(content, '')))) <=
+             length(TRIM(strip_html(COALESCE(summary, ''))))
+           OR (
+             length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+             AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+             AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+             AND substr(
+               TRIM(strip_html(COALESCE(content, ''))),
+               1,
+               length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+             ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+           )
+         )
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
          THEN 'summary'
          ELSE 'full'
        END
-       WHERE COALESCE(body_origin, '') = ''
+       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
           OR (
             body_origin != 'crawled'
             AND EXISTS (
@@ -134,7 +208,7 @@ export function pruneOperationalHistory(now: number): void {
                 AND json_extract(j.result, '$.upgraded') = 1
             )
           )`,
-    ).run(cutoff, cutoff);
+    ).run(cutoff);
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
@@ -159,10 +233,21 @@ export function pruneOperationalHistory(now: number): void {
                    AND j.status = 'completed'
                    AND COALESCE(a.read, 0) = 0
                    AND a.cleared_at IS NULL
-                   AND COALESCE(a.body_origin, '') IN ('', 'empty', 'summary')
                    AND (
-                     COALESCE(a.body_origin, '') IN ('empty', 'summary')
-                     OR length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                     a.body_origin IN ('empty', 'summary')
+                     OR (
+                       a.body_origin = 'full'
+                       AND EXISTS (
+                         SELECT 1 FROM feeds f
+                         WHERE f.id = a.feed_id
+                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+                       )
+                     )
+                     OR (
+                       COALESCE(a.body_origin, '') = ''
+                       AND length(strip_html(COALESCE(a.content, ''))) <=
+                           length(strip_html(COALESCE(a.summary, '')))
+                     )
                    )
                ) WHERE newest = 1
              )

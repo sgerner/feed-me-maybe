@@ -42,6 +42,16 @@ export function resolveArticleBodyOrigin(input: {
   if (isArticleBodyOrigin(input.bodyOrigin)) {
     return input.bodyOrigin;
   }
+  if (input.bodyOrigin === 'extracted') return 'crawled';
+  if (input.bodyOrigin === 'feed' || input.bodyOrigin === 'feed_full') {
+    return 'full';
+  }
+  if (
+    input.bodyOrigin === 'feed_summary' ||
+    input.bodyOrigin === 'feed_excerpt'
+  ) {
+    return 'summary';
+  }
   return inferBodyOriginFromText(input.summary, input.content);
 }
 
@@ -50,6 +60,9 @@ export function normalizePersistedBodyOrigin(
   sanitizedSummary: string | null | undefined,
   sanitizedContent: string | null | undefined,
 ): ArticleBodyOrigin {
+  if (origin === 'extracted' || origin === 'crawled') {
+    return 'crawled';
+  }
   const summaryText = sanitizedSummary ?? '';
   const contentText = sanitizedContent ?? '';
   const hasSummary = summaryText.trim().length > 0;
@@ -57,8 +70,15 @@ export function normalizePersistedBodyOrigin(
   if (!hasSummary && !hasContent) {
     return 'empty';
   }
-  if (origin === 'crawled' || origin === 'full' || origin === 'summary') {
-    return origin;
+  if (origin === 'full' || origin === 'feed' || origin === 'feed_full') {
+    return 'full';
+  }
+  if (
+    origin === 'summary' ||
+    origin === 'feed_summary' ||
+    origin === 'feed_excerpt'
+  ) {
+    return 'summary';
   }
   return inferBodyOriginFromText(summaryText, contentText);
 }
