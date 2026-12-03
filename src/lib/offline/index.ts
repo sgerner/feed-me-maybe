@@ -1,6 +1,7 @@
 export {
   activateOfflineUser,
   advanceServerStateWatermark,
+  applyMutationsToCachedArticles,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -19,6 +20,7 @@ export {
   clearSupersededOfflineMutations,
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineSyncStatus,
   isOfflineQueueDrained,
   OFFLINE_OUTBOX_CHANGE_EVENT,
@@ -32,7 +34,9 @@ export { installOfflineSync } from './sync';
 export {
   applyMutationToArticle,
   hasSyntheticOfflineFallback,
+  isValidOfflineHideReason,
   matchesOfflineVisibility,
+  resolveOfflineHideReason,
   supersedesMutationType,
 } from './state';
 export type {
@@ -40,6 +44,7 @@ export type {
   GetCachedArticlesOptions,
   OfflineArticle,
   OfflineArticleSort,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';
