@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
@@ -188,10 +189,10 @@ export function selectByIdsInChunks<Row>(
   buildSql: (placeholders: string) => string,
   extraParams: readonly unknown[] = [],
   chunkSize = SELECT_IN_CHUNK_SIZE,
+  db: Database.Database = getDb(),
 ): Row[] {
   const uniqueIds = [...new Set(ids)].filter(Boolean);
   if (!uniqueIds.length) return [];
-  const db = getDb();
   const results: Row[] = [];
   forEachChunk(uniqueIds, chunkSize, (chunk) => {
     const placeholders = chunk.map(() => '?').join(', ');
@@ -205,9 +206,9 @@ export function selectByIdsInChunks<Row>(
 
 export function insertInteractionsBatch(
   rows: readonly InteractionInsertItem[],
+  db: Database.Database = getDb(),
 ): void {
   if (!rows.length) return;
-  const db = getDb();
   forEachChunk(rows, INTERACTION_INSERT_CHUNK_SIZE, (chunk) => {
     const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
     const params = chunk.flatMap((row) => [
@@ -228,9 +229,9 @@ export function markInteractionsUndone(
   interactionIds: readonly string[],
   now: number,
   undoOperationId?: string,
+  db: Database.Database = getDb(),
 ): void {
   if (!interactionIds.length) return;
-  const db = getDb();
   const hasUndoOp = undoOperationId !== undefined;
   const setMetadataExpr = interactionSetMetadataSql(
     hasUndoOp ? ['undone_at', 'undo_operation_id'] : ['undone_at'],

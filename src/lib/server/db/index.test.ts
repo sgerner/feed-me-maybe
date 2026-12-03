@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,11 +307,12 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-      ]);
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       expect(db.pragma('table_info(articles)')).toEqual(
-        expect.arrayContaining([expect.objectContaining({ name: 'boosted' })]),
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'comments_url' }),
+          expect.objectContaining({ name: 'boosted' }),
+        ]),
       );
       expect(db.pragma('table_info(user_preference_memory)')).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'raw_mass' })]),
@@ -324,6 +326,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -561,7 +570,49 @@ describe('Database initialization', () => {
     }
   });
 
-  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 14', async () => {
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
+  });
+
+  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 16', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -594,7 +645,7 @@ describe('Database initialization', () => {
       '',
       now,
     );
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     db.prepare(
       "UPDATE app_settings SET value = 'false' WHERE key = 'ranking_rebuild_pending'",
     ).run();
@@ -624,7 +675,7 @@ describe('Database initialization', () => {
     expect(rebuildPending?.value).toBe('true');
   });
 
-  it('backfills articles.boosted from active boost interactions during migration 15', async () => {
+  it('backfills articles.boosted from active boost interactions during migration 17', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -632,15 +683,15 @@ describe('Database initialization', () => {
 
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
-    ).run('mig15-feed', 'https://example.com/mig15.xml', now, now);
+    ).run('mig17-feed', 'https://example.com/mig17.xml', now, now);
 
     const insertArticle = db.prepare(
       'INSERT OR REPLACE INTO articles (id, feed_id, url, thumbs_up, thumbs_down, rejected, boosted, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
     );
     insertArticle.run(
-      'mig15-active-boost',
-      'mig15-feed',
-      'https://example.com/mig15-1',
+      'mig17-active-boost',
+      'mig17-feed',
+      'https://example.com/mig17-1',
       1,
       0,
       0,
@@ -649,9 +700,9 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig15-undone-boost',
-      'mig15-feed',
-      'https://example.com/mig15-2',
+      'mig17-undone-boost',
+      'mig17-feed',
+      'https://example.com/mig17-2',
       1,
       0,
       0,
@@ -660,9 +711,9 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig15-plain-like',
-      'mig15-feed',
-      'https://example.com/mig15-3',
+      'mig17-plain-like',
+      'mig17-feed',
+      'https://example.com/mig17-3',
       1,
       0,
       0,
@@ -675,40 +726,40 @@ describe('Database initialization', () => {
       'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
     );
     insertInteraction.run(
-      'mig15-i1',
-      'mig15-active-boost',
+      'mig17-i1',
+      'mig17-active-boost',
       'boost',
       now - 1000,
       '{}',
     );
     insertInteraction.run(
-      'mig15-i2',
-      'mig15-undone-boost',
+      'mig17-i2',
+      'mig17-undone-boost',
       'boost',
       now - 1000,
       JSON.stringify({ undone_at: now - 500 }),
     );
     insertInteraction.run(
-      'mig15-i3',
-      'mig15-plain-like',
+      'mig17-i3',
+      'mig17-plain-like',
       'thumbs_up',
       now - 1000,
       '{}',
     );
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
     initializeDatabase();
 
     expect(
       db
         .prepare(
-          "SELECT id, boosted FROM articles WHERE id LIKE 'mig15-%' ORDER BY id",
+          "SELECT id, boosted FROM articles WHERE id LIKE 'mig17-%' ORDER BY id",
         )
         .all(),
     ).toEqual([
-      { id: 'mig15-active-boost', boosted: 1 },
-      { id: 'mig15-plain-like', boosted: 0 },
-      { id: 'mig15-undone-boost', boosted: 0 },
+      { id: 'mig17-active-boost', boosted: 1 },
+      { id: 'mig17-plain-like', boosted: 0 },
+      { id: 'mig17-undone-boost', boosted: 0 },
     ]);
   });
 });

@@ -279,11 +279,16 @@ function reverseSupersededInteractionsBatch(
 ): {
   undoneOperations: Map<string, string[]>;
   reversedFeatures: Set<string>;
+  reversedNegativeFeedback: boolean;
 } {
   const undoneOperations = new Map<string, string[]>();
   const reversedFeatures = new Set<string>();
   if (supersededByArticle.size === 0) {
-    return { undoneOperations, reversedFeatures };
+    return {
+      undoneOperations,
+      reversedFeatures,
+      reversedNegativeFeedback: false,
+    };
   }
 
   const targetArticleIds = [...supersededByArticle.keys()];
@@ -414,7 +419,14 @@ function reverseSupersededInteractionsBatch(
     reversedFeatures.add(key);
   }
 
-  return { undoneOperations, reversedFeatures };
+  const reversedNegativeFeedback = eventsToReverse.some(
+    (event) =>
+      Number(event.is_auto) === 0 &&
+      (event.interaction_type === 'hide' ||
+        event.interaction_type === 'thumbs_down'),
+  );
+
+  return { undoneOperations, reversedFeatures, reversedNegativeFeedback };
 }
 
 function toState(row: RawArticleState): ArticleState {
@@ -703,26 +715,115 @@ type ArticleStateMutationInput = {
   expectedStateVersion?: number;
 };
 
+type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
+
+const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
+  {
+    read: ['read', 'unread'],
+    save: ['save', 'unsave'],
+    hide: [
+      'hide',
+      'unhide',
+      'unreject',
+      'restore',
+      'thumbs_down',
+      'reject',
+      'boost',
+    ],
+    thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost', 'thumbs_down', 'reject'],
+    reject: ['thumbs_down', 'reject', 'unreject', 'unhide', 'restore', 'boost'],
+  };
+
+function domainsForAction(
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
+): Set<ArticleStateDomain> {
+  switch (action) {
+    case 'read':
+    case 'unread':
+      return new Set(['read']);
+    case 'save':
+    case 'unsave':
+      return new Set(['save']);
+    case 'hide':
+      return new Set(['hide']);
+    case 'unhide':
+    case 'unreject':
+    case 'restore':
+      return new Set(['hide', 'reject']);
+    case 'thumbs_up':
+    case 'unthumbs_up':
+      return new Set(['thumbs_up']);
+    case 'reject':
+    case 'boost':
+      return new Set(['hide', 'thumbs_up', 'reject']);
+    case 'state_change': {
+      const domains = new Set<ArticleStateDomain>();
+      if (patch.read !== undefined) domains.add('read');
+      if (patch.saved !== undefined) domains.add('save');
+      if (patch.hidden !== undefined) domains.add('hide');
+      if (patch.rejected !== undefined) {
+        domains.add('reject');
+        domains.add('thumbs_up');
+      }
+      return domains;
+    }
+  }
+}
+
+function domainsForHistoryRow(row: {
+  action: HistoryAction;
+  before_state: string;
+  after_state: string;
+}): Set<ArticleStateDomain> {
+  if (row.action !== 'state_change') {
+    return domainsForAction(row.action);
+  }
+  const domains = new Set<ArticleStateDomain>();
+  try {
+    const before = parseState(row.before_state);
+    const after = parseState(row.after_state);
+    if (before.read !== after.read) domains.add('read');
+    if (before.saved !== after.saved) domains.add('save');
+    if (before.hidden !== after.hidden) domains.add('hide');
+    if (before.thumbsUp !== after.thumbsUp || before.boosted !== after.boosted)
+      domains.add('thumbs_up');
+    if (
+      before.rejected !== after.rejected ||
+      before.thumbsDown !== after.thumbsDown
+    ) {
+      domains.add('reject');
+      domains.add('thumbs_up');
+    }
+  } catch {
+    // Ignore unparseable legacy state_change rows when computing domain overlaps.
+  }
+  return domains;
+}
+
 function latestServerStateMutationMap(
   articleIds: string[],
-  statesById: Map<string, ArticleState>,
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
 ): Map<string, number> {
   const latestById = new Map<string, number>();
-  for (const id of articleIds) {
-    const state = statesById.get(id);
-    if (!state) continue;
-    latestById.set(
-      id,
-      Math.max(
-        0,
-        Number(state.readAt || 0),
-        Number(state.savedAt || 0),
-        Number(state.hiddenAt || 0),
-        Number(state.rejectedAt || 0),
-      ),
-    );
-  }
-  if (!articleIds.length) return latestById;
+  const targetDomains = domainsForAction(action, patch);
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (targetDomains.size === 0 || !uniqueIds.length) return latestById;
+
+  const matchingHistoryActions = ARTICLE_STATE_ACTIONS.filter((candidate) => {
+    for (const domain of domainsForAction(candidate)) {
+      if (targetDomains.has(domain)) return true;
+    }
+    return false;
+  });
+  const actionPlaceholders = matchingHistoryActions.map(() => '?').join(', ');
+  const interactionTypes = [
+    ...new Set(
+      [...targetDomains].flatMap((domain) => DOMAIN_INTERACTION_TYPES[domain]),
+    ),
+  ];
+  const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
 
   const mergeLatestRows = (
     rows: Array<{ article_id: string; latest: number | null }>,
@@ -736,41 +837,109 @@ function latestServerStateMutationMap(
   };
 
   const db = getDb();
-  forEachChunk(articleIds, SELECT_IN_CHUNK_SIZE, (chunk) => {
+  forEachChunk(uniqueIds, SELECT_IN_CHUNK_SIZE, (chunk) => {
     const placeholders = chunk.map(() => '?').join(', ');
-    const historyRows = db
-      .prepare(
-        `SELECT article_id,
-                MAX(
+
+    if (matchingHistoryActions.length > 0) {
+      const historyRows = db
+        .prepare(
+          `SELECT article_id,
                   MAX(
-                    CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
-                    COALESCE(undone_at, 0)
-                  )
-                ) AS latest
+                    MAX(
+                      CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
+                      COALESCE(undone_at, 0)
+                    )
+                  ) AS latest
+           FROM article_state_history
+           WHERE article_id IN (${placeholders})
+             AND action IN (${actionPlaceholders})
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...matchingHistoryActions) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      mergeLatestRows(historyRows);
+    }
+
+    const stateChangeRows = db
+      .prepare(
+        `SELECT article_id, idempotency_key, action, before_state, after_state, created_at, undone_at
          FROM article_state_history
          WHERE article_id IN (${placeholders})
-         GROUP BY article_id`,
+           AND action = 'state_change'`,
       )
-      .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
-    mergeLatestRows(historyRows);
+      .all(...chunk) as Array<{
+      article_id: string;
+      idempotency_key: string;
+      action: HistoryAction;
+      before_state: string;
+      after_state: string;
+      created_at: number;
+      undone_at: number | null;
+    }>;
+    for (const row of stateChangeRows) {
+      const rowDomains = domainsForHistoryRow(row);
+      let overlaps = false;
+      for (const domain of rowDomains) {
+        if (targetDomains.has(domain)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) continue;
+      const createdTimestamp = row.idempotency_key.startsWith('offline:')
+        ? 0
+        : Number(row.created_at || 0);
+      const undoneTimestamp = Number(row.undone_at || 0);
+      latestById.set(
+        row.article_id,
+        Math.max(
+          latestById.get(row.article_id) || 0,
+          createdTimestamp,
+          undoneTimestamp,
+        ),
+      );
+    }
 
-    const interactionRows = db
-      .prepare(
-        `SELECT article_id,
-                MAX(
-                  COALESCE(
-                    ${interactionMetadataFieldSql('queued_at')},
-                    timestamp
-                  )
-                ) AS latest
-         FROM user_interactions
-         WHERE article_id IN (${placeholders})
-           AND interaction_type != 'open'
-           AND COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0
-         GROUP BY article_id`,
-      )
-      .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
-    mergeLatestRows(interactionRows);
+    if (interactionTypes.length > 0) {
+      const interactionRows = db
+        .prepare(
+          `SELECT article_id,
+                  MAX(
+                    COALESCE(
+                      ${interactionMetadataFieldSql('queued_at')},
+                      timestamp
+                    )
+                  ) AS latest
+           FROM user_interactions
+           WHERE article_id IN (${placeholders})
+             AND interaction_type IN (${interactionPlaceholders})
+             AND COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0
+           GROUP BY article_id`,
+        )
+        .all(...chunk, ...interactionTypes) as Array<{
+        article_id: string;
+        latest: number | null;
+      }>;
+      mergeLatestRows(interactionRows);
+    }
+
+    if (
+      targetDomains.has('read') ||
+      targetDomains.has('hide') ||
+      targetDomains.has('save')
+    ) {
+      const clearedRows = db
+        .prepare(
+          `SELECT id AS article_id, COALESCE(cleared_at, 0) AS latest
+           FROM articles
+           WHERE id IN (${placeholders})
+             AND cleared_at IS NOT NULL`,
+        )
+        .all(...chunk) as Array<{ article_id: string; latest: number | null }>;
+      mergeLatestRows(clearedRows);
+    }
   });
   return latestById;
 }
@@ -976,7 +1145,11 @@ export function applyArticleState(
     }
 
     if (input.queuedAt !== undefined && Number.isFinite(input.queuedAt)) {
-      const latestMap = latestServerStateMutationMap(articleIds, beforeStates);
+      const latestMap = latestServerStateMutationMap(
+        articleIds,
+        input.action,
+        input.patch,
+      );
       for (const articleId of articleIds) {
         if ((latestMap.get(articleId) || 0) > input.queuedAt) {
           throw new ArticleStateError(
@@ -1111,7 +1284,6 @@ export function applyArticleState(
     batchInsertHistory(historyRows);
 
     const supersededByArticle = new Map<string, ReversibleAction[]>();
-    let reversedNegativeFeedback = false;
     if (ARTICLE_STATE_ACTIONS.includes(input.action as ArticleStateAction)) {
       const actionName = input.action as ArticleStateAction;
       for (const change of output) {
@@ -1122,14 +1294,19 @@ export function applyArticleState(
           change.after,
         );
         if (!superseded.length) continue;
-        if (superseded.includes('reject') || superseded.includes('hide')) {
-          reversedNegativeFeedback = true;
-        }
         supersededByArticle.set(change.articleId, superseded);
       }
     }
-    const { undoneOperations, reversedFeatures } =
-      reverseSupersededInteractionsBatch(supersededByArticle, operationId, now);
+    const {
+      undoneOperations,
+      reversedFeatures,
+      reversedNegativeFeedback: initialReversedNegativeFeedback,
+    } = reverseSupersededInteractionsBatch(
+      supersededByArticle,
+      operationId,
+      now,
+    );
+    let reversedNegativeFeedback = initialReversedNegativeFeedback;
 
     const changedItems = output.filter((change) => change.changed);
     const changedArticleIds = changedItems.map((change) => change.articleId);
@@ -1156,11 +1333,7 @@ export function applyArticleState(
         queuedAt: input.queuedAt,
         extraFeatureKeys: [...reversedFeatures],
         includeFeedSiblings: feedbackType !== 'read',
-        allowAutoHideReconcileUnhide:
-          reversedNegativeFeedback ||
-          feedbackType === 'thumbs_up' ||
-          feedbackType === 'boost' ||
-          feedbackType === 'save',
+        allowAutoHideReconcileUnhide: reversedNegativeFeedback,
         wakePoller: false,
       });
       shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
@@ -1213,12 +1386,6 @@ export function applyArticleState(
           ) {
             patchActions.push('thumbs_up', 'boost');
           }
-          if (
-            patchActions.includes('hide') ||
-            patchActions.includes('reject')
-          ) {
-            reversedNegativeFeedback = true;
-          }
           if (patchActions.length > 0) {
             patchSuperseded.set(change.articleId, patchActions);
           }
@@ -1228,6 +1395,7 @@ export function applyArticleState(
           operationId,
           now,
         );
+        reversedNegativeFeedback ||= patchReversal.reversedNegativeFeedback;
         for (const key of patchReversal.reversedFeatures) {
           reversedFeatures.add(key);
         }
@@ -1280,8 +1448,7 @@ export function applyArticleState(
               extraFeatureKeys: [...reversedFeatures],
               includeFeedSiblings:
                 fbType !== 'read' || hasExplicitPatchMutation,
-              allowAutoHideReconcileUnhide:
-                reversedNegativeFeedback || fbType === 'save',
+              allowAutoHideReconcileUnhide: reversedNegativeFeedback,
               wakePoller: false,
             });
             shouldWakePoller ||= refresh.enabledArticleIds.length > 0;

@@ -54,8 +54,8 @@ function parseRevision(value: string | null | undefined): number {
   return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
 }
 
-export function getRankingFeedbackRevision(): number {
-  const row = getDb()
+export function getRankingFeedbackRevision(db = getDb()): number {
+  const row = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(FEEDBACK_REVISION_SETTING) as { value: string | null } | undefined;
   return parseRevision(row?.value);
@@ -339,7 +339,7 @@ function queueAndRefreshTargetScores(
   }
 
   const evalSet = options.evaluateAutoHideIds;
-  let newlyAutoHiddenIds: string[] = [];
+  let autoHiddenSet = new Set<string>();
   if (evalSet && evalSet.size > 0) {
     const scoreOnlyIds: string[] = [];
     const modelEvalIds: string[] = [];
@@ -351,13 +351,13 @@ function queueAndRefreshTargetScores(
       updateHeuristicScores(scoreOnlyIds);
     }
     if (modelEvalIds.length > 0) {
-      newlyAutoHiddenIds = applyPreferenceModelToArticles(modelEvalIds);
+      autoHiddenSet = applyPreferenceModelToArticles(modelEvalIds);
     }
   } else {
     updateHeuristicScores(targetIds);
   }
 
-  const autoHiddenSet = new Set(newlyAutoHiddenIds);
+  const newlyAutoHiddenIds = [...autoHiddenSet];
   const activeEnabledIds = autoHiddenSet.size
     ? enabledIds.filter((id) => !autoHiddenSet.has(id))
     : enabledIds;
@@ -462,6 +462,7 @@ function refreshCohortTargets(input: {
   includeFeedSiblings: boolean;
   preserveHiddenArticleIds?: Iterable<string>;
   allowAutoHideReconcileUnhide?: boolean;
+  allowAutoHideTargets?: boolean;
   revision: number;
   now: number;
   wakePoller?: boolean;
@@ -487,9 +488,10 @@ function refreshCohortTargets(input: {
       ...input.articleIds,
       ...reconciled.unhiddenArticleIds,
     ]);
-    const evaluateAutoHideIds = new Set(
-      targetIds.filter((id) => !skipAutoHideSet.has(id)),
-    );
+    const evaluateAutoHideIds =
+      input.allowAutoHideTargets === false
+        ? new Set<string>()
+        : new Set(targetIds.filter((id) => !skipAutoHideSet.has(id)));
     const enabledIds = getExistingIds(targetIds, true);
     const { activeEnabledIds } = queueAndRefreshTargetScores(
       targetIds,
@@ -523,6 +525,7 @@ function runRankingCohortWorkflow(
     includeFeedSiblings: boolean;
     preserveHiddenArticleIds?: Iterable<string>;
     allowAutoHideReconcileUnhide?: boolean;
+    allowAutoHideTargets?: boolean;
     revision?: number;
   },
 ): RankingCohortResult {
@@ -561,6 +564,7 @@ function runRankingCohortWorkflow(
     includeFeedSiblings: prepared.includeFeedSiblings,
     preserveHiddenArticleIds: prepared.preserveHiddenArticleIds,
     allowAutoHideReconcileUnhide: prepared.allowAutoHideReconcileUnhide,
+    allowAutoHideTargets: prepared.allowAutoHideTargets,
     revision,
     now,
     wakePoller: options.wakePoller,
@@ -648,11 +652,9 @@ export function refreshRankingAfterFeedback(input: {
       includeFeedSiblings:
         input.includeFeedSiblings ??
         (input.type !== 'read' && input.type !== 'open'),
-      allowAutoHideReconcileUnhide:
-        input.allowAutoHideReconcileUnhide ??
-        (input.type === 'thumbs_up' ||
-          input.type === 'boost' ||
-          input.type === 'save'),
+      allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide ?? false,
+      allowAutoHideTargets:
+        input.type === 'thumbs_down' || input.type === 'hide',
       revision,
     };
   });
@@ -678,6 +680,7 @@ export function refreshRankingAfterReversal(input: {
       includeFeedSiblings: input.includeFeedSiblings ?? true,
       preserveHiddenArticleIds: input.preserveHiddenArticleIds,
       allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide ?? true,
+      allowAutoHideTargets: changedFeatureKeys.length > 0,
     };
   });
 }

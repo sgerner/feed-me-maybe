@@ -10,8 +10,6 @@ export const SWIPE_ACTION_THRESHOLD = 60;
 export const SWIPE_LONG_LEFT_THRESHOLD = 140;
 export const MAX_SWIPE_OFFSET = 180;
 export const SWIPE_DAMPING = 0.8;
-export const DEFAULT_OVERFLOW_MENU_HEIGHT = 160;
-export const OVERFLOW_MENU_MARGIN = 8;
 export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 
 export type CardSwipeDirection =
@@ -34,16 +32,6 @@ export type CardSwipeIndicator =
       willUnsave: false;
       opacity: number;
     };
-
-export type OverflowMenuPlacementInput = {
-  triggerTop: number;
-  triggerBottom: number;
-  menuHeight: number;
-  containerTop?: number;
-  containerBottom: number;
-  obstructionTop?: number | null;
-  margin?: number;
-};
 
 export type OverflowMenuSummaryLike = {
   isConnected?: boolean;
@@ -76,42 +64,6 @@ export type CloseOpenOverflowMenusOptions = {
   focusScrollGuardMs?: number;
   restoreFocusSummary?: boolean;
 };
-
-export function shouldFlipOverflowMenu(
-  input: OverflowMenuPlacementInput,
-): boolean {
-  const effectiveTop = Math.max(0, input.containerTop ?? 0);
-  const fullBottom = input.containerBottom;
-  const effectiveBottom =
-    input.obstructionTop != null && input.obstructionTop > effectiveTop
-      ? Math.min(fullBottom, input.obstructionTop)
-      : fullBottom;
-  const resolvedMenuHeight =
-    input.menuHeight > 0 ? input.menuHeight : DEFAULT_OVERFLOW_MENU_HEIGHT;
-  const margin = input.margin ?? OVERFLOW_MENU_MARGIN;
-  const requiredSpace = resolvedMenuHeight + margin;
-
-  const spaceAbove = input.triggerTop - effectiveTop;
-  const unobstructedSpaceBelow = effectiveBottom - input.triggerBottom;
-  const fullSpaceBelow = fullBottom - input.triggerBottom;
-
-  if (spaceAbove >= requiredSpace) {
-    return false;
-  }
-
-  if (unobstructedSpaceBelow >= requiredSpace) {
-    return true;
-  }
-
-  if (fullSpaceBelow >= requiredSpace) {
-    return true;
-  }
-
-  const isTightContainer = effectiveBottom - effectiveTop < requiredSpace * 2;
-  return (
-    (isTightContainer ? fullSpaceBelow : unobstructedSpaceBelow) > spaceAbove
-  );
-}
 
 export function isWithinOverflowFocusScrollGuard(options: {
   focusScrollGuardArmedAt?: number | null;
@@ -179,7 +131,6 @@ function restoreMenuSummaryFocus(menu: OverflowMenuElementLike): void {
     summary.focus({ preventScroll: true });
   }
 }
-
 export function closeOpenOverflowMenus(
   root: OverflowMenuRootLike | null | undefined,
   options: CloseOpenOverflowMenusOptions = {},
