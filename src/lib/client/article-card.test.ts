@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createOverflowMenuDismissalGuard,
+  DEFAULT_OVERFLOW_MENU_GAP_PX,
   getThumbnailKey,
   hasSelectedText,
   isBrokenThumbnailElement,
@@ -382,7 +383,7 @@ describe('createOverflowMenuDismissalGuard', () => {
   });
 });
 
-describe('resolveOverflowMenuPlacement', () => {
+describe('resolveOverflowMenuPlacement and resolveOverflowMenuLayout', () => {
   it('keeps bottom-full ("up") when #main-content top clearance fits the menu', () => {
     expect(
       resolveOverflowMenuPlacement({
@@ -395,9 +396,24 @@ describe('resolveOverflowMenuPlacement', () => {
         mobileNavHeight: 64,
       }),
     ).toBe('up');
+
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 220,
+        triggerBottom: 260,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 844,
+        viewportHeight: 844,
+        mobileNavHeight: 64,
+      }),
+    ).toEqual({
+      placement: 'up',
+      maxHeight: 156,
+    });
   });
 
-  it('flips to top-full ("down") when clipped by #main-content top edge', () => {
+  it('flips to top-full ("down") when clipped by #main-content top edge even if viewport top would fit', () => {
     expect(
       resolveOverflowMenuPlacement({
         triggerTop: 150,
@@ -409,9 +425,40 @@ describe('resolveOverflowMenuPlacement', () => {
         mobileNavHeight: 64,
       }),
     ).toBe('down');
+
+    // triggerTop (180) >= 160 would fit against viewport top (0), so containerTop (56) drives the flip.
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 180,
+        triggerBottom: 220,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 844,
+        viewportHeight: 844,
+        mobileNavHeight: 64,
+      }),
+    ).toEqual({
+      placement: 'down',
+      maxHeight: 616,
+    });
   });
 
   it('subtracts .mobile-core-nav height from bottom clearance so menus stay above mobile nav', () => {
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 720,
+        triggerBottom: 760,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 844,
+        viewportHeight: 844,
+        mobileNavHeight: 64,
+      }),
+    ).toEqual({
+      placement: 'up',
+      maxHeight: 656,
+    });
+
     // Without subtracting mobileNavHeight (64), bottom clearance would be 150 > topClearance (130),
     // which would overlap .mobile-core-nav. With mobileNavHeight subtracted, bottomClearance is 86 < 130.
     expect(
@@ -425,6 +472,99 @@ describe('resolveOverflowMenuPlacement', () => {
         mobileNavHeight: 64,
       }),
     ).toBe('up');
+  });
+
+  it('clamps negative bounds and non-positive menu heights, applies default and custom gaps, and breaks tight-viewport ties', () => {
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 100 + DEFAULT_OVERFLOW_MENU_GAP_PX - 1,
+        triggerBottom: 147,
+        menuHeight: 100,
+        containerTop: -24,
+        viewportHeight: 800,
+      }),
+    ).toBe('down');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 100 + DEFAULT_OVERFLOW_MENU_GAP_PX,
+        triggerBottom: 148,
+        menuHeight: 100,
+        containerTop: -24,
+        viewportHeight: 800,
+      }),
+    ).toBe('up');
+
+    // Non-positive menuHeight and mobileNavHeight clamp cleanly at 0.
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: DEFAULT_OVERFLOW_MENU_GAP_PX - 1,
+        triggerBottom: 47,
+        menuHeight: 0,
+        containerTop: -24,
+        viewportHeight: 800,
+        mobileNavHeight: 0,
+      }),
+    ).toBe('down');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: DEFAULT_OVERFLOW_MENU_GAP_PX,
+        triggerBottom: 48,
+        menuHeight: -10,
+        containerTop: -24,
+        viewportHeight: 800,
+        mobileNavHeight: -20,
+      }),
+    ).toBe('up');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 111,
+        triggerBottom: 151,
+        menuHeight: 100,
+        viewportHeight: 600,
+        gap: 12,
+      }),
+    ).toBe('down');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 112,
+        triggerBottom: 152,
+        menuHeight: 100,
+        viewportHeight: 600,
+        gap: 12,
+      }),
+    ).toBe('up');
+
+    // Tight viewport where neither side fits: chooses "down" only when bottom clearance > topClearance
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 120,
+        triggerBottom: 160,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 300,
+        viewportHeight: 300,
+        mobileNavHeight: 64,
+      }),
+    ).toBe('down');
+
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 170,
+        triggerBottom: 210,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 300,
+        viewportHeight: 300,
+        mobileNavHeight: 64,
+      }),
+    ).toEqual({
+      placement: 'up',
+      maxHeight: 106,
+    });
   });
 
   it('uses full <main> bounds and computes unclipped maxHeight across 360px-375px landscape viewports', () => {
