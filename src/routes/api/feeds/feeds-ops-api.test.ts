@@ -1693,4 +1693,165 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('requires explicit reauthorization after a cross-origin permanent redirect while preserving masked settings and excluding secrets from OPML export', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET: listFeeds } = await import('./+server');
+    const { GET: getFeed, PATCH } = await import('./[id]/+server');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { exportOpml } = await import('#lib/server/opml.ts');
+    const { buildBasicAuthorizationHeader, protectFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.exec(`
+      ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT;
+      ALTER TABLE feeds ADD COLUMN last_http_status INTEGER;
+      ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT;
+    `);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-reauth-redirect',
+      'https://old-members.example.com/private.xml',
+      'Members Dispatch',
+      'member-old',
+      protectFeedSecret('old-secret-password'),
+      protectFeedSecret('sid=old-secret-cookie'),
+      'MembersReader/1.0',
+      now,
+      now,
+    );
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 401,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://new-members.example.org/private.xml',
+      error: 'HTTP error 401',
+    });
+
+    const suspended = await ingestFeed({ feedId: 'feed-reauth-redirect' });
+    expect(suspended).toMatchObject({
+      success: false,
+      permanentFailure: true,
+      error:
+        'Feed permanently redirects to a new origin (https://new-members.example.org/private.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+    });
+
+    // Masked settings remain intact on both GET /api/feeds/[id] and GET /api/feeds
+    const singleGetRes = await getFeed(
+      requestEvent('GET', undefined, { id: 'feed-reauth-redirect' }),
+    );
+    expect(singleGetRes.status).toBe(200);
+    const singleGetBody = await singleGetRes.json();
+    expect(singleGetBody.feed).toMatchObject({
+      id: 'feed-reauth-redirect',
+      url: 'https://old-members.example.com/private.xml',
+      auth_username: 'member-old',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'MembersReader/1.0',
+      poll_suspended_reason: 'auth_redirect',
+      last_http_status: 401,
+    });
+    expect(singleGetBody.feed.auth_password).toBeUndefined();
+    expect(singleGetBody.feed.cookie_header).toBeUndefined();
+
+    const listRes = await listFeeds(requestEvent('GET'));
+    const listBody = await listRes.json();
+    const listedFeed = listBody.feeds.find(
+      (f: { id: string }) => f.id === 'feed-reauth-redirect',
+    );
+    expect(listedFeed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+    });
+    expect(listedFeed.auth_password).toBeUndefined();
+    expect(listedFeed.cookie_header).toBeUndefined();
+
+    // OPML export excludes all sensitive credentials while preserving safe User-Agent
+    const opmlXml = exportOpml();
+    expect(opmlXml).toContain(
+      'xmlUrl="https://old-members.example.com/private.xml"',
+    );
+    expect(opmlXml).toContain('fmmUserAgent="MembersReader/1.0"');
+    expect(opmlXml).not.toContain('member-old');
+    expect(opmlXml).not.toContain('old-secret-password');
+    expect(opmlXml).not.toContain('old-secret-cookie');
+    expect(opmlXml).not.toContain('CURLOPT_COOKIE');
+
+    // Updating URL to the new origin WITHOUT re-entering credentials never forwards old-origin secrets
+    const seenPatchOpts: Array<Record<string, unknown>> = [];
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (_url, opts) => {
+      seenPatchOpts.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        success: false,
+        items: [],
+        httpStatus: 401,
+        error: 'HTTP error 401',
+      };
+    });
+    const unauthPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://new-members.example.org/private.xml' },
+        { id: 'feed-reauth-redirect' },
+      ),
+    );
+    expect(unauthPatchRes.status).toBe(422);
+    expect(seenPatchOpts[0]?.authorization).toBeUndefined();
+    expect(seenPatchOpts[0]?.cookie).toBeUndefined();
+
+    // Explicitly re-entering credentials for the new origin authorizes forwarding, clears suspension, and preserves masked settings
+    seenPatchOpts.length = 0;
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (_url, opts) => {
+      seenPatchOpts.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        success: true,
+        subscriptionUrl: 'https://new-members.example.org/private.xml',
+        title: 'Members Dispatch v2',
+        items: [],
+      };
+    });
+    const reauthPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://new-members.example.org/private.xml',
+          auth_username: 'member-new',
+          auth_password: 'new-secret-password',
+          cookie_header: 'sid=new-secret-cookie',
+        },
+        { id: 'feed-reauth-redirect' },
+      ),
+    );
+    expect(reauthPatchRes.status).toBe(200);
+    expect(seenPatchOpts[0]).toMatchObject({
+      authorization: buildBasicAuthorizationHeader(
+        'member-new',
+        'new-secret-password',
+      ),
+      cookie: 'sid=new-secret-cookie',
+      userAgent: 'MembersReader/1.0',
+    });
+
+    const reauthBody = await reauthPatchRes.json();
+    expect(reauthBody.feed).toMatchObject({
+      url: 'https://new-members.example.org/private.xml',
+      auth_username: 'member-new',
+      has_auth_password: true,
+      has_cookie_header: true,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      redirected_from_url: null,
+    });
+    expect(reauthBody.feed.auth_password).toBeUndefined();
+    expect(reauthBody.feed.cookie_header).toBeUndefined();
+  });
 });

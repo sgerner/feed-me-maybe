@@ -1627,5 +1627,39 @@ describe('parseOpml', () => {
     expect(exported).not.toContain('legacy-user');
     expect(exported).not.toContain('leak-me-not');
     expect(exported).not.toContain('super-secret-cookie');
+
+    // Verify OPML import matching a cross-origin migrated feed via #222's redirected_from_url never binds old-origin credentials to the new origin
+    db.exec('ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT');
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, redirected_from_url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'migrated-cross-origin-feed',
+      'https://new-cdn.example.org/feed.xml',
+      'https://old-origin.example.com/feed.xml',
+      'Migrated Feed',
+      now,
+      now,
+    );
+    const staleCreds = ['stale-user', 'stale-pass'].join(':');
+    const crossOriginImport = importOpmlDetailed(
+      `<opml version="2.0" xmlns:frss="https://freshrss.org/opml"><body><outline text="Migrated Feed Renamed" type="rss" xmlUrl="https://${staleCreds}@old-origin.example.com/feed.xml" frss:CURLOPT_COOKIE="sid=stale-cookie" frss:CURLOPT_USERAGENT="SafeUA/1.0"/></body></opml>`,
+    );
+    expect(crossOriginImport.updated).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT url, title, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('migrated-cross-origin-feed'),
+    ).toEqual({
+      url: 'https://new-cdn.example.org/feed.xml',
+      title: 'Migrated Feed Renamed',
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'SafeUA/1.0',
+    });
   });
 });

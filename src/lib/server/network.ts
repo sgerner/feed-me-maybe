@@ -398,8 +398,16 @@ export type SafeFetchOptions = {
   allowedContentTypes?: readonly string[];
 };
 
-function stripSensitiveOutboundHeaders(init: RequestInit): RequestInit {
+function stripSensitiveAuthHeaders(init: RequestInit): RequestInit {
+  if (!init.headers) return init;
   const headers = new Headers(init.headers);
+  if (
+    !headers.has('authorization') &&
+    !headers.has('cookie') &&
+    !headers.has('proxy-authorization')
+  ) {
+    return init;
+  }
   headers.delete('authorization');
   headers.delete('cookie');
   headers.delete('proxy-authorization');
@@ -420,22 +428,25 @@ export async function fetchSafe(
   const proxyUrl = options.proxyBaseUrl
     ? validatePublicUrl(options.proxyBaseUrl)
     : undefined;
-  const proxy = proxyUrl?.href;
   let requestInit =
-    proxyUrl && proxyUrl.origin !== target.url.origin && init.headers
-      ? stripSensitiveOutboundHeaders(init)
+    proxyUrl && proxyUrl.origin !== target.url.origin
+      ? stripSensitiveAuthHeaders(init)
       : init;
   let allPermanentRedirects = true;
 
   for (let redirectCount = 0; ; redirectCount += 1) {
-    const request = proxy
+    const request = proxyUrl
       ? await resolvePublicNetworkUrl(
-          buildProxyRequestUrl(proxy, target.url.href),
+          buildProxyRequestUrl(proxyUrl.href, target.url.href),
         )
       : target;
+    const effectiveInit =
+      request.url.origin !== target.url.origin
+        ? stripSensitiveAuthHeaders(requestInit)
+        : requestInit;
     const response = await fetchPinned(
       request.url,
-      requestInit,
+      effectiveInit,
       request.addresses,
     );
 
@@ -458,7 +469,7 @@ export async function fetchSafe(
         new URL(location, target.url),
       );
       if (target.url.origin !== nextTarget.url.origin) {
-        requestInit = stripSensitiveOutboundHeaders(requestInit);
+        requestInit = stripSensitiveAuthHeaders(requestInit);
       }
       target = nextTarget;
       continue;

@@ -280,12 +280,13 @@ describe('feed management', () => {
     try {
       const { discoverAndValidateFeedSource } =
         await import('./feed-management');
+      const basicHeader = `Basic ${Buffer.from(['user', 'pass'].join(':')).toString('base64')}`;
 
       // Sensitive Authorization header skips proxy fallback (only 1 direct call)
       const withAuth = await discoverAndValidateFeedSource({
         url: 'https://members.example.com/feed.xml',
         proxyBaseUrl: 'https://proxy.example.workers.dev',
-        authorization: 'Basic dXNlcjpwYXNz',
+        authorization: basicHeader,
         userAgent: 'CustomUA/1.0',
       });
       expect(withAuth.ok).toBe(false);
@@ -294,10 +295,29 @@ describe('feed management', () => {
         'https://members.example.com/feed.xml',
         expect.objectContaining({
           proxyBaseUrl: undefined,
-          authorization: 'Basic dXNlcjpwYXNz',
+          authorization: basicHeader,
           userAgent: 'CustomUA/1.0',
         }),
       );
+
+      // Cross-origin permanent redirect failing 401 after stripping credentials prompts explicit reauthorization
+      spy.mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 401,
+        permanentRedirect: true,
+        subscriptionUrl: 'https://new-origin.example.org/private.xml',
+        error: 'HTTP error 401',
+      });
+      const redirectedAuthFailure = await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        authorization: basicHeader,
+      });
+      expect(redirectedAuthFailure).toMatchObject({
+        ok: false,
+        error:
+          'Feed permanently redirects to a new origin (https://new-origin.example.org/private.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
 
       spy.mockClear();
 

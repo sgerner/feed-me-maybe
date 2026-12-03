@@ -23,6 +23,7 @@ import {
   parseRedditSourceMetadata,
   serializeRedditSourceMetadata,
 } from './feed-management';
+import { isSameFeedAuthScope } from './feed-preview';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { validatePublicUrl } from './network';
 import { wakePoller } from './poller';
@@ -856,6 +857,13 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
       }
     | { status: 'unchanged'; feedId: string; wakePoller: false };
 
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  const supportsRedirectedFromUrl = feedCols.has('redirected_from_url');
+
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
       if (outline.xmlUrl === undefined) continue;
@@ -907,7 +915,17 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
                 db
                   .prepare('SELECT id FROM feeds WHERE url = ?')
                   .get(storedUrl) as { id: string } | undefined
-              )?.id ?? null);
+              )?.id ??
+              (supportsRedirectedFromUrl
+                ? (
+                    db
+                      .prepare(
+                        'SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1',
+                      )
+                      .get(storedUrl) as { id: string } | undefined
+                  )?.id
+                : undefined) ??
+              null);
 
           const now = Date.now();
           if (existingId) {
@@ -1058,10 +1076,16 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               nextUserAgent = '';
             }
 
+            const sameOriginExistingScope = isSameFeedAuthScope(
+              existing.url,
+              storedUrl,
+            );
             const existingAuthUsername = existing.auth_username ?? '';
-            const nextAuthUsername = extractedCredentials.hadEmbeddedCredentials
-              ? usernameValidation.value
-              : existingAuthUsername;
+            const nextAuthUsername =
+              sameOriginExistingScope &&
+              extractedCredentials.hadEmbeddedCredentials
+                ? usernameValidation.value
+                : existingAuthUsername;
 
             const existingOpenMode = existing.open_mode ?? null;
             let nextOpenMode = existingOpenMode;
@@ -1144,6 +1168,7 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               values.push(nextAuthUsername);
             }
             if (
+              sameOriginExistingScope &&
               extractedCredentials.hadEmbeddedCredentials &&
               passwordValidation.value
             ) {
@@ -1152,6 +1177,7 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
               values.push(protectFeedSecret(passwordValidation.value));
             }
             if (
+              sameOriginExistingScope &&
               validatedCookie &&
               validatedCookie.valid &&
               validatedCookie.value

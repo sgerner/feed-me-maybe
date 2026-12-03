@@ -736,10 +736,20 @@ export async function discoverAndValidateFeedSource(input: {
     }
   }
   if (!result.success || !result.subscriptionUrl) {
+    const crossOriginAuthRedirectTarget =
+      hasSensitiveAuthHeaders &&
+      result.permanentRedirect === true &&
+      result.subscriptionUrl &&
+      !isSameHttpOrigin(result.subscriptionUrl, url) &&
+      (result.httpStatus === 401 || result.httpStatus === 403)
+        ? normalizeFeedUrl(result.subscriptionUrl)
+        : null;
     return {
       ok: false,
       sourceType: 'rss',
-      error: result.error || 'This URL did not return a readable feed',
+      error: crossOriginAuthRedirectTarget
+        ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirectTarget}); enter that URL directly to authorize credentials for the new origin.`
+        : result.error || 'This URL did not return a readable feed',
       useProxy,
       fetchResult: result,
     };

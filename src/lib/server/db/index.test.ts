@@ -753,12 +753,45 @@ describe('Database initialization', () => {
       expect(revealFeedSecret(storedAfterWrite.cookie_header)).toBe(
         'sid=upgraded-cookie',
       );
+      const { exportOpml } = await import('../opml');
       expect(redactFeedSecrets(storedAfterWrite)).toEqual({
         auth_username: 'upgraded-reader',
         has_auth_password: true,
         has_cookie_header: true,
         user_agent: 'UpgradedAgent/1.0',
       });
+
+      const exportedOpml = exportOpml();
+      expect(exportedOpml).toContain(
+        'xmlUrl="https://released.example.com/rss.xml"',
+      );
+      expect(exportedOpml).toContain('fmmUserAgent="UpgradedAgent/1.0"');
+      expect(exportedOpml).not.toContain('upgraded-reader');
+      expect(exportedOpml).not.toContain('upgraded-secret-password');
+      expect(exportedOpml).not.toContain('upgraded-cookie');
+      expect(exportedOpml).not.toContain('CURLOPT_COOKIE');
+
+      // Re-running initializeDatabase() on the already-upgraded v172 DB is idempotent and preserves encrypted values
+      closeDb();
+      initializeDatabase();
+      const reopenedDb = getDb();
+      expect(
+        reopenedDb
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172]);
+      const reopenedSecretRow = reopenedDb
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('released-feed-1') as Record<string, string>;
+      expect(revealFeedSecret(reopenedSecretRow.auth_password)).toBe(
+        'upgraded-secret-password',
+      );
+      expect(revealFeedSecret(reopenedSecretRow.cookie_header)).toBe(
+        'sid=upgraded-cookie',
+      );
     } finally {
       closeDb();
       if (previousDbUrl === undefined) {

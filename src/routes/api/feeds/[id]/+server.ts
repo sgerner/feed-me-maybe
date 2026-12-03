@@ -77,9 +77,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  const selectPollSuspended = feedCols.has('poll_suspended_reason')
+    ? ', poll_suspended_reason'
+    : '';
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins FROM feeds WHERE id = ?',
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins${selectPollSuspended} FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -96,6 +104,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         cookie_header: string | null;
         user_agent: string | null;
         poll_interval_mins: number | null;
+        poll_suspended_reason?: string | null;
       }
     | undefined;
   if (!existing) {
@@ -691,11 +700,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           'error_count = 0',
           'fetch_count_since_change = 0',
         );
+        if (feedCols.has('poll_suspended_reason')) {
+          updates.push('poll_suspended_reason = NULL');
+        }
+        if (feedCols.has('last_http_status')) {
+          updates.push('last_http_status = NULL');
+        }
+        if (feedCols.has('redirected_from_url')) {
+          updates.push('redirected_from_url = NULL');
+        }
         values.push(
           url,
           validatedUrlResult.etag || null,
           validatedUrlResult.lastModified || null,
         );
+      } else if (existing.poll_suspended_reason) {
+        reEnabled = true;
       }
     }
   }
@@ -767,6 +787,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       'last_error = NULL',
       "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
     );
+    if (feedCols.has('poll_suspended_reason')) {
+      updates.push('poll_suspended_reason = NULL');
+    }
+    if (feedCols.has('last_http_status')) {
+      updates.push('last_http_status = NULL');
+    }
   }
 
   if (updates.length === 0) {

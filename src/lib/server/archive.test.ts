@@ -1428,6 +1428,7 @@ describe('archive fetching safety and challenge detection', () => {
       },
     );
     vi.stubGlobal('fetch', fetchMock);
+    const memberAuthHeader = `Basic ${Buffer.from(['member', 'pass'].join(':')).toString('base64')}`;
 
     // 1. Same-origin publisher request sends Authorization, Cookie, and User-Agent directly (skipping proxy)
     const sameOrigin = await fetchPublisherArticle(
@@ -1435,7 +1436,7 @@ describe('archive fetching safety and challenge detection', () => {
       'https://proxy.example.workers.dev',
       undefined,
       {
-        authorization: 'Basic bWVtYmVyOnBhc3M=',
+        authorization: memberAuthHeader,
         cookie: 'tier=member',
         userAgent: 'CustomExtractor/1.0',
         feedOrigin: 'https://members.example.com',
@@ -1444,7 +1445,7 @@ describe('archive fetching safety and challenge detection', () => {
     expect(sameOrigin?.content).toContain('Subscriber exclusive paragraph one');
     expect(seenCalls[0]).toEqual({
       url: 'https://members.example.com/posts/1',
-      authorization: 'Basic bWVtYmVyOnBhc3M=',
+      authorization: memberAuthHeader,
       cookie: 'tier=member',
       userAgent: 'CustomExtractor/1.0',
     });
@@ -1456,7 +1457,7 @@ describe('archive fetching safety and challenge detection', () => {
       undefined,
       undefined,
       {
-        authorization: 'Basic bWVtYmVyOnBhc3M=',
+        authorization: memberAuthHeader,
         cookie: 'tier=member',
         userAgent: 'CustomExtractor/1.0',
         feedOrigin: 'https://members.example.com',
@@ -1476,7 +1477,7 @@ describe('archive fetching safety and challenge detection', () => {
       undefined,
       undefined,
       {
-        authorization: 'Basic bWVtYmVyOnBhc3M=',
+        authorization: memberAuthHeader,
         cookie: 'tier=member',
         userAgent: 'CustomExtractor/1.0',
         feedOrigin: 'https://members.example.com',
@@ -1485,7 +1486,7 @@ describe('archive fetching safety and challenge detection', () => {
     expect(seenCalls).toEqual([
       {
         url: 'https://members.example.com/redirect-out',
-        authorization: 'Basic bWVtYmVyOnBhc3M=',
+        authorization: memberAuthHeader,
         cookie: 'tier=member',
         userAgent: 'CustomExtractor/1.0',
       },

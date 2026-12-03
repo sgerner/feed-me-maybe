@@ -597,7 +597,7 @@
           normalizeDiscoveredToPreviewCandidate,
         );
         candidates = discoveredCandidates;
-        submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
+        submittedSiteUrl = submittedSiteUrl || targetUrls[0] || '';
         selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
         setBusy(false);
         await tick();

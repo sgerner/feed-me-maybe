@@ -1510,9 +1510,10 @@ describe('Feed Fetcher', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const { fetchFeed } = await import('./fetcher');
+    const basicHeader = `Basic ${Buffer.from(['user', 'pass'].join(':')).toString('base64')}`;
     const result = await fetchFeed('https://members.example.com/', {
       discover: true,
-      authorization: 'Basic dXNlcjpwYXNz',
+      authorization: basicHeader,
       cookie: 'sid=secret',
       userAgent: 'CustomUA/3.0',
     });
@@ -1525,7 +1526,7 @@ describe('Feed Fetcher', () => {
     );
     expect(sameOriginReq).toEqual({
       url: 'https://members.example.com/member-feed.xml',
-      authorization: 'Basic dXNlcjpwYXNz',
+      authorization: basicHeader,
       cookie: 'sid=secret',
       userAgent: 'CustomUA/3.0',
     });
@@ -2120,12 +2121,13 @@ describe('Feed Fetcher', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const { fetchFeed } = await import('./fetcher');
+    const memberAuthHeader = `Basic ${Buffer.from(['user', 'secret'].join(':')).toString('base64')}`;
 
     // 1. Same-origin redirect keeps Authorization + Cookie; subsequent cross-origin redirect drops both while keeping User-Agent
     const crossOriginResult = await fetchFeed(
       'https://members.example.com/feed.xml',
       {
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2139,13 +2141,13 @@ describe('Feed Fetcher', () => {
     expect(hopLog).toEqual([
       {
         url: 'https://members.example.com/feed.xml',
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
       {
         url: 'https://members.example.com/v2/feed.xml',
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2162,7 +2164,7 @@ describe('Feed Fetcher', () => {
     const purePermanentResult = await fetchFeed(
       'https://members.example.com/v2/feed.xml',
       {
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2176,7 +2178,7 @@ describe('Feed Fetcher', () => {
     expect(hopLog).toEqual([
       {
         url: 'https://members.example.com/v2/feed.xml',
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2193,7 +2195,7 @@ describe('Feed Fetcher', () => {
     const downgradeResult = await fetchFeed(
       'https://members.example.com/downgrade.xml',
       {
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2202,7 +2204,7 @@ describe('Feed Fetcher', () => {
     expect(hopLog).toEqual([
       {
         url: 'https://members.example.com/downgrade.xml',
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2220,7 +2222,7 @@ describe('Feed Fetcher', () => {
       'https://members.example.com/moved-site',
       {
         discover: true,
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
@@ -2232,7 +2234,7 @@ describe('Feed Fetcher', () => {
     expect(hopLog).toEqual([
       {
         url: 'https://members.example.com/moved-site',
-        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        authorization: memberAuthHeader,
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },

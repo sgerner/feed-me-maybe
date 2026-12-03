@@ -24,6 +24,7 @@ export type FeedFormat = 'rss' | 'atom' | 'json';
 
 export interface DiscoveredFeedLinkResult {
   url: string;
+  redirectedFromUrl?: string;
   linkTitle?: string;
   mimeType: string;
   format: FeedFormat;
@@ -1723,7 +1724,10 @@ export async function fetchFeed(
     }
 
     if (!response.ok) {
-      return buildHttpErrorFetchResult(response);
+      return {
+        ...(await buildHttpErrorFetchResult(response)),
+        ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+      };
     }
 
     const xml = await readResponseText(
