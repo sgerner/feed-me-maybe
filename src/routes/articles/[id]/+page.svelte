@@ -11,6 +11,8 @@
     createFocusGuard,
     focusContentElement,
     focusElement,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
@@ -2022,7 +2024,7 @@
         maxScrollTop: max,
       });
       beginProgrammaticScroll('auto', nextTop, main);
-      main.scrollTop = nextTop;
+      scrollElementTo(main, nextTop, 'auto');
       readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
       syncActiveHeading(main);
     }
@@ -2817,12 +2819,7 @@
     inactive: boolean,
     action: () => void,
   ): void {
-    if (
-      inactive ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
+    if (guardAriaDisabledClick(event, inactive)) {
       return;
     }
     action();
@@ -3075,6 +3072,9 @@
             runGuardedButtonClick(event, fetchFullTextInactive, () => {
               void loadFullText();
             })}
+          onkeydown={(event) => {
+            guardAriaDisabledKeydown(event, fetchFullTextInactive);
+          }}
         >
           {fetchingContent
             ? 'Fetching full text…'
@@ -3900,6 +3900,11 @@
             spec.onclick();
           }
         }}
+        onkeydown={spec.inactive !== undefined
+          ? (event) => {
+              guardAriaDisabledKeydown(event, Boolean(spec.inactive));
+            }
+          : undefined}
         aria-label={spec.ariaLabel}
         title={spec.title}
       >
@@ -4275,6 +4280,12 @@
                     void interact('thumbs_down');
                   },
                 )}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(
+                  event,
+                  Boolean(pendingAction) || reactionsLocked,
+                );
+              }}
               aria-label="Dislike and hide article"
               title="Dislike and hide"
             >
@@ -4574,6 +4585,9 @@
                 closeReaderMore();
                 void interact('hide');
               })}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, Boolean(pendingAction));
+            }}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >

@@ -958,8 +958,11 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       url: 'https://example.com/post',
       content:
         '<p><a id="toc-link" href="#deep-section">Jump to deep section</a></p>' +
+        '<p><a id="fig-link" href="#fig-note">Jump to figure note</a></p>' +
         '<details id="closed-wrap"><summary>Expandable</summary>' +
-        '<h2 id="deep-section">Deep Section</h2><p>Body</p></details>',
+        '<h2 id="deep-section">Deep Section</h2><p>Body</p></details>' +
+        '<details id="closed-fig"><summary>Figures</summary>' +
+        '<p><a name="fig-note">Figure 2 annotation</a></p></details>',
       summary: '',
       read: true,
       saved: false,
@@ -977,7 +980,28 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     const tocLink = dialog.querySelector(
       '#user-content-toc-link',
     ) as HTMLAnchorElement;
+    const figLink = dialog.querySelector(
+      '#user-content-fig-link',
+    ) as HTMLAnchorElement;
+    const closedFigDetails = dialog.querySelector(
+      '#user-content-closed-fig',
+    ) as HTMLDetailsElement;
+    const namedFigAnchor = dialog.querySelector(
+      '#user-content-fig-note',
+    ) as HTMLElement;
     expect(closedDetails.hasAttribute('open')).toBe(false);
+    expect(closedFigDetails.hasAttribute('open')).toBe(false);
+    expect(namedFigAnchor.hasAttribute('href')).toBe(false);
+
+    // Clicking a linkless <a name> target inside cachedReader is ignored via a[href]
+    namedFigAnchor.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    expect(dialogScrollTo).not.toHaveBeenCalled();
 
     headingTarget.getBoundingClientRect = () =>
       ({ top: 380, bottom: 420, height: 40 }) as DOMRect;
@@ -996,5 +1020,37 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       behavior: 'smooth',
     });
     expect(env.document.activeElement).toBe(headingTarget);
+
+    // Jumping to a linkless <a name> target under prefers-reduced-motion: reduce expands <details>, sets tabindex="-1", scrolls with 'auto', and syncs scrollTop
+    dialogScrollTo.mockClear();
+    dialog.scrollTop = 100;
+    const prevMatchMedia = env.window.matchMedia;
+    env.window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      media: '(prefers-reduced-motion: reduce)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    namedFigAnchor.getBoundingClientRect = () =>
+      ({ top: 520, bottom: 550, height: 30 }) as DOMRect;
+
+    figLink.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    env.window.matchMedia = prevMatchMedia;
+
+    expect(closedFigDetails.hasAttribute('open')).toBe(true);
+    expect(namedFigAnchor.getAttribute('tabindex')).toBe('-1');
+    // nextTop = 100 + (520 - 20) - (52 + 12) = 536
+    expect(dialogScrollTo).toHaveBeenCalledWith({
+      top: 536,
+      behavior: 'auto',
+    });
+    expect(dialog.scrollTop).toBe(536);
+    expect(env.document.activeElement).toBe(namedFigAnchor);
   });
 });

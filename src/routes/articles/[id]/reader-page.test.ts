@@ -726,7 +726,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     });
 
     writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
-  });
+  }, 30_000);
 
   afterEach(async () => {
     while (cleanupFns.length > 0) {
@@ -929,6 +929,8 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       flushUi,
       dispatchPrimaryClick,
       triggerShortcut,
+      triggerEscape: (event: KeyboardEvent) =>
+        registeredViewHandler?.onEscape?.(event) ?? false,
       setPageData: reactiveState.setData,
       unmountPage,
       getToasts: clientBundle.getToasts,
@@ -2209,5 +2211,217 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         t.message.includes('Full article text is already loaded'),
       ),
     ).toBe(true);
+  });
+
+  it('preserves fragment return pill, lightbox focus restore across <a name> zoom buttons and linked images, active TTS comfort band, and aria-disabled keydown guards on the combined head', async () => {
+    const {
+      target,
+      document,
+      Event,
+      MouseEvent,
+      mainEl,
+      dispatchPrimaryClick,
+      triggerEscape,
+      flushUi,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="overview">Overview</h2>',
+        '<p>Lead paragraph with <a href="#fig-1">Jump to Figure 1</a> inline anchor.</p>',
+        '<details id="fig-details"><summary>Figure Appendix</summary>',
+        '<p><a name="fig-1"><picture><source srcset="/img/fig-1-1280.webp 1280w" type="image/webp"><img src="/img/fig-1.png" alt="Figure 1"></picture></a></p>',
+        '<p>Spoken appendix commentary beneath Figure 1.</p>',
+        '</details>',
+        '<p><a href="https://example.com/interactive"><img src="/img/dashboard.png" alt="Interactive Dashboard"></a></p>',
+      ].join(''),
+    });
+
+    const jumpLink = target.querySelector(
+      'a[href="#user-content-fig-1"]',
+    ) as HTMLAnchorElement;
+    const figDetails = target.querySelector(
+      '#user-content-fig-details',
+    ) as HTMLDetailsElement;
+    const namedAnchor = target.querySelector(
+      '#user-content-fig-1',
+    ) as HTMLElement;
+    const linkedImageAnchor = target.querySelector(
+      'a[data-image-link="true"]',
+    ) as HTMLAnchorElement;
+
+    expect(jumpLink).not.toBeNull();
+    expect(figDetails.open).toBe(false);
+    expect(namedAnchor.hasAttribute('href')).toBe(false);
+    expect(namedAnchor.hasAttribute('data-image-link')).toBe(false);
+
+    const zoomButton = namedAnchor.querySelector(
+      'button[aria-label="Enlarge image: Figure 1"]',
+    ) as HTMLButtonElement;
+    expect(zoomButton).not.toBeNull();
+
+    // Position reader at scrollTop = 260, with #user-content-fig-1 further down
+    const proseEl = target.querySelector('.prose') as HTMLElement;
+    mainEl!.scrollTop = 260;
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+    proseEl.getBoundingClientRect = () =>
+      ({
+        top: 120 - mainEl!.scrollTop,
+        bottom: 1920 - mainEl!.scrollTop,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 1800,
+        x: 0,
+        y: 120 - mainEl!.scrollTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    attachRect(namedAnchor, { top: 640, height: 180, bottom: 820 });
+
+    // 1. Click #fragment link -> opens closed <details>, scrolls via shared helper, focuses linkless <a id="user-content-fig-1">, and shows Back to reading pill
+    jumpLink.focus();
+    dispatchPrimaryClick(jumpLink);
+    await flushUi();
+
+    expect(figDetails.open).toBe(true);
+    expect(namedAnchor.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(namedAnchor);
+    // 260 + (640 - 0) - 40 = 860
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 860,
+      behavior: 'smooth',
+    });
+
+    const returnPill = target.querySelector(
+      '[data-reader-return-pill]',
+    ) as HTMLElement;
+    expect(returnPill).not.toBeNull();
+    expect(returnPill.textContent).toContain('Back to reading');
+
+    // 2. Start TTS while mobile status strip + action bar are visible -> comfort band clears stacked strip, and Enter/Space on aria-disabled boundary button are guarded
+    const statusStrip = document.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    attachRect(statusStrip, { top: 650, height: 44, bottom: 694 });
+    document.body.appendChild(statusStrip);
+
+    const actionBar = target.querySelector('.reader-action-bar') as HTMLElement;
+    attachRect(actionBar, { top: 702, height: 86, bottom: 788 });
+
+    const commentaryBlock = Array.from(target.querySelectorAll('p')).find((p) =>
+      p.textContent?.includes('Spoken appendix commentary'),
+    ) as HTMLElement;
+    // Bottom 645 > statusStrip.top - 16 (634) -> must scroll to clear mobile-status-strip
+    attachRect(commentaryBlock, { top: 580, height: 65, bottom: 645 });
+
+    mainEl!.scrollTo.mockClear();
+    const readAloudBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    readAloudBtn.click();
+    await flushUi();
+
+    const nextSpeechBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    while (commentaryBlock.getAttribute('data-tts-active') !== 'true') {
+      nextSpeechBtn.click();
+      await flushUi();
+    }
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+
+    // At the final spoken block, Next spoken block is aria-disabled="true" and blocks Enter/Space keydown
+    expect(nextSpeechBtn.getAttribute('aria-disabled')).toBe('true');
+    const enterKeyEv = Object.assign(
+      new Event('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      { key: 'Enter' },
+    ) as unknown as KeyboardEvent;
+    nextSpeechBtn.dispatchEvent(enterKeyEv);
+    expect(enterKeyEv.defaultPrevented).toBe(true);
+
+    // 3. Open lightbox from zoom button inside <a name="fig-1"> -> preserves return pill & active speech, traps Escape, and restores focus to zoomButton
+    zoomButton.focus();
+    zoomButton.click();
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).not.toBeNull();
+    // Return pill hides while modal lightbox is open, then reappears once lightbox closes
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(commentaryBlock.getAttribute('data-tts-active')).toBe('true');
+
+    // View-level Escape returns false while lightbox is open, and document Escape closes lightbox + restores focus to zoomButton
+    const escapeEv = Object.assign(
+      new Event('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      { key: 'Escape' },
+    ) as unknown as KeyboardEvent;
+    expect(triggerEscape(escapeEv)).toBe(false);
+    document.dispatchEvent(escapeEv);
+    await flushUi();
+
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+    expect(document.activeElement).toBe(zoomButton);
+
+    // Reopen zoomButton and dismiss via backdrop click -> restores focus to zoomButton
+    zoomButton.click();
+    await flushUi();
+    const backdrop = target.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    backdrop.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(zoomButton);
+
+    // Open lightbox from standalone linked image <a data-image-link="true"> and close via Close button -> restores focus to linkedImageAnchor
+    linkedImageAnchor.focus();
+    dispatchPrimaryClick(linkedImageAnchor);
+    await flushUi();
+    const closeViewerBtn = target.querySelector(
+      'button[aria-label="Close image viewer"]',
+    ) as HTMLButtonElement;
+    expect(closeViewerBtn).not.toBeNull();
+    closeViewerBtn.focus();
+    closeViewerBtn.click();
+    await flushUi();
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(linkedImageAnchor);
+
+    // 4. Return pill remained intact throughout lightbox interactions; clicking Back to reading restores origin scrollTop via scrollElementTo('auto') and focuses jumpLink
+    const backToReadingBtn = Array.from(
+      target.querySelectorAll<HTMLButtonElement>(
+        '[data-reader-return-pill] button',
+      ),
+    ).find((b) => b.textContent?.includes('Back to reading'))!;
+    expect(backToReadingBtn).toBeDefined();
+
+    mainEl!.scrollTo.mockClear();
+    backToReadingBtn.focus();
+    backToReadingBtn.click();
+    await flushUi();
+
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 260,
+      behavior: 'auto',
+    });
+    expect(mainEl!.scrollTop).toBe(260);
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(document.activeElement).toBe(jumpLink);
+
+    statusStrip.remove();
   });
 });
