@@ -37,19 +37,8 @@ function parseSingleRetryAt(
 
   if (/^\d+(?:\.\d+)?$/.test(part)) {
     const numeric = Number(part);
-    if (!Number.isFinite(numeric) || numeric < 0) return undefined;
-    if (numeric >= UNIX_EPOCH_MS_THRESHOLD) {
-      const epochMs = Math.round(numeric);
-      if (epochMs < now) return undefined;
-      return Math.min(epochMs, maxRetryAt);
-    }
-    if (numeric >= UNIX_EPOCH_SECONDS_THRESHOLD) {
-      const epochMs = Math.round(numeric * 1000);
-      if (epochMs < now) return undefined;
-      return Math.min(epochMs, maxRetryAt);
-    }
-    const targetMs = now + Math.round(numeric * 1000);
-    return Math.min(targetMs, maxRetryAt);
+    if (numeric < 0) return undefined;
+    return now + Math.min(Math.round(numeric * 1000), maxRetryAt - now);
   }
 
   if (!DATE_LIKE_RETRY_AFTER.test(part)) return undefined;
