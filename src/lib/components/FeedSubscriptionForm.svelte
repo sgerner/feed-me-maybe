@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    FEED_DISCOVERY_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     formatDisplaySiteUrl,
@@ -11,8 +14,19 @@
     type FeedPreviewFormat,
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
 
-  export type DiscoveredCandidateOption = FeedPreviewCandidate;
+  export type DiscoveredCandidateOption = {
+    url: string;
+    title: string;
+    type?: FeedPreviewFormat;
+    format?: FeedPreviewFormat;
+    mimeType?: string;
+    siteUrl?: string;
+    description?: string;
+    hasStreamTitle?: boolean;
+    alreadySubscribed?: boolean;
+  };
 
   export type FeedSubscriptionSuccessMeta = {
     feeds: Array<Record<string, unknown>>;
@@ -81,6 +95,7 @@
   let cssSelector = $state(untrack(() => initialCssSelector));
   let loading = $state(false);
   let feedError = $state('');
+  let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
   let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
@@ -92,13 +107,24 @@
   let sessionAddedCount = $state(0);
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let previewContainerEl = $state<HTMLElement | null>(null);
+  let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
+  let unmounted = false;
+  let activePreviewController: AbortController | null = null;
+
+  onDestroy(() => {
+    unmounted = true;
+    activePreviewController?.abort();
+    activePreviewController = null;
+    if (loading) {
+      onBusyChange?.(false);
+    }
+  });
 
   const isPreviewing = $derived(candidates.length > 0);
   const isMultiStream = $derived(candidates.length > 1);
   const singleCandidate = $derived(
     candidates.length === 1 ? candidates[0] : null,
   );
-  const selectedSet = $derived(new Set(selectedCandidateUrls));
   const selectedCount = $derived(
     isMultiStream
       ? selectedCandidateUrls.length
@@ -106,9 +132,15 @@
         ? 1
         : 0,
   );
+  const allCandidatesSubscribed = $derived(
+    isMultiStream &&
+      candidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
+  );
   const selectedPrimaryCandidate = $derived(
     isMultiStream
-      ? (candidates.find((candidate) => selectedSet.has(candidate.url)) ??
+      ? (candidates.find((candidate) =>
+          selectedCandidateUrls.includes(candidate.url),
+        ) ??
           candidates[0] ??
           null)
       : singleCandidate,
@@ -173,6 +205,13 @@
   }
 
   function toggleCandidateSelection(url: string, checked: boolean) {
+    if (
+      candidates.some(
+        (candidate) => candidate.url === url && candidate.alreadySubscribed,
+      )
+    ) {
+      return;
+    }
     feedError = '';
     if (checked) {
       if (!selectedCandidateUrls.includes(url)) {
@@ -186,16 +225,21 @@
   }
 
   async function handleChangeUrl() {
+    activePreviewController?.abort();
+    activePreviewController = null;
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
 
   async function handleCancelAction() {
+    activePreviewController?.abort();
+    activePreviewController = null;
     if (onCancel) {
       onCancel();
       return;
@@ -208,15 +252,53 @@
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
 
+  function normalizeDiscoveredToPreviewCandidate(
+    candidate: DiscoveredCandidateOption & Partial<FeedPreviewCandidate>,
+  ): FeedPreviewCandidate {
+    const format: FeedPreviewFormat =
+      candidate.format ?? candidate.type ?? 'rss';
+    return {
+      url: candidate.url,
+      title: candidate.title || candidate.url,
+      description: candidate.description ?? '',
+      siteUrl: candidate.siteUrl ?? '',
+      format,
+      type: candidate.type ?? format,
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
+      alreadySubscribed: Boolean(candidate.alreadySubscribed),
+      totalItems: candidate.totalItems ?? 0,
+      latestPostAt: candidate.latestPostAt ?? null,
+      recentPostCount30d: candidate.recentPostCount30d ?? 0,
+      postsPerWeek: candidate.postsPerWeek ?? 0,
+      hasPublishDates: candidate.hasPublishDates ?? false,
+      isDormant: candidate.isDormant ?? false,
+      sampleItems: Array.isArray(candidate.sampleItems)
+        ? candidate.sampleItems
+        : [],
+    };
+  }
+
   async function requestFeedPreview(targetUrl: string) {
+    activePreviewController?.abort();
+    const controller = new AbortController();
+    activePreviewController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FEED_DISCOVERY_TIMEOUT_MS);
+
     setBusy(true);
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
 
     try {
@@ -224,6 +306,8 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: targetUrl }),
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
 
       if (response.status === 401) {
@@ -261,17 +345,30 @@
 
       const focusTarget =
         previewContainerEl?.querySelector<HTMLInputElement>(
+          'input[type="checkbox"]:checked:not(:disabled)',
+        ) ??
+        previewContainerEl?.querySelector<HTMLInputElement>(
           'input[type="checkbox"]:not(:disabled)',
         ) ??
+        changeUrlButtonEl ??
         previewContainerEl?.querySelector<HTMLButtonElement>(
           'button:not(:disabled)',
         );
       focusTarget?.focus();
     } catch {
-      feedError =
-        'Failed to preview feed. Check your connection and try again.';
+      if (unmounted) return;
+      if (timedOut) {
+        feedError = 'Feed discovery timed out. Check the URL and try again.';
+      } else if (!controller.signal.aborted) {
+        feedError =
+          'Failed to preview feed. Check your connection and try again.';
+      }
     } finally {
-      if (loading) setBusy(false);
+      clearTimeout(timeoutId);
+      if (activePreviewController === controller) {
+        activePreviewController = null;
+      }
+      if (!unmounted && loading) setBusy(false);
     }
   }
 
@@ -279,14 +376,24 @@
     if (selectedCount === 0 || formDisabled) return;
 
     const targetUrls = isMultiStream
-      ? selectedCandidateUrls
-      : singleCandidate
+      ? candidates
+          .filter(
+            (candidate) =>
+              selectedCandidateUrls.includes(candidate.url) &&
+              !candidate.alreadySubscribed,
+          )
+          .map((candidate) => candidate.url)
+      : singleCandidate && !singleCandidate.alreadySubscribed
         ? [singleCandidate.url]
         : [];
     if (targetUrls.length === 0) return;
 
+    activePreviewController?.abort();
+    activePreviewController = null;
+
     setBusy(true);
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     cssSelectorInvalid = false;
 
@@ -295,30 +402,50 @@
     const trimmedCssSelector = cssSelector.trim();
 
     try {
-      const requestBody =
-        targetUrls.length === 1
-          ? {
-              url: targetUrls[0],
-              title: feedTitle.trim(),
-              category: feedCategory.trim(),
-              fetch_full_text: fetchFullText,
-              ...(trimmedCssSelector
-                ? { css_selector: trimmedCssSelector }
-                : {}),
-            }
-          : {
-              urls: targetUrls,
-              category: feedCategory.trim(),
-              fetch_full_text: fetchFullText,
-              ...(trimmedCssSelector
-                ? { css_selector: trimmedCssSelector }
-                : {}),
-            };
+      const trimmedTitle = feedTitle.trim();
+      let requestBody: Record<string, unknown>;
+      if (targetUrls.length === 1) {
+        const targetUrl = targetUrls[0];
+        const matchedCandidate =
+          candidates.find((candidate) => candidate.url === targetUrl) ?? null;
+        requestBody = {
+          url: targetUrl,
+          title: trimmedTitle,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(!trimmedTitle &&
+          matchedCandidate?.title &&
+          (matchedCandidate.hasStreamTitle || isMultiStream)
+            ? { candidateTitle: matchedCandidate.title }
+            : {}),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
+        };
+      } else {
+        const candidateTitles: Record<string, string> = {};
+        for (const url of targetUrls) {
+          const matched = candidates.find((candidate) => candidate.url === url);
+          if (matched?.title && (matched.hasStreamTitle || isMultiStream)) {
+            candidateTitles[url] = matched.title;
+          }
+        }
+        requestBody = {
+          urls: targetUrls,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(Object.keys(candidateTitles).length > 0
+            ? { candidateTitles }
+            : {}),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
+        };
+      }
 
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
+        timeoutMs: null,
       });
 
       if (response.status === 401) {
@@ -331,39 +458,83 @@
         field?: string;
         feed?: Record<string, unknown>;
         feeds?: Array<Record<string, unknown>>;
+        candidates?: Array<
+          DiscoveredCandidateOption & Partial<FeedPreviewCandidate>
+        >;
       } | null;
 
       if (!response.ok) {
-        feedError = payload?.error || 'Failed to add feed';
-        cssSelectorInvalid = payload?.field === 'css_selector';
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+          cssSelectorInvalid = payload?.field === 'css_selector';
+        }
+        return;
+      }
+
+      if (Array.isArray(payload?.candidates) && payload.candidates.length > 0) {
+        if (unmounted) return;
+        const discoveredCandidates = payload.candidates.map(
+          normalizeDiscoveredToPreviewCandidate,
+        );
+        candidates = discoveredCandidates;
+        submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
+        selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
+        setBusy(false);
+        await tick();
+        const focusTarget =
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:checked:not(:disabled)',
+          ) ??
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:not(:disabled)',
+          ) ??
+          changeUrlButtonEl ??
+          previewContainerEl?.querySelector<HTMLButtonElement>(
+            'button:not(:disabled)',
+          );
+        focusTarget?.focus();
         return;
       }
 
       createdFeeds = Array.isArray(payload?.feeds)
-        ? payload.feeds
-        : payload?.feed
+        ? payload.feeds.filter(
+            (entry): entry is Record<string, unknown> =>
+              Boolean(entry) && typeof entry === 'object',
+          )
+        : payload?.feed && typeof payload.feed === 'object'
           ? [payload.feed]
           : [];
+
+      if (response.status !== 201 || createdFeeds.length === 0) {
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+        }
+        return;
+      }
+
       keepOpen = Boolean(allowAddAnother && addAnother);
 
-      feedUrl = '';
-      feedTitle = '';
-      feedCategory = '';
-      fetchFullText = false;
-      cssSelector = '';
-      cssSelectorInvalid = false;
-      candidates = [];
-      selectedCandidateUrls = [];
-      submittedSiteUrl = '';
-      if (keepOpen) {
-        sessionAddedCount += Math.max(1, createdFeeds.length);
+      if (!unmounted) {
+        feedUrl = '';
+        feedTitle = '';
+        feedCategory = '';
+        fetchFullText = false;
+        cssSelector = '';
+        cssSelectorInvalid = false;
+        candidates = [];
+        selectedCandidateUrls = [];
+        submittedSiteUrl = '';
+        if (keepOpen) {
+          sessionAddedCount += Math.max(1, createdFeeds.length);
+        }
+        setBusy(false);
       }
-      setBusy(false);
     } catch {
+      if (unmounted) return;
       feedError = 'Failed to add feed. Check your connection and try again.';
       return;
     } finally {
-      if (loading) setBusy(false);
+      if (!unmounted && loading) setBusy(false);
     }
 
     try {
@@ -372,11 +543,21 @@
         addAnother: keepOpen,
       });
     } catch {
-      // Subscription succeeded; keep post-mutation reset state if refresh callback rejects.
+      const refreshErrorMessage =
+        createdFeeds.length > 1
+          ? 'Feeds added, but failed to refresh the view.'
+          : 'Feed added, but failed to refresh the view.';
+      addToast(refreshErrorMessage, 'warning');
+      if (!unmounted) {
+        postSaveError = refreshErrorMessage;
+      }
     }
-    if (keepOpen) {
+
+    if (!unmounted) {
       await tick();
-      urlInputEl?.focus();
+      if (urlInputEl?.isConnected) {
+        urlInputEl.focus();
+      }
     }
   }
 
@@ -455,7 +636,7 @@
     </div>
   {/if}
 
-  {#if candidate.sampleItems.length > 0}
+  {#if Array.isArray(candidate.sampleItems) && candidate.sampleItems.length > 0}
     <div class="mt-2.5 border-t border-white/10 pt-2">
       <p
         class="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-surface-400"
@@ -499,7 +680,9 @@
   class="space-y-4"
   aria-describedby={feedError && !feedUrlInvalid
     ? `${idPrefix}-error`
-    : undefined}
+    : postSaveError
+      ? `${idPrefix}-post-save-status`
+      : undefined}
   onsubmit={handleSubmit}
 >
   {#if allowAddAnother && sessionAddedCount > 0 && !isPreviewing}
@@ -537,6 +720,7 @@
           </p>
         </div>
         <button
+          bind:this={changeUrlButtonEl}
           type="button"
           class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
           onclick={handleChangeUrl}
@@ -556,7 +740,9 @@
           </legend>
           <div class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
             {#each candidates as candidate, index (candidate.url)}
-              {@const isSelected = selectedSet.has(candidate.url)}
+              {@const isSelected = selectedCandidateUrls.includes(
+                candidate.url,
+              )}
               {@const checkboxId = `${idPrefix}-candidate-${index}`}
               <div
                 class="rounded-sm border p-3 transition {candidate.alreadySubscribed
@@ -576,7 +762,8 @@
                         (event.currentTarget as HTMLInputElement).checked,
                       )}
                     class="mt-0.5 shrink-0 accent-primary-500"
-                    disabled={formDisabled || candidate.alreadySubscribed}
+                    disabled={formDisabled ||
+                      Boolean(candidate.alreadySubscribed)}
                   />
                   <div class="min-w-0 flex-1">
                     <label
@@ -620,6 +807,15 @@
             {/each}
           </div>
         </fieldset>
+        {#if allCandidatesSubscribed}
+          <p
+            class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+            role="status"
+          >
+            You're already subscribed to every feed discovered at this URL.
+            Choose a different URL to add another source.
+          </p>
+        {/if}
       {:else if singleCandidate}
         <div class="rounded-sm border border-white/12 bg-white/5 p-3.5">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -664,10 +860,14 @@
         bind:this={urlInputEl}
         id="{idPrefix}-url"
         name="feedUrl"
-        type="url"
+        type="text"
+        inputmode="url"
+        autocapitalize="none"
+        spellcheck="false"
         bind:value={feedUrl}
         oninput={() => {
           feedError = '';
+          postSaveError = '';
           feedUrlInvalid = false;
         }}
         placeholder="https://example.com/feed.xml"
@@ -737,20 +937,36 @@
   </datalist>
 
   <div class="flex flex-col gap-1.5">
-    <label class="flex cursor-pointer items-center gap-3">
-      <input
-        id="{idPrefix}-fetch-full-text"
-        name="fetchFullText"
-        type="checkbox"
-        bind:checked={fetchFullText}
-        aria-describedby="{idPrefix}-fetch-full-text-help"
-        class="checkbox"
-        disabled={formDisabled}
-      />
-      <span class="text-sm font-medium text-surface-200">
+    <div class="flex items-center justify-between gap-3">
+      <span
+        id="{idPrefix}-fetch-full-text-label"
+        class="text-sm font-medium text-surface-200"
+      >
         Fetch full text automatically
       </span>
-    </label>
+      <button
+        id="{idPrefix}-fetch-full-text"
+        type="button"
+        role="switch"
+        aria-checked={fetchFullText}
+        aria-labelledby="{idPrefix}-fetch-full-text-label"
+        aria-describedby="{idPrefix}-fetch-full-text-help"
+        disabled={formDisabled}
+        onclick={() => {
+          fetchFullText = !fetchFullText;
+        }}
+        class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors {fetchFullText
+          ? 'border-primary-400/60 bg-primary-500/80'
+          : 'border-white/20 bg-white/10'} disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <span
+          aria-hidden="true"
+          class="inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform {fetchFullText
+            ? 'translate-x-5'
+            : 'translate-x-1'}"
+        ></span>
+      </button>
+    </div>
     <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
       Queue background publisher extraction for summary-only articles.
     </p>
@@ -802,6 +1018,16 @@
       />
       <span>Add another feed after subscribing</span>
     </label>
+  {/if}
+
+  {#if postSaveError}
+    <p
+      id="{idPrefix}-post-save-status"
+      class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+      role="status"
+    >
+      {postSaveError}
+    </p>
   {/if}
 
   {#if feedError}

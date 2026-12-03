@@ -275,8 +275,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  stubDomGlobals();
   vi.clearAllMocks();
+  stubDomGlobals();
   mockFetchWithCsrf.mockReset();
   mockRefreshAll.mockReset().mockResolvedValue(undefined);
   mockAddToast.mockReset();
@@ -294,6 +294,7 @@ afterEach(async () => {
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
+  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {

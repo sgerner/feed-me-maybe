@@ -99,9 +99,8 @@ export function pruneOperationalHistory(now: number): void {
     ).run(cutoff);
     db.prepare(
       `UPDATE articles
-       SET body_origin = 'crawled'
-       WHERE body_origin != 'crawled'
-         AND EXISTS (
+       SET body_origin = CASE
+         WHEN EXISTS (
            SELECT 1 FROM jobs j
            WHERE j.type = 'article_crawl'
              AND j.status = 'completed'
@@ -110,8 +109,32 @@ export function pruneOperationalHistory(now: number): void {
              AND json_extract(j.payload, '$.articleId') = articles.id
              AND json_valid(j.result) = 1
              AND json_extract(j.result, '$.upgraded') = 1
-         )`,
-    ).run(cutoff);
+         )
+         THEN 'crawled'
+         WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+          AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+          AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
+         THEN 'empty'
+         WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
+              length(TRIM(strip_html(COALESCE(summary, ''))))
+         THEN 'summary'
+         ELSE 'full'
+       END
+       WHERE COALESCE(body_origin, '') = ''
+          OR (
+            body_origin != 'crawled'
+            AND EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND j.completed_at < ?
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
+            )
+          )`,
+    ).run(cutoff, cutoff);
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')

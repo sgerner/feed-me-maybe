@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,9 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-      ]);
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -318,6 +317,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -555,7 +561,48 @@ describe('Database initialization', () => {
     }
   });
 
-  it('applies migrations 14 and 15 cleanly to backfill body_origin provenance and rebuild FTS5 escaped code tokens', () => {
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
+  });
+
+  it('applies migrations 16 and 17 cleanly to backfill body_origin provenance and rebuild FTS5 escaped code tokens, and classifies ambiguous rows before pruning jobs', async () => {
     testDb.reset();
     const db = getDb();
 
@@ -565,22 +612,17 @@ describe('Database initialization', () => {
       )
       .all();
     expect(versions).toEqual([
-      { version: 14, name: 'article_body_origin_provenance' },
-      { version: 15, name: 'rebuild_fts_preserved_escaped_code' },
+      { version: 14, name: 'article_job_lookup_index' },
+      { version: 15, name: 'articles_comments_url' },
+      { version: 16, name: 'article_body_origin_provenance' },
+      { version: 17, name: 'rebuild_fts_preserved_escaped_code' },
     ]);
 
-    // Simulate pre-migration-14 legacy rows (body_origin empty) and pre-migration-15 stale FTS rows
+    // Simulate pre-migration-16 legacy rows (body_origin empty) and pre-migration-17 stale FTS rows
     const now = Date.now();
     db.prepare(
       'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      'f-mig',
-      'https://example.com/rss',
-      'Rust & React',
-      'dev',
-      now,
-      now,
-    );
+    ).run('f-mig', 'https://example.com/rss', 'Rust & React', 'dev', now, now);
 
     const insertLegacy = db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
@@ -636,16 +678,14 @@ describe('Database initialization', () => {
       now,
     );
 
-    // Corrupt FTS row to simulate legacy double-stripped escaped code (`Vec` lost `<String>`) and re-run migrations 14 + 15
+    // Corrupt FTS row to simulate legacy double-stripped escaped code (`Vec` lost `<String>`) and re-run migrations 16 + 17
     const inlineRow = db
       .prepare('SELECT rowid FROM articles WHERE id = ?')
       .get('mig-inline-full') as { rowid: number };
     db.prepare(
       "UPDATE article_search SET content = 'Short intro followed by stripped code' WHERE rowid = ?",
     ).run(inlineRow.rowid);
-    db.prepare(
-      'DELETE FROM schema_migrations WHERE version IN (14, 15)',
-    ).run();
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
 
     initializeDatabase();
 
@@ -665,5 +705,66 @@ describe('Database initialization', () => {
       )
       .all();
     expect(ftsHit).toEqual([{ article_id: 'mig-inline-full' }]);
+
+    // Verify pruneOperationalHistory classifies ambiguous legacy rows before deleting 30-day-old crawl jobs
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const oldCompletedAt = now - 35 * 24 * 60 * 60 * 1000;
+    insertLegacy.run(
+      'mig-prune-upgraded',
+      'https://example.com/4',
+      'Prune Upgraded',
+      'Short teaser.',
+      '<p>Full upgraded body before job history pruning.</p>',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-prune-teaser',
+      'https://example.com/5',
+      'Prune Teaser',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES
+         ('job-prune-up', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?),
+         ('job-prune-teaser', 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'mig-prune-upgraded', feedId: 'f-mig' }),
+      JSON.stringify({ upgraded: true }),
+      oldCompletedAt,
+      oldCompletedAt,
+      JSON.stringify({ articleId: 'mig-prune-teaser', feedId: 'f-mig' }),
+      JSON.stringify({ upgraded: false }),
+      oldCompletedAt,
+      oldCompletedAt,
+    );
+
+    pruneOperationalHistory(now);
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, body_origin FROM articles WHERE id IN ('mig-prune-upgraded', 'mig-prune-teaser') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'mig-prune-teaser', body_origin: 'summary' },
+      { id: 'mig-prune-upgraded', body_origin: 'crawled' },
+    ]);
+    // Upgraded crawl job can be pruned now that body_origin='crawled' is persisted; unread summary crawl marker is retained
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE id IN ('job-prune-up', 'job-prune-teaser')",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['job-prune-teaser']);
   });
 });
