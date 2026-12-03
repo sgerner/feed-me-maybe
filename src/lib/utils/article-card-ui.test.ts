@@ -388,5 +388,62 @@ describe('article-card-ui utilities', () => {
         }),
       ).toBeNull();
     });
+
+    it('resolves unhide/restore actions and primary Restore indicator on short left swipes of hidden or rejected cards', () => {
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_ACTION_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          hidden: true,
+        }),
+      ).toBe('unhide');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_ACTION_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          hidden: true,
+          rejected: true,
+        }),
+      ).toBe('restore');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          hidden: true,
+          rejected: true,
+        }),
+      ).toBe('thumbs_down');
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -60,
+          hidden: true,
+        }),
+      ).toEqual({
+        direction: 'left',
+        label: 'Restore',
+        background: 'var(--color-primary-500)',
+        willUnsave: false,
+        opacity: 0.8,
+      });
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          rejected: true,
+        }),
+      ).toEqual({
+        direction: 'left',
+        label: 'Dislike + Hide',
+        background: 'var(--color-error-500)',
+        willUnsave: false,
+        opacity: 0.8,
+      });
+    });
   });
 });

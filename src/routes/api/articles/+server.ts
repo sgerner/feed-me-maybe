@@ -3,6 +3,10 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
+  buildPureHideOnOpenWhereClause,
+  listHistoryArticles,
+} from '#lib/server/history.ts';
+import {
   parseArticleSort,
   queryGlobalArticleRanking,
   queryGlobalArticleRankingByIds,
@@ -21,6 +25,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
+  const historyOnly = url.searchParams.get('history') === '1';
   const sort = parseArticleSort(url.searchParams.get('sort'));
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
@@ -72,20 +77,29 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         return Response.json({ articles: [] });
       }
       const placeholders = articleIds.map(() => '?').join(', ');
-      const articles = db
+      const rows = db
         .prepare(
           `
-          SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-                 a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-                 a.thumbs_up, a.thumbs_down,
-                 f.title as feed_title, f.open_mode as feed_open_mode
+          SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
+                 a.published_at, a.fetched_at, a.saved, a.read, a.read_at, a.hidden, a.rejected,
+                 a.thumbs_up, a.thumbs_down, a.cleared_at, a.heuristic_score, a.combined_score,
+                 CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END as hide_on_open,
+                 f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+                 f.category as feed_category, f.open_mode as feed_open_mode,
+                 f.enabled as feed_enabled
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
           ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
         `,
         )
-        .all(...savedParams, ...articleIds);
+        .all(...savedParams, ...articleIds) as Array<
+        Record<string, unknown> & { hide_on_open?: number | boolean | null }
+      >;
+      const articles = rows.map((row) => ({
+        ...row,
+        hide_on_open: Boolean(row.hide_on_open),
+      }));
       return Response.json({ articles });
     }
 
@@ -100,13 +114,16 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       savedParams.push(...excludeIds);
     }
 
-    const articles = db
+    const rows = db
       .prepare(
         `
-        SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-               a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-               a.thumbs_up, a.thumbs_down,
-               f.title as feed_title, f.open_mode as feed_open_mode
+        SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
+               a.published_at, a.fetched_at, a.saved, a.read, a.read_at, a.hidden, a.rejected,
+               a.thumbs_up, a.thumbs_down, a.cleared_at, a.heuristic_score, a.combined_score,
+               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END as hide_on_open,
+               f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+               f.category as feed_category, f.open_mode as feed_open_mode,
+               f.enabled as feed_enabled
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
@@ -114,9 +131,38 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         LIMIT ? OFFSET ?
       `,
       )
-      .all(...savedParams, limit, effectiveOffset);
+      .all(...savedParams, limit, effectiveOffset) as Array<
+      Record<string, unknown> & { hide_on_open?: number | boolean | null }
+    >;
+    const articles = rows.map((row) => ({
+      ...row,
+      hide_on_open: Boolean(row.hide_on_open),
+    }));
 
     return Response.json({ articles });
+  }
+
+  if (historyOnly) {
+    const articleIds = isArticleIdRequest
+      ? Array.from(
+          new Set(
+            requestedIds.filter((id) => id.length > 0 && id.length <= 128),
+          ),
+        ).slice(0, 100)
+      : undefined;
+    const historyResult = listHistoryArticles({
+      page,
+      limit,
+      offset: effectiveOffset,
+      feedId,
+      snapshotAt:
+        snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
+          ? snapshotAt
+          : undefined,
+      excludeIds,
+      ids: articleIds,
+    });
+    return Response.json(historyResult);
   }
 
   if (feedId && !isArticleIdRequest) {

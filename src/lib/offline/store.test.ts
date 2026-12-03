@@ -48,14 +48,17 @@ const memory = vi.hoisted(() => {
 
 vi.mock('./db', () => memory);
 
+import { matchesOfflineVisibility } from './state';
 import {
   cacheArticles,
   cacheDigest,
+  cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedHistoryArticles,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
@@ -333,7 +336,153 @@ describe('offline article cache', () => {
     expect(replaceSpy).toHaveBeenCalledTimes(2);
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
+
+    await cacheArticles('reader', [
+      {
+        ...article,
+        categories: '["ai"]',
+        feed_category: 'Research',
+        rejected: true,
+      },
+    ]);
+    expect(replaceSpy).toHaveBeenCalledTimes(3);
+    expect(replaceSpy.mock.calls[2][1]).toHaveLength(1);
+    expect(await getCachedArticles('reader')).toMatchObject([
+      {
+        id: 'unchanged-1',
+        categories: '["ai"]',
+        feed_category: 'Research',
+        rejected: true,
+      },
+    ]);
     replaceSpy.mockRestore();
+  });
+
+  it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {
+    const unread = Array.from({ length: 150 }, (_, idx) => ({
+      id: `u-${idx}`,
+      url: `https://example.com/u-${idx}`,
+      title: `Unread ${idx}`,
+      read: false,
+      saved: false,
+      offline_rank_score: 200 - idx,
+    }));
+    const saved = Array.from({ length: 5 }, (_, idx) => ({
+      id: `s-${idx}`,
+      url: `https://example.com/s-${idx}`,
+      title: `Saved ${idx}`,
+      read: true,
+      saved: true,
+      offline_rank_score: 10,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: unread,
+        savedArticles: saved,
+      }),
+    );
+
+    const allCached = await getCachedArticles('reader');
+    expect(allCached).toHaveLength(155);
+    expect(allCached.filter((item) => item.saved)).toHaveLength(5);
+  });
+
+  it('caches bounded history snapshots ordered by read_at DESC without evicting ranked unread items and clears on sign-out', async () => {
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'unread-top',
+            url: 'https://example.com/unread-top',
+            title: 'Top Unread',
+            read: false,
+            offline_rank_score: 90,
+          },
+        ],
+        savedArticles: [],
+        historyArticles: [
+          {
+            id: 'hist-older',
+            url: 'https://example.com/hist-older',
+            title: 'Older Read',
+            read: 1,
+            read_at: 1_000,
+            hidden: 0,
+          },
+          {
+            id: 'hist-auto-hidden',
+            url: 'https://example.com/hist-auto',
+            title: 'Newest Opened Auto Hidden',
+            read: 1,
+            read_at: 5_000,
+            hidden: 1,
+            hide_on_open: 1,
+          },
+        ],
+      }),
+    );
+
+    const history = await getCachedHistoryArticles('reader');
+    expect(history.map((item) => item.id)).toEqual([
+      'hist-auto-hidden',
+      'hist-older',
+    ]);
+    expect(history[0]).toMatchObject({
+      read: true,
+      hidden: true,
+      hide_on_open: true,
+    });
+    // Default unread/all views still exclude hidden hide_on_open items via matchesOfflineVisibility
+    expect(
+      (await getCachedArticles('reader'))
+        .filter((a) => matchesOfflineVisibility(a))
+        .map((a) => a.id),
+    ).toEqual(['unread-top', 'hist-older']);
+
+    // Bounded history cap trims excess history entries while keeping unread items intact
+    await cacheHistoryArticles(
+      'reader',
+      Array.from({ length: 5 }, (_, idx) => ({
+        id: `bounded-${idx}`,
+        url: `https://example.com/bounded-${idx}`,
+        title: `Bounded ${idx}`,
+        read: true,
+        read_at: (idx + 10) * 1_000,
+        hidden: true,
+        hide_on_open: true,
+      })),
+      { historyArticles: 3 },
+    );
+    expect((await getCachedHistoryArticles('reader')).map((a) => a.id)).toEqual(
+      ['bounded-4', 'bounded-3', 'bounded-2'],
+    );
+    expect((await getCachedArticles('reader')).map((a) => a.id)).toContain(
+      'unread-top',
+    );
+
+    await clearOfflinePrivateData();
+    expect(await getCachedHistoryArticles('reader')).toEqual([]);
+  });
+
+  it('strips transient search highlight markup when caching articles', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'search-hit',
+        url: 'https://example.com/search-hit',
+        title: 'Quantum Computing',
+        summary: 'Summary about quantum computing',
+        read: true,
+        read_at: 2_000,
+        title_highlight: '<mark>Quantum</mark> Computing',
+        summary_highlight: 'Summary about <mark>quantum</mark> computing',
+      } as unknown as Parameters<typeof cacheArticles>[1][number],
+    ]);
+
+    const cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(1);
+    expect(cached[0]).not.toHaveProperty('title_highlight');
+    expect(cached[0]).not.toHaveProperty('summary_highlight');
   });
 
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {

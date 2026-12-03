@@ -28,6 +28,7 @@ export function getDb(): Database.Database {
   db.pragma('busy_timeout = 5000');
   db.pragma('temp_store = MEMORY');
   db.pragma('foreign_keys = ON');
+  db.pragma('recursive_triggers = ON');
   registerDbFunctions(db);
   return db;
 }

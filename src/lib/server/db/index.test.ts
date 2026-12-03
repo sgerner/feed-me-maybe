@@ -307,7 +307,8 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -316,6 +317,8 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
       const jobIndexes = db
         .prepare(

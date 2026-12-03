@@ -29,7 +29,12 @@ cleanupOutdatedCaches();
 
 function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
-  if (routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved') {
+  if (
+    routePath !== '/' &&
+    routePath !== '/inbox' &&
+    routePath !== '/saved' &&
+    routePath !== '/history'
+  ) {
     return null;
   }
   const category = url.searchParams.get('category')?.trim() || '';

@@ -88,10 +88,15 @@
   } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
+    invalidateReaderCounts,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+  } from '#lib/utils/search-highlights.ts';
   import { page } from '$app/state';
   import RedditComments from '#lib/components/RedditComments.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -101,6 +106,7 @@
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isHistoryStreamOrigin,
     isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
@@ -108,6 +114,7 @@
     resolveReaderReturnPath,
     serializeReaderQueue,
     shouldPrefetchReaderQueue,
+    streamOriginsMatch,
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
@@ -120,18 +127,21 @@
     comments_url?: string | null;
     title: string;
     author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     content?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
@@ -148,6 +158,7 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      markedReadOnOpen?: boolean;
     };
   }>();
 
@@ -174,6 +185,7 @@
   let lightboxIndex = $state(0);
   let mediaPictureSources = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
+  let readerAuthorEl = $state<HTMLElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
@@ -321,8 +333,16 @@
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
   );
+  const readerSearchHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(
+      validatedFrom ?? readerQueue?.source ?? referrerStream,
+    ),
+  );
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
+  );
+  const isHistoryQueue = $derived(
+    isHistoryStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -551,7 +571,12 @@
           return;
         }
         const payload: unknown = await response.json();
-        if (!readerQueue || readerQueue.source !== snapshotQueue.source) return;
+        if (
+          !readerQueue ||
+          !streamOriginsMatch(readerQueue.source, snapshotQueue.source)
+        ) {
+          return;
+        }
         const updatedQueue = applyQueuePageResponse(
           readerQueue,
           payload,
@@ -583,6 +608,8 @@
     syncQueueSessionStorage(next);
   }
 
+  let lastCountInvalidatedArticleId = '';
+
   $effect(() => {
     const nextArticleId = article.id;
     liked = !!article.thumbs_up;
@@ -591,6 +618,16 @@
     hidden = !!article.hidden;
     explicitlyHidden = Boolean(article.explicitly_hidden);
     read = !!article.read;
+
+    if (
+      typeof window !== 'undefined' &&
+      navigator.onLine !== false &&
+      pageData.markedReadOnOpen &&
+      lastCountInvalidatedArticleId !== nextArticleId
+    ) {
+      lastCountInvalidatedArticleId = nextArticleId;
+      invalidateReaderCounts();
+    }
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
@@ -724,6 +761,8 @@
         }
       }
       if (article.id !== targetId) return;
+      const isPureHideOnOpen =
+        state.hidden && !explicitlyHidden && !state.thumbsDown && state.read;
       await cacheArticles(scope, [
         {
           id: article.id,
@@ -732,6 +771,8 @@
           external_url: article.external_url,
           comments_url: article.comments_url,
           title: article.title,
+          author: article.author ?? null,
+          categories: article.categories ?? null,
           summary: article.summary ?? '',
           content: bestContent,
           image_url: article.image_url,
@@ -740,10 +781,17 @@
           feed_title: article.feed_title,
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
+          feed_category: article.feed_category ?? null,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: state.read
+            ? (article.read_at ?? existing?.read_at ?? Date.now())
+            : null,
           saved: state.saved,
           hidden: state.hidden,
+          hide_on_open: isPureHideOnOpen,
+          history_cached: state.read,
+          rejected: state.thumbsDown,
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
         },
@@ -896,7 +944,7 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
+      streamOriginsMatch(currentQueue.source, expectedSource) &&
       (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
     ) {
       return;
@@ -2171,6 +2219,29 @@
   });
 
   $effect(() => {
+    const terms = readerSearchHighlightTerms;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const readerActive = isReaderMode;
+    void article.title;
+    void article.author;
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive) return;
+
+    const targets = [titleEl, authorEl, contentEl].filter(
+      (node): node is HTMLElement => node !== null,
+    );
+    for (const node of targets) {
+      applyDomSearchHighlights(node, terms);
+    }
+  });
+
+  $effect(() => {
     const container = readerArticleEl;
     if (!container) return;
 
@@ -2576,6 +2647,8 @@
       external_url: article.external_url,
       comments_url: article.comments_url,
       title: article.title,
+      author: article.author ?? null,
+      categories: article.categories ?? null,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
       image_url: article.image_url,
@@ -2584,6 +2657,7 @@
       feed_title: article.feed_title,
       feed_url: article.feed_url,
       feed_site_url: article.feed_site_url,
+      feed_category: article.feed_category ?? null,
       feed_open_mode: article.feed_open_mode,
     };
     const visibleArticleIds =
@@ -2679,6 +2753,7 @@
               read: prevRead,
               saved: prevSaved,
               hidden: prevHidden,
+              rejected: prevDisliked,
               thumbs_up: prevLiked,
               thumbs_down: prevDisliked,
             },
@@ -2732,6 +2807,7 @@
             read,
             saved,
             hidden,
+            rejected: disliked,
             thumbs_up: liked,
             thumbs_down: disliked,
           },
@@ -2788,9 +2864,21 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
     pendingAction = nextAction;
     read = !prevRead;
+    if (
+      nextAction === 'unread' &&
+      prevHidden &&
+      !explicitlyHidden &&
+      !disliked
+    ) {
+      hidden = false;
+    }
+    if (isHistoryQueue) {
+      markQueueArticleDismissed(targetArticleId, !read);
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -2799,12 +2887,16 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
+          }
+          if (isHistoryQueue) {
+            markQueueArticleDismissed(targetArticleId, !prevRead);
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
               thumbsDown: disliked,
             },
@@ -2818,10 +2910,18 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
+        if (isHistoryQueue) {
+          markQueueArticleDismissed(targetArticleId, !result.after.read);
+        }
       }
     } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
+      }
+      if (isHistoryQueue) {
+        markQueueArticleDismissed(targetArticleId, !prevRead);
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -3170,23 +3270,26 @@
               {article.feed_title || 'Unknown Feed'}
             </span>
             {#if article.author}
-              <span class="flex items-center gap-1">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  ><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
-                    cx="12"
-                    cy="7"
-                    r="4"
-                  /></svg
+              {#key `${article.id}:${article.author}`}
+                <span
+                  bind:this={readerAuthorEl}
+                  class="flex items-center gap-1"
                 >
-                {article.author}
-              </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    ><path
+                      d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
+                    /><circle cx="12" cy="7" r="4" /></svg
+                  >
+                  {article.author}
+                </span>
+              {/key}
             {/if}
             <span class="flex items-center gap-1">
               <svg
@@ -3270,15 +3373,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            bind:this={articleTitleEl}
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={articleTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if article.ai_summary}

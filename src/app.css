@@ -1480,6 +1480,21 @@ main::-webkit-scrollbar-thumb,
 .prose-glass li {
   margin-bottom: 0.5rem;
 }
+.prose-glass mark,
+.prose-glass a mark,
+.reader-article mark,
+.article-card mark {
+  background-color: color-mix(
+    in oklch,
+    var(--color-primary-400) 28%,
+    transparent
+  );
+  box-shadow: inset 0 -1px 0 0
+    color-mix(in oklch, var(--color-primary-300) 70%, transparent);
+  color: var(--color-surface-50);
+  border-radius: 0.1875rem;
+  padding-inline: 0.1875rem;
+}
 .reader-article [data-tts-active='true'],
 .prose-glass [data-tts-active='true'] {
   background: linear-gradient(
