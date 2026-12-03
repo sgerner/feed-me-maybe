@@ -3,10 +3,12 @@
   import { tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts } from '#lib/feeds.ts';
+  import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -69,14 +71,64 @@
   }
 
   let importingOpml = $state(false);
+  let dataPrivacyOpen = $state(false);
+  let opmlImportResult = $state<OpmlImportResult | null>(null);
+  let opmlImportError = $state('');
+  let opmlErrorsOpen = $state(false);
+  let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
+  let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+
+  async function dismissOpmlSummary(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    opmlImportResult = null;
+    opmlImportError = '';
+    opmlErrorsOpen = false;
+    await tick();
+    focusGuard.restore([() => importOpmlButtonEl]);
+  }
 
   function importOpml() {
     importOpmlWithToasts({
+      userScope: String(data.userId || 'admin'),
       isBusy: () => importingOpml,
       setBusy: (busy) => {
         importingOpml = busy;
       },
-      onImported: refreshAll,
+      onStart: () => {
+        opmlImportResult = null;
+        opmlImportError = '';
+        opmlErrorsOpen = false;
+      },
+      onError: (message) => {
+        dataPrivacyOpen = true;
+        opmlImportError = message;
+      },
+      onResult: (result) => {
+        dataPrivacyOpen = true;
+        opmlImportResult = result;
+        opmlErrorsOpen =
+          result.added + result.updated === 0 && result.errors.length > 0;
+      },
+      onInspectErrors: async () => {
+        dataPrivacyOpen = true;
+        opmlErrorsOpen = true;
+        await tick();
+        opmlErrorsDetailsEl?.scrollIntoView?.({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        (
+          opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
+        )?.focus();
+      },
+      onImported: async () => {
+        try {
+          await refreshAll();
+        } catch {
+          // Keep post-import summary and error disclosure if background refresh fails.
+        }
+      },
+      trigger: () => importOpmlButtonEl,
     });
   }
 </script>
@@ -397,7 +449,11 @@
     </div>
   </details>
 
-  <details class="glass-card p-5" in:fly={{ y: 12, duration: 300, delay: 140 }}>
+  <details
+    bind:open={dataPrivacyOpen}
+    class="glass-card p-5"
+    in:fly={{ y: 12, duration: 300, delay: 140 }}
+  >
     <summary
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
@@ -465,6 +521,7 @@
             Manage feeds
           </a>
           <button
+            bind:this={importOpmlButtonEl}
             type="button"
             class="action-btn min-h-11 px-3 py-2"
             onclick={importOpml}
@@ -505,6 +562,13 @@
             Export OPML
           </a>
         </div>
+        <OpmlImportSummary
+          result={opmlImportResult}
+          errorMessage={opmlImportError}
+          bind:errorsOpen={opmlErrorsOpen}
+          bind:detailsEl={opmlErrorsDetailsEl}
+          onDismiss={dismissOpmlSummary}
+        />
       </section>
     </div>
   </details>

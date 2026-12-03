@@ -35,7 +35,14 @@ vi.mock('node:dns/promises', () => ({
   },
 }));
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
-vi.mock('#lib/server/feed/fetcher.ts', () => fetcherMocks);
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    ...fetcherMocks,
+  };
+});
 vi.mock('#lib/server/archive.ts', () => archiveMocks);
 vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   const actual =
@@ -866,6 +873,10 @@ describe('synchronous feed resume reconciliation', () => {
         `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
+      const insJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, ?, ?, 1, 3, ?, ?)`,
+      );
       for (let f = 0; f < 500; f += 1) {
         const feedId = `bulk-feed-${f}`;
         feedIds.push(feedId);
@@ -875,6 +886,31 @@ describe('synchronous feed resume reconciliation', () => {
           `Bulk Feed ${f}`,
           now,
           now,
+        );
+        // Seed retained completed/failed jobs across feeds so article lookups run against retained job history
+        insJob.run(
+          `hist-fetch-${f}`,
+          'feed_fetch',
+          'completed',
+          JSON.stringify({ feedId }),
+          now - 60_000,
+          now - 60_000,
+        );
+        insJob.run(
+          `hist-crawl-${f}`,
+          'article_crawl',
+          f % 2 === 0 ? 'completed' : 'failed',
+          JSON.stringify({ articleId: `hist-art-${f}`, feedId }),
+          now - 60_000,
+          now - 60_000,
+        );
+        insJob.run(
+          `hist-ai-${f}`,
+          'ai_process',
+          f % 3 === 0 ? 'failed' : 'completed',
+          JSON.stringify({ articleId: `hist-art-${f}`, feedId }),
+          now - 60_000,
+          now - 60_000,
         );
         // 4 articles per feed = 2,000 visible articles total; newest article on first 50 feeds is disliked
         for (let a = 0; a < 4; a += 1) {
@@ -897,11 +933,32 @@ describe('synchronous feed resume reconciliation', () => {
       }
     })();
 
+    const executedStatements: Array<{ sql: string; args: unknown[] }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              executedStatements.push({ sql, args });
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const startEnable = performance.now();
     const enableRes = await batchPost(
       feedBatchEvent({ feedIds, action: 'enable' }),
     );
     const enableElapsedMs = performance.now() - startEnable;
+    prepareSpy.mockRestore();
 
     expect(enableRes.status).toBe(200);
     expect(await enableRes.json()).toEqual({
@@ -909,7 +966,36 @@ describe('synchronous feed resume reconciliation', () => {
       action: 'enable',
       updated: 500,
     });
+    expect(executedStatements.length).toBeLessThan(80);
     expect(enableElapsedMs).toBeLessThan(1_000);
+
+    const candidateStatement = executedStatements.find((entry) =>
+      entry.sql.includes('has_any_crawl_job'),
+    );
+    expect(candidateStatement).toBeDefined();
+    const planDetails = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${candidateStatement!.sql}`)
+        .all(...candidateStatement!.args) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(planDetails).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          'SEARCH crawl USING COVERING INDEX idx_jobs_article_lookup',
+        ),
+        expect.stringContaining(
+          'SEARCH ai USING COVERING INDEX idx_jobs_article_lookup',
+        ),
+      ]),
+    );
+    expect(
+      planDetails.some(
+        (detail) =>
+          detail.includes('SCAN crawl') ||
+          detail.includes('SCAN ai') ||
+          detail.includes('idx_jobs_feed_latest'),
+      ),
+    ).toBe(false);
 
     // All 50 feeds whose newest item matched the negative preference had that item hidden synchronously
     const hiddenBulkCount = db
@@ -1001,8 +1087,30 @@ describe('synchronous feed resume reconciliation', () => {
     ).run(now, now, now);
     recordInteraction('train-compiler-pos', 'boost');
 
+    let statementCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              statementCount += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const res = await PATCH(feedPatchEvent('deep-105-feed', { enabled: true }));
+    prepareSpy.mockRestore();
     expect(res.status).toBe(200);
+    expect(statementCount).toBeLessThan(60);
 
     // All 5 saved bookmarks past rank 100 updated heuristic_score (> 60 with saved +10 and positive compilers preference), cleared stale jev_score, and queued ranking_refresh_queue
     const bookmarkRows = db
@@ -1142,8 +1250,30 @@ describe('synchronous feed resume reconciliation', () => {
       recordInteraction(`pref-25-neg-${i}`, 'thumbs_down');
     }
 
+    let statementCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              statementCount += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const res = await batchPost(feedBatchEvent({ feedIds, action: 'enable' }));
+    prepareSpy.mockRestore();
     expect(res.status).toBe(200);
+    expect(statementCount).toBeLessThan(80);
 
     // All 750 disliked unread articles hidden synchronously (0 unfiltered items)
     const hiddenDisliked = db
@@ -1382,5 +1512,96 @@ describe('synchronous feed resume reconciliation', () => {
       )
       .all() as Array<{ article_id: string }>;
     expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
+  });
+
+  it('recomputes AI fallback combined_score on stale-score clear, guards tie lookups, and forwards explicit db handles', async () => {
+    const standaloneHandle = createTestDb('feed-me-maybe-resume-standalone-');
+    try {
+      const { reconcileResumedFeeds } =
+        await import('#lib/server/feed/resume.ts');
+      const db = standaloneHandle.db;
+      const t0 = 1_700_000_000_000;
+      const feedbackTs = t0 + 10_000;
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('fb-src', 'https://fb-src.example/rss', 'FB', 1, 0, ?, ?),
+                ('res-1', 'https://res-1.example/rss', 'Res 1', 1, 1, ?, ?)`,
+      ).run(t0, t0, t0, t0);
+
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, summary, content, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES
+          ('fb-art', 'fb-src', 'https://fb-src.example/1', 'Feedback Source', 'Summary', 'Content', NULL, NULL, NULL, 50, NULL, ?, ?, ?),
+          ('stale-with-ai', 'res-1', 'https://res-1.example/1', 'Stale With AI', 'Readable summary text for AI processing.', '<p>Readable summary text for AI processing.</p>', 0.95, ?, ?, 60, 84, ?, ?, ?),
+          ('tie-fresh', 'res-1', 'https://res-1.example/2', 'Exact Tie Fresh', 'Readable summary text for AI processing.', '<p>Readable summary text for AI processing.</p>', 0.88, ?, ?, 50, 77, ?, ?, ?)`,
+      ).run(
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+      );
+
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+          (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+         VALUES ('am-stale', 'stale-with-ai', 'AI Summary', 0.8, 0.7, 0.6, 'ready', ?, ?)`,
+      ).run(t0, t0);
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_feedback_revision', '2', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '2', updated_at = excluded.updated_at`,
+      ).run(feedbackTs);
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-fb', 'fb-art', 'thumbs_up', ?, '{}')`,
+      ).run(feedbackTs);
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('jev-tie-ok', 'jev_process', 'completed', ?, ?, 1, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'tie-fresh', feedId: 'res-1' }),
+        JSON.stringify({
+          feedbackRevision: 2,
+          feedbackTimestamp: feedbackTs,
+        }),
+        feedbackTs,
+        feedbackTs,
+      );
+
+      const result = reconcileResumedFeeds(['res-1'], {
+        now: feedbackTs + 5_000,
+        db,
+      });
+
+      expect(result.staleScoresCleared).toBe(1);
+      const staleRow = db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('stale-with-ai') as {
+        jev_score: number | null;
+        combined_score: number | null;
+      };
+      expect(staleRow.jev_score).toBeNull();
+      expect(staleRow.combined_score).toBeGreaterThan(0);
+
+      const tieRow = db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('tie-fresh') as { jev_score: number | null };
+      expect(tieRow.jev_score).toBe(0.88);
+    } finally {
+      standaloneHandle.cleanup();
+    }
   });
 });
