@@ -7,6 +7,7 @@
     buildSaveAiConfigPayload,
     isLoopbackBaseUrl,
     resolveProviderSelectionTransition,
+    type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
 
@@ -24,6 +25,7 @@
   let hasSavedConfig = $state(false);
   let savedProviderId = $state('');
   let savedProviderHasCredential = $state(false);
+  let savedProviders = $state<Record<string, SavedProviderSummary>>({});
   let hasSavedCredential = $state(false);
   let logoLoadFailed = $state(false);
   let loading = $state(true);
@@ -147,6 +149,20 @@
     const configs = Array.isArray(data.configs) ? data.configs : [];
     const cfg =
       configs.find((item: { enabled?: number }) => item.enabled) ?? configs[0];
+    const rawSavedProviders = Array.isArray(data.savedProviders)
+      ? data.savedProviders
+      : configs;
+    const nextSavedProviders: Record<string, SavedProviderSummary> = {};
+    for (const item of rawSavedProviders) {
+      if (item && typeof item.provider_id === 'string' && item.provider_id) {
+        nextSavedProviders[item.provider_id] = {
+          customBaseUrl: item.custom_base_url ?? '',
+          hasCredential: Boolean(item.has_api_key),
+          modelId: typeof item.model_id === 'string' ? item.model_id : '',
+        };
+      }
+    }
+    savedProviders = nextSavedProviders;
     hasSavedConfig = Boolean(cfg);
     savedConfigModelUnavailable = Boolean(cfg && cfg.model_available === false);
     savedConfigMissingCredentials = Boolean(
@@ -366,6 +382,7 @@
       savedProviderId,
       savedCustomBaseUrl,
       savedHasCredential: savedProviderHasCredential,
+      savedProviders,
     });
     selectedProviderId = transition.selectedProviderId;
     envConfig = transition.envConfig;
@@ -396,6 +413,7 @@
       customBaseUrl,
       customBaseUrlEdited,
       savedProviderId,
+      savedProviders,
     });
     try {
       const res = await fetchWithCsrf('/api/ai/config', {
@@ -453,6 +471,7 @@
       envConfig = {};
       savedProviderId = '';
       savedProviderHasCredential = false;
+      savedProviders = {};
       hasSavedCredential = false;
       searchQuery = '';
       activeModelIndex = -1;

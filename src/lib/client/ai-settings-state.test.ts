@@ -119,19 +119,80 @@ describe('AI settings provider transitions', () => {
     });
   });
 
-  it('detects strict HTTP/HTTPS loopback base URLs in browser state without accepting subdomains or RFC1918 IPs', () => {
+  it('restores per-provider customBaseUrl and credential state from savedProviders for inactive providers', () => {
+    const savedProviders = {
+      openrouter: {
+        customBaseUrl: 'https://or-proxy.example/v1',
+        hasCredential: true,
+      },
+      deepseek: {
+        customBaseUrl: 'https://ds-proxy.example/v1',
+        hasCredential: true,
+      },
+    };
+
+    const switchedToInactiveDeepseek = resolveProviderSelectionTransition({
+      currentProviderId: 'openrouter',
+      nextProvider: deepseekProvider,
+      currentEnvConfig: { OPENROUTER_API_KEY: '' },
+      currentCustomBaseUrl: 'https://or-proxy.example/v1',
+      currentCustomBaseUrlEdited: false,
+      currentHasSavedCredential: true,
+      savedProviderId: 'openrouter',
+      savedCustomBaseUrl: 'https://or-proxy.example/v1',
+      savedHasCredential: true,
+      savedProviders,
+    });
+
+    expect(switchedToInactiveDeepseek).toEqual({
+      selectedProviderId: 'deepseek',
+      envConfig: { DEEPSEEK_API_KEY: '' },
+      customBaseUrl: 'https://ds-proxy.example/v1',
+      customBaseUrlEdited: false,
+      hasSavedCredential: true,
+    });
+
+    // Saving the re-selected inactive provider keeps its own saved customBaseUrl without stripping it as foreign.
+    const switchBackPayload = buildSaveAiConfigPayload({
+      selectedProviderId: 'deepseek',
+      effectiveModelId: 'deepseek-chat',
+      envConfig: switchedToInactiveDeepseek.envConfig,
+      customBaseUrl: switchedToInactiveDeepseek.customBaseUrl,
+      customBaseUrlEdited: switchedToInactiveDeepseek.customBaseUrlEdited,
+      savedProviderId: 'openrouter',
+      savedProviders,
+    });
+    expect(switchBackPayload).toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      config: {},
+      customBaseUrl: 'https://ds-proxy.example/v1',
+    });
+  });
+
+  it('detects strict HTTP/HTTPS loopback base URLs including IPv4-mapped IPv6 while rejecting subdomains, zone IDs, or RFC1918 IPs', () => {
     expect(isLoopbackBaseUrl('http://localhost:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://localhost:8443/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://127.255.255.254:8000/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://[::1]:8443/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://[::ffff:7f00:1]:8443/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[0:0:0:0:0:ffff:7f7f:1]:11434/v1')).toBe(
+      true,
+    );
 
     expect(isLoopbackBaseUrl('')).toBe(false);
     expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://user:pw@localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://192.168.1.10:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::ffff:192.168.1.10]:11434/v1')).toBe(
+      false,
+    );
+    expect(isLoopbackBaseUrl('http://[::ffff:7e00:1]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::1%25lo0]:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://127.256.0.1:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
   });

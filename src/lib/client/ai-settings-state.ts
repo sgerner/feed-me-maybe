@@ -14,6 +14,16 @@ function isIpv4LoopbackHost(hostname: string): boolean {
   );
 }
 
+function isIpv4MappedLoopbackHost(hostname: string): boolean {
+  if (!hostname.startsWith('::ffff:')) return false;
+  const suffix = hostname.slice('::ffff:'.length);
+  if (isIpv4LoopbackHost(suffix)) return true;
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(suffix);
+  if (!hexMatch) return false;
+  const high = Number.parseInt(hexMatch[1], 16);
+  return (high & 0xff00) === 0x7f00;
+}
+
 export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
   const trimmed = (value ?? '').trim();
   if (!trimmed) return false;
@@ -29,7 +39,7 @@ export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
     .replace(/^\[|\]$/g, '')
     .toLowerCase()
     .replace(/\.$/, '');
-  if (!hostname) return false;
+  if (!hostname || hostname.includes('%')) return false;
   if (
     hostname === 'localhost' ||
     hostname === '::1' ||
@@ -37,8 +47,14 @@ export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
   ) {
     return true;
   }
-  return isIpv4LoopbackHost(hostname);
+  return isIpv4LoopbackHost(hostname) || isIpv4MappedLoopbackHost(hostname);
 }
+
+export type SavedProviderSummary = {
+  customBaseUrl: string;
+  hasCredential: boolean;
+  modelId?: string;
+};
 
 export type ProviderSelectionTransitionInput = {
   currentProviderId: string;
@@ -50,6 +66,7 @@ export type ProviderSelectionTransitionInput = {
   savedProviderId: string;
   savedCustomBaseUrl: string;
   savedHasCredential: boolean;
+  savedProviders?: Record<string, SavedProviderSummary>;
 };
 
 export type ProviderSelectionTransitionResult = {
@@ -83,13 +100,20 @@ export function resolveProviderSelectionTransition(
     };
   }
 
-  const isSavedProvider = input.nextProvider.id === input.savedProviderId;
+  const savedEntry = input.savedProviders
+    ? input.savedProviders[input.nextProvider.id]
+    : input.nextProvider.id === input.savedProviderId
+      ? {
+          customBaseUrl: input.savedCustomBaseUrl,
+          hasCredential: input.savedHasCredential,
+        }
+      : undefined;
   return {
     selectedProviderId: input.nextProvider.id,
     envConfig: nextEnvConfig,
-    customBaseUrl: isSavedProvider ? input.savedCustomBaseUrl : '',
+    customBaseUrl: savedEntry ? savedEntry.customBaseUrl : '',
     customBaseUrlEdited: false,
-    hasSavedCredential: isSavedProvider && input.savedHasCredential,
+    hasSavedCredential: Boolean(savedEntry?.hasCredential),
   };
 }
 
@@ -100,6 +124,7 @@ export function buildSaveAiConfigPayload(input: {
   customBaseUrl: string;
   customBaseUrlEdited: boolean;
   savedProviderId: string;
+  savedProviders?: Record<string, SavedProviderSummary>;
 }): {
   providerId: string;
   modelId: string;
@@ -111,8 +136,13 @@ export function buildSaveAiConfigPayload(input: {
     input.selectedProviderId !== input.savedProviderId;
   const isCrossProviderFromSaved =
     Boolean(input.savedProviderId) && isDifferingFromSaved;
+  const targetSavedEntry = input.savedProviders?.[input.selectedProviderId];
+  const matchesTargetSavedUrl =
+    targetSavedEntry !== undefined &&
+    targetSavedEntry.customBaseUrl.trim().replace(/\/+$/, '') ===
+      input.customBaseUrl.trim().replace(/\/+$/, '');
   const effectiveCustomBaseUrl =
-    isDifferingFromSaved && !input.customBaseUrlEdited
+    isDifferingFromSaved && !input.customBaseUrlEdited && !matchesTargetSavedUrl
       ? ''
       : input.customBaseUrl;
 

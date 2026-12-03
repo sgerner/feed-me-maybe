@@ -313,6 +313,8 @@ describe('safe server-side networking', () => {
     expect(isLoopbackIpAddress('::1')).toBe(true);
     expect(isLoopbackIpAddress('[::1]')).toBe(true);
     expect(isLoopbackIpAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('::1%lo0')).toBe(false);
+    expect(isLoopbackIpAddress('[::1%lo0]')).toBe(false);
     expect(isLoopbackIpAddress('::ffff:8.8.8.8')).toBe(false);
     expect(isLoopbackIpAddress('::ffff:10.0.0.1')).toBe(false);
     expect(isLoopbackIpAddress('0.0.0.0')).toBe(false);
@@ -327,7 +329,9 @@ describe('safe server-side networking', () => {
     expect(isLoopbackUrl('https://127.255.255.254:8080/v1')).toBe(true);
     expect(isLoopbackUrl('http://[::1]:8000/v1')).toBe(true);
     expect(isLoopbackUrl('https://[::1]:8443/v1')).toBe(true);
+    expect(isLoopbackUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
 
+    expect(isLoopbackUrl('http://[::1%25lo0]:11434/v1')).toBe(false);
     expect(isLoopbackUrl('http://evil.localhost:11434/v1')).toBe(false);
     expect(isLoopbackUrl('http://user:pass@localhost:11434/v1')).toBe(false);
     expect(isLoopbackUrl('ws://localhost:11434/v1')).toBe(false);
@@ -427,6 +431,20 @@ describe('safe server-side networking', () => {
         { allowLoopback: true, proxyBaseUrl: 'https://proxy.example/fetch?u=' },
       ),
     ).rejects.toMatchObject({ code: 'private_network' });
+
+    // A public origin redirecting to a loopback target is blocked even when allowLoopback: true.
+    const redirectFetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: `http://127.0.0.1:${server.port}/v1` },
+      }),
+    );
+    vi.stubGlobal('fetch', redirectFetchMock);
+    await expect(
+      fetchSafe('https://1.1.1.1/v1', {}, { allowLoopback: true }),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    expect(redirectFetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
   });
 
   it('parses Retry-After headers with a positive-timestamp guard and classifies permanent SafeFetchErrors', () => {

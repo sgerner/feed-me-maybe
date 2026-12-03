@@ -1007,4 +1007,119 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ]);
     expect(input.value).toBe('claude-3-7-sonnet-preview');
   });
+
+  it('restores inactive provider credentials and customBaseUrl from savedProviders when switching back', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, input, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-openai-active',
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://openai-proxy.example/v1',
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+          savedProviders: [
+            {
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: 'https://openai-proxy.example/v1',
+              enabled: 1,
+              has_api_key: true,
+            },
+            {
+              provider_id: 'anthropic',
+              model_id: 'claude-3-5-sonnet',
+              custom_base_url: 'https://anthropic-proxy.example/v1',
+              enabled: 0,
+              has_api_key: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-anthropic-active',
+                provider_id: String(body.providerId),
+                model_id: String(body.modelId),
+                custom_base_url: body.customBaseUrl
+                  ? String(body.customBaseUrl)
+                  : null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+            savedProviders: [
+              {
+                provider_id: 'openai',
+                model_id: 'gpt-model-01',
+                custom_base_url: 'https://openai-proxy.example/v1',
+                enabled: 0,
+                has_api_key: true,
+              },
+              {
+                provider_id: 'anthropic',
+                model_id: String(body.modelId),
+                custom_base_url: body.customBaseUrl
+                  ? String(body.customBaseUrl)
+                  : null,
+                enabled: 1,
+                has_api_key: true,
+              },
+            ],
+          };
+        },
+      });
+
+    const storedNotice =
+      'Credentials are stored securely. Leave blank to keep them unchanged.';
+    const customBaseUrlInput = () =>
+      target.querySelector('#ai-custom-base-url') as HTMLInputElement | null;
+
+    expect(input.value).toBe('GPT Model 01');
+    expect(customBaseUrlInput()?.value).toBe('https://openai-proxy.example/v1');
+    expect(target.textContent).toContain(storedNotice);
+
+    // Switch to previously saved inactive Anthropic provider: restores Anthropic's saved customBaseUrl and stored credential notice.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+    expect(customBaseUrlInput()?.value).toBe(
+      'https://anthropic-proxy.example/v1',
+    );
+    expect(target.textContent).toContain(storedNotice);
+
+    // Saving Anthropic with blank credential input posts config: {} and preserves Anthropic's saved customBaseUrl.
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Save Configuration'),
+    ) as HTMLButtonElement | undefined;
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-5-sonnet',
+        config: {},
+        customBaseUrl: 'https://anthropic-proxy.example/v1',
+      },
+    ]);
+  });
 });

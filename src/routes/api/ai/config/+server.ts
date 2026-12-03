@@ -9,8 +9,10 @@ import {
 } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
+  AI_PROCESS_JOB_TYPE,
   enqueueAiBackfill,
   enqueueAiProcess,
+  getProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -20,6 +22,7 @@ import {
   mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
 import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
+import { clearAnalyzedPromptSnapshots } from '#lib/server/ai/prompt-snapshots.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -140,9 +143,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       )
       .all() as Array<{ article_id: string; feed_id: string }>;
 
+    const retryNow = Date.now();
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     for (const article of candidates) {
-      if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
+      if (
+        !enqueueAiProcess(article.article_id, {
+          feedId: article.feed_id,
+          now: retryNow,
+        })
+      ) {
         continue;
       }
       db.prepare(
@@ -205,6 +215,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const now = Date.now();
     db.transaction(() => {
       const deleted = db.prepare('DELETE FROM provider_configs').run();
+      clearAnalyzedPromptSnapshots(db);
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
       } else {
@@ -294,12 +305,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         normalizeComparableUrl(row.custom_base_url) ===
           normalizeComparableUrl(rawCustomBaseUrl),
     );
+  const matchesExistingTargetProviderUrl =
+    rawCustomBaseUrl.length > 0 &&
+    Boolean(existing?.custom_base_url) &&
+    normalizeComparableUrl(existing?.custom_base_url) ===
+      normalizeComparableUrl(rawCustomBaseUrl);
   const isCatalogModel = Boolean(
     provider?.models.some((model) => model.id === modelIdValue),
   );
   const stripUnconfirmedCrossProviderUrl =
     rawCustomBaseUrl.length > 0 &&
     confirmCustomBaseUrl !== true &&
+    !matchesExistingTargetProviderUrl &&
     (confirmCustomBaseUrl === false ||
       matchesOtherProviderUrl ||
       (isCrossProviderSwitch && isCatalogModel));
@@ -308,7 +325,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     : rawCustomBaseUrl;
 
   let validatedBaseUrl: string | null =
-    customBaseUrl === undefined && !isCrossProviderSwitch
+    customBaseUrl === undefined || stripUnconfirmedCrossProviderUrl
       ? (existing?.custom_base_url ?? null)
       : null;
   if (effectiveCustomBaseUrl) {
@@ -474,7 +491,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    db.prepare('DELETE FROM provider_configs WHERE id != ?').run(activeId);
+    db.prepare('UPDATE provider_configs SET enabled = 0 WHERE id != ?').run(
+      activeId,
+    );
+    db.prepare(
+      'DELETE FROM provider_configs WHERE provider_id = ? AND id != ?',
+    ).run(providerIdValue, activeId);
 
     if (configChanged) {
       advanceAiConfigRevision(now, db);
@@ -496,9 +518,9 @@ export const GET: RequestHandler = async ({ locals }) => {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   const db = getDb();
-  const configRows = db
+  const allSavedRows = db
     .prepare(
-      'SELECT id, provider_id, model_id, custom_base_url, enabled, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+      'SELECT id, provider_id, model_id, custom_base_url, enabled, api_key_encrypted, api_key_nonce FROM provider_configs ORDER BY enabled DESC, updated_at DESC, id DESC',
     )
     .all() as Array<{
     id: string;
@@ -509,6 +531,35 @@ export const GET: RequestHandler = async ({ locals }) => {
     api_key_encrypted: string | null;
     api_key_nonce: string | null;
   }>;
+  const savedByProvider = new Map<
+    string,
+    {
+      id: string;
+      provider_id: string;
+      model_id: string;
+      custom_base_url: string | null;
+      enabled: number;
+      has_api_key: boolean;
+    }
+  >();
+  for (const row of allSavedRows) {
+    if (!savedByProvider.has(row.provider_id)) {
+      savedByProvider.set(row.provider_id, {
+        id: row.id,
+        provider_id: row.provider_id,
+        model_id: row.model_id,
+        custom_base_url: row.custom_base_url,
+        enabled: row.enabled,
+        has_api_key: hasProviderCredentials(
+          row.api_key_encrypted,
+          row.api_key_nonce,
+        ),
+      });
+    }
+  }
+  const configRows = allSavedRows
+    .filter((row) => row.enabled === 1)
+    .slice(0, 1);
   const configs = configRows.map((config) => ({
     id: config.id,
     provider_id: config.provider_id,
@@ -605,12 +656,8 @@ export const GET: RequestHandler = async ({ locals }) => {
        WHERE type = 'ai_process' AND status = 'queued'`,
     )
     .get() as { oldest: number | null } | undefined;
-  const cooldownRow = db
-    .prepare(
-      "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    )
-    .get() as { due: number } | undefined;
-  const cooldownUntil = Number(cooldownRow?.due || 0);
+  const now = Date.now();
+  const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const recentFailures = db
     .prepare(
       `SELECT am.article_id, a.title, f.title AS feed_title,
@@ -634,6 +681,7 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   return Response.json({
     configs,
+    savedProviders: Array.from(savedByProvider.values()),
     aiEnabled: setting?.value !== 'false',
     aiConfigured: configRows.some(
       (config, index) =>
@@ -651,7 +699,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       Number.isFinite(oldestQueuedRow.oldest)
         ? oldestQueuedRow.oldest
         : null,
-    aiCooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
+    aiCooldownUntil: cooldownUntil > now ? cooldownUntil : null,
     recentFailures: recentFailures.map((item) => ({
       ...item,
       title: String(item.title || 'Untitled article').slice(0, 180),
