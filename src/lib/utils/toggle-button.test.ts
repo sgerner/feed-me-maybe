@@ -229,10 +229,10 @@ describe('toggle-button accessible label contract', () => {
     expect(readerListenPressed.getAttribute('aria-label')).toBe(
       'Listen to article',
     );
-    expect(readerListenPressed.textContent?.trim()).toBe('Listen');
-    expect(readerListenPressed.hasAttribute('disabled')).toBe(false);
-    expect(readerListenPressed.getAttribute('aria-disabled')).toBe('false');
     expect(readerListenPressed.getAttribute('aria-busy')).toBe('false');
+    expect(readerListenPressed.getAttribute('aria-disabled')).toBe('false');
+    expect(readerListenPressed.hasAttribute('disabled')).toBe(false);
+    expect(readerListenPressed.textContent?.trim()).toBe('Listen');
   });
 
   it('renders aria-disabled and aria-busy instead of native disabled when busy or disabled', () => {
@@ -255,6 +255,16 @@ describe('toggle-button accessible label contract', () => {
     expect(busyToggle.hasAttribute('disabled')).toBe(false);
     expect(busyToggle.getAttribute('aria-disabled')).toBe('true');
     expect(busyToggle.getAttribute('aria-busy')).toBe('true');
+
+    const busyPinToggle = renderToggleElement({
+      pressed: false,
+      label: 'Pin',
+      accessibleLabel: 'Pin saved search Systems',
+      busy: true,
+    });
+    expect(busyPinToggle.getAttribute('aria-busy')).toBe('true');
+    expect(busyPinToggle.getAttribute('aria-disabled')).toBe('true');
+    expect(busyPinToggle.hasAttribute('disabled')).toBe(false);
   });
 });
 
@@ -354,7 +364,7 @@ describe('ToggleButton client click guard and bindable buttonEl', () => {
     }
   });
 
-  it('binds buttonEl, invokes onclick when active, and blocks onclick + propagation while busy or disabled', async () => {
+  it('binds buttonEl, invokes onclick when active, and blocks pointer + keyboard activations while busy or disabled', async () => {
     const keys = [
       'window',
       'document',
@@ -484,7 +494,7 @@ describe('ToggleButton client click guard and bindable buttonEl', () => {
       expect(parentClick).toHaveBeenCalledTimes(1);
       await mod.unmount(activeInst);
 
-      // Busy & disabled ToggleButtons block onclick, preventDefault, and stopPropagation
+      // Busy & disabled ToggleButtons block onclick + Enter/Space, preventDefault, and stopPropagation
       for (const inactiveProps of [
         { busy: true, disabled: false },
         { busy: false, disabled: true },
@@ -522,6 +532,15 @@ describe('ToggleButton client click guard and bindable buttonEl', () => {
         expect(blockedEv.defaultPrevented).toBe(true);
         expect(onToggleInactive).not.toHaveBeenCalled();
         expect(parentClick).not.toHaveBeenCalled();
+
+        for (const key of ['Enter', ' ']) {
+          const keyEv = Object.assign(
+            new Event('keydown', { bubbles: true, cancelable: true }),
+            { key },
+          );
+          inactiveButton!.dispatchEvent(keyEv);
+          expect(keyEv.defaultPrevented).toBe(true);
+        }
         await mod.unmount(inactiveInst);
       }
     } finally {

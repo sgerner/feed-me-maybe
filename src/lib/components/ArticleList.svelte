@@ -109,7 +109,14 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import {
+    createFocusGuard,
+    findArticleCardAnchor,
+    findElementById,
+    restorePaginationFocus,
+  } from '#lib/utils/focus.ts';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -478,6 +485,8 @@
   let removedFromPage = $state(0);
   let loadingMore = $state(false);
   let loadMoreError = $state(false);
+  let retryingLoadMore = $state(false);
+  let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let hasMore = $state(false);
   let pendingLiveArticleIds = new SvelteSet<string>();
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -664,6 +673,7 @@
     page = initialPage;
     removedFromPage = 0;
     loadMoreError = false;
+    retryingLoadMore = false;
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
@@ -1407,12 +1417,37 @@
         limit: 150,
         savedOnly,
       });
+      const categoryFilter =
+        typeof loadMoreSearchParams.category === 'string'
+          ? loadMoreSearchParams.category.trim()
+          : '';
+      const feedCategoryById: Record<string, string> = Object.create(null);
+      if (categoryFilter && Array.isArray(pageStore.data.feeds)) {
+        for (const feed of pageStore.data.feeds) {
+          if (feed?.id && typeof feed.category === 'string') {
+            feedCategoryById[feed.id] = feed.category.trim();
+          }
+        }
+      }
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        const effectiveArticle =
+          article.feed_category === undefined &&
+          article.feed_id &&
+          feedCategoryById[article.feed_id] !== undefined
+            ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+            : article;
+        if (
+          !savedOnly &&
+          !matchesOfflineVisibility(effectiveArticle, {
+            category: categoryFilter,
+          })
+        ) {
+          return false;
+        }
         if (feedId && article.feed_id !== feedId) return false;
         if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);
@@ -1428,12 +1463,23 @@
     return false;
   }
 
-  async function loadMore() {
+  async function loadMore(
+    options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
+  ) {
+    const { manualRetry = false, trigger = null } = options;
     if (loadingMore || !hasMore || Object.keys(pendingArticleIds).length > 0)
       return;
+    const focusGuard = manualRetry
+      ? createFocusGuard(trigger ?? retryButtonEl)
+      : null;
+    const requestPaginationKey = buildPaginationKey();
+    if (manualRetry) {
+      retryingLoadMore = true;
+    }
     loadingMore = true;
     loadMoreError = false;
     let advanced = false;
+    let firstNewItemId: string | null = null;
     try {
       const existingIds = articles.map((article: Article) => article.id);
       const url = buildArticlesUrl({
@@ -1445,8 +1491,10 @@
       const res = await fetch(url.toString(), {
         signal: AbortSignal.timeout(12_000),
       });
+      if (buildPaginationKey() !== requestPaginationKey) return;
       if (res.ok) {
         const data = await res.json();
+        if (buildPaginationKey() !== requestPaginationKey) return;
         if (data.articles.length === 0) {
           hasMore = false;
           writeReaderQueue();
@@ -1461,23 +1509,66 @@
               return true;
             },
           );
+          firstNewItemId = nextArticles[0]?.id ?? null;
           articles = [...articles, ...nextArticles];
           page += 1;
           advanced = true;
           if (data.articles.length < 25) hasMore = false;
           writeReaderQueue();
         }
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            firstNewItemId,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
       } else {
         console.error('Failed to load more articles', res.status);
         loadMoreError = true;
         await appendCachedFallbackArticles();
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
       }
     } catch (err) {
-      console.error(err);
-      loadMoreError = true;
-      await appendCachedFallbackArticles();
+      if (buildPaginationKey() === requestPaginationKey) {
+        console.error(err);
+        loadMoreError = true;
+        await appendCachedFallbackArticles();
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
+      }
     } finally {
       loadingMore = false;
+      retryingLoadMore = false;
       if (
         advanced &&
         !loadMoreError &&
@@ -2765,10 +2856,22 @@
 {#if showInfiniteScroll}
   <div
     bind:this={sentinelEl}
-    class="flex h-32 items-center justify-center"
+    class="flex min-h-32 items-center justify-center"
     aria-busy={loadingMore}
   >
-    {#if loadingMore}
+    {#if loadMoreError || retryingLoadMore}
+      <PaginationControl
+        bind:buttonEl={retryButtonEl}
+        label="Retry"
+        busyLabel="Loading…"
+        busyAnnouncement="Loading more articles."
+        busy={loadingMore}
+        disabled={Object.keys(pendingArticleIds).length > 0}
+        error={loadMoreError ? 'Could not load more articles.' : ''}
+        onActivate={(button) =>
+          loadMore({ manualRetry: true, trigger: button })}
+      />
+    {:else if loadingMore}
       <div
         class="flex flex-col items-center gap-3 text-sm"
         style="color: var(--color-surface-300);"
@@ -2790,20 +2893,6 @@
           ></div>
           <span class="font-medium">Loading more articles...</span>
         </div>
-      </div>
-    {:else if loadMoreError}
-      <div class="flex flex-col items-center gap-3 text-center" role="status">
-        <p class="text-sm text-surface-300">Could not load more articles.</p>
-        <button
-          type="button"
-          class="btn preset-tonal px-4 py-2 text-xs font-semibold"
-          onclick={() => {
-            loadMoreError = false;
-            void loadMore();
-          }}
-        >
-          Retry
-        </button>
       </div>
     {:else if !hasMore && articles.length > 0}
       <p class="text-sm" style="color: var(--color-surface-400);" role="status">
