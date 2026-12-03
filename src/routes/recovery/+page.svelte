@@ -159,15 +159,6 @@
     selectedCount === 0 || batchRestoring || allSelectedRestoring,
   );
 
-  function setIndeterminate(node: HTMLInputElement, value: boolean) {
-    node.indeterminate = value;
-    return {
-      update(nextValue: boolean) {
-        node.indeterminate = nextValue;
-      },
-    };
-  }
-
   function offlineScope(): string {
     return String(pageStore.data.userId || 'admin');
   }
@@ -1600,7 +1591,7 @@
             type="checkbox"
             class="checkbox h-4 w-4"
             checked={allSelectableSelected}
-            use:setIndeterminate={partiallySelected}
+            indeterminate={partiallySelected}
             onchange={toggleSelectAllLoaded}
             disabled={batchRestoring}
           />
