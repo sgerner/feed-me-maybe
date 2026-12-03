@@ -23,6 +23,14 @@ const ARCHIVE_MIRRORS = [
   'https://archive.wf',
 ] as const;
 
+const MIRROR_CONCURRENCY = 4;
+const MIRROR_DEADLINE_MS = 6_000;
+const MIRROR_REQUEST_TIMEOUT_MS = 4_000;
+const MIRROR_CHALLENGE_LIMIT = 2;
+const SNAPSHOT_CONCURRENCY = 3;
+const MAX_SNAPSHOTS_PER_MIRROR = 5;
+const JINA_TIMEOUT_MS = 5_000;
+
 const ARCHIVE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -59,6 +67,9 @@ async function fetchPage(
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
 ): Promise<{ url: string; html: string } | null> {
+  if (deadline?.aborted) {
+    return null;
+  }
   try {
     const { response, finalUrl } = await fetchSafe(
       url,
@@ -347,15 +358,45 @@ export function isCloudflareChallenge(html: string): boolean {
   return false;
 }
 
+const JINA_WARNING_PREFIX = 'warning:';
+const JINA_WARNING_ERROR_PHRASE_RE = /^target url returned error\b/i;
+const JINA_WARNING_ERROR_TOKEN_RE =
+  /\b(?:401|403|404|429|5\d\d|captcha|cloudflare|challenge|blocked|access denied|forbidden)\b/i;
+
 export function isJinaErrorPayload(text: string): boolean {
   if (isCloudflareChallenge(text)) return true;
-  if (
-    /^Warning:\s*(?:Target URL returned error\b|.*\b(?:401|403|404|429|5\d\d|captcha|cloudflare|challenge|blocked|access denied|forbidden)\b)/im.test(
-      text,
-    )
-  ) {
-    return true;
+
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    const newlineIndex = text.indexOf('\n', lineStart);
+    let lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
+    while (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 0x0d) {
+      lineEnd -= 1;
+    }
+
+    if (
+      lineEnd - lineStart >= JINA_WARNING_PREFIX.length &&
+      (text.charCodeAt(lineStart) | 0x20) === 0x77 &&
+      text
+        .slice(lineStart, lineStart + JINA_WARNING_PREFIX.length)
+        .toLowerCase() === JINA_WARNING_PREFIX
+    ) {
+      const warningBody = text
+        .slice(lineStart + JINA_WARNING_PREFIX.length, lineEnd)
+        .trimStart();
+      if (
+        warningBody.length > 0 &&
+        (JINA_WARNING_ERROR_PHRASE_RE.test(warningBody) ||
+          JINA_WARNING_ERROR_TOKEN_RE.test(warningBody))
+      ) {
+        return true;
+      }
+    }
+
+    if (newlineIndex === -1) break;
+    lineStart = newlineIndex + 1;
   }
+
   return false;
 }
 
@@ -1639,15 +1680,28 @@ function extractFromSnapshotPage(
   return null;
 }
 
+type MirrorProbeCallbacks = {
+  cancelSignal: AbortSignal;
+  onFound: (article: ArchivedArticle) => void;
+  onEmptySearch: () => void;
+  onChallenge: () => void;
+};
+
 async function tryArchiveMirror(
   mirror: string,
   originalUrl: string,
   fallbackTitle: string,
   deadline: AbortSignal,
+  callbacks: MirrorProbeCallbacks,
 ): Promise<ArchivedArticle | null> {
   const searchUrl = `${mirror}/${originalUrl}`;
-  const searchPage = await fetchPage(searchUrl, 4_000, undefined, deadline);
-  if (!searchPage) {
+  const searchPage = await fetchPage(
+    searchUrl,
+    MIRROR_REQUEST_TIMEOUT_MS,
+    undefined,
+    deadline,
+  );
+  if (!searchPage || callbacks.cancelSignal.aborted) {
     return null;
   }
 
@@ -1659,17 +1713,19 @@ async function tryArchiveMirror(
       fallbackTitle,
     );
     if (result) {
+      callbacks.onFound(result);
       return result;
     }
     return null;
   }
 
-  // If it's a challenge page, skip this mirror
+  // If it's a challenge page, skip this mirror and record challenge
   if (isCloudflareChallenge(searchPage.html)) {
+    callbacks.onChallenge();
     return null;
   }
 
-  // If it's a search results page, parse snapshot IDs and try each
+  // If it's a search results page, parse snapshot IDs and probe with bounded concurrency
   if (
     isArchiveSearchPage(searchPage.html) ||
     searchPage.html.includes('archive.')
@@ -1678,44 +1734,135 @@ async function tryArchiveMirror(
       searchPage.html,
       mirror,
     );
-
-    for (const snapshotUrl of snapshotUrls.slice(0, 5)) {
-      if (deadline.aborted) break;
-      const snapshotPage = await fetchPage(
-        snapshotUrl,
-        4_000,
-        undefined,
-        deadline,
-      );
-      if (!snapshotPage) {
-        continue;
+    if (snapshotUrls.length === 0) {
+      if (isArchiveSearchPage(searchPage.html)) {
+        callbacks.onEmptySearch();
       }
+      return null;
+    }
 
-      if (isArchiveSnapshotPage(snapshotPage.html)) {
-        const result = extractFromSnapshotPage(
-          snapshotPage.html,
-          snapshotPage.url,
-          fallbackTitle,
+    const candidates = snapshotUrls.slice(0, MAX_SNAPSHOTS_PER_MIRROR);
+    const snapshotController = new AbortController();
+    const snapshotDeadline = AbortSignal.any([
+      deadline,
+      snapshotController.signal,
+    ]);
+
+    let nextSnapshotIndex = 0;
+    let foundArticle: ArchivedArticle | null = null;
+    let reportedChallenge = false;
+
+    const workerCount = Math.min(SNAPSHOT_CONCURRENCY, candidates.length);
+    const snapshotWorkers = Array.from({ length: workerCount }, async () => {
+      while (!snapshotDeadline.aborted) {
+        const index = nextSnapshotIndex++;
+        if (index >= candidates.length) {
+          break;
+        }
+
+        const snapshotPage = await fetchPage(
+          candidates[index],
+          MIRROR_REQUEST_TIMEOUT_MS,
+          undefined,
+          snapshotDeadline,
         );
-        if (result) {
-          return result;
+        if (
+          !snapshotPage ||
+          snapshotController.signal.aborted ||
+          callbacks.cancelSignal.aborted
+        ) {
+          continue;
+        }
+
+        if (isArchiveSnapshotPage(snapshotPage.html)) {
+          const result = extractFromSnapshotPage(
+            snapshotPage.html,
+            snapshotPage.url,
+            fallbackTitle,
+          );
+          if (result) {
+            foundArticle ??= result;
+            callbacks.onFound(result);
+            snapshotController.abort();
+            return;
+          }
+        }
+
+        // Cancel remaining snapshot requests for this mirror on challenge
+        if (isCloudflareChallenge(snapshotPage.html)) {
+          if (!reportedChallenge) {
+            reportedChallenge = true;
+            callbacks.onChallenge();
+          }
+          snapshotController.abort();
+          return;
         }
       }
+    });
 
-      // Skip challenge pages
-      if (isCloudflareChallenge(snapshotPage.html)) {
-        continue;
-      }
-    }
+    await Promise.all(snapshotWorkers);
+    return foundArticle;
   }
 
   return null;
 }
 
+async function probeArchiveMirrors(
+  originalUrl: string,
+  fallbackTitle: string,
+): Promise<ArchivedArticle | null> {
+  const mirrorController = new AbortController();
+  const mirrorDeadline = AbortSignal.any([
+    mirrorController.signal,
+    AbortSignal.timeout(MIRROR_DEADLINE_MS),
+  ]);
+
+  let nextMirrorIndex = 0;
+  let challengeCount = 0;
+  let winningArticle: ArchivedArticle | null = null;
+
+  const callbacks: MirrorProbeCallbacks = {
+    cancelSignal: mirrorController.signal,
+    onFound(article) {
+      winningArticle ??= article;
+      mirrorController.abort();
+    },
+    onEmptySearch() {
+      mirrorController.abort();
+    },
+    onChallenge() {
+      challengeCount += 1;
+      if (challengeCount >= MIRROR_CHALLENGE_LIMIT) {
+        mirrorController.abort();
+      }
+    },
+  };
+
+  const workerCount = Math.min(MIRROR_CONCURRENCY, ARCHIVE_MIRRORS.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!mirrorDeadline.aborted) {
+      const index = nextMirrorIndex++;
+      if (index >= ARCHIVE_MIRRORS.length) {
+        break;
+      }
+
+      await tryArchiveMirror(
+        ARCHIVE_MIRRORS[index],
+        originalUrl,
+        fallbackTitle,
+        mirrorDeadline,
+        callbacks,
+      );
+    }
+  });
+
+  await Promise.all(workers);
+  return winningArticle;
+}
+
 async function tryJinaAi(
   originalUrl: string,
   fallbackTitle: string,
-  deadline: AbortSignal,
 ): Promise<ArchivedArticle | null> {
   try {
     const normalizedOriginal = /^https?:\/\//i.test(originalUrl)
@@ -1728,7 +1875,7 @@ async function tryJinaAi(
         headers: {
           'User-Agent': ARCHIVE_USER_AGENT,
         },
-        signal: AbortSignal.any([deadline, AbortSignal.timeout(5_000)]),
+        signal: AbortSignal.timeout(JINA_TIMEOUT_MS),
       },
       {
         maxBytes: MAX_HTML_RESPONSE_BYTES,
@@ -1802,26 +1949,14 @@ export async function fetchArchivedArticle(
     return null;
   }
 
-  const archiveDeadline = AbortSignal.timeout(12_000);
-
-  // Limit the combined mirror and extractor time so the publisher still gets a turn.
-  for (const mirror of ARCHIVE_MIRRORS) {
-    if (archiveDeadline.aborted) break;
-    const result = await tryArchiveMirror(
-      mirror,
-      originalUrl,
-      fallbackTitle,
-      archiveDeadline,
-    );
-    if (result) {
-      return result;
-    }
+  // 1. Probe archive mirrors concurrently with a bounded mirror deadline
+  const mirrorResult = await probeArchiveMirrors(originalUrl, fallbackTitle);
+  if (mirrorResult) {
+    return mirrorResult;
   }
 
   // 2. Fallback: jina.ai content extraction (often bypasses paywalls)
-  const jinaResult = archiveDeadline.aborted
-    ? null
-    : await tryJinaAi(originalUrl, fallbackTitle, archiveDeadline);
+  const jinaResult = await tryJinaAi(originalUrl, fallbackTitle);
   if (jinaResult) {
     return jinaResult;
   }

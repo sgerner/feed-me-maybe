@@ -578,6 +578,41 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     expect(
       listBody.feeds.find((f) => f.id === created.feed.id)?.remove_selector,
     ).toBe('.ad-banner , .newsletter-box');
+
+    // Multi-stream subscription also persists extraction options across all selected streams
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://multi-clean.example/one.xml',
+      title: 'Multi Stream One',
+      format: 'rss',
+      items: [],
+    });
+    const multiRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          urls: ['https://multi-clean.example/one.xml'],
+          fetch_full_text: true,
+          css_selector: 'main article',
+          remove_selector: '.promo-rail',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(multiRes.status).toBe(201);
+    const multiCreated = (await multiRes.json()) as {
+      feeds: Array<{
+        fetch_full_text: number;
+        css_selector: string;
+        remove_selector: string;
+      }>;
+    };
+    expect(multiCreated.feeds[0]).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'main article',
+      remove_selector: '.promo-rail',
+    });
   });
 
   it('creates subscriptions for RSS feeds with attributed or nested channel metadata without HTTP 500', async () => {

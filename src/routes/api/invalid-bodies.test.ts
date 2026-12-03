@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { POST as articleStatePost } from './article-state/+server';
+import { POST as feedsPost } from './feeds/+server';
+import { POST as feedsPreviewPost } from './feeds/preview/+server';
 import { POST as opmlImportPost } from './opml/import/+server';
 import { POST as redditCommentsPost } from './reddit/comments/+server';
 import {
@@ -17,6 +19,8 @@ type Handler = (event: never) => Response | Promise<Response>;
 // first property access and surface as a 500.
 const routes: Array<[string, string, Handler]> = [
   ['POST /api/article-state', 'POST', articleStatePost],
+  ['POST /api/feeds', 'POST', feedsPost],
+  ['POST /api/feeds/preview', 'POST', feedsPreviewPost],
   ['POST /api/feeds/[id]/preview-selector', 'POST', previewSelectorPost],
   ['POST /api/opml/import', 'POST', opmlImportPost],
   ['POST /api/reddit/comments', 'POST', redditCommentsPost],
