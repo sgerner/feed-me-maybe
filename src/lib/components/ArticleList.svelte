@@ -59,10 +59,11 @@
     hasSelectedText,
     isBrokenThumbnailElement,
     resolveCardBodyClickAction,
-    resolveOverflowMenuPlacement,
+    resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
     shouldStartCardSwipe,
+    type OverflowMenuLayout,
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
@@ -938,9 +939,11 @@
     const focusWasInside = Boolean(active && menu.contains(active));
     closeDisclosureMenu(menu, { focusSummary: false });
     overflowDismissalGuard.reset();
+    lastOverflowFocusGuardAt = null;
     if (openOverflowArticleId !== null) {
       openOverflowArticleId = null;
       overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
     }
     if (focusWasInside) {
       menu
@@ -1207,9 +1210,37 @@
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
   );
+  let overflowMenuMaxHeights = $state<Record<string, number>>({});
   let lastMenuPointerDownScrollTop: number | null = null;
   let lastMenuPointerDownAt = 0;
+  let lastOverflowFocusGuardAt: number | null = null;
   const overflowDismissalGuard = createOverflowMenuDismissalGuard();
+
+  function armOverflowFocusScrollGuard(): void {
+    lastOverflowFocusGuardAt = performance.now();
+  }
+
+  function clearClosedOverflowMenuState(articleId?: string): void {
+    if (articleId === undefined) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
+      return;
+    }
+    if (openOverflowArticleId === articleId) {
+      openOverflowArticleId = null;
+    }
+    if (overflowMenuPlacements[articleId] !== undefined) {
+      const { [articleId]: _removedPlacement, ...restPlacements } =
+        overflowMenuPlacements;
+      overflowMenuPlacements = restPlacements;
+    }
+    if (overflowMenuMaxHeights[articleId] !== undefined) {
+      const { [articleId]: _removedMaxHeight, ...restMaxHeights } =
+        overflowMenuMaxHeights;
+      overflowMenuMaxHeights = restMaxHeights;
+    }
+  }
 
   function markThumbnailBroken(
     articleId: string,
@@ -1248,9 +1279,9 @@
     return Math.max(0, effectiveBottom - rect.top);
   }
 
-  function computeOverflowPlacementForDetails(
+  function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
-  ): OverflowMenuPlacement {
+  ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
     const mainContent =
@@ -1260,14 +1291,18 @@
     const triggerRect = (summary ?? details).getBoundingClientRect();
     const fallbackMenuHeight =
       savedOnly || window.innerWidth >= 768 ? 106 : 154;
-    const menuHeight =
-      menu?.getBoundingClientRect().height ||
-      menu?.offsetHeight ||
-      fallbackMenuHeight;
+    const measuredMenuHeight = menu
+      ? Math.max(
+          menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
+          menu.getBoundingClientRect().height,
+          menu.offsetHeight,
+        )
+      : 0;
+    const menuHeight = measuredMenuHeight || fallbackMenuHeight;
     const mainRect = mainContent?.getBoundingClientRect();
     const containerBottom = mainRect?.bottom ?? window.innerHeight;
 
-    return resolveOverflowMenuPlacement({
+    return resolveOverflowMenuLayout({
       triggerTop: triggerRect.top,
       triggerBottom: triggerRect.bottom,
       menuHeight,
@@ -1278,6 +1313,24 @@
     });
   }
 
+  function applyOverflowMenuLayout(
+    articleId: string,
+    layout: OverflowMenuLayout,
+  ): void {
+    if (overflowMenuPlacements[articleId] !== layout.placement) {
+      overflowMenuPlacements = {
+        ...overflowMenuPlacements,
+        [articleId]: layout.placement,
+      };
+    }
+    if (overflowMenuMaxHeights[articleId] !== layout.maxHeight) {
+      overflowMenuMaxHeights = {
+        ...overflowMenuMaxHeights,
+        [articleId]: layout.maxHeight,
+      };
+    }
+  }
+
   function prepareOverflowPointerDown(
     event: PointerEvent,
     articleId: string,
@@ -1286,13 +1339,14 @@
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
-    const placement = computeOverflowPlacementForDetails(details);
-    if (overflowMenuPlacements[articleId] !== placement) {
-      overflowMenuPlacements = {
-        ...overflowMenuPlacements,
-        [articleId]: placement,
-      };
-    }
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
+  }
+
+  function handleOverflowFocusIn(): void {
+    armOverflowFocusScrollGuard();
   }
 
   function handleOverflowToggle(event: Event, articleId: string): void {
@@ -1300,17 +1354,15 @@
     if (!details) return;
 
     if (!details.open) {
-      if (openOverflowArticleId === articleId) {
-        openOverflowArticleId = null;
-      }
-      if (overflowMenuPlacements[articleId] !== undefined) {
-        const { [articleId]: _removed, ...rest } = overflowMenuPlacements;
-        overflowMenuPlacements = rest;
-      }
+      clearClosedOverflowMenuState(articleId);
       return;
     }
 
-    closeOpenOverflowMenus(document, { except: details });
+    armOverflowFocusScrollGuard();
+    closeOpenOverflowMenus(document, {
+      except: details,
+      restoreFocusSummary: false,
+    });
     document
       .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
       .forEach((other) => {
@@ -1320,12 +1372,10 @@
       });
 
     openOverflowArticleId = articleId;
-    const placement = computeOverflowPlacementForDetails(details);
-
-    overflowMenuPlacements = {
-      ...overflowMenuPlacements,
-      [articleId]: placement,
-    };
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
   }
 
   function buildArticlesUrl(options: {
@@ -1533,6 +1583,13 @@
           !isRestoringScroll &&
           previousScrollTop > 0
         ) {
+          if (
+            document
+              .querySelector('[data-article-overflow][open]')
+              ?.contains(document.activeElement)
+          ) {
+            armOverflowFocusScrollGuard();
+          }
           scrollContainerEl.scrollTop =
             previousScrollTop +
             (scrollContainerEl.scrollHeight - previousScrollHeight);
@@ -1646,11 +1703,11 @@
         openMenus,
       );
       if (dismissed) {
+        lastOverflowFocusGuardAt = null;
         for (const menu of openMenus) {
           closeDisclosureMenu(menu, { focusSummary: false });
         }
-        openOverflowArticleId = null;
-        overflowMenuPlacements = {};
+        clearClosedOverflowMenuState();
       }
     };
     const onWindowPointerUp = () => {
@@ -1696,6 +1753,13 @@
     window.addEventListener('pagehide', onPageHide);
 
     let scrollRaf = 0;
+    const onManualScrollIntent = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[data-article-overflow] [role="group"]')) {
+        return;
+      }
+      lastOverflowFocusGuardAt = null;
+    };
     const onScroll = () => {
       if (isRestoringScroll) return;
       const isStalePreTapScroll =
@@ -1704,10 +1768,16 @@
         scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
       if (!isStalePreTapScroll) {
         lastMenuPointerDownScrollTop = null;
-        closeOpenOverflowMenus(document, { isRestoringScroll });
-        if (openOverflowArticleId !== null) {
-          openOverflowArticleId = null;
-          overflowMenuPlacements = {};
+        closeOpenOverflowMenus(document, {
+          isRestoringScroll,
+          focusScrollGuardArmedAt: lastOverflowFocusGuardAt,
+          now: performance.now(),
+        });
+        if (
+          openOverflowArticleId !== null &&
+          !document.querySelector('[data-article-overflow][open]')
+        ) {
+          clearClosedOverflowMenuState();
         }
       }
       if (scrollRaf) return;
@@ -1729,6 +1799,12 @@
     );
 
     if (scrollContainerEl) {
+      scrollContainerEl.addEventListener('wheel', onManualScrollIntent, {
+        passive: true,
+      });
+      scrollContainerEl.addEventListener('touchmove', onManualScrollIntent, {
+        passive: true,
+      });
       scrollContainerEl.addEventListener('scroll', onScroll, { passive: true });
     }
 
@@ -1817,6 +1893,11 @@
       window.removeEventListener('click', onWindowClickCapture, true);
       window.removeEventListener('auxclick', onWindowClickCapture, true);
       if (scrollContainerEl) {
+        scrollContainerEl.removeEventListener('wheel', onManualScrollIntent);
+        scrollContainerEl.removeEventListener(
+          'touchmove',
+          onManualScrollIntent,
+        );
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
@@ -2044,10 +2125,11 @@
         highlightedSummary ||
         (article.summary ? getFormattedSummary(article) : '')}
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
+      {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
-        class:z-30={isOverflowOpen}
+        class:z-[35]={isOverflowOpen}
         class:overflow-visible={isOverflowOpen}
       >
         <!-- Swipe Action Indicators -->
@@ -2463,12 +2545,13 @@
                   data-article-overflow
                   onpointerdown={(e) =>
                     prepareOverflowPointerDown(e, article.id)}
+                  onfocusin={handleOverflowFocusIn}
                   ontoggle={(e) => handleOverflowToggle(e, article.id)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
-                      if (!open && openOverflowArticleId === article.id) {
-                        openOverflowArticleId = null;
+                      if (!open) {
+                        clearClosedOverflowMenuState(article.id);
                       }
                     },
                   }}
@@ -2492,13 +2575,15 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
                     'down'
                       ? 'top-full mt-1.5'
                       : 'bottom-full mb-1.5'}"
                     role="group"
                     aria-label="Article actions"
-                    style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    style="{overflowMaxHeight !== null
+                      ? `max-height: ${overflowMaxHeight}px; `
+                      : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
                     {#if !savedOnly}
                       <button
@@ -2697,6 +2782,7 @@
 
   .article-menu-item {
     display: flex;
+    flex-shrink: 0;
     min-height: 2.75rem;
     width: 100%;
     align-items: center;
