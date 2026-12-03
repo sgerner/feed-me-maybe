@@ -122,6 +122,7 @@ export default defineConfig({
           include: [
             'src/**/*.{test,spec}.{js,ts}',
             'reddit-proxy/**/*.{test,spec}.{js,ts}',
+            'scripts/**/*.{test,spec}.{js,ts}',
           ],
           exclude: ['src/**/*.dom.{test,spec}.{js,ts}'],
           environment: 'node',
