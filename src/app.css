@@ -177,7 +177,6 @@ body {
 
 /* ── Glass Card ── */
 .glass-card {
-  background: color-mix(in oklch, var(--color-surface-900) 40%, transparent);
   background-color: color-mix(
     in oklch,
     var(--color-surface-900) 78%,
@@ -395,24 +394,8 @@ body {
   }
 }
 
-/* ── Glass Header ── */
-.glass-header {
-  background: color-mix(in oklch, var(--color-surface-950) 60%, transparent);
-  background-color: color-mix(
-    in oklch,
-    var(--color-surface-950) 84%,
-    transparent
-  );
-  backdrop-filter: blur(16px) saturate(125%);
-  -webkit-backdrop-filter: blur(16px) saturate(125%);
-  border-bottom: 1px solid
-    color-mix(in oklch, var(--color-surface-100) 5%, transparent);
-  isolation: isolate;
-}
-
 /* ── Glass Sidebar ── */
 .glass-sidebar {
-  background: color-mix(in oklch, var(--color-surface-950) 55%, transparent);
   background-color: color-mix(
     in oklch,
     var(--color-surface-950) 84%,
@@ -942,7 +925,6 @@ main {
 
 /* ── Stat Card ── */
 .stat-card {
-  background: color-mix(in oklch, var(--color-surface-900) 38%, transparent);
   background-color: color-mix(
     in oklch,
     var(--color-surface-900) 80%,
@@ -1085,13 +1067,6 @@ main::-webkit-scrollbar-thumb,
   height: 8px;
   border-radius: 50%;
   box-shadow: 0 0 8px currentColor;
-}
-
-/* ── Hero Image Treatment ── */
-.hero-image {
-  border-radius: 2px;
-  box-shadow: 0 8px 32px -4px
-    color-mix(in oklch, var(--color-surface-950) 60%, transparent);
 }
 
 /* ── Input / Select Enhancements ── */
@@ -1373,26 +1348,6 @@ main::-webkit-scrollbar-thumb,
     color-mix(in oklch, var(--color-primary-500) 40%, transparent);
 }
 
-/* ── Step Indicator (Onboarding) ── */
-.step-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  transition:
-    transform var(--fmm-duration-moderate) var(--fmm-ease-emphasized),
-    background-color var(--fmm-duration-fast) ease-out,
-    box-shadow var(--fmm-duration-moderate) ease-out;
-}
-.step-dot-active {
-  background: var(--color-primary-500);
-  box-shadow: 0 0 12px 2px
-    color-mix(in oklch, var(--color-primary-500) 50%, transparent);
-  transform: scale(1.2);
-}
-.step-dot-inactive {
-  background: color-mix(in oklch, var(--color-surface-100) 15%, transparent);
-}
-
 /* ── Toast Colors (override to use CSS vars for glow) ── */
 .toast-success {
   background: color-mix(in oklch, #16a34a 85%, transparent);
@@ -1409,11 +1364,9 @@ main::-webkit-scrollbar-thumb,
 
 @supports not (backdrop-filter: blur(1px)) {
   .glass-card,
-  .glass-header,
   .glass-sidebar,
   .stat-card,
-  .toast-glass,
-  .glass-input {
+  .toast-glass {
     background-color: var(--color-surface-900);
   }
 }
@@ -1421,7 +1374,6 @@ main::-webkit-scrollbar-thumb,
 /* ── Mobile Performance Fallbacks ── */
 @media (pointer: coarse), (max-width: 1024px) {
   .glass-card,
-  .glass-header,
   .glass-sidebar,
   .stat-card,
   .toast-glass,
@@ -1440,32 +1392,8 @@ main::-webkit-scrollbar-thumb,
   }
 
   .glass-card,
-  .glass-header,
   .glass-sidebar {
-    background:
-      radial-gradient(
-        circle at top left,
-        color-mix(in oklch, var(--color-primary-500) 16%, transparent) 0%,
-        transparent 48%
-      ),
-      radial-gradient(
-        circle at bottom right,
-        color-mix(in oklch, var(--color-secondary-500) 10%, transparent) 0%,
-        transparent 42%
-      ),
-      linear-gradient(
-        180deg,
-        color-mix(
-          in oklch,
-          var(--color-surface-950) 82%,
-          var(--color-primary-500) 18%
-        ),
-        color-mix(
-          in oklch,
-          var(--color-surface-900) 90%,
-          var(--color-secondary-500) 10%
-        )
-      );
+    background: color-mix(in oklch, var(--color-surface-950) 94%, transparent);
     border-color: color-mix(
       in oklch,
       var(--color-primary-500) 16%,
@@ -1474,7 +1402,6 @@ main::-webkit-scrollbar-thumb,
   }
 
   .stat-card,
-  .glass-input,
   .toast-glass {
     background-color: color-mix(
       in oklch,
@@ -1497,13 +1424,6 @@ main::-webkit-scrollbar-thumb,
 
   .grain-overlay {
     display: none;
-  }
-
-  .glass-card,
-  .glass-header,
-  .glass-sidebar {
-    background: color-mix(in oklch, var(--color-surface-950) 94%, transparent);
-    background-image: none;
   }
 
   .article-card-image {
