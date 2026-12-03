@@ -26,6 +26,17 @@
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
+  import {
+    createFocusGuard,
+    findElementById,
+    focusElement,
+    focusFirstAvailable,
+    guardAriaDisabledClick,
+    restorePaginationFocus,
+    type FocusGuard,
+    type FocusTargetResolver,
+  } from '#lib/utils/focus.ts';
   import {
     buildReaderArticleHref,
     deduplicateArticleIds,
@@ -194,6 +205,14 @@
     requestedDays: number;
     loadedDays: number;
   } | null>(null);
+  let briefingScopeSelectEl = $state<HTMLSelectElement | null>(null);
+  let briefingWindowSelectEl = $state<HTMLSelectElement | null>(null);
+  let refreshButtonEl = $state<HTMLButtonElement | null>(null);
+  let retryButtonEl = $state<HTMLButtonElement | null>(null);
+  let allIncludedHeadingEl = $state<HTMLElement | null>(null);
+  let allIncludedSearchEl = $state<HTMLInputElement | null>(null);
+  let clearIncludedFiltersButtonEl = $state<HTMLButtonElement | null>(null);
+  let includedPaginationButtonEl = $state<HTMLButtonElement | null>(null);
 
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
@@ -682,7 +701,11 @@
     includedPagination = { key: '', pages: 1 };
   }
 
-  function showMoreIncludedArticles() {
+  async function showMoreIncludedArticles(button?: HTMLButtonElement) {
+    const guard = createFocusGuard(
+      button ?? (() => includedPaginationButtonEl),
+    );
+    const previousCount = visibleAllArticles.length;
     const currentPages =
       includedPagination.key === includedSliceKey
         ? includedPagination.pages
@@ -691,6 +714,18 @@
       key: includedSliceKey,
       pages: currentPages + 1,
     };
+    await tick();
+    const firstNewItemId = filteredAllArticles[previousCount]?.id ?? null;
+    const lastItemId =
+      visibleAllArticles[visibleAllArticles.length - 1]?.id ?? null;
+    restorePaginationFocus({
+      guard,
+      firstNewItemId,
+      lastItemId,
+      resolveItemAnchor: (id) => findElementById(`digest-included-title-${id}`),
+      paginationButton: () => includedPaginationButtonEl,
+      fallbackTarget: () => allIncludedSearchEl ?? allIncludedHeadingEl,
+    });
   }
 
   function isTrue(value: boolean | number | undefined): boolean {
@@ -1154,6 +1189,25 @@
     return `${story.relatedArticleIds.length} related`;
   }
 
+  async function focusIncludedSectionHeading() {
+    await tick();
+    const heading =
+      allIncludedHeadingEl ?? document.getElementById('all-included');
+    heading?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    focusElement(heading, { preventScroll: true });
+  }
+
+  async function restoreFilterDismissFocus(trigger?: HTMLElement | null) {
+    const guard = createFocusGuard(trigger ?? undefined);
+    await tick();
+    if (!guard.shouldRestore()) return;
+    focusFirstAvailable([
+      () => clearIncludedFiltersButtonEl,
+      () => allIncludedSearchEl,
+      () => allIncludedHeadingEl,
+    ]);
+  }
+
   function filterByCluster(story: DigestStory) {
     resetIncludedPagination();
     activeFeedId = null;
@@ -1166,9 +1220,7 @@
           : [story.article.id],
     };
     showAll = true;
-    document
-      .getElementById('all-included')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    void focusIncludedSectionHeading();
   }
 
   function filterBySource(
@@ -1186,33 +1238,35 @@
       allQuery = formatFeedTitle(feedTitle);
     }
     showAll = true;
-    document
-      .getElementById('all-included')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    void focusIncludedSectionHeading();
   }
 
-  function clearClusterFilter() {
+  function clearClusterFilter(trigger?: HTMLElement | null) {
     resetIncludedPagination();
     activeClusterFilter = null;
+    if (trigger) void restoreFilterDismissFocus(trigger);
   }
 
-  function clearSourceFilter() {
+  function clearSourceFilter(trigger?: HTMLElement | null) {
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
+    if (trigger) void restoreFilterDismissFocus(trigger);
   }
 
-  function clearQueryFilter() {
+  function clearQueryFilter(trigger?: HTMLElement | null) {
     resetIncludedPagination();
     allQuery = '';
+    if (trigger) void restoreFilterDismissFocus(trigger);
   }
 
-  function clearIncludedFilters() {
+  function clearIncludedFilters(trigger?: HTMLElement | null) {
     resetIncludedPagination();
     activeClusterFilter = null;
     activeFeedId = null;
     activeFeedTitle = '';
     allQuery = '';
+    if (trigger) void restoreFilterDismissFocus(trigger);
   }
 
   function currentQueryState(): DigestQueryParams {
@@ -1229,6 +1283,8 @@
       sync?: boolean;
       force?: boolean;
       query?: DigestQueryParams;
+      focusGuard?: FocusGuard;
+      restoreTargets?: () => ReadonlyArray<FocusTargetResolver>;
     } = {},
   ) {
     const query: DigestQueryParams = options.query
@@ -1456,6 +1512,15 @@
         loading = false;
         refreshing = false;
         hasLoaded = true;
+        if (options.focusGuard) {
+          await tick();
+          const targets = options.restoreTargets
+            ? options.restoreTargets()
+            : errorMessage
+              ? [() => retryButtonEl, () => refreshButtonEl]
+              : [() => refreshButtonEl, () => retryButtonEl];
+          options.focusGuard.restore(targets, { preventScroll: true });
+        }
       }
     }
   }
@@ -1537,7 +1602,14 @@
     };
   });
 
-  function handleRefresh() {
+  function handleRefresh(event?: MouseEvent) {
+    if (event && guardAriaDisabledClick(event, refreshing || loading)) {
+      return;
+    }
+    if (refreshing || loading) {
+      return;
+    }
+    const focusGuard = createFocusGuard(() => refreshButtonEl);
     selectedSignature = null;
     const nextQuery: DigestQueryParams = {
       days: Number(selectedDays) || DEFAULT_WINDOW_DAYS,
@@ -1546,20 +1618,60 @@
       signature: null,
     };
     syncDigestUrl(nextQuery);
-    void loadDigest({ force: true, query: nextQuery });
+    void loadDigest({
+      force: true,
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () =>
+        errorMessage
+          ? [() => retryButtonEl, () => refreshButtonEl]
+          : [() => refreshButtonEl, () => retryButtonEl],
+    });
   }
 
   function handleRetry() {
+    if (refreshing || loading) return;
+    const focusGuard = createFocusGuard([
+      () => retryButtonEl,
+      () => refreshButtonEl,
+    ]);
+    focusGuard.focusInterim(() => refreshButtonEl, { preventScroll: true });
     if (selectedSignature) {
-      void loadDigest({ query: currentQueryState() });
+      void loadDigest({
+        query: currentQueryState(),
+        focusGuard,
+        restoreTargets: () =>
+          errorMessage
+            ? [() => retryButtonEl, () => refreshButtonEl]
+            : [() => refreshButtonEl, () => retryButtonEl],
+      });
       return;
     }
-    handleRefresh();
+    selectedSignature = null;
+    const nextQuery: DigestQueryParams = {
+      days: Number(selectedDays) || DEFAULT_WINDOW_DAYS,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    void loadDigest({
+      force: true,
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () =>
+        errorMessage
+          ? [() => retryButtonEl, () => refreshButtonEl]
+          : [() => refreshButtonEl, () => retryButtonEl],
+    });
   }
 
   function handleWindowChange(event: Event) {
     resetIncludedPagination();
     const select = event.currentTarget as HTMLSelectElement | null;
+    const focusGuard = createFocusGuard(
+      select ?? (() => briefingWindowSelectEl),
+    );
     const rawValue = select?.selectedOptions?.[0]?.value ?? select?.value;
     const nextDays = Number(rawValue ?? selectedDays) || DEFAULT_WINDOW_DAYS;
     selectedDays = nextDays;
@@ -1572,12 +1684,22 @@
       signature: null,
     };
     syncDigestUrl(nextQuery);
-    void loadDigest({ query: nextQuery });
+    void loadDigest({
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () => [
+        () => briefingWindowSelectEl,
+        () => refreshButtonEl,
+      ],
+    });
   }
 
   function handleScopeChange(event: Event) {
     resetIncludedPagination();
     const select = event.currentTarget as HTMLSelectElement | null;
+    const focusGuard = createFocusGuard(
+      select ?? (() => briefingScopeSelectEl),
+    );
     const value = (select?.selectedOptions?.[0]?.value ?? select?.value) || '';
     if (value.startsWith('category:')) {
       selectedCategory = value.slice('category:'.length) || null;
@@ -1601,10 +1723,18 @@
       signature: null,
     };
     syncDigestUrl(nextQuery);
-    void loadDigest({ query: nextQuery });
+    void loadDigest({
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () => [
+        () => briefingScopeSelectEl,
+        () => refreshButtonEl,
+      ],
+    });
   }
 
-  function clearScope() {
+  function clearScope(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger ?? undefined);
     resetIncludedPagination();
     selectedCategory = null;
     selectedFeedId = null;
@@ -1620,7 +1750,14 @@
       signature: null,
     };
     syncDigestUrl(nextQuery);
-    void loadDigest({ query: nextQuery });
+    void loadDigest({
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () => [
+        () => briefingScopeSelectEl,
+        () => refreshButtonEl,
+      ],
+    });
   }
 
   function scrollBriefingToTop(): void {
@@ -1631,7 +1768,11 @@
     window.scrollTo?.({ top: 0, behavior: 'smooth' });
   }
 
-  function openHistorySnapshot(item: DigestHistoryEntry) {
+  function openHistorySnapshot(
+    item: DigestHistoryEntry,
+    trigger?: HTMLElement | null,
+  ) {
+    const focusGuard = createFocusGuard(trigger ?? undefined);
     resetIncludedPagination();
     selectedDays = item.windowDays || selectedDays;
     selectedCategory = item.category ?? null;
@@ -1649,10 +1790,27 @@
     };
     syncDigestUrl(nextQuery);
     scrollBriefingToTop();
-    void loadDigest({ query: nextQuery });
+    void loadDigest({
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () =>
+        errorMessage
+          ? [() => retryButtonEl, () => refreshButtonEl]
+          : [
+              () =>
+                typeof document !== 'undefined'
+                  ? document.querySelector<HTMLElement>(
+                      'button[data-return-live-briefing]',
+                    )
+                  : null,
+              () => refreshButtonEl,
+            ],
+    });
   }
 
-  function returnToLiveBriefing() {
+  function returnToLiveBriefing(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger ?? undefined);
+    focusGuard.focusInterim(() => refreshButtonEl, { preventScroll: true });
     resetIncludedPagination();
     selectedSignature = null;
     focusedCardKey = null;
@@ -1664,7 +1822,14 @@
     };
     syncDigestUrl(nextQuery);
     scrollBriefingToTop();
-    void loadDigest({ query: nextQuery });
+    void loadDigest({
+      query: nextQuery,
+      focusGuard,
+      restoreTargets: () =>
+        errorMessage
+          ? [() => retryButtonEl, () => refreshButtonEl]
+          : [() => briefingWindowSelectEl, () => refreshButtonEl],
+    });
   }
 
   function isActiveHistoryItem(item: DigestHistoryEntry): boolean {
@@ -1852,7 +2017,7 @@
             class="flex w-full items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-xs transition {active
               ? 'border-primary-400/45 bg-primary-500/15 text-surface-50'
               : 'border-surface-200/10 bg-surface-950/20 text-surface-200 hover:border-primary-300/35 hover:bg-surface-900/50'}"
-            onclick={() => openHistorySnapshot(item)}
+            onclick={(e) => openHistorySnapshot(item, e.currentTarget)}
           >
             <div class="min-w-0 flex-1">
               <div class="line-clamp-2 font-medium text-surface-100">
@@ -1947,6 +2112,7 @@
     <div class="flex flex-wrap items-center gap-2">
       <label class="sr-only" for="briefing-scope">Briefing scope</label>
       <select
+        bind:this={briefingScopeSelectEl}
         id="briefing-scope"
         class="input w-auto min-w-44 max-w-64"
         value={selectedScopeValue}
@@ -1981,7 +2147,7 @@
         <button
           type="button"
           class="btn preset-outlined-surface-300-700"
-          onclick={clearScope}
+          onclick={(e) => clearScope(e.currentTarget)}
           aria-label="All feeds — reset briefing scope"
         >
           All feeds
@@ -1990,6 +2156,7 @@
 
       <label class="sr-only" for="briefing-window">Briefing window</label
       ><select
+        bind:this={briefingWindowSelectEl}
         id="briefing-window"
         class="input w-auto min-w-36"
         value={selectedDays}
@@ -1999,10 +2166,13 @@
             selected={option.days === selectedDays}>{option.label}</option
           >{/each}</select
       ><button
+        bind:this={refreshButtonEl}
         type="button"
-        class="btn preset-filled-surface-200-800"
+        class="btn preset-filled-surface-200-800 {refreshing || loading
+          ? 'cursor-not-allowed opacity-70'
+          : ''}"
         onclick={handleRefresh}
-        disabled={refreshing || loading}
+        aria-disabled={refreshing || loading}
         aria-busy={refreshing}
         aria-label="Refresh briefing"
         >{#if refreshing}<span
@@ -2045,9 +2215,12 @@
       <div class="mt-6 flex flex-wrap items-center justify-center gap-2">
         {#if selectedSignature}<button
             type="button"
+            data-return-live-briefing
             class="btn preset-filled-primary-500"
-            onclick={returnToLiveBriefing}>Return to live briefing</button
+            onclick={(e) => returnToLiveBriefing(e.currentTarget)}
+            >Return to live briefing</button
           >{/if}<button
+          bind:this={retryButtonEl}
           type="button"
           class="btn preset-filled-surface-200-800"
           onclick={handleRetry}>Retry</button
@@ -2106,8 +2279,9 @@
         </div>
         <button
           type="button"
+          data-return-live-briefing
           class="btn preset-filled-primary-500 flex-none"
-          onclick={returnToLiveBriefing}
+          onclick={(e) => returnToLiveBriefing(e.currentTarget)}
         >
           Return to live briefing
         </button>
@@ -2588,8 +2762,10 @@
               Full included list
             </div>
             <h2
+              bind:this={allIncludedHeadingEl}
               id="all-included"
-              class="text-2xl font-semibold tracking-tight text-surface-50"
+              tabindex="-1"
+              class="scroll-mt-6 text-2xl font-semibold tracking-tight text-surface-50"
             >
               All included
             </h2>
@@ -2607,6 +2783,7 @@
             <label class="sr-only" for="all-included-search"
               >Filter included articles</label
             ><input
+              bind:this={allIncludedSearchEl}
               id="all-included-search"
               class="input w-48"
               type="search"
@@ -2640,7 +2817,7 @@
                 class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-primary-500/15 px-3 py-1 text-primary-300 transition hover:bg-primary-500/25"
                 aria-label="Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length}), remove filter"
-                onclick={clearClusterFilter}
+                onclick={(e) => clearClusterFilter(e.currentTarget)}
               >
                 <span
                   >Cluster: {activeClusterFilter.title} ({activeClusterFilter
@@ -2655,7 +2832,7 @@
                 data-filter-chip="source"
                 class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
                 aria-label="Source: {activeFeedLabel} (remove filter)"
-                onclick={clearSourceFilter}
+                onclick={(e) => clearSourceFilter(e.currentTarget)}
               >
                 <span>Source: {activeFeedLabel}</span>
                 <span aria-hidden="true">×</span>
@@ -2667,17 +2844,18 @@
                 data-filter-chip="query"
                 class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-200/10 px-3 py-1 text-surface-200 transition hover:bg-surface-200/20"
                 aria-label="Filter: “{allQuery.trim()}”, remove filter"
-                onclick={clearQueryFilter}
+                onclick={(e) => clearQueryFilter(e.currentTarget)}
               >
                 <span>Filter: “{allQuery.trim()}”</span>
                 <span aria-hidden="true">×</span>
               </button>
             {/if}
             <button
+              bind:this={clearIncludedFiltersButtonEl}
               type="button"
               data-clear-all-filters
               class="inline-flex min-h-6 items-center rounded px-2 py-0.5 text-primary-300 underline hover:text-primary-200"
-              onclick={clearIncludedFilters}
+              onclick={(e) => clearIncludedFilters(e.currentTarget)}
             >
               Clear all
             </button>
@@ -2701,6 +2879,7 @@
                 <div class="flex items-start gap-3">
                   <div class="min-w-0 flex-1">
                     <a
+                      id="digest-included-title-{article.id}"
                       data-digest-primary-link
                       href={digestArticleHref(article.id)}
                       onauxclick={(e) => {
@@ -2745,21 +2924,19 @@
                 </div>
               </article>{/each}
           </div>
-          {#if remainingIncludedCount > 0}<div
-              class="mt-5 flex flex-col items-center justify-between gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 px-4 py-3 sm:flex-row"
-            >
-              <p class="text-xs text-surface-300">
-                Showing {visibleAllArticles.length} of {filteredAllArticles.length}
-                stories
-              </p>
-              <button
-                type="button"
-                class="btn preset-outlined-surface-300-700"
-                onclick={showMoreIncludedArticles}
-              >
-                Show {Math.min(INCLUDED_PAGE_SIZE, remainingIncludedCount)} more
-              </button>
-            </div>{/if}
+          {#if remainingIncludedCount > 0}
+            <PaginationControl
+              bind:buttonEl={includedPaginationButtonEl}
+              summary="Showing {visibleAllArticles.length} of {filteredAllArticles.length} stories"
+              label="Show {Math.min(
+                INCLUDED_PAGE_SIZE,
+                remainingIncludedCount,
+              )} more"
+              busyAnnouncement="Loading more included stories."
+              disabled={refreshing || loading}
+              onActivate={(button) => showMoreIncludedArticles(button)}
+            />
+          {/if}
           {#if filteredAllArticles.length === 0}<p
               class="mt-5 rounded-xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
             >

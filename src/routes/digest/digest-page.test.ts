@@ -196,6 +196,46 @@ function installLinkedomDom() {
   (
     window.Element.prototype as unknown as { scrollIntoView?: () => void }
   ).scrollIntoView ??= () => {};
+  let activeEl: Element | null = null;
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      if (
+        activeEl &&
+        activeEl.isConnected !== false &&
+        activeEl.getAttribute('disabled') === null &&
+        activeEl.getAttribute('hidden') === null
+      ) {
+        return activeEl;
+      }
+      return document.body;
+    },
+  });
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+  (
+    window.HTMLElement.prototype as unknown as {
+      focus?: (options?: FocusOptions) => void;
+      blur?: () => void;
+    }
+  ).focus = function (this: Element) {
+    if (
+      this.isConnected === false ||
+      this.getAttribute('disabled') !== null ||
+      this.getAttribute('hidden') !== null
+    ) {
+      return;
+    }
+    setActiveElement(this);
+  };
+  (
+    window.HTMLElement.prototype as unknown as {
+      blur?: () => void;
+    }
+  ).blur = function (this: Element) {
+    if (activeEl === this) setActiveElement(null);
+  };
   const optionProto = (
     window as unknown as {
       HTMLOptionElement?: {
@@ -757,20 +797,22 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
     );
     expect(normalizedBodyText(ctx.document)).toContain('W7 Story 75');
 
-    // Trigger two rapid same-window refreshes (bypassing disabled attribute as programmatic/rapid click)
+    // Clicking Refresh sets aria-disabled="true" (without native disabled) and blocks duplicate clicks while in-flight
     const refreshButton = ctx.document.querySelector(
       'button[aria-label="Refresh briefing"]',
     ) as HTMLButtonElement;
     expect(refreshButton).not.toBeNull();
+    refreshButton.focus();
     refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
-    refreshButton.removeAttribute('disabled');
+    ctx.mod.flushSync();
+    expect(refreshButton.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshButton.hasAttribute('disabled')).toBe(false);
+    expect(ctx.document.activeElement).toBe(refreshButton);
     refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
     ctx.mod.flushSync();
 
-    expect(refreshSignals).toHaveLength(2);
-    // Same-window refreshes must NOT abort each other so server synthesis flights coalesce
+    expect(refreshSignals).toHaveLength(1);
     expect(refreshSignals[0].aborted).toBe(false);
-    expect(refreshSignals[1].aborted).toBe(false);
 
     for (const resolveRefresh of refreshResolvers) {
       resolveRefresh(Response.json(refreshedDigest));
@@ -783,6 +825,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       );
     });
     ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
 
     // Included pagination resets back to page 1 (60 stories) and new briefing is cached
     expect(normalizedBodyText(ctx.document)).toContain(
@@ -1268,5 +1311,222 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       ctx.document.querySelector('[data-filter-chip="source"]'),
     ).toBeNull();
     expect(ctx.document.querySelector('[data-offline-banner]')).toBeNull();
+  });
+
+  it('preserves and restores keyboard focus across filter jumps, chip dismissals, Hide list, intermediate/final pagination, user tab-away, and Refresh/Retry error recovery', async () => {
+    const baseFixture = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Focus Restoration Briefing',
+      articleCount: 135,
+      generatedAt: 1_700_000_300_000,
+    });
+    baseFixture.briefing.topSignal = [
+      {
+        article: baseFixture.allArticles[0]!,
+        reason: 'Clustered lead story.',
+        status: 'ongoing',
+        sourceCount: 2,
+        relatedArticleIds: [
+          baseFixture.allArticles[0]!.id,
+          baseFixture.allArticles[1]!.id,
+        ],
+      },
+    ];
+
+    let refreshCount = 0;
+    let resolveTabAwayRefresh!: (res: Response) => void;
+    let rejectFailingRefresh!: (err: Error) => void;
+    let rejectFailingRetry!: (err: Error) => void;
+    let resolveRecoveringRetry!: (res: Response) => void;
+
+    const ctx = await mountDigestPage((input) => {
+      const url = String(input);
+      if (url.includes('refresh=1')) {
+        refreshCount += 1;
+        if (refreshCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveTabAwayRefresh = resolve;
+          });
+        }
+        if (refreshCount === 2) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectFailingRefresh = reject;
+          });
+        }
+        if (refreshCount === 3) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectFailingRetry = reject;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRecoveringRetry = resolve;
+        });
+      }
+      return Promise.resolve(Response.json(baseFixture));
+    });
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Focus Restoration Briefing',
+      );
+    });
+    ctx.mod.flushSync();
+
+    // 1. Source filter button and cluster pill jump focus to <h2 id="all-included" tabindex="-1">
+    const clusterPill = ctx.document.querySelector(
+      '[data-cluster-filter]',
+    ) as HTMLButtonElement;
+    expect(clusterPill).not.toBeNull();
+    clusterPill.focus();
+    clusterPill.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included');
+    });
+
+    const sourceButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn
+        .getAttribute('aria-label')
+        ?.startsWith('Systems Weekly (135 stories, filter included list)'),
+    ) as HTMLButtonElement;
+    expect(sourceButton).toBeDefined();
+    sourceButton.focus();
+    sourceButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included');
+    });
+
+    // 2. Dismissing one of two chips focuses Clear all; dismissing last filter focuses #all-included-search; Hide list keeps focus on toggle
+    const searchInput = ctx.document.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    searchInput.value = 'Story';
+    searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    const queryChip = ctx.document.querySelector(
+      '[data-filter-chip="query"]',
+    ) as HTMLButtonElement;
+    queryChip.focus();
+    queryChip.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(
+        ctx.document.activeElement?.hasAttribute('data-clear-all-filters'),
+      ).toBe(true);
+    });
+
+    const clearAllBtn = ctx.document.querySelector(
+      '[data-clear-all-filters]',
+    ) as HTMLButtonElement;
+    clearAllBtn.focus();
+    clearAllBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included-search');
+    });
+
+    const hideListBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Hide list') as
+      HTMLButtonElement | undefined;
+    expect(hideListBtn).toBeDefined();
+    hideListBtn!.focus();
+    hideListBtn!.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(hideListBtn);
+    expect(hideListBtn!.textContent?.trim()).toBe('Browse 135');
+
+    // Reopen list and test PaginationControl intermediate (page 2 -> item 61) and final (page 3 -> item 121) focus restoration
+    hideListBtn!.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    const firstShowMoreBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.textContent?.includes('Show 60 more'),
+    ) as HTMLButtonElement;
+    expect(firstShowMoreBtn).toBeDefined();
+    firstShowMoreBtn.focus();
+    firstShowMoreBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe(
+        'digest-included-title-w7-article-61',
+      );
+    });
+
+    const finalShowMoreBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.textContent?.includes('Show 15 more'),
+    ) as HTMLButtonElement;
+    expect(finalShowMoreBtn).toBeDefined();
+    finalShowMoreBtn.focus();
+    finalShowMoreBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe(
+        'digest-included-title-w7-article-121',
+      );
+    });
+
+    // 3. User tabbing away during an in-flight Refresh must NOT have focus stolen back on completion
+    const refreshButton = ctx.document.querySelector(
+      'button[aria-label="Refresh briefing"]',
+    ) as HTMLButtonElement;
+    const windowSelect = ctx.document.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    refreshButton.focus();
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
+
+    windowSelect.focus();
+    expect(ctx.document.activeElement).toBe(windowSelect);
+    resolveTabAwayRefresh(Response.json(baseFixture));
+    await vi.waitFor(() => {
+      expect(refreshButton.getAttribute('aria-disabled')).toBe('false');
+    });
+    expect(ctx.document.activeElement).toBe(windowSelect);
+
+    // 4. Refresh failure moves focus to Retry; failing Retry keeps focus on Retry; recovering Retry restores focus to Refresh
+    refreshButton.focus();
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    rejectFailingRefresh(new Error('Simulated network failure'));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.textContent?.trim()).toBe('Retry');
+    });
+
+    const retryBtn1 = ctx.document.activeElement as HTMLButtonElement;
+    retryBtn1.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
+
+    rejectFailingRetry(new Error('Still offline'));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.textContent?.trim()).toBe('Retry');
+    });
+
+    const retryBtn2 = ctx.document.activeElement as HTMLButtonElement;
+    retryBtn2.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    resolveRecoveringRetry(
+      Response.json({
+        ...baseFixture,
+        headline: 'Recovered Briefing Focus',
+        briefing: {
+          ...baseFixture.briefing,
+          headline: 'Recovered Briefing Focus',
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Recovered Briefing Focus',
+      );
+    });
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement).toBe(refreshButton);
+    });
   });
 });
