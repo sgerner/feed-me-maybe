@@ -15,6 +15,7 @@ import {
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { hasInteractiveCrawlUpgrade } from '#lib/server/feed/job-queue.ts';
 import { isRankingProviderConfigured } from './jev';
+import { redactSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -113,8 +114,9 @@ function clampScore(value: unknown): number {
 
 function truncateError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
+  const redacted = redactSecrets(message);
   return (
-    message.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Unknown AI error'
+    redacted.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Unknown AI error'
   );
 }
 
