@@ -10,7 +10,8 @@ import { hasExplicitHide } from '#lib/server/preferences.ts';
  * eligible for AI enrichment. Matches `isArticleEligibleForAiEnrichment`:
  * - Feed must be enabled, article not cleared, not rejected, not thumbs-downed.
  * - Article is either visible (`hidden = 0`), or auto-hidden (`!hasExplicitHide`)
- *   while read, saved, or upgraded interactively in the reader.
+ *   while read, saved, or upgraded interactively in the reader and lacking
+ *   `'ready'` AI metadata.
  */
 export const AI_ELIGIBLE_VISIBILITY_SQL = `
   f.enabled = 1
@@ -20,7 +21,12 @@ export const AI_ELIGIBLE_VISIBILITY_SQL = `
   AND (
     COALESCE(a.hidden, 0) = 0
     OR (
-      (
+      NOT EXISTS (
+        SELECT 1 FROM article_ai_metadata am_ready
+        WHERE am_ready.article_id = a.id
+          AND am_ready.analysis_status = 'ready'
+      )
+      AND (
         COALESCE(a.read, 0) = 1
         OR COALESCE(a.saved, 0) = 1
         OR EXISTS (
@@ -39,7 +45,7 @@ export const AI_ELIGIBLE_VISIBILITY_SQL = `
         SELECT ui.interaction_type
         FROM user_interactions ui
         WHERE ui.article_id = a.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
           AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
             CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
             '$.auto'
@@ -66,6 +72,7 @@ type EligibilityRow = {
   thumbs_down: number | null;
   cleared_at: number | null;
   feed_enabled: number | null;
+  analysis_status: string | null;
 };
 
 export function hasInteractiveReaderUpgrade(articleId: string): boolean {
@@ -96,9 +103,11 @@ function readEligibilityRow(articleId: string): EligibilityRow | undefined {
       `
         SELECT a.feed_id, a.summary, a.content, a.read, a.saved,
                a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
-               f.enabled AS feed_enabled
+               f.enabled AS feed_enabled,
+               am.analysis_status
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
+        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
         WHERE a.id = ?
       `,
     )
@@ -120,6 +129,10 @@ function evaluateRowEligibility(
 
   if (!row.hidden) {
     return true;
+  }
+
+  if (row.analysis_status === 'ready') {
+    return false;
   }
 
   if (hasExplicitHide(articleId)) {

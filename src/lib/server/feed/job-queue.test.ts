@@ -1954,6 +1954,68 @@ describe('feed job queue', () => {
     }
   });
 
+  it('permits ai_process queueing, backfill, and execution only for hide_on_open articles lacking ready AI metadata', async () => {
+    const { enqueueAiBackfill, enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-hide-open-q', 'https://example.com/hoq.xml', 'HOQ Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    // 1. Unanalyzed hide_on_open article with pending metadata -> eligible for enqueue & backfill
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('hoq-pending', 'feed-hide-open-q', 'https://example.com/hoq-1', 'HOQ Pending', 'Full content', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('meta-hoq-1', 'hoq-pending', 'pending', ?)`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('hoq-open-1', 'hoq-pending', 'open', ?)`,
+    ).run(now);
+
+    // 2. hide_on_open article that already has ready metadata -> skipped by enqueue & backfill
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('hoq-ready', 'feed-hide-open-q', 'https://example.com/hoq-2', 'HOQ Ready', 'Full content', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoq-2', 'hoq-ready', 'Ready summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    // 3. Old unanalyzed hide_on_open article with NO metadata row -> NOT queued by startup backfill unless saved=1
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('hoq-historic-unsaved', 'feed-hide-open-q', 'https://example.com/hoq-3', 'HOQ Historic', 'Full content', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    expect(enqueueAiProcess('hoq-ready')).toBeNull();
+    expect(enqueueAiBackfill({ limit: 10 })).toBe(1);
+
+    aiMocks.processArticle.mockClear();
+    aiMocks.processArticle.mockResolvedValue(undefined);
+
+    const runResult = await runDueJobs({ maxJobs: 5 });
+    expect(runResult.completed).toBeGreaterThanOrEqual(1);
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('hoq-pending');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith(
+      'hoq-historic-unsaved',
+    );
+
+    // Direct enqueue on an unanalyzed hide_on_open article with no metadata row works once
+    const directJob = enqueueAiProcess('hoq-historic-unsaved');
+    expect(directJob).not.toBeNull();
+    expect(getJob(directJob!.id)?.status).toBe('queued');
+  });
+
   it('sets provider_cooldown_ai_process on HTTP 200 { error: { code: 429 } } and blocks due ai_process claims until expiry', async () => {
     const {
       enqueueAiProcess,

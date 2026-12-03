@@ -782,6 +782,43 @@ describe('archive fetching safety and challenge detection', () => {
     }
   });
 
+  it('passes cssSelector into publisher extraction fallback in fetchArchivedArticle', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('archive.org/wayback/available')) {
+        return Response.json({ archived_snapshots: {} });
+      }
+      if (
+        /archive\.(?:today|is|ph|md|vn|fo|li)|web\.archive\.org|r\.jina\.ai/i.test(
+          url,
+        )
+      ) {
+        return new Response('unavailable', { status: 404 });
+      }
+      return new Response(
+        `<!doctype html><html><head><title>Selector Fallback Story</title></head><body>
+          <article><p>${'Boilerplate generic article text that should be ignored when custom selector matches. '.repeat(6)}</p></article>
+          <div class="custom-article-body"><p>${'Targeted selector body recovered during direct publisher fallback in archive mode. '.repeat(4)}</p></div>
+        </body></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      );
+    });
+
+    const result = await fetchArchivedArticle(
+      'https://93.184.216.34/selector-fallback',
+      'Selector Fallback Story',
+      undefined,
+      '.custom-article-body',
+    );
+    expect(result).not.toBeNull();
+    expect(result?.content).toContain(
+      'Targeted selector body recovered during direct publisher fallback',
+    );
+    expect(result?.content).not.toContain(
+      'Boilerplate generic article text that should be ignored',
+    );
+  });
+
   it('detects challenge and error wrappers accurately', () => {
     expect(
       isCloudflareChallenge(

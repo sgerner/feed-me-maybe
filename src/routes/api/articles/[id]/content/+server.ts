@@ -7,6 +7,18 @@ import {
 } from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 
+function readReadyAiSummary(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+): string | null {
+  const row = db
+    .prepare(
+      "SELECT summary FROM article_ai_metadata WHERE article_id = ? AND analysis_status = 'ready'",
+    )
+    .get(articleId) as { summary: string | null } | undefined;
+  return row?.summary ?? null;
+}
+
 export const POST: RequestHandler = async ({ locals, params }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
@@ -52,6 +64,11 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  wakePoller();
-  return Response.json({ content: outcome.content });
+  if (outcome.queuedWork) {
+    wakePoller();
+  }
+  return Response.json({
+    content: outcome.content,
+    ai_summary: readReadyAiSummary(db, params.id),
+  });
 };

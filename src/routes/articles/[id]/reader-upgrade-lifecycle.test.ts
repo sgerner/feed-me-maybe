@@ -66,9 +66,11 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const { fetchPublisherArticle, fetchArchivedArticle } =
       await import('#lib/server/archive.ts');
     const { fetchSafe } = await import('#lib/server/network.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
     vi.mocked(fetchPublisherArticle).mockReset();
     vi.mocked(fetchArchivedArticle).mockReset();
     vi.mocked(fetchSafe).mockReset();
+    vi.mocked(wakePoller).mockClear();
   });
 
   afterAll(() => {
@@ -141,7 +143,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     };
   }
 
-  it('AC1 & AC6: opening a teaser in app mode clears stale AI summary, sanitizes publisher HTML, completes full-text AI enrichment after auto-hide, and runs zero paid ranking calls while hidden', async () => {
+  it('preserves ready AI metadata and cached scores on hide_on_open upgrades while completing initial AI enrichment on unanalyzed hide_on_open teasers', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
@@ -163,14 +165,22 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at)
        VALUES ('feed-app', 'https://example.com/rss', 'Tech Dispatch', 1, 1, 'app', ?, ?)`,
     ).run(now, now);
+
+    // 1) Already-analyzed hide_on_open article preserves ready AI metadata, jev_score, and combined_score
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
-       VALUES ('art-app-teaser', 'feed-app', 'https://example.com/app-story', 'Deep Kernel Upgrade', 'Read more on our site.', '<p>Read more on our site.</p>', ?, ?, ?)`,
-    ).run(now, now, now);
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-ready', 'feed-app', 'https://example.com/ready-story', 'Scored Kernel Story', 'Short summary.', '<p>Short summary.</p>', 70, 0.9, 87, ?, ?, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now, now);
     db.prepare(
-      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
-       VALUES ('meta-app-teaser', 'art-app-teaser', 'Stale teaser snippet summary.', '["teaser"]', 0.4, 0.4, 0.4, 'ready', ?, ?)`,
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, signals, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-ready', 'art-hoo-ready', 'Preserved ready AI summary.', '["linux"]', '["kernel"]', '["deep_dive"]', 0.9, 0.88, 0.84, 'ready', ?, ?)`,
     ).run(now - 5_000, now - 5_000);
+
+    // 2) Unanalyzed hide_on_open teaser runs one initial full-text AI enrichment after open
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-app-teaser', 'feed-app', 'https://example.com/app-story', 'Deep Kernel Upgrade', 'Read more on our site.', '<p>Read more on our site.</p>', ?, ?, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
        VALUES ('crawl-app-1', 'article_crawl', 'queued', ?, 0, 2, ?)`,
@@ -179,12 +189,14 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       now,
     );
 
-    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
-      title: 'Deep Kernel Upgrade',
+    vi.mocked(fetchPublisherArticle).mockImplementation(async (targetUrl) => ({
+      title: targetUrl.includes('ready-story')
+        ? 'Scored Kernel Story'
+        : 'Deep Kernel Upgrade',
       content:
         '<article><p>The Linux scheduler patch reduces tail latency by 38 percent across database workloads.</p><script>window.__pwned = true;</script><img src="https://example.com/diagram.png" onerror="alert(1)"></article>',
       imageUrl: 'https://example.com/diagram.png',
-    });
+    }));
 
     const llmPrompts: string[] = [];
     let jevCalls = 0;
@@ -214,10 +226,37 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       });
     });
 
-    const loaded = (await load({
+    const readyLoaded = (await load({
+      params: { id: 'art-hoo-ready' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-hoo-ready?mode=app&from=%2Finbox',
+      ),
+    } as never)) as {
+      neighbors: { next: string | null };
+      article: {
+        content: string;
+        ai_summary: string | null;
+        jev_score: number | null;
+        combined_score: number | null;
+        read: number;
+        hidden: number;
+      };
+    };
+
+    expect(readyLoaded.neighbors.next).toBe('art-app-teaser');
+    expect(readyLoaded.article.read).toBe(1);
+    expect(readyLoaded.article.hidden).toBe(1);
+    expect(readyLoaded.article.ai_summary).toBe('Preserved ready AI summary.');
+    expect(readyLoaded.article.jev_score).toBe(0.9);
+    expect(readyLoaded.article.combined_score).toBeGreaterThanOrEqual(80);
+    expect(readyLoaded.article.content).not.toContain('<script');
+    expect(readyLoaded.article.content).not.toContain('onerror');
+
+    const unanalyzedLoaded = (await load({
       params: { id: 'art-app-teaser' },
       locals: { sessionId: 'sess-1' },
-      url: new URL('http://localhost/articles/art-app-teaser'),
+      url: new URL('http://localhost/articles/art-app-teaser?mode=app'),
     } as never)) as {
       article: {
         content: string;
@@ -228,59 +267,46 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       };
     };
 
-    // Immediate reader view hides stale teaser summary and serves sanitized full text
-    expect(loaded.article.ai_summary).toBeNull();
-    expect(loaded.article.content).toContain(
+    expect(unanalyzedLoaded.article.ai_summary).toBeNull();
+    expect(unanalyzedLoaded.article.content).toContain(
       'reduces tail latency by 38 percent',
     );
-    expect(loaded.article.content).not.toContain('<script');
-    expect(loaded.article.content).not.toContain('onerror');
-    expect(loaded.article.read).toBe(1);
-    expect(loaded.article.hidden).toBe(1);
-    expect(loaded.article.explicitly_hidden).toBe(false);
-
-    // Crawl job settled immediately
+    expect(unanalyzedLoaded.article.read).toBe(1);
+    expect(unanalyzedLoaded.article.hidden).toBe(1);
+    expect(unanalyzedLoaded.article.explicitly_hidden).toBe(false);
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'crawl-app-1'").get(),
     ).toEqual({ status: 'completed' });
 
-    // Drain background worker + ranking refresh queue
     await runDueJobs();
     await flushRankingRefreshQueue(10);
     await runDueJobs();
 
-    // AI enrichment completed with grounded full-text summary despite auto-hide
+    // Only the unanalyzed hide_on_open article invoked LLM; zero paid ranking calls ran
     expect(llmPrompts).toHaveLength(1);
     expect(llmPrompts[0]).toContain('reduces tail latency by 38 percent');
     expect(llmPrompts[0]).not.toContain('__pwned');
+    expect(jevCalls).toBe(0);
 
-    const updatedMeta = db
-      .prepare(
-        'SELECT summary, topics, analysis_status FROM article_ai_metadata WHERE article_id = ?',
-      )
-      .get('art-app-teaser') as {
-      summary: string;
-      topics: string;
-      analysis_status: string;
-    };
-    expect(updatedMeta).toEqual({
+    expect(
+      db
+        .prepare(
+          'SELECT summary, topics, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-app-teaser'),
+    ).toEqual({
       summary:
         'Grounded full-text summary: Linux scheduler patch cuts database tail latency by 38%.',
       topics: '["linux","databases","performance"]',
       analysis_status: 'ready',
     });
 
-    // Zero paid ranking calls ran for the auto-hidden article
-    expect(jevCalls).toBe(0);
-
-    // AI status reports zero stranded pending items
     const statusPayload = await (
       await getAiConfig({ locals: { sessionId: 'sess-1' } } as never)
     ).json();
     expect(statusPayload.analysisCounts.pending).toBe(0);
-    expect(statusPayload.analysisCounts.ready).toBe(1);
+    expect(statusPayload.analysisCounts.ready).toBe(2);
 
-    // Reopening the article now shows the fresh grounded AI summary
     const reopened = (await load({
       params: { id: 'art-app-teaser' },
       locals: { sessionId: 'sess-1' },
@@ -291,7 +317,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
   });
 
-  it('AC2, AC3 & AC4: manual full-text fetch completes AI enrichment after auto-hide, preserves ready metadata when AI is off, and discards zero of four concurrent SystemOne requests', async () => {
+  it('invalidates stale teaser AI metadata on visible manual upgrades, preserves ready metadata when AI is off or hide_on_open is active, and discards zero of four concurrent SystemOne requests', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
@@ -309,7 +335,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     db.prepare(
       `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('hide_on_open', 'true', ?)
+       VALUES ('hide_on_open', 'false', ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(now);
     db.prepare(
@@ -317,7 +343,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
        VALUES ('feed-m', 'https://example.com/manual-rss', 'Manual Feed', 1, 0, ?, ?)`,
     ).run(now, now);
 
-    // Seed 4 unrelated visible articles being scored concurrently by SystemOne
     const concurrentIds = ['conc-1', 'conc-2', 'conc-3', 'conc-4'];
     for (const [idx, id] of concurrentIds.entries()) {
       db.prepare(
@@ -333,37 +358,30 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       );
     }
 
-    // Target article opened in reader (auto-hidden on open), then manually upgraded
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
-       VALUES ('art-manual-autohide', 'feed-m', 'https://example.com/manual-target', 'Manual Target', 'Brief stub.', '<p>Brief stub.</p>', ?, ?, ?)`,
+       VALUES ('art-manual-visible', 'feed-m', 'https://example.com/manual-target', 'Manual Target', 'Brief stub.', '<p>Brief stub.</p>', ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
-       VALUES ('meta-manual-autohide', 'art-manual-autohide', 'Old stub AI summary.', '["stub"]', 0.5, 'ready', ?, ?)`,
+       VALUES ('meta-manual-visible', 'art-manual-visible', 'Old stub AI summary.', '["stub"]', 0.5, 'ready', ?, ?)`,
     ).run(now - 2_000, now - 2_000);
 
-    recordInteraction('art-manual-autohide', 'open');
+    recordInteraction('art-manual-visible', 'open');
     expect(
       db
         .prepare('SELECT read, hidden FROM articles WHERE id = ?')
-        .get('art-manual-autohide'),
-    ).toEqual({ read: 1, hidden: 1 });
+        .get('art-manual-visible'),
+    ).toEqual({ read: 1, hidden: 0 });
 
     const revisionBeforeManualFetch = getRankingFeedbackRevision();
 
-    // Hold 4 SystemOne ranking HTTP responses in flight while manual fetch executes
     const releaseBarrier: Array<() => void> = [];
     let systemOneInFlight = 0;
-    let jevCallsForHiddenTarget = 0;
 
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl, init) => {
+    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
       const urlStr = String(rawUrl);
       if (urlStr.includes('systemone')) {
-        const bodyText = String(init?.body || '');
-        if (bodyText.includes('Manual Target')) {
-          jevCallsForHiddenTarget += 1;
-        }
         systemOneInFlight += 1;
         await new Promise<void>((resolve) => {
           releaseBarrier.push(resolve);
@@ -394,9 +412,14 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     const manualResp = await postManualContent({
       locals: { sessionId: 'sess-1' },
-      params: { id: 'art-manual-autohide' },
+      params: { id: 'art-manual-visible' },
     } as never);
     expect(manualResp.status).toBe(200);
+    const manualBody = (await manualResp.json()) as {
+      content: string;
+      ai_summary: string | null;
+    };
+    expect(manualBody.ai_summary).toBeNull();
 
     // Revision must remain unchanged while manual content fetch runs
     expect(getRankingFeedbackRevision()).toBe(revisionBeforeManualFetch);
@@ -412,15 +435,13 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       expect(row.jev_score).toBeCloseTo(0.81, 5);
     }
 
-    // Run worker jobs to complete AI enrichment for the auto-hidden manual upgrade
     await runDueJobs();
-    expect(jevCallsForHiddenTarget).toBe(0);
 
     const enrichedMeta = db
       .prepare(
         'SELECT summary, topics, analysis_status FROM article_ai_metadata WHERE article_id = ?',
       )
-      .get('art-manual-autohide');
+      .get('art-manual-visible');
     expect(enrichedMeta).toEqual({
       summary: 'Full manual extraction AI summary.',
       topics: '["distributed-systems"]',
@@ -432,7 +453,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).json();
     expect(statusAfterManual.analysisCounts.pending).toBe(0);
 
-    // AC3: Turn AI processing off and verify manual content fetch preserves existing 'ready' metadata
+    // Turn AI processing off and verify manual content fetch preserves existing 'ready' metadata
     await configureAiProvider(false);
     const preservedTimestamp = now - 1_000;
     db.prepare(
@@ -456,6 +477,9 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       params: { id: 'art-ai-off' },
     } as never);
     expect(aiOffResp.status).toBe(200);
+    expect(await aiOffResp.json()).toMatchObject({
+      ai_summary: 'Keep this ready summary intact.',
+    });
 
     const updatedAiOffArt = db
       .prepare('SELECT content, combined_score FROM articles WHERE id = ?')
@@ -478,7 +502,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     });
   });
 
-  it('AC5: loading a longer article in archive mode settles pending crawl work, sanitizes archived HTML, clears stale teaser summary, triggers single-article refresh, and completes AI enrichment', async () => {
+  it('loading a longer article in archive mode settles pending crawl work, sanitizes archived HTML, clears stale teaser summary on visible articles, reuses cached full text on revisit, and completes AI enrichment', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchArchivedArticle } = await import('#lib/server/archive.ts');
@@ -491,15 +515,14 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const db = getDb();
     const now = Date.now();
 
-    // Keep article visible on open (`hide_on_open = 'false'`) so we can verify single-article ranking refresh
     db.prepare(
       `INSERT INTO app_settings (key, value, updated_at)
        VALUES ('hide_on_open', 'false', ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(now);
     db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
-       VALUES ('feed-arch', 'https://example.com/archive-rss', 'Archive Feed', 1, 1, ?, ?)`,
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-arch', 'https://example.com/archive-rss', 'Archive Feed', 1, 1, '.archive-body', ?, ?)`,
     ).run(now, now);
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
@@ -521,7 +544,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       now,
     );
 
-    // Simulate switching an already-opened reader article to ?mode=archive
     recordInteraction('art-archive', 'open');
     db.prepare('DELETE FROM ranking_refresh_queue').run();
     db.prepare(
@@ -565,6 +587,12 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       };
     };
 
+    expect(fetchArchivedArticle).toHaveBeenCalledWith(
+      'https://example.com/paywalled-article',
+      'Paywalled Analysis',
+      undefined,
+      '.archive-body',
+    );
     expect(loaded.archiveFailed).toBe(false);
     expect(loaded.article.ai_summary).toBeNull();
     expect(loaded.article.content).toContain(
@@ -572,12 +600,10 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
     expect(loaded.article.content).not.toContain('<script');
 
-    // Pending crawl job settled
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-1'").get(),
     ).toEqual({ status: 'completed' });
 
-    // Single-article ranking refresh queued without bumping global revision or touching sibling
     expect(getRankingFeedbackRevision()).toBe(revisionBefore);
     expect(
       db
@@ -594,7 +620,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         .get(),
     ).toBeCloseTo(0.77, 5);
 
-    // Background worker finishes AI enrichment cleanly
     await runDueJobs();
     expect(
       db
@@ -607,9 +632,25 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         'Archived report summary covering semiconductor supply chain capacity through 2027.',
       analysis_status: 'ready',
     });
+
+    // Revisit in archive mode reuses stored full text with zero mirror calls
+    vi.mocked(fetchArchivedArticle).mockClear();
+    const revisited = (await load({
+      params: { id: 'art-archive' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-archive?mode=archive'),
+    } as never)) as {
+      archiveFailed: boolean;
+      article: { content: string; ai_summary: string | null };
+    };
+    expect(fetchArchivedArticle).not.toHaveBeenCalled();
+    expect(revisited.archiveFailed).toBe(false);
+    expect(revisited.article.ai_summary).toBe(
+      'Archived report summary covering semiconductor supply chain capacity through 2027.',
+    );
   });
 
-  it('Req 4 & Req 6: skips explicitly hidden/rejected articles without stranding pending status, and recovers incomplete AI metadata on restore, save, boost, and manual retryFailed', async () => {
+  it('skips explicitly hidden/rejected articles without stranding pending status, and recovers incomplete AI metadata on restore, save, boost, and manual retryFailed', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchSafe } = await import('#lib/server/network.ts');
@@ -640,7 +681,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
        VALUES ('feed-rec', 'https://example.com/rec-rss', 'Recovery Feed', 1, ?, ?)`,
     ).run(now, now);
 
-    // 1) Article with queued AI job and pending metadata gets explicitly hidden -> settles to 'skipped'
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
        VALUES ('art-explicit-hide', 'feed-rec', 'https://example.com/eh', 'Explicit Hide Story', 'Readable summary', '<p>Readable body</p>', ?, ?, ?)`,
@@ -668,14 +708,12 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         .get('art-explicit-hide'),
     ).toEqual({ analysis_status: 'skipped' });
 
-    // Status has zero stranded pending items after explicit hide
     let status = await (
       await getAiConfig({ locals: { sessionId: 'sess-1' } } as never)
     ).json();
     expect(status.analysisCounts.pending).toBe(0);
     expect(status.analysisCounts.skipped).toBe(1);
 
-    // Restoring the explicitly hidden article via batch restore queues and completes AI enrichment
     applyArticleState({
       articleIds: ['art-explicit-hide'],
       action: 'restore',
@@ -693,7 +731,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       analysis_status: 'ready',
     });
 
-    // 2) Auto-hidden read article with stranded 'pending' or 'failed' metadata recovers via retryFailed
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, fetched_at, created_at, updated_at)
        VALUES ('art-autohide-stranded', 'feed-rec', 'https://example.com/stranded', 'Auto-hidden Stranded', 'Summary text', '<p>Substantial full text for retry</p>', 1, 1, ?, ?, ?)`,
@@ -730,7 +767,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       analysis_status: 'ready',
     });
 
-    // 3) Saving or boosting an article with skipped/missing AI metadata recovers enrichment
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, fetched_at, created_at, updated_at)
        VALUES ('art-save-recover', 'feed-rec', 'https://example.com/save-rec', 'Save Recover', 'Summary text', '<p>Body for save recovery</p>', 1, 1, ?, ?, ?)`,
@@ -759,5 +795,108 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).json();
     expect(status.analysisCounts.pending).toBe(0);
     expect(status.analysisCounts.ready).toBe(3);
+  });
+
+  it('coordinates with body_origin provenance and settings-keyed crawl tombstones across app and archive modes', async () => {
+    const { hasStoredFullArticleText, shouldExtractArticleFullText } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const longTeaser =
+      'Long editorial feed summary exceeding five hundred characters without inline body. '.repeat(
+        8,
+      );
+    expect(longTeaser.length).toBeGreaterThan(500);
+
+    // body_origin='summary' treats mirrored long teasers as non-full-text
+    expect(
+      hasStoredFullArticleText({
+        body_origin: 'summary',
+        summary: longTeaser.slice(0, 500),
+        content: `<p>${longTeaser}</p>`,
+      }),
+    ).toBe(false);
+    expect(
+      shouldExtractArticleFullText({
+        body_origin: 'summary',
+        summary: longTeaser.slice(0, 500),
+        content: `<p>${longTeaser}</p>`,
+      }),
+    ).toBe(true);
+
+    // body_origin='full' skips automatic extraction unless custom css_selector is configured
+    expect(
+      hasStoredFullArticleText({
+        body_origin: 'full',
+        summary: 'Short intro',
+        content: '<p>Full inline RSS body.</p>',
+      }),
+    ).toBe(true);
+    expect(
+      shouldExtractArticleFullText({
+        body_origin: 'full',
+        summary: 'Short intro',
+        content: '<p>Full inline RSS body.</p>',
+        feed_css_selector: '',
+      }),
+    ).toBe(false);
+    expect(
+      shouldExtractArticleFullText({
+        body_origin: 'full',
+        summary: 'Short intro',
+        content: '<p>Full inline RSS body.</p>',
+        feed_css_selector: 'article.clean',
+      }),
+    ).toBe(true);
+
+    // Settings-keyed crawl tombstones allow re-extraction when feed css_selector changes
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, open_mode, created_at, updated_at)
+       VALUES ('feed-settings', 'https://example.com/settings-rss', 'Settings Feed', 1, 1, '', 'app', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-settings', 'feed-settings', 'https://example.com/settings-post', 'Settings Story', 'Stub.', '<p>Stub.</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce(null);
+    await load({
+      params: { id: 'art-settings' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-settings?mode=app'),
+    } as never);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+
+    // Same feed settings -> blocked by failed tombstone
+    await load({
+      params: { id: 'art-settings' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-settings?mode=app'),
+    } as never);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+
+    // Updating feed css_selector invalidates old crawl tombstone settings and retries extraction
+    db.prepare(
+      "UPDATE feeds SET css_selector = '.paywall-body' WHERE id = 'feed-settings'",
+    ).run();
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Settings Story',
+      content:
+        '<p>Recovered full article body after configuring custom CSS selector on the feed.</p>',
+      imageUrl: undefined,
+    });
+    const retried = (await load({
+      params: { id: 'art-settings' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-settings?mode=app'),
+    } as never)) as { article: { content: string } };
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(2);
+    expect(retried.article.content).toContain(
+      'Recovered full article body after configuring custom CSS selector',
+    );
   });
 });

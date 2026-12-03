@@ -628,14 +628,6 @@ function extractImageFromLower(
   }
 }
 
-function extractImageFromHtml(
-  html: string,
-  pageUrl: string,
-): string | undefined {
-  const cleaned = stripHtmlComments(html);
-  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
 function decodeHtmlEntities(value: string): string {
   const entities: Record<string, string> = {
     '&amp;': '&',
@@ -833,9 +825,10 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
-function extractCandidateHtml(html: string): string {
-  const cleaned = stripHtmlComments(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
+function extractCandidateHtmlFromLower(
+  cleaned: string,
+  lowerCleaned: string,
+): string {
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
     ? cleaned.slice(bodyRange.start, bodyRange.end)
@@ -1375,18 +1368,6 @@ function extractFromDocumentWithReadability(
   }
 }
 
-function extractWithReadability(
-  html: string,
-  pageUrl: string,
-): { title: string; content: string } | null {
-  try {
-    const { document } = parseHTML(html);
-    return extractFromDocumentWithReadability(document, pageUrl);
-  } catch {
-    return null;
-  }
-}
-
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
@@ -1433,14 +1414,19 @@ export async function fetchPublisherArticle(
   return { ...readabilityParsed, imageUrl };
 }
 
-function extractWithFallback(
-  html: string,
+function extractWithFallbackFromLower(
+  cleanedHtml: string,
+  lowerHtml: string,
   pageUrl: string,
   fallbackTitle: string,
+  precomputedImageUrl?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
-  const title = extractTitleFromHtml(html, fallbackTitle);
-  const imageUrl = extractImageFromHtml(html, pageUrl);
-  const extractedHtml = extractCandidateHtml(html);
+  const title = extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
+  const imageUrl =
+    precomputedImageUrl !== undefined
+      ? precomputedImageUrl
+      : extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
+  const extractedHtml = extractCandidateHtmlFromLower(cleanedHtml, lowerHtml);
   const content = normalizeContent(extractedHtml, pageUrl);
   if (!content.trim()) return null;
   return { title, content, imageUrl };
@@ -1481,15 +1467,45 @@ function extractFromSnapshotPage(
   pageUrl: string,
   fallbackTitle: string,
   useHtmlTitleFallback = true,
+  cssSelector?: string | null,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
+  const cleanedHtml = stripHtmlComments(html);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const readabilityFallbackTitle = useHtmlTitleFallback
-    ? extractTitleFromHtml(html, fallbackTitle)
+    ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
     : fallbackTitle;
-  const imageUrl = extractImageFromHtml(html, pageUrl);
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
+
+  let document: ParsedDocument | null;
+  try {
+    ({ document } = parseHTML(html));
+  } catch {
+    document = null;
+  }
+
+  const trimmedSelector = cssSelector?.trim() || '';
+  if (document && trimmedSelector) {
+    const selectorParsed = extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      trimmedSelector,
+      () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+    );
+    if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
+      return {
+        archiveUrl: pageUrl,
+        title: selectorParsed.title || readabilityFallbackTitle,
+        content: selectorParsed.content,
+        imageUrl,
+      };
+    }
+  }
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl);
+  const readability = document
+    ? extractFromDocumentWithReadability(document, pageUrl)
+    : null;
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1499,8 +1515,14 @@ function extractFromSnapshotPage(
     };
   }
 
-  // Fallback to regex extraction
-  const fallback = extractWithFallback(html, pageUrl, fallbackTitle);
+  // Fallback to single-pass scan extraction reusing cleanedHtml and lowerHtml
+  const fallback = extractWithFallbackFromLower(
+    cleanedHtml,
+    lowerHtml,
+    pageUrl,
+    fallbackTitle,
+    imageUrl,
+  );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1767,6 +1789,7 @@ export async function fetchArchivedArticle(
   originalUrl: string,
   fallbackTitle: string,
   proxyBaseUrl?: string,
+  cssSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -1788,7 +1811,7 @@ export async function fetchArchivedArticle(
     return jinaResult;
   }
 
-  // 3. Last resort: fetch original directly with Readability
+  // 3. Last resort: fetch original directly with CSS selector or Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
   if (originalPage) {
     return extractFromSnapshotPage(
@@ -1796,6 +1819,7 @@ export async function fetchArchivedArticle(
       originalPage.url,
       fallbackTitle,
       false,
+      cssSelector,
     );
   }
 

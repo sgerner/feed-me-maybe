@@ -328,6 +328,112 @@ describe('article enrichment', () => {
     ).toBe(0);
   });
 
+  it('analyzes hide_on_open articles only when missing ready metadata and exempts read=1 rows from auto-hide', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    applySettingsMutation('auto_hide_low_affinity', 'true');
+    applySettingsMutation('auto_hide_threshold', '0.9');
+
+    insertTestFeed(db, {
+      id: 'feed-hide-open',
+      url: 'https://example.com/hide-open',
+      enabled: true,
+      now,
+    });
+
+    // 1. Unanalyzed hide_on_open article: runs once, gets ready metadata, and is NOT auto-hidden
+    insertTestArticle(db, {
+      id: 'hide-open-missing-ai',
+      feedId: 'feed-hide-open',
+      url: 'https://example.com/hide-open-1',
+      title: 'Hide On Open Missing AI',
+      content: 'Full readable body extracted on open',
+      read: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('int-open-1', 'hide-open-missing-ai', 'open', ?)`,
+    ).run(now);
+
+    // 2. hide_on_open article that already has ready AI metadata: skipped
+    insertTestArticle(db, {
+      id: 'hide-open-ready-ai',
+      feedId: 'feed-hide-open',
+      url: 'https://example.com/hide-open-2',
+      title: 'Hide On Open Ready AI',
+      content: 'Full readable body extracted on open',
+      read: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, topics, entities, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-ready-1', 'hide-open-ready-ai', 'Existing ready summary', '["tech"]', '["Svelte"]', 0.72, 'ready', ?, ?)`,
+    ).run(now, now);
+
+    // 3. Explicit manual hide on read article without AI metadata: skipped
+    insertTestArticle(db, {
+      id: 'manual-hide-read',
+      feedId: 'feed-hide-open',
+      url: 'https://example.com/manual-hide',
+      title: 'Manual Hide Read',
+      content: 'Full readable body',
+      read: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('int-hide-1', 'manual-hide-read', 'hide', ?)`,
+    ).run(now);
+
+    const analyzeMock = vi.fn(async () => ({
+      summary: 'Initial AI enrichment on hide_on_open',
+      topics: ['systems'],
+      entities: ['SQLite'],
+      aiRelevanceScore: 0.1,
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    try {
+      await processArticle('hide-open-missing-ai');
+      expect(analyzeMock).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            "SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = 'hide-open-missing-ai'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Initial AI enrichment on hide_on_open',
+        analysis_status: 'ready',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM user_interactions WHERE article_id = 'hide-open-missing-ai' AND interaction_type = 'hide'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      await processArticle('hide-open-ready-ai');
+      await processArticle('manual-hide-read');
+      expect(analyzeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      applySettingsMutation('auto_hide_low_affinity', 'false');
+    }
+  });
+
   it('redacts Bearer tokens, API keys, and query secrets before persisting analysis_error', async () => {
     const { getConfiguredAiClient } = await import('./runtime');
     const { processArticle } = await import('./processor');

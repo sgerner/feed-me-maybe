@@ -50,7 +50,44 @@ export type FeedFetchJobPayload = {
 export type ArticleCrawlJobPayload = {
   articleId: string;
   feedId?: string;
+  cssSelector?: string;
+  useProxy?: boolean;
 };
+
+export type CrawlExtractionSettings = {
+  cssSelector: string;
+  useProxy: boolean;
+};
+
+export function normalizeCrawlSettings(input: {
+  cssSelector?: string | null;
+  useProxy?: boolean | number | null;
+}): CrawlExtractionSettings {
+  return {
+    cssSelector:
+      typeof input.cssSelector === 'string' ? input.cssSelector.trim() : '',
+    useProxy: Boolean(input.useProxy),
+  };
+}
+
+export function doesCrawlPayloadMatchSettings(
+  payloadRaw: string | Record<string, unknown> | null | undefined,
+  settings: CrawlExtractionSettings,
+): boolean {
+  const payload =
+    typeof payloadRaw === 'string'
+      ? parseJsonObject(payloadRaw)
+      : payloadRaw && typeof payloadRaw === 'object'
+        ? payloadRaw
+        : {};
+  const recordedSelector =
+    typeof payload.cssSelector === 'string' ? payload.cssSelector.trim() : '';
+  const recordedUseProxy = Boolean(payload.useProxy);
+  return (
+    recordedSelector === settings.cssSelector &&
+    recordedUseProxy === settings.useProxy
+  );
+}
 
 export type AiProcessJobPayload = {
   articleId: string;
@@ -937,6 +974,34 @@ export function settleArticleCrawlJob(
       ? options.errorMessage || 'Failed to extract full text from publisher'
       : '';
 
+  const feedMeta = db
+    .prepare(
+      `
+        SELECT a.feed_id, f.css_selector, f.use_proxy
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as
+    | {
+        feed_id: string;
+        css_selector: string | null;
+        use_proxy: number | null;
+      }
+    | undefined;
+  const settings = normalizeCrawlSettings({
+    cssSelector: feedMeta?.css_selector,
+    useProxy: feedMeta?.use_proxy,
+  });
+  const effectiveFeedId = options.feedId || feedMeta?.feed_id;
+  const serializedPayload = JSON.stringify({
+    articleId,
+    ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
+    cssSelector: settings.cssSelector,
+    useProxy: settings.useProxy,
+  } satisfies ArticleCrawlJobPayload);
+
   db.transaction(() => {
     const queued = readActiveJobByStatus(
       ARTICLE_CRAWL_JOB_TYPE,
@@ -948,28 +1013,43 @@ export function settleArticleCrawlJob(
       db.prepare(
         `
           UPDATE jobs
-          SET status = ?, result = ?, error_message = ?,
+          SET status = ?, payload = ?, result = ?, error_message = ?,
               completed_at = ?, started_at = NULL, scheduled_at = NULL
           WHERE id = ? AND status = 'queued'
         `,
-      ).run(disposition, serializedResult, errorMessage, now, queued.id);
+      ).run(
+        disposition,
+        serializedPayload,
+        serializedResult,
+        errorMessage,
+        now,
+        queued.id,
+      );
       return;
     }
 
     if (!options.recordIfMissing) return;
 
-    const existing = db
+    const latestSettled = db
       .prepare(
         `
-          SELECT 1 FROM jobs
+          SELECT payload FROM jobs
           WHERE type = ?
+            AND status IN ('completed', 'failed')
             AND CASE WHEN json_valid(payload) = 1
                      THEN json_extract(payload, '$.articleId') END = ?
+          ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
           LIMIT 1
         `,
       )
-      .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
-    if (existing) return;
+      .get(ARTICLE_CRAWL_JOB_TYPE, articleId) as
+      { payload: string | null } | undefined;
+    if (
+      latestSettled &&
+      doesCrawlPayloadMatchSettings(latestSettled.payload, settings)
+    ) {
+      return;
+    }
 
     db.prepare(
       `
@@ -982,10 +1062,7 @@ export function settleArticleCrawlJob(
       crypto.randomUUID(),
       ARTICLE_CRAWL_JOB_TYPE,
       disposition,
-      JSON.stringify({
-        articleId,
-        ...(options.feedId ? { feedId: options.feedId } : {}),
-      } satisfies ArticleCrawlJobPayload),
+      serializedPayload,
       serializedResult,
       errorMessage,
       DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
@@ -1290,8 +1367,14 @@ export function enqueueAiBackfill(
            LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE ${AI_ELIGIBLE_VISIBILITY_SQL}
              AND (
-               am.article_id IS NULL
-               OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               (
+                 (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                 AND (
+                   am.article_id IS NULL
+                   OR am.analysis_status IN ('pending', 'failed', 'skipped')
+                 )
+               )
+               OR am.analysis_status = 'pending'
              )
              AND NOT EXISTS (
                SELECT 1 FROM jobs ai

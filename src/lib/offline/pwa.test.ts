@@ -268,6 +268,7 @@ describe('offline PWA contract', () => {
       onLine?: boolean;
       scope?: string | null;
       articles?: Array<Record<string, unknown>>;
+      digests?: Array<Record<string, unknown>>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -366,6 +367,20 @@ describe('offline PWA contract', () => {
         articleStore.set(record.key, record);
       }
       const digestStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.digests ?? []) {
+        const scope = String(raw.scope ?? options.scope ?? 'admin');
+        const id = String(raw.id ?? 'latest');
+        const record = {
+          key: `${scope}\u0000${id}`,
+          scope,
+          cacheVersion: 'v1',
+          cachedAt: 1000,
+          updatedAt: 1000,
+          payload: {},
+          ...raw,
+        };
+        digestStore.set(record.key, record);
+      }
       const outboxStore = new Map<string, Record<string, unknown>>();
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
@@ -912,6 +927,41 @@ describe('offline PWA contract', () => {
 
       expect(env.document.activeElement).toBe(env.heading);
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+    });
+
+    it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/digest',
+        digests: [
+          {
+            id: 'fallback-newer',
+            updatedAt: 5000,
+            payload: {
+              aiGenerated: false,
+              synthesisStatus: 'fallback',
+              headline: 'Fallback Deterministic Digest',
+              summary: 'Fallback summary',
+            },
+          },
+          {
+            id: 'ai-older',
+            updatedAt: 2000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Synthesized AI Briefing',
+                summary: 'Rich offline AI briefing summary',
+              },
+            },
+          },
+        ],
+      });
+
+      expect(env.heading.textContent).toBe('Synthesized AI Briefing');
+      expect(env.results.textContent).toContain(
+        'Rich offline AI briefing summary',
+      );
     });
   });
 });

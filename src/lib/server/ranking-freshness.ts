@@ -238,7 +238,12 @@ export function markArticleForRankingRefresh(
       `SELECT a.ranking_refreshed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ? AND f.enabled = 1`,
+       WHERE a.id = ?
+         AND f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
   if (!article) return;
@@ -285,7 +290,16 @@ export function refreshRankingAfterProfileMutations(
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT a.id, COALESCE(f.enabled, 0) AS enabled
+      `SELECT a.id,
+              CASE
+                WHEN COALESCE(f.enabled, 0) = 1
+                  AND a.cleared_at IS NULL
+                  AND COALESCE(a.hidden, 0) = 0
+                  AND COALESCE(a.rejected, 0) = 0
+                  AND COALESCE(a.thumbs_down, 0) = 0
+                THEN 1
+                ELSE 0
+              END AS enabled
        FROM articles a
        LEFT JOIN feeds f ON f.id = a.feed_id
        WHERE a.id IN (SELECT value FROM json_each(?))`,

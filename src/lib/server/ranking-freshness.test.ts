@@ -457,20 +457,60 @@ describe('ranking freshness after explicit feedback', () => {
         ),
       );
       expect(await pending).toBeUndefined();
+      if (type === 'open') {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: 0.8 });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeUndefined();
+      } else {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: null });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeTruthy();
+      }
+    },
+  );
+
+  it('clears jev_score and queues refresh on open when hide_on_open is false', async () => {
+    await article('open-visible');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('./settings');
+    const { recordInteraction } = await import('./interactions');
+    applySettingsMutation('hide_on_open', 'false');
+    try {
+      recordInteraction('open-visible', 'open');
       expect(
         getDb()
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .get('implicit-race'),
-      ).toEqual({ jev_score: null });
+          .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+          .get('open-visible'),
+      ).toEqual({ hidden: 0, jev_score: null });
       expect(
         getDb()
           .prepare(
             'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
           )
-          .get('implicit-race'),
+          .get('open-visible'),
       ).toBeTruthy();
-    },
-  );
+    } finally {
+      applySettingsMutation('hide_on_open', 'true');
+    }
+  });
 
   it('defers ordinary queued Jev work behind a feedback cooldown', async () => {
     await article('ordinary-cooldown');
