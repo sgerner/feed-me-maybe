@@ -62,6 +62,8 @@
     resolveAutoExpandedSidebarTargets,
     setBrowseSourcesOpen,
     setSidebarUnreadOnly,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
     SIDEBAR_STATE_CHANGE_EVENT,
     toggleSidebarCategoryOpen,
     withPreservedArticleSort,
@@ -137,6 +139,9 @@
   let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
     [],
   );
+  let lastLiveUserId = $state('admin');
+  let lastLiveTotalFeeds = $state(0);
+  let lastLivePausedFeeds = $state(0);
   type PendingShellFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -175,6 +180,9 @@
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
       lastLiveSavedSearches = [];
+      lastLiveUserId = 'admin';
+      lastLiveTotalFeeds = 0;
+      lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
       return;
@@ -201,6 +209,11 @@
         : undefined;
       lastLivePinnedSearches = pinnedSearches;
       lastLiveSavedSearches = shellSavedSearches;
+      lastLiveUserId = String(data.userId || 'admin');
+      lastLivePausedFeeds = Number(data.pausedFeeds ?? 0);
+      lastLiveTotalFeeds = Number(
+        data.totalFeeds ?? shellFeeds.length + lastLivePausedFeeds,
+      );
     }
   });
   const sidebarFilteredSources = $derived(
@@ -223,7 +236,30 @@
       .filter((category) => category.length > 0);
   });
   const sessionId = $derived(data.sessionId);
-  const userId = $derived(String(data.userId || 'admin'));
+  const userId = $derived(
+    data.sessionId === 'offline'
+      ? lastLiveUserId
+      : String(data.userId || 'admin'),
+  );
+  const shellPausedFeeds = $derived(
+    data.sessionId === 'offline'
+      ? lastLivePausedFeeds
+      : Number(data.pausedFeeds ?? 0),
+  );
+  const shellTotalFeeds = $derived(
+    data.sessionId === 'offline'
+      ? Math.max(lastLiveTotalFeeds, shellFeeds.length + shellPausedFeeds)
+      : Number(data.totalFeeds ?? shellFeeds.length + shellPausedFeeds),
+  );
+
+  setContext<ShellFeedStateContext>(SHELL_FEED_STATE_CONTEXT_KEY, {
+    getFeeds: () => shellFeeds,
+    getFeedCategories: () => modalCategories,
+    getSavedSearches: () => shellSavedSearches,
+    getUserId: () => userId,
+    getTotalFeeds: () => shellTotalFeeds,
+    getPausedFeeds: () => shellPausedFeeds,
+  });
   const signInHref = $derived(
     buildLoginHref(`${page.url.pathname}${page.url.search}${page.url.hash}`),
   );

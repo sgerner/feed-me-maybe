@@ -1266,15 +1266,32 @@
         Boolean(scope) &&
         item.scope === scope &&
         item.cacheVersion === cacheVersion;
-      const ownArticles = articles
-        .filter(isOwned)
-        .sort(
-          (left, right) =>
-            (right.offline_rank_score ?? -Infinity) -
-              (left.offline_rank_score ?? -Infinity) ||
-            (right.published_at || right.fetched_at || 0) -
-              (left.published_at || left.fetched_at || 0),
+      const rawSearchParams = new URLSearchParams(location.search);
+      const rawSort = rawSearchParams.get('sort');
+      const ownArticles = articles.filter(isOwned).sort((left, right) => {
+        if (rawSort === 'newest') {
+          return (
+            (right.published_at || right.fetched_at || right.updatedAt || 0) -
+              (left.published_at || left.fetched_at || left.updatedAt || 0) ||
+            right.id.localeCompare(left.id)
+          );
+        }
+        if (rawSort === 'oldest') {
+          return (
+            (left.published_at || left.fetched_at || left.updatedAt || 0) -
+              (right.published_at ||
+                right.fetched_at ||
+                right.updatedAt ||
+                0) || left.id.localeCompare(right.id)
+          );
+        }
+        return (
+          (right.offline_rank_score ?? -Infinity) -
+            (left.offline_rank_score ?? -Infinity) ||
+          (right.published_at || right.fetched_at || 0) -
+            (left.published_at || left.fetched_at || 0)
         );
+      });
       if (status) {
         status.textContent =
           'Showing cached content. Reconnect to refresh your feeds.';
@@ -1386,23 +1403,29 @@
             renderCurrentRoute,
           );
         } else if (path.startsWith('/feeds/')) {
+          const unreadOnly =
+            new URLSearchParams(location.search).get('unread') === '1';
           renderArticles(
             visible.filter(
               (article) =>
                 typeof article.feed_id === 'string' &&
                 article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path,
+                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                (!unreadOnly || !article.read),
             ),
             database,
             scope,
             renderCurrentRoute,
           );
         } else {
-          const categoryFilter = (
+          const rawCategory = (
             new URLSearchParams(location.search).get('category') || ''
-          )
-            .trim()
-            .toLowerCase();
+          ).trim();
+          const categoryFilter = rawCategory.toLowerCase();
+          if (heading && rawCategory) {
+            heading.textContent =
+              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+          }
           const categoryVisible = categoryFilter
             ? visible.filter(
                 (article) =>

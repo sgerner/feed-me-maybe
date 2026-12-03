@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -8,6 +8,7 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
@@ -39,6 +40,8 @@
     applyFeedStateMutationToSearches,
     FEED_STATE_SYNC_EVENT,
     type FeedStateSyncEventDetail,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type Article = {
@@ -122,10 +125,15 @@
     return value === 'recent' ? 'Newest' : 'Relevance';
   }
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
+  const rawInitialSearches = (pageStore.data.savedSearches ||
+    pageStore.data.pinnedSearches) as Partial<SavedSearchItem>[] | undefined;
   const initialPinnedSearches = sortSavedSearches(
-    (
-      ((pageStore.data.savedSearches || pageStore.data.pinnedSearches) as
-        Partial<SavedSearchItem>[] | undefined) || []
+    (rawInitialSearches && rawInitialSearches.length > 0
+      ? rawInitialSearches
+      : (shellFeedState?.getSavedSearches() ?? [])
     ).map(normalizeSavedSearchItem),
   );
 
@@ -409,18 +417,26 @@
     } catch {
       if (controller.signal.aborted || sequence !== searchSequence) return;
       if (httpErrorMessage === null) {
-        const cached = await getCachedArticles(
-          String(pageStore.data.userId || 'admin'),
-        ).catch(() => []);
+        const scope =
+          shellFeedState?.getUserId() ||
+          String(pageStore.data.userId || 'admin');
+        const cached = await getCachedArticles(scope, {
+          limit: 150,
+          sort: requestedSort === 'recent' ? 'newest' : 'ranked',
+        }).catch(() => []);
         if (sequence !== searchSequence) return;
         const { category: offlineCategory, remainingQuery } =
           extractCategorySearchFilter(searchText);
         const term = remainingQuery.toLowerCase();
         const feedCategoryById: Record<string, string> = Object.create(null);
-        if (offlineCategory && Array.isArray(pageStore.data.feeds)) {
-          for (const feed of pageStore.data.feeds) {
+        const feedsSource =
+          Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
+            ? pageStore.data.feeds
+            : (shellFeedState?.getFeeds() ?? []);
+        if (offlineCategory) {
+          for (const feed of feedsSource) {
             if (feed?.id && typeof feed.category === 'string') {
-              feedCategoryById[feed.id] = feed.category.trim();
+              feedCategoryById[feed.id] = normalizeCategory(feed.category);
             }
           }
         }
@@ -469,6 +485,16 @@
         statusAnnouncement = articles.length
           ? `${total} ${total === 1 ? 'cached match' : 'cached matches'} found.`
           : errorMessage;
+        if (updateUrl) {
+          const target = `/search${params.toString() ? `?${params}` : ''}`;
+          const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+          if (target !== current) {
+            lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
+            await goto(target, { replace: true, reset: false }).catch(
+              () => undefined,
+            );
+          }
+        }
       } else {
         errorMessage = httpErrorMessage;
         articles = [];

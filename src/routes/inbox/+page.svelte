@@ -6,14 +6,14 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import { normalizeCategory } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
-  import {
-    getCachedArticles,
-    matchesOfflineVisibility,
-  } from '#lib/offline/index.ts';
+  import { getCachedArticles } from '#lib/offline/index.ts';
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
@@ -66,21 +66,36 @@
   let unreadSnapshotAt = $state(0);
   let lastLoadedArticles: Article[] | null = null;
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
-  const totalFeedsCount = $derived(
-    Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
   );
-  const pausedFeedsCount = $derived(Number(pageStore.data.pausedFeeds ?? 0));
+  const totalFeedsCount = $derived(
+    pageStore.data.sessionId === 'offline' && shellFeedState
+      ? shellFeedState.getTotalFeeds()
+      : Number(
+          pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0),
+        ),
+  );
+  const pausedFeedsCount = $derived(
+    pageStore.data.sessionId === 'offline' && shellFeedState
+      ? shellFeedState.getPausedFeeds()
+      : Number(pageStore.data.pausedFeeds ?? 0),
+  );
   const activeFeedsCount = $derived(
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const activeCategoryFeedsCount = $derived.by(() => {
     if (!data.category) return activeFeedsCount;
-    const activeFeeds = Array.isArray(pageStore.data.feeds)
-      ? pageStore.data.feeds
-      : [];
+    const targetCategory = normalizeCategory(data.category);
+    const activeFeeds =
+      pageStore.data.sessionId === 'offline' && shellFeedState
+        ? shellFeedState.getFeeds()
+        : Array.isArray(pageStore.data.feeds)
+          ? pageStore.data.feeds
+          : [];
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
-        (feed.category?.trim() || '') === data.category,
+        normalizeCategory(feed.category) === targetCategory,
     ).length;
   });
   const inboxPausedEmpty = $derived(
@@ -173,7 +188,8 @@
   }
 
   $effect(() => {
-    const activeCategory = data.category?.trim() || '';
+    const activeCategory = normalizeCategory(data.category);
+    const sort = currentSort;
     if (
       typeof navigator === 'undefined' ||
       navigator.onLine !== false ||
@@ -181,36 +197,36 @@
     ) {
       return;
     }
+    const feedsSource =
+      Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
+        ? pageStore.data.feeds
+        : (shellFeedState?.getFeeds() ?? []);
     const feedCategoryById: Record<string, string> = Object.create(null);
-    if (Array.isArray(pageStore.data.feeds)) {
-      for (const feed of pageStore.data.feeds) {
-        if (feed?.id && typeof feed.category === 'string') {
-          feedCategoryById[feed.id] = feed.category.trim();
-        }
+    for (const feed of feedsSource) {
+      if (feed?.id && typeof feed.category === 'string') {
+        feedCategoryById[feed.id] = normalizeCategory(feed.category);
       }
     }
-    void getCachedArticles(String(pageStore.data.userId || 'admin'), {
+    const scope =
+      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin');
+    let cancelled = false;
+    void getCachedArticles(scope, {
+      visibleOnly: true,
+      unreadOnly: true,
+      category: activeCategory,
+      feedCategoryById,
+      sort,
       limit: 150,
     })
       .then((cached) => {
-        if (loadedArticles.length > 0) return;
-        const unread = cached.filter((article) => {
-          const effectiveArticle =
-            article.feed_category === undefined &&
-            article.feed_id &&
-            feedCategoryById[article.feed_id] !== undefined
-              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
-              : article;
-          return (
-            matchesOfflineVisibility(effectiveArticle, {
-              category: activeCategory,
-            }) && article.read !== true
-          );
-        });
-        articles = unread;
-        baseUnreadCount = unread.length;
+        if (cancelled || loadedArticles.length > 0) return;
+        articles = cached;
+        baseUnreadCount = cached.length;
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   });
 </script>
 

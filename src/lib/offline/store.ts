@@ -14,6 +14,7 @@ import {
   matchesOfflineVisibility,
   resolveOfflineHideReason,
 } from './state';
+import { normalizeCategoryKey } from '#lib/category.ts';
 import {
   inferDigestSynthesisStatus,
   WEEKLY_DIGEST_LIMIT,
@@ -615,7 +616,7 @@ export async function getCachedArticles(
   options: GetCachedArticlesOptions = {},
 ): Promise<CachedArticle[]> {
   const scope = normalizeOfflineScope(userScope);
-  const category = options.category?.trim().toLowerCase() || '';
+  const category = normalizeCategoryKey(options.category);
   const sort = options.sort ?? 'ranked';
   const articles = (await getScopedArticles(scope))
     .filter((article) => {
@@ -631,11 +632,9 @@ export async function getCachedArticles(
       if (options.feedId && article.feed_id !== options.feedId) return false;
       if (category) {
         const articleCategory =
-          article.feed_category?.trim().toLowerCase() ||
+          normalizeCategoryKey(article.feed_category) ||
           (article.feed_id
-            ? options.feedCategoryById?.[article.feed_id]
-                ?.trim()
-                .toLowerCase() || ''
+            ? normalizeCategoryKey(options.feedCategoryById?.[article.feed_id])
             : '');
         if (articleCategory !== category) return false;
       }
@@ -1353,6 +1352,7 @@ function triggerOfflineBodyRefreshIfOnline(
     void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
   }
 }
+
 export type SyncOfflineFeedActionOptions = {
   resumed?: boolean;
   fetchImpl?: typeof fetch;
