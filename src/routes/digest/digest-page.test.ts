@@ -40,6 +40,7 @@ type DigestPageTestMocks = {
   enqueueOfflineMutation: ReturnType<typeof vi.fn>;
   syncFeeds: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
+  goto: ReturnType<typeof vi.fn>;
 };
 
 declare global {
@@ -590,7 +591,8 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                 if (args.path === 'virtual:app-navigation') {
                   return {
                     contents: `
-                      export const goto = async () => {};
+                      export const goto = (...args) =>
+                        globalThis.__digestPageTestMocks.goto(...args);
                       export const afterNavigate = () => {};
                       export const invalidate = async () => {};
                     `,
@@ -697,6 +699,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       enqueueOfflineMutation: vi.fn(async () => undefined),
       syncFeeds: vi.fn(async () => undefined),
       addToast: vi.fn(),
+      goto: vi.fn(async () => undefined),
       ...mockOverrides,
     };
     globalThis.__digestPageTestMocks = mocks;
@@ -929,6 +932,11 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
 
     selectWindowOption(ctx.document, ctx.Event, 'Past 30 days');
     ctx.mod.flushSync();
+    expect(ctx.mocks.goto).toHaveBeenCalledWith('/digest?days=30', {
+      replace: true,
+      reset: false,
+      shallow: true,
+    });
 
     // Switching windows aborts the stale 7-day request immediately
     expect(staleRefreshSignal?.aborted).toBe(true);

@@ -36,35 +36,34 @@ export function advanceAiConfigRevision(
 
 export function buildAiConfigRevisionToken(input: {
   revision: number;
+  aiEnabled?: boolean;
   configId?: string | null;
   providerId?: string | null;
   modelId?: string | null;
   customBaseUrl?: string | null;
   updatedAt?: number | null;
-  apiKeyNonce?: string | null;
-  apiKeyEncrypted?: string | null;
+  hasCredentials?: boolean;
 }): string {
   const normalizedRevision =
     Number.isSafeInteger(input.revision) && input.revision >= 0
       ? input.revision
       : 0;
-  const envelopeDigest = crypto
+  const metadataDigest = crypto
     .createHash('sha256')
     .update(
       JSON.stringify({
+        aiEnabled: input.aiEnabled !== false,
         id: input.configId ?? '',
         providerId: input.providerId ?? '',
         modelId: input.modelId ?? '',
         customBaseUrl: (input.customBaseUrl ?? '').trim().replace(/\/+$/, ''),
         updatedAt: Number(input.updatedAt) || 0,
-        nonce: input.apiKeyNonce ?? '',
-        ciphertextLength: (input.apiKeyEncrypted ?? '').length,
-        ciphertextTag: (input.apiKeyEncrypted ?? '').slice(-32),
+        hasCredentials: Boolean(input.hasCredentials),
       }),
     )
     .digest('hex')
     .slice(0, 16);
-  return `rev-${normalizedRevision}-${envelopeDigest}`;
+  return `rev-${normalizedRevision}-${metadataDigest}`;
 }
 
 export const CREDENTIAL_KEY_PATTERN =

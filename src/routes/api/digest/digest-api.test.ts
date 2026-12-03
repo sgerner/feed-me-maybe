@@ -740,5 +740,11 @@ describe('digest API query and timeout handling', () => {
     expect(preBody.aiGenerated).toBe(false);
     expect(postBody.aiGenerated).toBe(true);
     expect(postBody.headline).toBe('Rotated API key briefing');
+    const cooldownAfterRotation = testDb.db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      )
+      .get() as { value: string | null } | undefined;
+    expect(Number(cooldownAfterRotation?.value || 0)).toBe(0);
   });
 });

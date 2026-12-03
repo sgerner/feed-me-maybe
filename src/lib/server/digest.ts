@@ -796,13 +796,13 @@ function getAiCacheState(
     }),
     configRevision: buildAiConfigRevisionToken({
       revision: parseAiConfigRevision(settingsRow?.ai_config_revision),
+      aiEnabled: aiEnabledSetting,
       configId: config?.id,
       providerId: config?.provider_id,
       modelId: config?.model_id,
       customBaseUrl,
       updatedAt: config?.updated_at,
-      apiKeyNonce: config?.api_key_nonce,
-      apiKeyEncrypted: config?.api_key_encrypted,
+      hasCredentials: hasStoredEncryptedCredentials,
     }),
   };
 }
@@ -1853,6 +1853,7 @@ async function buildWeeklyDigestRaw(
   promptCandidate: DigestPromptCandidate,
   digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>>,
   signal?: AbortSignal,
+  isCurrentRevision?: () => boolean,
 ): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
   if (articles.length === 0) {
     return {
@@ -1915,7 +1916,8 @@ async function buildWeeklyDigestRaw(
             : null;
       if (
         providerError &&
-        [400, 401, 402, 403, 404, 429].includes(providerError.status)
+        [400, 401, 402, 403, 404, 429].includes(providerError.status) &&
+        (!isCurrentRevision || isCurrentRevision())
       ) {
         setProviderCooldown(
           AI_PROCESS_JOB_TYPE,
@@ -2921,6 +2923,9 @@ export async function getWeeklyDigestArticles(
       promptCandidate,
       digestClient,
       flightController.signal,
+      () =>
+        getAiCacheState(db, { skipCredentialDecryption: true })
+          .configRevision === aiState.configRevision,
     );
     if (flightController.signal.aborted) {
       throw flightController.signal.reason instanceof Error

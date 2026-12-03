@@ -3466,6 +3466,12 @@ describe('weekly digest', () => {
       );
       const oldResult = await oldFlight;
       expect(oldResult.aiGenerated).toBe(false);
+      const cooldownRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get() as { value: string | null } | undefined;
+      expect(Number(cooldownRow?.value || 0)).toBe(0);
 
       // Resolve Flight 2 with valid AI synthesis
       resolvers[1](

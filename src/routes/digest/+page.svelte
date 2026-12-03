@@ -323,7 +323,11 @@
         ? `${window.location.pathname}${window.location.search}`
         : `${pageStore.url.pathname}${pageStore.url.search}`;
     if (target !== current) {
-      void goto(target, { replace: true, reset: false }).catch(() => undefined);
+      void goto(target, {
+        replace: true,
+        reset: false,
+        shallow: true,
+      }).catch(() => undefined);
     }
   }
 
@@ -1315,9 +1319,10 @@
     errorMessage = '';
     let mismatchedWindowResponse = false;
     let explicitUnavailableResponse = false;
+    let activeQueryKey = queryKey;
 
     const isStillTargetQuery = () =>
-      buildQueryKey(currentQueryState()) === queryKey;
+      buildQueryKey(currentQueryState()) === activeQueryKey;
 
     try {
       if (options.sync && !query.signature) {
@@ -1417,6 +1422,7 @@
         signature: selectedSignature,
       };
       lastLoadedQueryKey = buildQueryKey(resolvedQuery);
+      activeQueryKey = lastLoadedQueryKey;
       syncDigestUrl(resolvedQuery);
       hasLoaded = true;
 
@@ -1486,6 +1492,7 @@
           signature: selectedSignature,
         };
         lastLoadedQueryKey = buildQueryKey(resolvedFallbackQuery);
+        activeQueryKey = lastLoadedQueryKey;
         syncDigestUrl(resolvedFallbackQuery);
         usingCachedFallback = true;
         hasLoaded = true;
@@ -2093,8 +2100,9 @@
           {digest.totalFeeds === 1 ? 'feed' : 'feeds'} · {digest.totalArticles}
           eligible {digest.totalArticles === 1
             ? 'story'
-            : 'stories'}{#if hasBoundedArticleSet}
-            · {retainedArticleCount} cached offline{/if}
+            : 'stories'}{hasBoundedArticleSet
+            ? ` · ${retainedArticleCount} cached offline`
+            : ''}
         </p>
       {:else}
         <h1
@@ -2246,14 +2254,14 @@
                 fallbackWindowNotice.requestedDays,
               )} briefing is stored offline — showing your cached {formatWindowOptionLabel(
                 fallbackWindowNotice.loadedDays,
-              )} briefing instead.{#if hasBoundedArticleSet}
-                ({retainedArticleCount} of {digest.totalArticles} full-window stories
-                retained offline.){/if}
+              )} briefing instead.{hasBoundedArticleSet
+                ? ` (${retainedArticleCount} of ${digest.totalArticles} full-window stories retained offline.)`
+                : ''}
             {:else}
               Showing your cached {formatWindowOptionLabel(selectedDays)}
-              briefing while offline.{#if hasBoundedArticleSet}
-                ({retainedArticleCount} of {digest.totalArticles} full-window stories
-                retained offline.){/if}
+              briefing while offline.{hasBoundedArticleSet
+                ? ` (${retainedArticleCount} of ${digest.totalArticles} full-window stories retained offline.)`
+                : ''}
             {/if}
           </p>
         </div>
