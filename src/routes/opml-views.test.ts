@@ -614,4 +614,141 @@ describe('OPML structured summary and full error disclosure across /settings and
       ),
     ).toEqual(partialResult.errors);
   });
+
+  it('reconciles multi-feed onboarding subscriptions with a full-backup OPML import across Step 1 and Step 2', async () => {
+    const dom = installLinkedomDom();
+    cleanupFns.push(() => dom.restore());
+    const mod = await ensureBundleLoaded();
+
+    // Seed two feeds added during multi-feed onboarding (or server load) before OPML backup import
+    mocks.pageData = {
+      userId: 'admin',
+      feedCategories: ['Engineering', 'News'],
+      feeds: [
+        {
+          id: 'feed-alpha',
+          title: 'Alpha Engineering',
+          url: 'https://alpha.example/rss',
+          category: 'Engineering',
+        },
+        {
+          id: 'feed-beta',
+          title: 'Beta Daily',
+          url: 'https://beta.example/atom.xml',
+          category: 'News',
+        },
+      ],
+    };
+
+    // Stub GET /api/feeds to return post-backup server state:
+    // - feed-alpha was top-level in full FMM backup -> category cleared to '' (Unsorted) & title updated
+    // - feed-beta stayed in News (unchanged)
+    // - feed-gamma was added in Ops
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        feeds: [
+          {
+            id: 'feed-alpha',
+            title: 'Alpha Restored Top-Level',
+            url: 'https://alpha.example/rss',
+            category: '',
+          },
+          {
+            id: 'feed-beta',
+            title: 'Beta Daily',
+            url: 'https://beta.example/atom.xml',
+            category: 'News',
+          },
+          {
+            id: 'feed-gamma',
+            title: 'Gamma Ops',
+            url: 'https://gamma.example/feed.xml',
+            category: 'Ops',
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const instance = mod.mount(mod.OnboardingPage, {
+      target: dom.target,
+    });
+    cleanupFns.push(() => mod.unmount(instance));
+    await flushUi(mod);
+
+    // Step 1 initially shows the 2 multi-feed onboarding subscriptions and Continue (2)
+    expect(dom.target.textContent).toContain('Added feeds (2)');
+    expect(dom.target.textContent).toContain('Alpha Engineering');
+    expect(dom.target.textContent).toContain('Engineering');
+    expect(dom.target.textContent).toContain('Continue (2)');
+
+    const importBtn = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    );
+    expect(importBtn).toBeDefined();
+    importBtn!.click();
+    await flushUi(mod);
+
+    const pickerOpts = mocks.openOpmlImportPicker.mock.calls[0]?.[0] as {
+      onStart?: () => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    const backupResult: OpmlImportResult = {
+      imported: 2,
+      added: 1,
+      updated: 1,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-alpha',
+          enabled: true,
+          title: 'Alpha Restored Top-Level',
+          openMode: null,
+        },
+      ],
+    };
+
+    pickerOpts.onStart?.();
+    await pickerOpts.onSuccess?.(backupResult);
+    await flushUi(mod);
+
+    expect(mocks.reconcileOpmlOfflineCache).toHaveBeenCalledWith(
+      'admin',
+      backupResult,
+    );
+    expect(fetchMock).toHaveBeenCalledWith('/api/feeds');
+
+    // Step 2 shows total 3 feeds + structured OPML summary
+    const normalizedStep2Text =
+      dom.target.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(normalizedStep2Text).toContain('Step 2 of 2');
+    expect(normalizedStep2Text).toContain('3 feeds added so far.');
+    expect(normalizedStep2Text).toContain('1 added');
+    expect(normalizedStep2Text).toContain('1 updated');
+    expect(normalizedStep2Text).toContain('1 unchanged');
+    expect(normalizedStep2Text).toContain('0 failed');
+
+    // Navigating Back to Step 1 reflects merged list with Alpha's cleared category removed and Gamma added
+    const backBtn = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Back',
+    );
+    expect(backBtn).toBeDefined();
+    backBtn!.click();
+    await flushUi(mod);
+
+    expect(dom.target.textContent).toContain('Step 1 of 2');
+    expect(dom.target.textContent).toContain('Added feeds (3)');
+    expect(dom.target.textContent).toContain('Continue (3)');
+    const addedSection = dom.target.querySelector(
+      'section[aria-labelledby="onboarding-added-feeds-heading"]',
+    );
+    expect(addedSection?.textContent).toContain('Alpha Restored Top-Level');
+    expect(addedSection?.textContent).not.toContain('Engineering');
+    expect(addedSection?.textContent).toContain('Beta Daily');
+    expect(addedSection?.textContent).toContain('News');
+    expect(addedSection?.textContent).toContain('Gamma Ops');
+    expect(addedSection?.textContent).toContain('Ops');
+  });
 });
