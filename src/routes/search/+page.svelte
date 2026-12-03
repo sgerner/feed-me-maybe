@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -27,6 +27,7 @@
   import {
     applyMatchCountDelta,
     buildSearchQuery as composeSearchQuery,
+    extractCategorySearchFilter,
     findActiveSavedSearchId,
     isSavedSearchLoaded,
     SEARCH_STATE_FILTERS,
@@ -34,6 +35,11 @@
     type SearchSort,
     type SearchStateFilter,
   } from '#lib/search-query.ts';
+  import {
+    applyFeedStateMutationToSearches,
+    FEED_STATE_SYNC_EVENT,
+    type FeedStateSyncEventDetail,
+  } from '#lib/utils/sidebar-state.ts';
 
   type Article = {
     id: string;
@@ -118,7 +124,7 @@
 
   const initialPinnedSearches = sortSavedSearches(
     (
-      (pageStore.data.pinnedSearches as
+      ((pageStore.data.savedSearches || pageStore.data.pinnedSearches) as
         Partial<SavedSearchItem>[] | undefined) || []
     ).map(normalizeSavedSearchItem),
   );
@@ -163,6 +169,21 @@
   let searchSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
+
+  onMount(() => {
+    const handleFeedStateSync = (event: Event) => {
+      const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
+      if (!detail || detail.phase !== 'apply') return;
+      if (detail.mutation.type !== 'rename_category') return;
+      savedSearches = sortSavedSearches(
+        applyFeedStateMutationToSearches(savedSearches, detail.mutation),
+      );
+    };
+    window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    return () => {
+      window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    };
+  });
 
   function toListArticle(article: Record<string, unknown>): Article {
     return {
@@ -392,14 +413,33 @@
           String(pageStore.data.userId || 'admin'),
         ).catch(() => []);
         if (sequence !== searchSequence) return;
-        const term = searchText.toLowerCase();
+        const { category: offlineCategory, remainingQuery } =
+          extractCategorySearchFilter(searchText);
+        const term = remainingQuery.toLowerCase();
+        const feedCategoryById: Record<string, string> = Object.create(null);
+        if (offlineCategory && Array.isArray(pageStore.data.feeds)) {
+          for (const feed of pageStore.data.feeds) {
+            if (feed?.id && typeof feed.category === 'string') {
+              feedCategoryById[feed.id] = feed.category.trim();
+            }
+          }
+        }
         const filtered = cached.filter((article) => {
           const visibilityFilter =
             searchFilter === 'hidden' || searchFilter === 'rejected'
               ? searchFilter
               : 'visible';
+          const effectiveArticle =
+            article.feed_category === undefined &&
+            article.feed_id &&
+            feedCategoryById[article.feed_id] !== undefined
+              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+              : article;
           const stateMatches =
-            matchesOfflineVisibility(article, visibilityFilter) &&
+            matchesOfflineVisibility(effectiveArticle, {
+              filter: visibilityFilter,
+              category: offlineCategory,
+            }) &&
             (searchFilter === 'all' ||
               (searchFilter === 'unread' && article.read !== true) ||
               (searchFilter === 'saved' && article.saved === true) ||
