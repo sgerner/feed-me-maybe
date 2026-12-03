@@ -102,7 +102,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -135,6 +135,43 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases that already applied v14/v15 (#189/#193)
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      db.prepare(
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?)',
+      ).run(
+        'decouple_fts_keys_and_triggers',
+        now,
+        'articles_read_order_index',
+        now,
+      );
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       const backupPath = join(directory, 'backup.db');
       await db.backup(backupPath);

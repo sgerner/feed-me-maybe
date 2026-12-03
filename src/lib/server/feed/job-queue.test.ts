@@ -3099,10 +3099,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema is at migration version 14 (recovery_visibility_and_uncleared_indexes)
+    // Schema is at migration version 16 (recovery_visibility_and_uncleared_indexes)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(16);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
