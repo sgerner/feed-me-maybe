@@ -295,6 +295,25 @@ export function escapeCssIdent(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
 }
 
+export function openClosedDetailsAncestors(
+  startEl: Element | null | undefined,
+  boundary?: Element | null,
+): void {
+  let ancestor = startEl?.parentElement ?? null;
+  while (ancestor && ancestor !== boundary) {
+    if (ancestor.tagName.toUpperCase() === 'DETAILS') {
+      const details = ancestor as HTMLDetailsElement;
+      if (!details.open) {
+        details.open = true;
+      }
+      if (!details.hasAttribute('open')) {
+        details.setAttribute('open', '');
+      }
+    }
+    ancestor = ancestor.parentElement;
+  }
+}
+
 export function normalizeHeadingComparisonText(
   value: string | null | undefined,
 ): string {

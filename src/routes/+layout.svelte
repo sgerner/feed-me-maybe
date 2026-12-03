@@ -8,7 +8,10 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
   } from '#lib/utils/format.ts';
-  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
+  import {
+    findReaderFragmentTarget,
+    openClosedDetailsAncestors,
+  } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -250,26 +253,11 @@
     }
     if (!targetEl) return;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== cachedReader) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
-    }
+    openClosedDetailsAncestors(targetEl, cachedReader);
 
     const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
     if (focusEl !== targetEl) {
-      let focusAncestor = focusEl.parentElement;
-      while (focusAncestor && focusAncestor !== cachedReader) {
-        if (
-          focusAncestor instanceof HTMLDetailsElement &&
-          !focusAncestor.open
-        ) {
-          focusAncestor.open = true;
-        }
-        focusAncestor = focusAncestor.parentElement;
-      }
+      openClosedDetailsAncestors(focusEl, cachedReader);
     }
 
     const prefersReducedMotion =

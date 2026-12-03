@@ -12,6 +12,7 @@ import {
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
   MAX_READING_PROGRESS_ENTRIES,
+  openClosedDetailsAncestors,
   READING_PROGRESS_DEBOUNCE_MS,
   READING_PROGRESS_STORAGE_KEY,
   resolveHeadingElements,
@@ -649,5 +650,33 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
     );
     expect(readerSource).toContain('let outlineOpen = $state(false);');
     expect(readerSource).toContain('data-reader-return-pill');
+  });
+
+  it('opens nested closed <details> ancestors up to boundary without opening boundary or outer disclosures', () => {
+    const { document } = parseHTML(
+      '<!doctype html><html><body>' +
+        '<details id="outer-menu"><summary>Outer</summary>' +
+        '<article id="reader-boundary">' +
+        '<details id="section-a"><summary>Section A</summary>' +
+        '<details id="section-b"><summary>Section B</summary><p id="target">Nested prose</p></details>' +
+        '</details>' +
+        '<details id="sibling-closed"><summary>Sibling</summary><p>Untouched</p></details>' +
+        '</article>' +
+        '</details>' +
+        '</body></html>',
+    );
+    const outerMenu = document.getElementById('outer-menu')!;
+    const boundary = document.getElementById('reader-boundary')!;
+    const sectionA = document.getElementById('section-a')!;
+    const sectionB = document.getElementById('section-b')!;
+    const siblingClosed = document.getElementById('sibling-closed')!;
+    const target = document.getElementById('target')!;
+
+    openClosedDetailsAncestors(target, boundary);
+
+    expect(sectionA.hasAttribute('open')).toBe(true);
+    expect(sectionB.hasAttribute('open')).toBe(true);
+    expect(outerMenu.hasAttribute('open')).toBe(false);
+    expect(siblingClosed.hasAttribute('open')).toBe(false);
   });
 });
