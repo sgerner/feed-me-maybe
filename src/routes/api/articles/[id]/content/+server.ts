@@ -4,6 +4,12 @@ import {
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
   MIN_MINI_SELECTOR_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   broadcastArticleCrawlUpdate,
@@ -15,7 +21,9 @@ import {
   enqueueAiProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
+import { updateHeuristicScore } from '#lib/server/preferences.ts';
+import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
@@ -167,6 +175,8 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     );
   }
 
+  const now = Date.now();
+  const queueAi = isAiProcessingConfigured();
   const settled = db
     .transaction(() => {
       const fresh = getArticleCrawlRow(params.id, db);
@@ -185,43 +195,111 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         ) {
           settleArticleCrawlJob(params.id, 'completed', {
             feedId: fresh.feed_id,
+            now,
             recordIfMissing: true,
-            result: { upgraded: false, source: 'manual' },
+            result: { upgraded: false, status: 'unchanged', source: 'manual' },
           });
           return {
             content: fresh.content || result.content,
-            imageUrl: fresh.image_url || result.imageUrl,
+            imageUrl: fresh.image_url || result.imageUrl || null,
             upgraded: false,
+            shouldWake: false,
             feedId: fresh.feed_id,
           };
         }
       }
+
+      const isRead = Boolean(fresh.read);
+      const isVisible =
+        Boolean(fresh.feed_enabled) &&
+        fresh.cleared_at == null &&
+        !fresh.hidden &&
+        !fresh.rejected &&
+        !fresh.thumbs_down;
+      const aiEligible = isArticleEligibleForInteractiveAi(params.id, db);
+      const promptChanged = !areArticlePromptInputsEquivalent(
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: fresh.content,
+        },
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: result.content,
+        },
+      );
+      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
+        fresh.content,
+        result.content,
+      );
+      const keepReadyAi =
+        fresh.ai_analysis_status === 'ready' && !promptChanged;
+      const hasAnalysisText = hasArticleAnalysisText(
+        fresh.summary,
+        result.content,
+      );
+      const shouldQueueAi =
+        aiEligible && queueAi && hasAnalysisText && !keepReadyAi;
+      const shouldRefreshRanking =
+        !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
 
       const applied = updateArticleExtractedContent(
         params.id,
         {
           content: result.content,
           imageUrl: result.imageUrl,
+          preferIncomingImage: allowShorterSelectorRefresh,
+          now,
           expectedContent: fresh.content,
-          resetAiMetadata: true,
+          clearJev: shouldRefreshRanking,
+          deleteQueuedJevJobs: Boolean(fresh.hidden),
+          markReadyAiStale:
+            promptChanged && (!fresh.hidden || Boolean(fresh.saved)),
         },
         db,
       );
       if (!applied) return false;
+
       settleArticleCrawlJob(params.id, 'completed', {
         feedId: fresh.feed_id,
+        now,
         recordIfMissing: true,
-        result: { upgraded: true, source: 'manual' },
+        result: { upgraded: true, status: 'upgraded', source: 'manual' },
       });
-      refreshRankingAfterProfileMutation(params.id);
-      if (isAiProcessingConfigured()) {
-        enqueueAiProcess(params.id, { feedId: fresh.feed_id });
+      updateHeuristicScore(params.id);
+      refreshCombinedScore(params.id);
+
+      if (shouldRefreshRanking) {
+        markArticleForRankingRefresh(params.id, undefined, now);
       }
-      const nextImageUrl = fresh.image_url || result.imageUrl || null;
+      if (shouldQueueAi) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending',
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status IN ('failed', 'skipped')`,
+        ).run(params.id);
+        enqueueAiProcess(params.id, {
+          feedId: fresh.feed_id,
+          now,
+          interactive: true,
+        });
+      }
+      const nextImageUrl = allowShorterSelectorRefresh
+        ? result.imageUrl || fresh.image_url || null
+        : fresh.image_url || result.imageUrl || null;
       return {
         content: result.content,
         imageUrl: nextImageUrl,
         upgraded: true,
+        shouldWake: shouldRefreshRanking || shouldQueueAi,
         feedId: fresh.feed_id,
       };
     })
@@ -247,7 +325,9 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
       imageUrl: settled.imageUrl,
     });
   }
-  wakePoller();
+  if (settled.shouldWake) {
+    wakePoller();
+  }
   return Response.json({
     content: settled.content,
     ...(settled.imageUrl ? { imageUrl: settled.imageUrl } : {}),
