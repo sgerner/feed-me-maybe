@@ -151,4 +151,30 @@ describe('provider value normalization', () => {
       expect(performance.now() - start).toBeLessThan(800);
     }
   });
+
+  it('preserves escaped code literals inside raw HTML and truncates summaries without broken entities or lone surrogates', async () => {
+    const { truncateSummary } = await import('./normalization');
+    expect(
+      stripHtml(
+        '<p>Use <code>Vec&lt;String&gt;</code> and <code>&lt;Button /&gt;</code> when <code>a &lt; b &amp;&amp; c &gt; d</code>.</p>',
+      ),
+    ).toBe('Use Vec<String> and <Button /> when a < b && c > d .');
+    expect(stripHtml('<script src="/bundle.js" />Keep trailing prose')).toBe(
+      'Keep trailing prose',
+    );
+    expect(
+      stripHtml(
+        truncateSummary(
+          '<p>Use <code>Vec&lt;String&gt;</code> and <code>&lt;Button /&gt;</code>.</p>',
+        ),
+      ),
+    ).toBe('Use Vec<String> and <Button /> .');
+
+    const truncatedEntity = truncateSummary('<p>Alpha &amp; Beta</p>', 9);
+    expect(truncatedEntity).toBe('Alpha');
+    expect(truncatedEntity).not.toMatch(/&[^;]*$/);
+
+    const truncatedSurrogate = truncateSummary('Hello 🦀 world', 7);
+    expect(truncatedSurrogate).toBe('Hello');
+  });
 });

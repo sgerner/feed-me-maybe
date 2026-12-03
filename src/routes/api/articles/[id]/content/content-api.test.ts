@@ -82,18 +82,18 @@ describe('POST /api/articles/[id]/content', () => {
 
     const art = db
       .prepare(
-        'SELECT content, content_extracted, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
+        'SELECT content, body_origin, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
       )
       .get('art-upgrade') as {
       content: string;
-      content_extracted: number;
+      body_origin: string;
       image_url: string;
       heuristic_score: number;
       jev_score: number | null;
       combined_score: number | null;
     };
     expect(art.content).toContain('Full extracted article body');
-    expect(art.content_extracted).toBe(1);
+    expect(art.body_origin).toBe('crawled');
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();
@@ -177,15 +177,15 @@ describe('POST /api/articles/[id]/content', () => {
 
     const art = db
       .prepare(
-        'SELECT content, content_extracted, summary FROM articles WHERE id = ?',
+        'SELECT content, body_origin, summary FROM articles WHERE id = ?',
       )
       .get('art-summary-longer') as {
       content: string;
-      content_extracted: number;
+      body_origin: string;
       summary: string;
     };
     expect(art.content).toBe('');
-    expect(art.content_extracted).toBe(0);
+    expect(art.body_origin).toBe('');
     expect(art.summary).toContain('substantial multi-sentence overview');
   });
 
@@ -349,5 +349,97 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('allows { force: true } with selectorMatched to replace a longer bloated feed body and returns 502 with Retry-After on transient errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-force-selector',
+      'https://example.com/force.xml',
+      'Force Selector Feed',
+      '.clean-post',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
+    ).run(
+      'art-force-selector',
+      'feed-force-selector',
+      'https://example.com/force-post',
+      'Bloated Feed Story',
+      'Short summary.',
+      '<p>' +
+        'Bloated feed body with newsletter boilerplate and related links. '.repeat(
+          6,
+        ) +
+        '</p>',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Bloated Feed Story',
+      content:
+        '<p>Clean CSS-selected prose without surrounding newsletter chrome.</p>',
+      selectorMatched: true,
+    });
+
+    const forceRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-selector' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-selector/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(forceRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-force-selector'),
+    ).toEqual({
+      content:
+        '<p>Clean CSS-selected prose without surrounding newsletter chrome.</p>',
+      body_origin: 'crawled',
+    });
+
+    const retryError = Object.assign(new Error('Rate limited by publisher'), {
+      retryable: true,
+      httpStatus: 429,
+      retryAt: Date.now() + 45_000,
+    });
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(retryError);
+
+    const failRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-selector' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-selector/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+
+    expect(failRes.status).toBe(502);
+    expect(Number(failRes.headers.get('Retry-After'))).toBeGreaterThanOrEqual(
+      1,
+    );
   });
 });

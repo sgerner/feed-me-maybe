@@ -4,7 +4,11 @@
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts } from '#lib/feeds.ts';
+  import {
+    importOpmlWithToasts,
+    retryFeedCrawls,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     createFocusGuard,
@@ -32,6 +36,9 @@
     last_error?: string | null;
     health_status?: string;
     health_stale?: boolean;
+    crawl_failure_count?: number;
+    crawl_pending_count?: number;
+    last_crawl_error?: string;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -39,7 +46,7 @@
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[] } } = $props();
+  let { data }: { data: { feeds: Feed[]; userId?: string } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);
@@ -55,9 +62,27 @@
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
   let batchCancelButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
+  let opmlImportResult = $state<OpmlImportResult | null>(null);
+  let opmlImportError = $state('');
+  let opmlErrorsOpen = $state(false);
+  let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let retryingCrawlFeedId = $state<string | null>(null);
+
+  async function handleRetryFeedCrawls(feedId: string) {
+    if (retryingCrawlFeedId) return;
+    retryingCrawlFeedId = feedId;
+    try {
+      const result = await retryFeedCrawls(feedId);
+      if (result) {
+        await refreshAll();
+      }
+    } finally {
+      retryingCrawlFeedId = null;
+    }
+  }
 
   const openAddFeed = getContext<() => void>('openAddFeed');
 
@@ -137,7 +162,8 @@
     return (
       feed.health_status === 'error' ||
       Number(feed.error_count || 0) > 0 ||
-      feed.last_fetch_status === 'error'
+      feed.last_fetch_status === 'error' ||
+      Number(feed.crawl_failure_count || 0) > 0
     );
   }
 
@@ -435,6 +461,19 @@
     }
   }
 
+  async function dismissOpmlSummary(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    opmlImportResult = null;
+    opmlImportError = '';
+    opmlErrorsOpen = false;
+    await tick();
+    focusGuard.restore([
+      () => importOpmlButtonEl,
+      () => searchInputEl,
+      () => feedsHeadingEl,
+    ]);
+  }
+
   function importOpml(
     event: MouseEvent & { currentTarget: HTMLButtonElement },
   ) {
@@ -448,9 +487,34 @@
     }
     const triggerButton = event.currentTarget;
     importOpmlWithToasts({
+      userScope: String(data.userId || 'admin'),
       isBusy: () => importingOpml,
       setBusy: (busy) => {
         importingOpml = busy;
+      },
+      onStart: () => {
+        opmlImportResult = null;
+        opmlImportError = '';
+        opmlErrorsOpen = false;
+      },
+      onError: (message) => {
+        opmlImportError = message;
+      },
+      onResult: (result) => {
+        opmlImportResult = result;
+        opmlErrorsOpen =
+          result.added + result.updated === 0 && result.errors.length > 0;
+      },
+      onInspectErrors: async () => {
+        opmlErrorsOpen = true;
+        await tick();
+        opmlErrorsDetailsEl?.scrollIntoView?.({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        (
+          opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
+        )?.focus();
       },
       onImported: async () => {
         try {
@@ -620,6 +684,93 @@
       </label>
     </div>
   </div>
+
+  {#if opmlImportError}
+    <div
+      class="glass-card mb-6 border border-error-500/30 bg-error-500/10 p-4 text-xs text-error-200"
+      role="alert"
+    >
+      <div class="flex items-start justify-between gap-3">
+        <p class="leading-5">{opmlImportError}</p>
+        <button
+          type="button"
+          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {:else if opmlImportResult}
+    <div
+      class="glass-card mb-6 border p-4 text-xs {opmlImportResult.errors
+        .length > 0 && opmlImportResult.added + opmlImportResult.updated === 0
+        ? 'border-error-500/30 bg-error-500/10 text-surface-100'
+        : opmlImportResult.errors.length > 0
+          ? 'border-warning-500/30 bg-warning-500/10 text-surface-100'
+          : 'border-white/10 text-surface-100'}"
+      role={opmlImportResult.errors.length > 0 ? 'alert' : 'status'}
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="font-semibold text-surface-50">
+          {#if opmlImportResult.errors.length > 0 && opmlImportResult.added + opmlImportResult.updated > 0}
+            OPML import partially completed
+          {:else if opmlImportResult.errors.length > 0}
+            OPML import could not add subscriptions
+          {:else if opmlImportResult.added + opmlImportResult.updated > 0}
+            OPML import summary
+          {:else}
+            All OPML subscriptions already up to date
+          {/if}
+        </p>
+        <button
+          type="button"
+          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
+        >
+          Dismiss
+        </button>
+      </div>
+      <p class="mt-1.5 text-surface-200">
+        <span>{opmlImportResult.added} added</span>
+        <span aria-hidden="true"> · </span>
+        <span>{opmlImportResult.updated} updated</span>
+        <span aria-hidden="true"> · </span>
+        <span>{opmlImportResult.unchanged} unchanged</span>
+        <span aria-hidden="true"> · </span>
+        <span
+          class={opmlImportResult.errors.length > 0
+            ? 'font-semibold text-error-300'
+            : ''}
+        >
+          {opmlImportResult.errors.length} failed
+        </span>
+      </p>
+      {#if opmlImportResult.errors.length > 0}
+        <details
+          bind:this={opmlErrorsDetailsEl}
+          bind:open={opmlErrorsOpen}
+          class="mt-3 rounded border border-white/10 bg-black/20 p-2.5"
+        >
+          <summary
+            class="flex min-h-6 cursor-pointer items-center justify-between gap-2 font-medium text-surface-100"
+          >
+            <span>
+              {opmlImportResult.errors.length} failed {opmlImportResult.errors
+                .length === 1
+                ? 'subscription'
+                : 'subscriptions'} — view error details
+            </span>
+          </summary>
+          <ul class="mt-2 list-disc space-y-1.5 pl-5 text-surface-200">
+            {#each opmlImportResult.errors as err, idx (`${idx}:${err}`)}
+              <li class="break-words leading-5">{err}</li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
+    </div>
+  {/if}
 
   {#if data.feeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -992,6 +1143,34 @@
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>
+                {/if}
+
+                {#if Number(feed.crawl_failure_count || 0) > 0}
+                  <div
+                    class="mt-3 flex items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-xs"
+                  >
+                    <p
+                      class="min-w-0 truncate text-warning-300"
+                      title={feed.last_crawl_error || undefined}
+                    >
+                      {feed.crawl_failure_count} failed {feed.crawl_failure_count ===
+                      1
+                        ? 'crawl'
+                        : 'crawls'}{feed.last_crawl_error
+                        ? ` · ${feed.last_crawl_error}`
+                        : ''}
+                    </p>
+                    <button
+                      type="button"
+                      class="btn preset-tonal min-h-6 shrink-0 px-2.5 py-1 text-xs"
+                      disabled={retryingCrawlFeedId !== null}
+                      onclick={() => void handleRetryFeedCrawls(feed.id)}
+                    >
+                      {retryingCrawlFeedId === feed.id
+                        ? 'Queuing…'
+                        : 'Retry crawls'}
+                    </button>
+                  </div>
                 {/if}
               </div>
             {/each}

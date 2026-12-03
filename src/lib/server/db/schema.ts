@@ -76,11 +76,10 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
-    contentExtracted: integer('content_extracted', { mode: 'boolean' })
-      .notNull()
-      .default(false),
+    bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),
@@ -275,6 +274,11 @@ export const jobs = sqliteTable(
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_article_lookup').on(
+        table.type,
+        jobArticleIdExpr,
+        table.status,
+      ),
       index('idx_jobs_active_article_lookup')
         .on(table.type, jobArticleIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),

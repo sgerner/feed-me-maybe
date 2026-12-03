@@ -85,9 +85,11 @@ export async function activateOfflineUser(userScope: string): Promise<string> {
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
+  options: { allowShorter?: boolean } = {},
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
     if (
+      !options.allowShorter &&
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
     ) {
@@ -102,8 +104,8 @@ function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
   previous?: CachedArticle,
+  timestamp: number = now(),
 ): CachedArticle {
-  const timestamp = now();
   const normalized = normalizeArticleFlags(article);
   const candidate: CachedArticle = {
     ...normalized,
@@ -126,10 +128,13 @@ function hasCachedArticleChanged(
   return (
     previous.id !== next.id ||
     previous.url !== next.url ||
+    (previous.external_url ?? null) !== (next.external_url ?? null) ||
+    (previous.comments_url ?? null) !== (next.comments_url ?? null) ||
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
+    (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
@@ -203,6 +208,10 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
+  return mutation.state === 'pending' || mutation.state === 'processing';
+}
+
 function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
@@ -211,7 +220,9 @@ function applyPendingIntent(
   return mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && mutation.articleId === article.id,
+        mutation.scope === scope &&
+        mutation.articleId === article.id &&
+        isActiveOutboxMutation(mutation),
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
@@ -256,6 +267,7 @@ function getPendingSaveKeys(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
+        isActiveOutboxMutation(candidate) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -303,6 +315,7 @@ export async function cacheArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -317,11 +330,18 @@ export async function cacheArticles(
           {
             ...previous,
             ...article,
-            content: preserveArticleContent(article.content, previous?.content),
+            content: preserveArticleContent(
+              article.content,
+              previous?.content,
+              { allowShorter: article.body_origin === 'crawled' },
+            ),
           },
           pending,
         );
-        merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
+        merged.set(
+          key,
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+        );
       }
     }
     const kept = trimArticles(
@@ -339,6 +359,7 @@ export async function cacheSavedArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -350,6 +371,7 @@ export async function cacheSavedArticles(
           scope,
           applyPendingIntent(scope, article, pending),
           article,
+          timestamp,
         ),
       )
       .filter(
@@ -367,12 +389,14 @@ export async function cacheSavedArticles(
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          content: preserveArticleContent(article.content, previous?.content, {
+            allowShorter: article.body_origin === 'crawled',
+          }),
           saved: true,
         },
         pending,
       );
-      return makeCachedArticle(scope, withLocalIntent, previous);
+      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
@@ -869,22 +893,33 @@ export async function cacheOfflineSnapshot(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   await serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
-        .filter((mutation) => mutation.scope === scope)
+        .filter(
+          (mutation) =>
+            mutation.scope === scope && isActiveOutboxMutation(mutation),
+        )
         .map((mutation) => scopedKey(scope, mutation.articleId)),
     );
     const existingByKey = new Map(
       existing.map((article) => [article.key, article]),
     );
     const reconciled = new Map<string, CachedArticle>();
+    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
+      ? new Set(snapshot.savedArticles.map((article) => article.id))
+      : null;
 
     const incomingArticles = [
-      ...(snapshot.articles ?? []),
+      ...(snapshot.articles ?? []).map((article) =>
+        savedSnapshotIds && article.saved === undefined
+          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          : article,
+      ),
       ...(snapshot.savedArticles ?? []).map((article) => ({
         ...article,
         saved: true,
@@ -900,13 +935,20 @@ export async function cacheOfflineSnapshot(
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          content: preserveArticleContent(article.content, previous?.content, {
+            allowShorter: article.body_origin === 'crawled',
+          }),
         },
         pending,
       );
       reconciled.set(
         key,
-        makeCachedArticle(scope, withLocalIntent, existingByKey.get(key)),
+        makeCachedArticle(
+          scope,
+          withLocalIntent,
+          existingByKey.get(key),
+          timestamp,
+        ),
       );
     }
 
@@ -926,7 +968,7 @@ export async function cacheOfflineSnapshot(
         );
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, withLocalIntent, previous),
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
         );
       }
     }
@@ -958,6 +1000,7 @@ export async function reconcileCachedFeed(
       },
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
@@ -992,6 +1035,7 @@ export async function reconcileCachedFeed(
               : {}),
           },
           article,
+          timestamp,
         ),
       );
     }
@@ -1048,6 +1092,71 @@ export async function refreshOfflineArticleBodies(
   return true;
 }
 
+const DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS = 600;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightBodyRefresh: Promise<boolean> | null = null;
+let pendingTrailingRefresh: {
+  userScope: string;
+  delayMs: number;
+  fetchImpl: typeof fetch;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingTrailingRefresh = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: {
+    delayMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    Math.floor(options.delayMs ?? DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS),
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (inFlightBodyRefresh) {
+    pendingTrailingRefresh = { userScope, delayMs, fetchImpl };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const run = refreshOfflineArticleBodies(userScope, fetchImpl)
+      .catch(() => false)
+      .finally(() => {
+        if (inFlightBodyRefresh === run) {
+          inFlightBodyRefresh = null;
+        }
+        const trailing = pendingTrailingRefresh;
+        pendingTrailingRefresh = null;
+        if (trailing) {
+          scheduleOfflineArticleBodyRefresh(trailing.userScope, {
+            delayMs: trailing.delayMs,
+            fetchImpl: trailing.fetchImpl,
+          });
+        }
+      });
+    inFlightBodyRefresh = run;
+  }, delayMs);
+}
+
 export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
@@ -1069,6 +1178,7 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  cancelScheduledOfflineArticleBodyRefresh();
   return serialize(async () => {
     await clearOfflineStores();
 

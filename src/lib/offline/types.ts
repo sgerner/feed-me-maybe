@@ -39,10 +39,13 @@ export type OfflineJsonValue =
 export interface OfflineArticle {
   id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
   content?: string | null;
+  body_origin?: string | null;
   image_url?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;

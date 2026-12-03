@@ -209,9 +209,16 @@ describe('Database initialization', () => {
     initializeDatabase();
 
     const db = getDb();
-    expect(db.pragma('table_info(articles)')).toEqual(
+    const articleColumns = db.pragma('table_info(articles)');
+    expect(articleColumns).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
+        expect.objectContaining({ name: 'body_origin' }),
+      ]),
+    );
+    expect(articleColumns).not.toEqual(
+      expect.arrayContaining([
         expect.objectContaining({ name: 'content_extracted' }),
       ]),
     );
@@ -307,7 +314,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -317,6 +324,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -552,5 +566,140 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
+  });
+
+  it('upgrades populated v15 databases through migrations 16 and 17 with body_origin backfill, escaped-code FTS5 search, and idempotent second startup', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v16-v17-feed',
+      'https://example.com/v16-v17.xml',
+      'Systems Dispatch',
+      now,
+      now,
+    );
+
+    const longProse =
+      '<p>' +
+      'Detailed architectural walkthrough of zero-copy parsing and ownership invariants across async boundaries. '.repeat(
+        5,
+      ) +
+      '</p><pre><code>fn collect_items() -&gt; Vec&lt;String&gt; { render(&lt;Button /&gt;) }</code></pre>';
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES
+         ('v16-empty', 'v16-v17-feed', 'https://example.com/1', 'Empty Row', '', '', '', ?, ?, ?),
+         ('v16-summary', 'v16-v17-feed', 'https://example.com/2', 'Summary Row', 'Short teaser summary.', '<p>Short teaser summary.</p>', '', ?, ?, ?),
+         ('v16-full', 'v16-v17-feed', 'https://example.com/3', 'Full Row', 'Short teaser.', ?, '', ?, ?, ?),
+         ('v16-crawled', 'v16-v17-feed', 'https://example.com/4', 'Crawled Row', 'Short teaser.', '<p>Extracted publisher full text with substantial detail.</p>', '', ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      longProse,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('v16-crawl-job', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'v16-crawled', feedId: 'v16-v17-feed' }),
+      JSON.stringify({ upgraded: true }),
+      now,
+      now,
+    );
+
+    // Simulate corrupt/pre-v17 FTS entry missing escaped angle-bracket tokens and unapplied v16/v17
+    const fullRowId = db
+      .prepare("SELECT rowid FROM articles WHERE id = 'v16-full'")
+      .pluck()
+      .get() as number;
+    db.prepare('DELETE FROM article_search WHERE rowid = ?').run(fullRowId);
+    db.prepare(
+      "INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category) VALUES (?, 'v16-full', 'Full Row', '', 'Short teaser.', 'fn collect_items Vec render', 'Systems Dispatch', '')",
+    ).run(fullRowId);
+
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
+    initializeDatabase();
+    // Second startup must be completely idempotent
+    initializeDatabase();
+
+    expect(
+      db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
+    ).toBe(17);
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, body_origin FROM articles WHERE feed_id = 'v16-v17-feed' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'v16-crawled', body_origin: 'crawled' },
+      { id: 'v16-empty', body_origin: 'empty' },
+      { id: 'v16-full', body_origin: 'full' },
+      { id: 'v16-summary', body_origin: 'summary' },
+    ]);
+
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM article_search WHERE article_search MATCH ?',
+        )
+        .pluck()
+        .all('"Vec" AND "String" AND "Button"'),
+    ).toContain('v16-full');
   });
 });

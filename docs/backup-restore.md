@@ -235,16 +235,17 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
   }
   const plain = (value) =>
     String(value ?? '')
+      .replace(/<script\b(?![^>]*\/\s*>)[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b(?![^>]*\/\s*>)[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
       .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
         const lower = m.toLowerCase();
         if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
         if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
+        if (lower === '&amp;') return '&';
         return ' ';
       })
-      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
   const db = new Database(dbPath, { readonly: true });
@@ -339,5 +340,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
 
 The poller retains 30 days of app errors, finished feed fetch logs, and
 finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
-active jobs, and ranking jobs are excluded from this cleanup.
+fetch log and latest successful fetch for diagnostics, and unread stub
+articles retain their newest terminal crawl marker so pruned history does
+not re-trigger publisher crawls. Reader history, active jobs, and ranking
+jobs are excluded from this cleanup.

@@ -199,4 +199,121 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('exposes article_crawl counts, retryableFailedCount, active leases, and recent failure diagnostics', async () => {
+    const startedAt = Date.now() - 5_000;
+    const cooldownUntil = Date.now() + 600_000;
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('retryable_count')) return { retryable_count: 2 };
+          if (sql.includes('FROM feeds')) return { c: 3 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 4, scored: 4, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 4 };
+          if (sql.includes("status = 'queued' OR status = 'processing'")) {
+            return { c: 5 };
+          }
+          return undefined;
+        }),
+        all: vi.fn(() => {
+          if (
+            sql.includes("WHERE type = 'article_crawl'") &&
+            sql.includes('GROUP BY status')
+          ) {
+            return [
+              { status: 'queued', count: 1 },
+              { status: 'processing', count: 1 },
+              { status: 'completed', count: 10 },
+              { status: 'failed', count: 2 },
+            ];
+          }
+          if (sql.includes("AND j.status = 'processing'")) {
+            return [
+              {
+                id: 'crawl-lease-1',
+                attempts: 1,
+                max_attempts: 3,
+                started_at: startedAt,
+                created_at: startedAt - 1000,
+                payload: JSON.stringify({
+                  articleId: 'art-live',
+                  feedId: 'feed-live',
+                }),
+                article_id: 'art-live',
+                article_title: 'Live Extraction',
+                feed_id: 'feed-live',
+                feed_title: 'Engineering Blog',
+              },
+            ];
+          }
+          if (sql.includes("WHERE j.type = 'article_crawl'")) {
+            return [
+              {
+                id: 'crawl-fail-1',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                completed_at: startedAt,
+                created_at: startedAt - 2000,
+                error_message: 'HTTP 429 rate limited',
+                payload: JSON.stringify({
+                  articleId: 'art-fail',
+                  feedId: 'feed-live',
+                }),
+                result: JSON.stringify({
+                  httpStatus: 429,
+                  retryable: true,
+                  cooldownUntil,
+                }),
+                article_id: 'art-fail',
+                article_title: 'Rate Limited Story',
+                feed_id: 'feed-live',
+                feed_title: 'Engineering Blog',
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(result).toMatchObject({
+      jobCount: 5,
+      crawl: {
+        counts: {
+          queued: 1,
+          processing: 1,
+          completed: 10,
+          failed: 2,
+        },
+        retryableFailedCount: 2,
+        activeLeases: [
+          expect.objectContaining({
+            id: 'crawl-lease-1',
+            articleId: 'art-live',
+            articleTitle: 'Live Extraction',
+            feedTitle: 'Engineering Blog',
+            startedAt,
+          }),
+        ],
+        recentFailures: [
+          expect.objectContaining({
+            id: 'crawl-fail-1',
+            articleId: 'art-fail',
+            httpStatus: 429,
+            retryable: true,
+            cooldownUntil,
+          }),
+        ],
+      },
+    });
+  });
 });

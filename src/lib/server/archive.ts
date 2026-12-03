@@ -1,15 +1,25 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
+import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
 import {
   formatContent,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
+  BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
+  retryAtFromHeader,
 } from './network';
+
+export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -30,9 +40,6 @@ const SNAPSHOT_CONCURRENCY = 3;
 const MAX_SNAPSHOTS_PER_MIRROR = 5;
 const JINA_TIMEOUT_MS = 5_000;
 
-const ARCHIVE_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-
 export type ArchivedArticle = {
   archiveUrl: string;
   title: string;
@@ -40,9 +47,258 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+};
+
+export type PublisherFetchFailureReason =
+  | 'http_error'
+  | 'timeout'
+  | 'dns_failure'
+  | 'network_error'
+  | 'challenge'
+  | 'empty_extraction'
+  | 'blocked_fetch';
+
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  permanent: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+  reason: PublisherFetchFailureReason;
+  cause?: unknown;
+};
+
+export class PublisherFetchError extends Error {
+  readonly retryable: boolean;
+  readonly temporary: boolean;
+  readonly httpStatus?: number;
+  readonly status?: number;
+  readonly retryAt?: number;
+  readonly ssrfBlocked?: boolean;
+  readonly reason?: PublisherFetchFailureReason;
+
+  constructor(
+    message: string,
+    options: {
+      retryable?: boolean;
+      temporary?: boolean;
+      httpStatus?: number;
+      status?: number;
+      retryAt?: number;
+      ssrfBlocked?: boolean;
+      reason?: PublisherFetchFailureReason;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(
+      message,
+      options.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = 'PublisherFetchError';
+    const retryable = options.retryable ?? options.temporary ?? true;
+    const httpStatus = options.httpStatus ?? options.status;
+    this.retryable = retryable;
+    this.temporary = retryable;
+    this.httpStatus = httpStatus;
+    this.status = httpStatus;
+    this.retryAt = options.retryAt;
+    this.ssrfBlocked = options.ssrfBlocked;
+    this.reason = options.reason;
+  }
+}
+
+type PublisherDiagnosticsStore = {
+  now?: number;
+  failure: PublisherFetchFailure | null;
+};
+
+const publisherFetchDiagnostics =
+  new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+export function isRetryablePublisherHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function getErrorCode(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const code = (value as { code?: unknown }).code;
+  return typeof code === 'string' ? code : '';
+}
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  const candidates = [
+    error,
+    error instanceof Error ? error.cause : undefined,
+  ].filter(Boolean);
+  for (const item of candidates) {
+    const name = item instanceof Error ? item.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    const code = getErrorCode(item).toUpperCase();
+    if (
+      code === 'ETIMEDOUT' ||
+      code === 'ESOCKETTIMEDOUT' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT' ||
+      code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      code === 'UND_ERR_BODY_TIMEOUT'
+    ) {
+      return true;
+    }
+    const msg = item instanceof Error ? item.message : String(item);
+    if (/\b(?:timed?\s*out|timeout|aborted)\b/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyPublisherFetchException(
+  error: unknown,
+): PublisherFetchFailure {
+  if (error instanceof PublisherFetchError) {
+    return {
+      error: error.message || 'Publisher request failed',
+      retryable: error.retryable,
+      permanent: !error.retryable,
+      ...(error.httpStatus !== undefined
+        ? { httpStatus: error.httpStatus }
+        : {}),
+      ...(error.retryAt !== undefined ? { retryAt: error.retryAt } : {}),
+      ...(error.ssrfBlocked !== undefined
+        ? { ssrfBlocked: error.ssrfBlocked }
+        : {}),
+      reason:
+        error.reason ??
+        (error.httpStatus !== undefined ? 'http_error' : 'network_error'),
+      cause: error.cause ?? error,
+    };
+  }
+
+  const cause = error instanceof Error ? error.cause : undefined;
+  const safeFetchErr =
+    error instanceof SafeFetchError
+      ? error
+      : cause instanceof SafeFetchError
+        ? cause
+        : undefined;
+  if (safeFetchErr) {
+    if (safeFetchErr.code === 'dns_failure') {
+      return {
+        error: safeFetchErr.message || 'Unable to resolve remote host',
+        retryable: true,
+        permanent: false,
+        reason: 'dns_failure',
+        cause: safeFetchErr,
+      };
+    }
+    const ssrfBlocked =
+      safeFetchErr.code === 'private_network' ||
+      safeFetchErr.code === 'invalid_url' ||
+      safeFetchErr.code === 'unsafe_redirect';
+    return {
+      error: safeFetchErr.message || 'Blocked publisher fetch',
+      retryable: false,
+      permanent: true,
+      ssrfBlocked,
+      reason: 'blocked_fetch',
+      cause: safeFetchErr,
+    };
+  }
+
+  if (isTimeoutOrAbortError(error)) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher request timed out';
+    return {
+      error: message,
+      retryable: true,
+      permanent: false,
+      reason: 'timeout',
+      cause: error,
+    };
+  }
+
+  const code = (getErrorCode(error) || getErrorCode(cause)).toUpperCase();
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EAI_FAIL') {
+    return {
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to resolve remote host',
+      retryable: true,
+      permanent: false,
+      reason: 'dns_failure',
+      cause: error,
+    };
+  }
+
+  return {
+    error:
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed',
+    retryable: true,
+    permanent: false,
+    reason: 'network_error',
+    cause: error,
+  };
+}
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherFetchDiagnostics.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function withPublisherFetchDiagnostics<T>(
+  fn: () => Promise<T>,
+  options: { now?: number } = {},
+): Promise<{ value: T | null; failure?: PublisherFetchFailure }> {
+  const store: PublisherDiagnosticsStore = {
+    now: options.now,
+    failure: null,
+  };
+  try {
+    const value = await publisherFetchDiagnostics.run(store, fn);
+    return { value, failure: store.failure ?? undefined };
+  } catch (error) {
+    return {
+      value: null,
+      failure: store.failure ?? classifyPublisherFetchException(error),
+    };
+  }
+}
+
+export async function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T>,
+  options: { now?: number } = {},
+): Promise<{ value: T | null; failure: PublisherFetchFailure | null }> {
+  const result = await withPublisherFetchDiagnostics(fn, options);
+  return {
+    value: result.value,
+    failure: result.failure ?? null,
+  };
+}
+
+function plainTextLength(html: string): number {
+  return stripTags(html).replace(/\s+/g, ' ').trim().length;
+}
+
 function buildHeaders(): HeadersInit {
   return {
-    'User-Agent': ARCHIVE_USER_AGENT,
+    'User-Agent': BROWSER_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
@@ -65,6 +321,7 @@ async function fetchPage(
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
+  options: { captureDiagnostics?: boolean; throwOnRetryable?: boolean } = {},
 ): Promise<{ url: string; html: string } | null> {
   if (deadline?.aborted) {
     return null;
@@ -85,12 +342,53 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const status = response.status;
+      const retryable = isRetryablePublisherHttpStatus(status);
+      const now = publisherFetchDiagnostics.getStore()?.now ?? Date.now();
+      const retryAt = retryable
+        ? retryAtFromHeader(response.headers.get('retry-after'), now)
+        : undefined;
+      const failure: PublisherFetchFailure = {
+        error: `Publisher returned HTTP ${status}`,
+        retryable,
+        permanent: !retryable,
+        httpStatus: status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+        reason: 'http_error',
+      };
+      if (options.captureDiagnostics) {
+        recordPublisherFailure(failure);
+      }
       await response.body?.cancel();
+      if (options.throwOnRetryable && retryable) {
+        throw new PublisherFetchError(failure.error, {
+          retryable: true,
+          httpStatus: status,
+          retryAt,
+          reason: 'http_error',
+        });
+      }
       return null;
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
-  } catch {
+  } catch (error) {
+    if (error instanceof PublisherFetchError) {
+      throw error;
+    }
+    const failure = classifyPublisherFetchException(error);
+    if (options.captureDiagnostics) {
+      recordPublisherFailure(failure);
+    }
+    if (options.throwOnRetryable && failure.retryable) {
+      throw new PublisherFetchError(failure.error, {
+        retryable: true,
+        httpStatus: failure.httpStatus,
+        retryAt: failure.retryAt,
+        reason: failure.reason,
+        cause: error,
+      });
+    }
     return null;
   }
 }
@@ -1272,8 +1570,77 @@ export function validateCssSelector(
   return syntaxResult;
 }
 
-function normalizeContent(html: string, baseUrl: string): string {
-  return sanitizeContent(html, baseUrl);
+function normalizeContent(
+  html: string,
+  baseUrl: string,
+  originalUrl?: string,
+): string {
+  return sanitizeContent(html, baseUrl, originalUrl);
+}
+
+type ParsedElement = ReturnType<ParsedDocument['querySelectorAll']>[number];
+
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)(?:\s*!important)?\s*(?:;|$)/i;
+
+const PRUNED_EXTRACTION_TAGS = new Set([
+  'nav',
+  'button',
+  'form',
+  'select',
+  'label',
+]);
+
+function hasInlineHiddenStyle(element: ParsedElement): boolean {
+  const style = element.getAttribute('style');
+  return Boolean(style && INLINE_HIDDEN_STYLE_RE.test(style));
+}
+
+function isPrunedExtractionElement(element: ParsedElement): boolean {
+  if (element.hasAttribute('hidden')) return true;
+  const ariaHidden = element.getAttribute('aria-hidden');
+  if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  if (hasInlineHiddenStyle(element)) return true;
+
+  const tagName = (element.tagName || '').toLowerCase();
+  if (tagName === 'dialog' && !element.hasAttribute('open')) {
+    return true;
+  }
+  if (PRUNED_EXTRACTION_TAGS.has(tagName)) {
+    return true;
+  }
+  const role = element.getAttribute('role');
+  if (role && role.trim().toLowerCase() === 'navigation') {
+    return true;
+  }
+  return false;
+}
+
+function hasExcludedExtractionAncestor(element: ParsedElement): boolean {
+  let current: ParsedElement | null = element;
+  while (current) {
+    const tag = (current.tagName || '').toLowerCase();
+    if (tag === 'html' || tag === 'body') {
+      break;
+    }
+    if (isPrunedExtractionElement(current)) {
+      return true;
+    }
+    current = (current.parentElement as ParsedElement | null) ?? null;
+  }
+  return false;
+}
+
+function pruneExtractedSubtree(parent: ParsedElement): void {
+  for (const child of Array.from(parent.children) as ParsedElement[]) {
+    if (isPrunedExtractionElement(child)) {
+      child.remove();
+    } else {
+      pruneExtractedSubtree(child);
+    }
+  }
 }
 
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
@@ -1307,14 +1674,18 @@ function extractFromDocumentWithCssSelector(
   try {
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    );
+    ).filter((candidate) => !hasExcludedExtractionAncestor(candidate));
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => {
+        const clone = element.cloneNode(true) as ParsedElement;
+        pruneExtractedSubtree(clone);
+        return clone.outerHTML || clone.innerHTML || '';
+      })
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1322,7 +1693,11 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    if (
+      !content.trim() ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
@@ -1361,6 +1736,7 @@ export function extractWithCssSelector(
 function extractFromDocumentWithReadability(
   document: ParsedDocument,
   pageUrl: string,
+  originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
     const reader = new Readability(document);
@@ -1368,7 +1744,7 @@ function extractFromDocumentWithReadability(
     if (!article || !article.content) return null;
     return {
       title: article.title || '',
-      content: normalizeContent(article.content, pageUrl),
+      content: normalizeContent(article.content, pageUrl, originalUrl),
     };
   } catch {
     return null;
@@ -1378,10 +1754,11 @@ function extractFromDocumentWithReadability(
 function extractWithReadability(
   html: string,
   pageUrl: string,
+  originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
     const { document } = parseHTML(html);
-    return extractFromDocumentWithReadability(document, pageUrl);
+    return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
   }
@@ -1391,14 +1768,33 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+): Promise<PublisherArticleResult | null> {
+  const page = await fetchPage(url, 12000, proxyBaseUrl, undefined, {
+    captureDiagnostics: true,
+    throwOnRetryable: true,
+  });
+  if (!page) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a challenge page',
+      retryable: false,
+      permanent: true,
+      reason: 'challenge',
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(page.html));
-  } catch {
+  } catch (error) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+      cause: error,
+    });
     return null;
   }
 
@@ -1414,34 +1810,89 @@ export async function fetchPublisherArticle(
         () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
       )
     : null;
-  if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+  if (
+    selectorParsed &&
+    plainTextLength(selectorParsed.content) >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH
+  ) {
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
     document,
     page.url,
   );
-  if (
-    !readabilityParsed ||
-    !readabilityParsed.content.trim() ||
-    isGarbageContent(readabilityParsed.content)
-  ) {
+  const readabilityValid = Boolean(
+    readabilityParsed &&
+    readabilityParsed.content.trim() &&
+    !isCloudflareChallenge(readabilityParsed.content) &&
+    !isGarbageContent(readabilityParsed.content),
+  );
+
+  if (selectorParsed) {
+    if (
+      readabilityValid &&
+      readabilityParsed &&
+      plainTextLength(readabilityParsed.content) >= MIN_CSS_SELECTOR_TEXT_LENGTH
+    ) {
+      return { ...readabilityParsed, imageUrl, selectorMatched: false };
+    }
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
+  }
+
+  if (!readabilityParsed || !readabilityParsed.content.trim()) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
+    return null;
+  }
+  if (isCloudflareChallenge(readabilityParsed.content)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a challenge page',
+      retryable: false,
+      permanent: true,
+      reason: 'challenge',
+    });
+    return null;
+  }
+  if (isGarbageContent(readabilityParsed.content)) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
+}
+
+export async function fetchPublisherArticleDetailed(
+  url: string,
+  proxyBaseUrl?: string,
+  cssSelector?: string | null,
+  options: { now?: number } = {},
+) {
+  const { value, failure } = await withPublisherFetchDiagnostics(
+    () => fetchPublisherArticle(url, proxyBaseUrl, cssSelector),
+    options,
+  );
+  return { article: value, failure };
 }
 
 function extractWithFallback(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
   const title = extractTitleFromHtml(html, fallbackTitle);
   const imageUrl = extractImageFromHtml(html, pageUrl);
   const extractedHtml = extractCandidateHtml(html);
-  const content = normalizeContent(extractedHtml, pageUrl);
+  const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
   return { title, content, imageUrl };
 }
@@ -1480,6 +1931,7 @@ function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
   useHtmlTitleFallback = true,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
@@ -1489,7 +1941,7 @@ function extractFromSnapshotPage(
   const imageUrl = extractImageFromHtml(html, pageUrl);
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl);
+  const readability = extractWithReadability(html, pageUrl, originalUrl);
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1500,7 +1952,12 @@ function extractFromSnapshotPage(
   }
 
   // Fallback to regex extraction
-  const fallback = extractWithFallback(html, pageUrl, fallbackTitle);
+  const fallback = extractWithFallback(
+    html,
+    pageUrl,
+    fallbackTitle,
+    originalUrl,
+  );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1543,6 +2000,7 @@ async function tryArchiveMirror(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
+      originalUrl,
     );
     if (result) {
       callbacks.onFound(result);
@@ -1609,6 +2067,7 @@ async function tryArchiveMirror(
             snapshotPage.html,
             snapshotPage.url,
             fallbackTitle,
+            originalUrl,
           );
           if (result) {
             foundArticle ??= result;
@@ -1700,7 +2159,7 @@ async function tryJinaAi(
       jinaUrl,
       {
         headers: {
-          'User-Agent': ARCHIVE_USER_AGENT,
+          'User-Agent': BROWSER_USER_AGENT,
         },
         signal: AbortSignal.timeout(JINA_TIMEOUT_MS),
       },
@@ -1795,6 +2254,7 @@ export async function fetchArchivedArticle(
       originalPage.html,
       originalPage.url,
       fallbackTitle,
+      originalUrl,
       false,
     );
   }

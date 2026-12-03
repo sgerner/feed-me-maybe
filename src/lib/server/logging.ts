@@ -97,14 +97,14 @@ export function pruneOperationalHistory(now: number): void {
            ) WHERE newest = 1
          )`,
     ).run(cutoff);
-    const hasContentExtracted = (
+    const hasBodyOrigin = (
       db.prepare('PRAGMA table_info(articles)').all() as Array<{ name: string }>
-    ).some((col) => col.name === 'content_extracted');
-    if (hasContentExtracted) {
+    ).some((col) => col.name === 'body_origin');
+    if (hasBodyOrigin) {
       db.prepare(
         `UPDATE articles
-         SET content_extracted = 1
-         WHERE content_extracted = 0
+         SET body_origin = 'crawled'
+         WHERE COALESCE(body_origin, '') = ''
            AND id IN (
              SELECT CASE WHEN json_valid(payload) = 1
                          THEN json_extract(payload, '$.articleId') END
@@ -124,7 +124,32 @@ export function pruneOperationalHistory(now: number): void {
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'article_crawl', 'ai_process')
+           type IN ('feed_fetch', 'ai_process')
+           OR (
+             type = 'article_crawl'
+             AND id NOT IN (
+               SELECT id FROM (
+                 SELECT j.id,
+                        ROW_NUMBER() OVER (
+                          PARTITION BY json_extract(j.payload, '$.articleId')
+                          ORDER BY j.completed_at DESC, j.created_at DESC, j.id DESC
+                        ) AS newest
+                 FROM jobs j
+                 JOIN articles a ON a.id = CASE
+                   WHEN json_valid(j.payload) = 1
+                   THEN json_extract(j.payload, '$.articleId')
+                 END
+                 WHERE j.type = 'article_crawl'
+                   AND j.status IN ('completed', 'failed')
+                   AND COALESCE(a.read, 0) = 0
+                   AND a.cleared_at IS NULL
+                   AND (
+                     COALESCE(a.body_origin, '') IN ('', 'empty', 'summary')
+                     OR length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                   )
+               ) WHERE newest = 1
+             )
+           )
            OR (
              type = 'jev_process'
              AND NOT (
