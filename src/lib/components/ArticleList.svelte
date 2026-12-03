@@ -59,10 +59,11 @@
     hasSelectedText,
     isBrokenThumbnailElement,
     resolveCardBodyClickAction,
-    resolveOverflowMenuPlacement,
+    resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
     shouldStartCardSwipe,
+    type OverflowMenuLayout,
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
@@ -106,6 +107,7 @@
     type ReaderQueue,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -904,9 +906,11 @@
     const focusWasInside = Boolean(active && menu.contains(active));
     closeDisclosureMenu(menu, { focusSummary: false });
     overflowDismissalGuard.reset();
+    lastOverflowFocusGuardAt = null;
     if (openOverflowArticleId !== null) {
       openOverflowArticleId = null;
       overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
     }
     if (focusWasInside) {
       menu
@@ -1176,9 +1180,37 @@
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
   );
+  let overflowMenuMaxHeights = $state<Record<string, number>>({});
   let lastMenuPointerDownScrollTop: number | null = null;
   let lastMenuPointerDownAt = 0;
+  let lastOverflowFocusGuardAt: number | null = null;
   const overflowDismissalGuard = createOverflowMenuDismissalGuard();
+
+  function armOverflowFocusScrollGuard(): void {
+    lastOverflowFocusGuardAt = performance.now();
+  }
+
+  function clearClosedOverflowMenuState(articleId?: string): void {
+    if (articleId === undefined) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
+      return;
+    }
+    if (openOverflowArticleId === articleId) {
+      openOverflowArticleId = null;
+    }
+    if (overflowMenuPlacements[articleId] !== undefined) {
+      const { [articleId]: _removedPlacement, ...restPlacements } =
+        overflowMenuPlacements;
+      overflowMenuPlacements = restPlacements;
+    }
+    if (overflowMenuMaxHeights[articleId] !== undefined) {
+      const { [articleId]: _removedMaxHeight, ...restMaxHeights } =
+        overflowMenuMaxHeights;
+      overflowMenuMaxHeights = restMaxHeights;
+    }
+  }
 
   function markThumbnailBroken(
     articleId: string,
@@ -1217,9 +1249,9 @@
     return Math.max(0, effectiveBottom - rect.top);
   }
 
-  function computeOverflowPlacementForDetails(
+  function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
-  ): OverflowMenuPlacement {
+  ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
     const mainContent =
@@ -1229,14 +1261,18 @@
     const triggerRect = (summary ?? details).getBoundingClientRect();
     const fallbackMenuHeight =
       savedOnly || window.innerWidth >= 768 ? 106 : 154;
-    const menuHeight =
-      menu?.getBoundingClientRect().height ||
-      menu?.offsetHeight ||
-      fallbackMenuHeight;
+    const measuredMenuHeight = menu
+      ? Math.max(
+          menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
+          menu.getBoundingClientRect().height,
+          menu.offsetHeight,
+        )
+      : 0;
+    const menuHeight = measuredMenuHeight || fallbackMenuHeight;
     const mainRect = mainContent?.getBoundingClientRect();
     const containerBottom = mainRect?.bottom ?? window.innerHeight;
 
-    return resolveOverflowMenuPlacement({
+    return resolveOverflowMenuLayout({
       triggerTop: triggerRect.top,
       triggerBottom: triggerRect.bottom,
       menuHeight,
@@ -1247,6 +1283,24 @@
     });
   }
 
+  function applyOverflowMenuLayout(
+    articleId: string,
+    layout: OverflowMenuLayout,
+  ): void {
+    if (overflowMenuPlacements[articleId] !== layout.placement) {
+      overflowMenuPlacements = {
+        ...overflowMenuPlacements,
+        [articleId]: layout.placement,
+      };
+    }
+    if (overflowMenuMaxHeights[articleId] !== layout.maxHeight) {
+      overflowMenuMaxHeights = {
+        ...overflowMenuMaxHeights,
+        [articleId]: layout.maxHeight,
+      };
+    }
+  }
+
   function prepareOverflowPointerDown(
     event: PointerEvent,
     articleId: string,
@@ -1255,13 +1309,14 @@
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
-    const placement = computeOverflowPlacementForDetails(details);
-    if (overflowMenuPlacements[articleId] !== placement) {
-      overflowMenuPlacements = {
-        ...overflowMenuPlacements,
-        [articleId]: placement,
-      };
-    }
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
+  }
+
+  function handleOverflowFocusIn(): void {
+    armOverflowFocusScrollGuard();
   }
 
   function handleOverflowToggle(event: Event, articleId: string): void {
@@ -1269,17 +1324,15 @@
     if (!details) return;
 
     if (!details.open) {
-      if (openOverflowArticleId === articleId) {
-        openOverflowArticleId = null;
-      }
-      if (overflowMenuPlacements[articleId] !== undefined) {
-        const { [articleId]: _removed, ...rest } = overflowMenuPlacements;
-        overflowMenuPlacements = rest;
-      }
+      clearClosedOverflowMenuState(articleId);
       return;
     }
 
-    closeOpenOverflowMenus(document, { except: details });
+    armOverflowFocusScrollGuard();
+    closeOpenOverflowMenus(document, {
+      except: details,
+      restoreFocusSummary: false,
+    });
     document
       .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
       .forEach((other) => {
@@ -1289,12 +1342,10 @@
       });
 
     openOverflowArticleId = articleId;
-    const placement = computeOverflowPlacementForDetails(details);
-
-    overflowMenuPlacements = {
-      ...overflowMenuPlacements,
-      [articleId]: placement,
-    };
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
   }
 
   function buildArticlesUrl(options: {
@@ -1502,6 +1553,13 @@
           !isRestoringScroll &&
           previousScrollTop > 0
         ) {
+          if (
+            document
+              .querySelector('[data-article-overflow][open]')
+              ?.contains(document.activeElement)
+          ) {
+            armOverflowFocusScrollGuard();
+          }
           scrollContainerEl.scrollTop =
             previousScrollTop +
             (scrollContainerEl.scrollHeight - previousScrollHeight);
@@ -1615,11 +1673,11 @@
         openMenus,
       );
       if (dismissed) {
+        lastOverflowFocusGuardAt = null;
         for (const menu of openMenus) {
           closeDisclosureMenu(menu, { focusSummary: false });
         }
-        openOverflowArticleId = null;
-        overflowMenuPlacements = {};
+        clearClosedOverflowMenuState();
       }
     };
     const onWindowPointerUp = () => {
@@ -1665,6 +1723,13 @@
     window.addEventListener('pagehide', onPageHide);
 
     let scrollRaf = 0;
+    const onManualScrollIntent = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[data-article-overflow] [role="group"]')) {
+        return;
+      }
+      lastOverflowFocusGuardAt = null;
+    };
     const onScroll = () => {
       if (isRestoringScroll) return;
       const isStalePreTapScroll =
@@ -1673,10 +1738,16 @@
         scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
       if (!isStalePreTapScroll) {
         lastMenuPointerDownScrollTop = null;
-        closeOpenOverflowMenus(document, { isRestoringScroll });
-        if (openOverflowArticleId !== null) {
-          openOverflowArticleId = null;
-          overflowMenuPlacements = {};
+        closeOpenOverflowMenus(document, {
+          isRestoringScroll,
+          focusScrollGuardArmedAt: lastOverflowFocusGuardAt,
+          now: performance.now(),
+        });
+        if (
+          openOverflowArticleId !== null &&
+          !document.querySelector('[data-article-overflow][open]')
+        ) {
+          clearClosedOverflowMenuState();
         }
       }
       if (scrollRaf) return;
@@ -1698,6 +1769,12 @@
     );
 
     if (scrollContainerEl) {
+      scrollContainerEl.addEventListener('wheel', onManualScrollIntent, {
+        passive: true,
+      });
+      scrollContainerEl.addEventListener('touchmove', onManualScrollIntent, {
+        passive: true,
+      });
       scrollContainerEl.addEventListener('scroll', onScroll, { passive: true });
     }
 
@@ -1786,6 +1863,11 @@
       window.removeEventListener('click', onWindowClickCapture, true);
       window.removeEventListener('auxclick', onWindowClickCapture, true);
       if (scrollContainerEl) {
+        scrollContainerEl.removeEventListener('wheel', onManualScrollIntent);
+        scrollContainerEl.removeEventListener(
+          'touchmove',
+          onManualScrollIntent,
+        );
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
@@ -1998,6 +2080,7 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const isSaved = Boolean(savedOnly || article.saved)}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
       {@const swipeIndicator = getCardSwipeIndicator({
@@ -2012,10 +2095,11 @@
         highlightedSummary ||
         (article.summary ? getFormattedSummary(article) : '')}
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
+      {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
-        class:z-30={isOverflowOpen}
+        class:z-[35]={isOverflowOpen}
         class:overflow-visible={isOverflowOpen}
       >
         <!-- Swipe Action Indicators -->
@@ -2206,42 +2290,38 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2263,8 +2343,7 @@
                     e.stopPropagation();
                     interact(article.id, 'boost');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Keep and boost {article.title}"
+                  aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
                 >
                   <svg
@@ -2325,44 +2404,39 @@
                     <span>Hide</span>
                   </button>
                 {/if}
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  labelClass="hidden md:inline"
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span class="hidden md:inline"
-                    >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
-                  >
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2372,10 +2446,9 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-liked={Boolean(article.thumbs_up)}
+                  pressedClass="card-action-btn-liked"
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
@@ -2383,26 +2456,30 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_up');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Like {article.title}"
+                  pressed={Boolean(article.thumbs_up)}
+                  label={`Like ${article.title}`}
+                  iconOnly
+                  contextKey={article.title}
                   title="Like article"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M7 10v12" />
-                    <path
-                      d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                    />
-                  </svg>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M7 10v12" />
+                      <path
+                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                      />
+                    </svg>
+                  {/snippet}
+                </ToggleButton>
                 <button
                   type="button"
                   class="card-action-btn"
@@ -2414,7 +2491,6 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_down');
                   }}
-                  aria-pressed={Boolean(article.thumbs_down)}
                   aria-label="Dislike and hide {article.title}"
                   title="Dislike and hide article"
                 >
@@ -2439,12 +2515,13 @@
                   data-article-overflow
                   onpointerdown={(e) =>
                     prepareOverflowPointerDown(e, article.id)}
+                  onfocusin={handleOverflowFocusIn}
                   ontoggle={(e) => handleOverflowToggle(e, article.id)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
-                      if (!open && openOverflowArticleId === article.id) {
-                        openOverflowArticleId = null;
+                      if (!open) {
+                        clearClosedOverflowMenuState(article.id);
                       }
                     },
                   }}
@@ -2468,13 +2545,15 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
                     'down'
                       ? 'top-full mt-1.5'
                       : 'bottom-full mb-1.5'}"
                     role="group"
                     aria-label="Article actions"
-                    style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    style="{overflowMaxHeight !== null
+                      ? `max-height: ${overflowMaxHeight}px; `
+                      : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
                     {#if !savedOnly}
                       <button
@@ -2541,8 +2620,8 @@
                       type="button"
                       class="article-menu-item"
                       aria-label={article.read
-                        ? `Mark ${article.title} as unread`
-                        : `Mark ${article.title} as read`}
+                        ? `Mark as unread ${article.title}`
+                        : `Mark as read ${article.title}`}
                       title={article.read
                         ? 'Mark as unread (m)'
                         : 'Mark as read (m)'}
@@ -2667,12 +2746,13 @@
     user-select: none;
   }
 
-  .article-card button {
+  .article-card :global(button) {
     touch-action: manipulation;
   }
 
   .article-menu-item {
     display: flex;
+    flex-shrink: 0;
     min-height: 2.75rem;
     width: 100%;
     align-items: center;
@@ -2719,7 +2799,7 @@
     .article-card,
     .article-card-image,
     .article-card-title,
-    .article-card button {
+    .article-card :global(button) {
       transition: none !important;
     }
   }
