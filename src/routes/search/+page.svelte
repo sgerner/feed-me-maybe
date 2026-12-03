@@ -46,6 +46,8 @@
     id: string;
     feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     summary?: string | null;
     image_url?: string | null;
@@ -147,6 +149,14 @@
         (article.feed_id as string | null) ??
         null,
       url: String(article.url || ''),
+      external_url:
+        (article.externalUrl as string | null) ??
+        (article.external_url as string | null) ??
+        null,
+      comments_url:
+        (article.commentsUrl as string | null) ??
+        (article.comments_url as string | null) ??
+        null,
       title: String(article.title || 'Untitled'),
       summary: (article.summary as string | null) ?? null,
       image_url:

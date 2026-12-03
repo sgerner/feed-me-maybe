@@ -78,6 +78,7 @@ export const articles = sqliteTable(
     content: text('content').default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),
@@ -134,7 +135,7 @@ export const articles = sqliteTable(
         table.thumbsDown,
         table.saved,
         table.feedId,
-        effectivePublicationExpr,
+        sql`COALESCE(${table.publishedAt}, ${table.fetchedAt})`,
         table.categories,
       ),
       uniqueIndex('idx_articles_feed_url_noguid')
@@ -228,7 +229,7 @@ export const savedSearches = sqliteTable(
     index('idx_saved_searches_updated').on(table.updatedAt),
     index('idx_saved_searches_pinned_order').on(
       sql`${table.pinned} DESC`,
-      sql`CASE WHEN ${table.name} IS NOT NULL THEN lower(${table.name}) ELSE '' END ASC`,
+      sql`lower(${table.name}) ASC`,
       sql`${table.updatedAt} DESC`,
       table.id,
       table.name,
