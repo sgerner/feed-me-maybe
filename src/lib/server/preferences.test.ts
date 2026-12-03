@@ -846,4 +846,411 @@ describe('preference learning model', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('decays eight boosts to 50% at 45 days and 25% at 90 days, and increments gently on a subsequent read', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteraction,
+      getDecayedStrength,
+      resolveNetPreferences,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseNow);
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-ai-decay',
+        'https://example.com/ai-decay.xml',
+        'AI Feed',
+        baseNow,
+        baseNow,
+      );
+
+      for (let i = 1; i <= 9; i++) {
+        const id = `ai-decay-${i}`;
+        db.prepare(
+          'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-ai-decay',
+          `https://example.com/${id}`,
+          `Neural Architecture Update ${i}`,
+          'Research note.',
+          baseNow,
+          baseNow,
+          baseNow,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.8, 0.5, 0.7, 'high', '[]', '', 'ready', ?, ?)",
+        ).run(`meta-${id}`, id, JSON.stringify(['AI']), baseNow, baseNow);
+      }
+
+      for (let i = 1; i <= 8; i++) {
+        updatePreferenceMemoryFromInteraction(`ai-decay-${i}`, 'boost');
+      }
+
+      const afterBoosts = db
+        .prepare(
+          "SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        id: string;
+        type: string;
+        label: string;
+        polarity: string;
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(afterBoosts.strength).toBe(1);
+      expect(afterBoosts.raw_mass).toBeCloseTo(8 * 0.45 * 1.5, 5);
+
+      vi.setSystemTime(baseNow + 45 * dayMs);
+      expect(
+        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+      ).toBeCloseTo(0.5, 5);
+
+      vi.setSystemTime(baseNow + 90 * dayMs);
+      expect(
+        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+      ).toBeCloseTo(0.25, 5);
+      expect(resolveNetPreferences([afterBoosts])[0]?.strength).toBeCloseTo(
+        0.25,
+        5,
+      );
+
+      updatePreferenceMemoryFromInteraction('ai-decay-9', 'read');
+      const afterRead = db
+        .prepare(
+          "SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        id: string;
+        type: string;
+        label: string;
+        polarity: string;
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+
+      expect(afterRead.strength).toBeCloseTo(0.25 + 0.01 * 1.5, 5);
+      expect(afterRead.strength).toBeLessThan(0.3);
+      expect(
+        getDecayedStrength(afterRead.strength, afterRead.last_reinforced),
+      ).toBeCloseTo(0.265, 5);
+      expect(resolveNetPreferences([afterRead])[0]?.strength).toBeCloseTo(
+        0.265,
+        5,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains positive AI score adjustment after eight boosts and three rejects, and preserves decayed strength on partial undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteraction,
+      reversePreferenceMemoryDeltas,
+      getPreferenceStateForArticle,
+      getDecayedStrength,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-asymmetric', 'https://example.com/asym.xml', 'Asym', now, now);
+
+    for (let i = 1; i <= 12; i++) {
+      const id = `asym-ai-${i}`;
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-asymmetric',
+        `https://example.com/${id}`,
+        `Item ${i}`,
+        'Summary',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.7, 0.5, 0.6, 'high', '[]', '', 'ready', ?, ?)",
+      ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
+    }
+
+    for (let i = 1; i <= 8; i++) {
+      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'boost');
+    }
+    for (let i = 9; i <= 11; i++) {
+      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'thumbs_down');
+    }
+
+    const prefState = getPreferenceStateForArticle('asym-ai-12');
+    expect(prefState.adjustment).toBeGreaterThan(0);
+    expect(prefState.totalNegativeEvidence).toBe(0);
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const d1: PreferenceMemoryDelta[] = [];
+      const d2: PreferenceMemoryDelta[] = [];
+      const d3: PreferenceMemoryDelta[] = [];
+      updatePreferenceMemoryFromInteraction('asym-ai-1', 'boost', d1);
+      updatePreferenceMemoryFromInteraction('asym-ai-2', 'boost', d2);
+      updatePreferenceMemoryFromInteraction('asym-ai-3', 'boost', d3);
+
+      vi.setSystemTime(now + 45 * dayMs);
+      reversePreferenceMemoryDeltas(d1, now);
+      reversePreferenceMemoryDeltas(d2, now);
+
+      const remaining = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(remaining.evidence_count).toBe(1);
+      expect(
+        getDecayedStrength(remaining.strength, remaining.last_reinforced),
+      ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves bounded strength and unclamped raw_mass across batch interactions, batch reversals, and batch heuristic scoring', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteractions,
+      reversePreferenceMemoryDeltasBatch,
+      updateHeuristicScores,
+      getDecayedStrength,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseNow);
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-batch-pref',
+        'https://example.com/batch.xml',
+        'Batch',
+        baseNow,
+        baseNow,
+      );
+
+      for (let i = 1; i <= 14; i++) {
+        const id = `batch-pref-${i}`;
+        db.prepare(
+          'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-batch-pref',
+          `https://example.com/${id}`,
+          `Batch Item ${i}`,
+          'Summary',
+          baseNow,
+          baseNow,
+          baseNow,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.7, 0.5, 0.6, 'high', '[]', '', 'ready', ?, ?)",
+        ).run(`meta-${id}`, id, JSON.stringify(['AI']), baseNow, baseNow);
+      }
+
+      const batchResult = updatePreferenceMemoryFromInteractions([
+        ...Array.from({ length: 8 }, (_, idx) => ({
+          articleId: `batch-pref-${idx + 1}`,
+          type: 'boost' as const,
+        })),
+        ...Array.from({ length: 3 }, (_, idx) => ({
+          articleId: `batch-pref-${idx + 9}`,
+          type: 'thumbs_down' as const,
+        })),
+      ]);
+      expect(batchResult.deltasByItem).toHaveLength(11);
+
+      updateHeuristicScores(['batch-pref-12', 'batch-pref-13']);
+      const scoredRows = db
+        .prepare(
+          'SELECT id, heuristic_score FROM articles WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('batch-pref-12', 'batch-pref-13') as Array<{
+        id: string;
+        heuristic_score: number;
+      }>;
+      expect(scoredRows[0]?.heuristic_score).toBeGreaterThan(50);
+      expect(scoredRows[1]?.heuristic_score).toBeGreaterThan(50);
+
+      db.prepare('DELETE FROM user_preference_memory').run();
+      const threeBoosts = updatePreferenceMemoryFromInteractions([
+        { articleId: 'batch-pref-1', type: 'boost' },
+        { articleId: 'batch-pref-2', type: 'boost' },
+        { articleId: 'batch-pref-3', type: 'boost' },
+      ]);
+
+      vi.setSystemTime(baseNow + 45 * dayMs);
+      reversePreferenceMemoryDeltasBatch([
+        { deltas: threeBoosts.deltasByItem[0], timestamp: baseNow },
+        { deltas: threeBoosts.deltasByItem[1], timestamp: baseNow },
+      ]);
+
+      const afterUndo = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(afterUndo.evidence_count).toBe(1);
+      expect(
+        getDecayedStrength(afterUndo.strength, afterUndo.last_reinforced),
+      ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
+
+      vi.setSystemTime(baseNow + 90 * dayMs);
+      updatePreferenceMemoryFromInteractions([
+        { articleId: 'batch-pref-14', type: 'read' },
+      ]);
+      const afterRead = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+      };
+      expect(afterRead.evidence_count).toBe(2);
+      expect(afterRead.strength).toBeCloseTo(0.45 * 1.5 * 0.25 + 0.01 * 1.5, 4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('exempts read, saved, cleared, and actively restored articles from auto-hide while re-evaluating undone restorations', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyPreferenceModelToArticles, isArticleExemptFromAutoHide } =
+      await import('./preferences');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-exempt', 'https://example.com/exempt.xml', 'Exempt', now, now);
+
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, 1.0, 4.0, 4, ?, ?, ?)',
+    ).run(
+      'ex-neg-filter',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, 1.0, 4.0, 4, ?, ?, ?)',
+    ).run(
+      'ex-neg-topic',
+      'topic:obituaries',
+      'topic',
+      'negative',
+      now,
+      '',
+      now,
+    );
+
+    const seed = (
+      id: string,
+      opts: {
+        read?: number;
+        saved?: number;
+        hidden?: number;
+        clearedAt?: number | null;
+      } = {},
+    ) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, hidden, cleared_at, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-exempt', ?, ?, 'Obituary notice.', '["Obituaries"]', ?, ?, ?, ?, 50, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: ${id}`,
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.hidden ?? 0,
+        opts.clearedAt ?? null,
+        now,
+        now,
+        now,
+      );
+    };
+
+    seed('ex-restored', { hidden: 1 });
+    const restoreOp = applyArticleState({
+      articleIds: ['ex-restored'],
+      action: 'restore',
+    });
+    seed('ex-unread');
+    seed('ex-read', { read: 1 });
+    seed('ex-saved', { saved: 1 });
+    seed('ex-cleared', { clearedAt: now - 100 });
+
+    expect(isArticleExemptFromAutoHide('ex-unread')).toBe(false);
+    expect(isArticleExemptFromAutoHide('ex-read')).toBe(true);
+    expect(isArticleExemptFromAutoHide('ex-saved')).toBe(true);
+    expect(isArticleExemptFromAutoHide('ex-cleared')).toBe(true);
+    expect(isArticleExemptFromAutoHide('ex-restored')).toBe(true);
+
+    const newlyHidden = applyPreferenceModelToArticles([
+      'ex-unread',
+      'ex-read',
+      'ex-saved',
+      'ex-cleared',
+      'ex-restored',
+    ]);
+    expect(newlyHidden).toEqual(['ex-unread']);
+
+    // Undoing restore removes the exemption if hidden is cleared
+    undoArticleState({ operationId: restoreOp.operationId });
+    db.prepare(
+      "UPDATE articles SET hidden = 0, hidden_at = NULL WHERE id = 'ex-restored'",
+    ).run();
+    expect(isArticleExemptFromAutoHide('ex-restored')).toBe(false);
+    expect(applyPreferenceModelToArticles(['ex-restored'])).toEqual([
+      'ex-restored',
+    ]);
+  });
 });

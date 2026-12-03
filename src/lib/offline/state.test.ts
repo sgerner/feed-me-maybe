@@ -124,4 +124,92 @@ describe('offline article visibility', () => {
       thumbs_down: false,
     });
   });
+
+  it('clears hide_on_open on unread while preserving manual_hide, preference_model, rejected, and cleared items, and tracks boosted state', () => {
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'hoo-cached',
+          url: 'https://example.com/hoo',
+          title: 'Hide On Open',
+          read: true,
+          hidden: true,
+          thumbs_down: false,
+          hide_reason: 'hide_on_open',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+
+    for (const hideReason of ['manual_hide', 'preference_model'] as const) {
+      expect(
+        applyMutationToArticle(
+          {
+            id: `keep-${hideReason}`,
+            url: 'https://example.com/keep',
+            title: 'Keep Hidden',
+            read: true,
+            hidden: true,
+            thumbs_down: false,
+            hide_reason: hideReason,
+          },
+          'unread',
+        ),
+      ).toMatchObject({
+        read: false,
+        hidden: true,
+        hide_reason: hideReason,
+      });
+    }
+
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'cleared-cached',
+          url: 'https://example.com/cleared',
+          title: 'Cleared',
+          read: true,
+          hidden: true,
+          thumbs_down: false,
+          cleared_at: 12345,
+          hide_reason: 'hide_on_open',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+
+    const boosted = applyMutationToArticle(
+      {
+        id: 'boost-cached',
+        url: 'https://example.com/boost',
+        title: 'Boosted',
+        hidden: true,
+        thumbs_up: false,
+        thumbs_down: false,
+        boosted: false,
+      },
+      'boost',
+    );
+    expect(boosted).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+    });
+    expect(applyMutationToArticle(boosted, 'thumbs_up').boosted).toBe(true);
+    expect(applyMutationToArticle(boosted, 'unthumbs_up').boosted).toBe(false);
+    expect(applyMutationToArticle(boosted, 'thumbs_down').boosted).toBe(false);
+    expect(
+      applyMutationToArticle(
+        { ...boosted, thumbs_down: true, rejected: true, boosted: true },
+        'thumbs_up',
+      ).boosted,
+    ).toBe(false);
+  });
 });

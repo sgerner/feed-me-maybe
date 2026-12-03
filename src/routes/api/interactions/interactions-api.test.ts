@@ -58,16 +58,58 @@ describe('interaction API freshness context', () => {
     });
 
     expect(response.status).toBe(200);
-    expect(recordInteractionMock).toHaveBeenCalledWith(
-      'article-1',
-      'thumbs_down',
-      {
-        visibleArticleIds: [
-          'article-2',
-          ...Array.from({ length: 29 }, (_, index) => `article-${index + 3}`),
-        ],
-      },
-    );
+    expect(await response.json()).toEqual({ success: true });
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-1'],
+      action: 'reject',
+      visibleArticleIds: [
+        'article-2',
+        ...Array.from({ length: 29 }, (_, index) => `article-${index + 3}`),
+      ],
+    });
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps online open routed to recordInteraction while delegating non-open mutations to applyArticleState with visibleArticleIds', async () => {
+    const openRes = await post({
+      articleId: 'article-open',
+      type: 'open',
+      visibleArticleIds: ['article-2'],
+    });
+    expect(openRes.status).toBe(200);
+    expect(await openRes.json()).toEqual({ success: true });
+    expect(recordInteractionMock).toHaveBeenCalledWith('article-open', 'open', {
+      visibleArticleIds: ['article-2'],
+    });
+    expect(applyArticleStateMock).not.toHaveBeenCalled();
+
+    recordInteractionMock.mockClear();
+    for (const type of [
+      'save',
+      'unsave',
+      'hide',
+      'unhide',
+      'read',
+      'unread',
+      'thumbs_up',
+      'unthumbs_up',
+      'boost',
+    ] as const) {
+      applyArticleStateMock.mockClear();
+      const res = await post({
+        articleId: 'article-state-1',
+        type,
+        visibleArticleIds: ['article-2'],
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true });
+      expect(applyArticleStateMock).toHaveBeenCalledWith({
+        articleIds: ['article-state-1'],
+        action: type,
+        visibleArticleIds: ['article-2'],
+      });
+    }
+    expect(recordInteractionMock).not.toHaveBeenCalled();
   });
 
   it('rejects malformed article identifiers before recording an interaction', async () => {
@@ -143,9 +185,7 @@ describe('interaction API freshness context', () => {
         action: expectedAction,
         idempotencyKey: `offline:key-${type}`,
         queuedAt: 987654,
-        ...(type === 'thumbs_up' || type === 'boost'
-          ? { visibleArticleIds: ['article-2'] }
-          : {}),
+        visibleArticleIds: ['article-2'],
       });
       expect(recordInteractionMock).not.toHaveBeenCalled();
     },

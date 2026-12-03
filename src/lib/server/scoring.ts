@@ -99,3 +99,52 @@ export function refreshCombinedScore(articleId: string): number | null {
   );
   return combined;
 }
+
+/**
+ * Clear stored personalized-provider scores and recompute `combined_score` in
+ * a single SQLite pass when switching ranking providers or resetting training.
+ */
+export function clearProviderScoresAndRefreshCombinedScores(): number {
+  const db = getDb();
+  return db
+    .prepare(
+      `
+        WITH ai AS (
+          SELECT article_id,
+                 MIN(
+                   1.0,
+                   MAX(
+                     0.0,
+                     COALESCE(ai_relevance_score, 0) * 0.7 +
+                       COALESCE(quality_score, 0) * 0.2 +
+                       COALESCE(novelty_score, 0) * 0.1
+                   )
+                 ) AS ai_composite
+          FROM article_ai_metadata
+          WHERE analysis_status = 'ready'
+        )
+        UPDATE articles
+        SET jev_score = NULL,
+            jev_processed_at = NULL,
+            jev_error = '',
+            ranking_refreshed_at = NULL,
+            combined_score = (
+              SELECT CAST(
+                       ROUND(
+                         MIN(
+                           100.0,
+                           MAX(
+                             0.0,
+                             MIN(100.0, MAX(0.0, COALESCE(articles.heuristic_score, 50.0))) * 0.6 +
+                               ai.ai_composite * 100.0 * 0.4
+                           )
+                         )
+                       ) AS INTEGER
+                     )
+              FROM ai
+              WHERE ai.article_id = articles.id
+            )
+      `,
+    )
+    .run().changes;
+}

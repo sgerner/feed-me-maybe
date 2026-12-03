@@ -36,6 +36,7 @@ function actionFromBody(body: Record<string, unknown>): ArticleStateAction {
     rejected: value ? 'reject' : 'unreject',
     thumbsUp: value ? 'thumbs_up' : 'unthumbs_up',
     thumbs_up: value ? 'thumbs_up' : 'unthumbs_up',
+    boosted: value ? 'boost' : 'unthumbs_up',
   };
   const action = actions[field];
   if (!action) throw new ArticleStateError(`Unsupported state field: ${field}`);

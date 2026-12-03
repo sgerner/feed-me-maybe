@@ -42,47 +42,79 @@ export function applyMutationToArticle(
   switch (type) {
     case 'read':
       return { ...article, read: true };
-    case 'unread':
-      return { ...article, read: false };
+    case 'unread': {
+      const clearOpenHide =
+        Boolean(article.hidden) &&
+        !article.thumbs_down &&
+        !article.rejected &&
+        article.cleared_at == null &&
+        article.hide_reason === 'hide_on_open';
+      return {
+        ...article,
+        read: false,
+        ...(clearOpenHide ? { hidden: false, hide_reason: null } : {}),
+      };
+    }
     case 'save':
       return { ...article, saved: true };
     case 'unsave':
       return { ...article, saved: false };
     case 'hide':
-      return { ...article, hidden: true };
+      return { ...article, hidden: true, hide_reason: 'manual_hide' };
     case 'unhide':
       return {
         ...article,
         hidden: false,
         thumbs_down: false,
         ...(article.rejected !== undefined ? { rejected: false } : {}),
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
-    case 'thumbs_up':
+    case 'thumbs_up': {
+      const wasRejected = Boolean(article.thumbs_down || article.rejected);
+      const hasNonRejectedHide =
+        article.hide_reason !== undefined &&
+        article.hide_reason !== null &&
+        article.hide_reason !== 'rejected';
+      const clearRejectedHide = wasRejected && !hasNonRejectedHide;
       return {
         ...article,
         thumbs_up: true,
         thumbs_down: false,
+        ...(wasRejected && article.boosted !== undefined
+          ? { boosted: false }
+          : {}),
         ...(article.rejected !== undefined ? { rejected: false } : {}),
-        hidden:
-          article.thumbs_down || article.rejected ? false : article.hidden,
+        hidden: clearRejectedHide ? false : article.hidden,
+        ...(clearRejectedHide && article.hide_reason !== undefined
+          ? { hide_reason: null }
+          : {}),
       };
+    }
     case 'unthumbs_up':
-      return { ...article, thumbs_up: false };
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
+      };
     case 'boost':
       return {
         ...article,
         thumbs_up: true,
         thumbs_down: false,
+        ...(article.boosted !== undefined ? { boosted: true } : {}),
         ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_down':
       return {
         ...article,
         thumbs_down: true,
         thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
         ...(article.rejected !== undefined ? { rejected: true } : {}),
         hidden: true,
+        hide_reason: 'rejected',
       };
     case 'restore':
       return {
@@ -90,6 +122,7 @@ export function applyMutationToArticle(
         thumbs_down: false,
         ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
   }
 }

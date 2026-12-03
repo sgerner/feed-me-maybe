@@ -1217,7 +1217,7 @@ describe('article state foundation', () => {
       'state-model-hide',
       'feed-state',
       'https://example.com/model-hide',
-      'Model Hide Story',
+      'Obituary: Model Hide Story',
       'Model Author',
       now,
       now,
@@ -1322,6 +1322,48 @@ describe('article state foundation', () => {
       thumbsDown: false,
     });
 
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pm-model-filter',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      4.0,
+      4,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pm-model-content',
+      'content_type:obituary',
+      'content_type',
+      'negative',
+      1.0,
+      4.0,
+      4,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pm-model-author',
+      'author:model author',
+      'author',
+      'negative',
+      1.0,
+      4.0,
+      4,
+      now,
+      '',
+      now,
+    );
     db.prepare(
       "UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = 'state-model-hide'",
     ).run(now);
@@ -1516,6 +1558,17 @@ describe('article state foundation', () => {
     expect(executedSql.length).toBeLessThan(80);
     expect(
       (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM ranking_refresh_queue WHERE article_id LIKE 'read-batch-%'",
+          )
+          .get() as {
+          c: number;
+        }
+      ).c,
+    ).toBe(500);
+    expect(
+      (
         db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
           c: number;
         }
@@ -1553,6 +1606,9 @@ describe('article state foundation', () => {
 
     // Paused-feed batch skips ranking_refresh_queue and wakePoller
     db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.75 WHERE feed_id = 'feed-state'",
+    ).run();
     vi.mocked(wakePoller).mockClear();
     const revBeforePaused = getRankingFeedbackRevision();
     applyArticleState({
@@ -1609,5 +1665,775 @@ describe('article state foundation', () => {
       type: 'article.read',
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
+  });
+
+  it('clears sibling and visible jev_score across positive actions, reversals, patches, and undo while keeping no-op revisions idle', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-vis', 'https://vis.example.com/rss', 'Visible Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('vis-item', 'feed-vis', 'https://vis.example.com/1', 'Go 1.24', 0.81, 50, 74, ?, ?, ?)`,
+    ).run(now - 90 * 86400000, now, now);
+
+    const resetScores = () => {
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare(
+        "UPDATE articles SET jev_score = 0.88, combined_score = 76 WHERE id IN ('state-a', 'state-b', 'vis-item')",
+      ).run();
+    };
+
+    // 1. Positive action (save) clears state-a, sibling state-b, and visible vis-item
+    resetScores();
+    const r0 = getRankingFeedbackRevision();
+    const saved = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'save',
+      visibleArticleIds: ['vis-item'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(r0 + 1);
+    for (const id of ['state-a', 'state-b', 'vis-item']) {
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get(id),
+      ).toEqual({ jev_score: null, combined_score: null });
+    }
+
+    // No-op repeat does not advance revision
+    const rAfterSave = getRankingFeedbackRevision();
+    applyArticleState({ articleIds: ['state-a'], action: 'save' });
+    expect(getRankingFeedbackRevision()).toBe(rAfterSave);
+
+    // 2. Reversal (unsave) clears cohort and advances revision
+    resetScores();
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unsave',
+      visibleArticleIds: ['vis-item'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rAfterSave + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: null });
+
+    // 3. Explicit state_change patch (saved: false) refreshes cohort, while implicit read patch refreshes only target
+    applyArticleState({ articleIds: ['state-a'], action: 'save' });
+    applyArticleState({ articleIds: ['state-a'], action: 'read' });
+    resetScores();
+    const rBeforeReadPatch = getRankingFeedbackRevision();
+    const readPatched = applyArticleState(
+      ['state-a'],
+      { read: false },
+      { visibleArticleIds: ['vis-item'] },
+    );
+    expect(getRankingFeedbackRevision()).toBe(rBeforeReadPatch + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-a'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: 0.88 });
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('vis-item'),
+    ).toEqual({ jev_score: 0.88 });
+
+    resetScores();
+    const rBeforeUndoReadPatch = getRankingFeedbackRevision();
+    undoArticleState({
+      operationId: readPatched.operationId,
+      visibleArticleIds: ['vis-item'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rBeforeUndoReadPatch + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: 0.88 });
+
+    resetScores();
+    const rBeforePatch = getRankingFeedbackRevision();
+    const patched = applyArticleState(
+      ['state-a'],
+      { saved: false },
+      { visibleArticleIds: ['vis-item'] },
+    );
+    expect(getRankingFeedbackRevision()).toBe(rBeforePatch + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('vis-item'),
+    ).toEqual({ jev_score: null });
+
+    // 4. undoArticleState of explicit preference change clears cohort and advances revision
+    resetScores();
+    const rBeforeUndo = getRankingFeedbackRevision();
+    undoArticleState({
+      operationId: patched.operationId,
+      visibleArticleIds: ['vis-item'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rBeforeUndo + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: null });
+    expect(saved.operationId).toBeTruthy();
+  });
+
+  it('retracts preference_model auto-hide on restore/unhide/unreject/boost, avoids negative deltas on undo, and unhides siblings when undoing rejections', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertObit = (id: string) => {
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, summary, author, categories, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 'Obituary notice.', 'Obit Writer', '["Obituaries"]', 0, ?, ?, ?)`,
+      ).run(id, `https://example.com/${id}`, `Obituary: ${id}`, now, now, now);
+    };
+
+    insertObit('obit-1');
+    insertObit('obit-2');
+    insertObit('obit-3');
+    insertObit('obit-sibling');
+
+    applyArticleState({ articleIds: ['obit-1'], action: 'reject' });
+    applyArticleState({ articleIds: ['obit-2'], action: 'reject' });
+    const thirdReject = applyArticleState({
+      articleIds: ['obit-3'],
+      action: 'reject',
+    });
+
+    // obit-sibling was auto-hidden by preference_model once negative evidence >= 2.5 (3 rejections)
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('obit-sibling'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      listRecoveryArticles({ reason: 'preference_model' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('obit-sibling');
+
+    // Undoing the third rejection drops negative evidence to 2 (< 2.5) and auto-unhides obit-sibling
+    undoArticleState({ operationId: thirdReject.operationId });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('obit-sibling'),
+    ).toEqual({ hidden: 0 });
+
+    // Re-reject obit-3 so obit-sibling is auto-hidden again, then explicitly restore obit-sibling
+    applyArticleState({ articleIds: ['obit-3'], action: 'reject' });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('obit-sibling'),
+    ).toEqual({ hidden: 1 });
+
+    const beforeNeg = db
+      .prepare(
+        "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'negative_filter:obituary' AND polarity = 'negative'",
+      )
+      .get() as { raw_mass: number; evidence_count: number };
+
+    const restoredOp = applyArticleState({
+      articleIds: ['obit-sibling'],
+      action: 'restore',
+    });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('obit-sibling'),
+    ).toEqual({ hidden: 0 });
+
+    // Undoing restore re-enables the preference_model auto-hide row without adding extra negative preference mass
+    undoArticleState({ operationId: restoredOp.operationId });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('obit-sibling'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      listRecoveryArticles({ reason: 'preference_model' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('obit-sibling');
+    const afterNeg = db
+      .prepare(
+        "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'negative_filter:obituary' AND polarity = 'negative'",
+      )
+      .get() as { raw_mass: number; evidence_count: number };
+    expect(afterNeg.evidence_count).toBe(beforeNeg.evidence_count);
+    expect(afterNeg.raw_mass).toBeCloseTo(beforeNeg.raw_mass, 5);
+  });
+
+  it('rolls back hide_on_open on single and batched unread while preserving manual_hide, preference_model, and rejected items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    for (const id of ['u-open', 'u-manual', 'u-model', 'u-rejected']) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, author, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 'Batch Unread Author', ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Unread Story ${id}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    // u-open: opened under hide_on_open=true -> read=1, hidden=1 (hide_on_open)
+    recordInteraction('u-open', 'open');
+    expect(getArticleState('u-open')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+
+    // u-manual: explicitly hidden and read
+    applyArticleState({ articleIds: ['u-manual'], action: 'read' });
+    applyArticleState({ articleIds: ['u-manual'], action: 'hide' });
+
+    // u-rejected: read + rejected
+    applyArticleState({ articleIds: ['u-rejected'], action: 'read' });
+    applyArticleState({ articleIds: ['u-rejected'], action: 'reject' });
+
+    // u-model: read + preference_model hidden (seeded after sibling setup with distinct author)
+    db.prepare(
+      "UPDATE articles SET author = 'Model Filtered Author' WHERE id = 'u-model'",
+    ).run();
+    applyArticleState({ articleIds: ['u-model'], action: 'read' });
+    db.prepare(
+      "UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = 'u-model'",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-u-model',
+      'u-model',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    const unreadOp = applyArticleState({
+      articleIds: ['u-open', 'u-manual', 'u-model', 'u-rejected'],
+      action: 'unread',
+    });
+
+    expect(getArticleState('u-open')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleState('u-manual')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+    expect(getArticleState('u-model')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+    expect(getArticleState('u-rejected')).toMatchObject({
+      read: false,
+      hidden: true,
+      rejected: true,
+    });
+
+    // Undoing unread restores u-open's read=true, hidden=true and its open learning
+    undoArticleState({ operationId: unreadOp.operationId });
+    expect(getArticleState('u-open')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+  });
+
+  it('persists boost upgrades from thumbs_up, keeps boosted on repeat thumbs_up, restores age-decayed preferences on undo, and handles legacy history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, author, fetched_at, created_at, updated_at)
+       VALUES ('boost-up', 'feed-state', 'https://example.com/boost-up', 'Compiler Design Guide', 'Grace Hopper', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Initial thumbs_up sets thumbsUp=true, boosted=false (delta 0.24 * 0.65 = 0.156)
+    applyArticleState({ articleIds: ['boost-up'], action: 'thumbs_up' });
+    expect(getArticleState('boost-up')).toMatchObject({
+      thumbsUp: true,
+      boosted: false,
+    });
+    const afterLike = db
+      .prepare(
+        "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'author:grace_hopper' AND polarity = 'positive'",
+      )
+      .get() as { raw_mass: number; evidence_count: number };
+    expect(afterLike.evidence_count).toBe(1);
+    expect(afterLike.raw_mass).toBeCloseTo(0.24 * 0.65, 5);
+
+    // Aging the initial thumbs_up by 45 days (1 half-life = 0.5x) before upgrading to boost
+    const agedTs = now - fortyFiveDaysMs;
+    db.prepare(
+      "UPDATE user_preference_memory SET last_reinforced = ? WHERE label = 'author:grace_hopper'",
+    ).run(agedTs);
+    db.prepare(
+      "UPDATE user_interactions SET timestamp = ? WHERE article_id = 'boost-up' AND interaction_type = 'thumbs_up'",
+    ).run(agedTs);
+
+    // Upgrading thumbs_up -> boost reverses the decayed thumbs_up delta and applies full boost (0.45 * 0.65 = 0.2925)
+    const boostOp = applyArticleState({
+      articleIds: ['boost-up'],
+      action: 'boost',
+    });
+    expect(boostOp.changes[0].changed).toBe(true);
+    expect(getArticleState('boost-up')).toMatchObject({
+      thumbsUp: true,
+      boosted: true,
+    });
+    const afterBoost = db
+      .prepare(
+        "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'author:grace_hopper' AND polarity = 'positive'",
+      )
+      .get() as { raw_mass: number; evidence_count: number };
+    expect(afterBoost.evidence_count).toBe(1);
+    expect(afterBoost.raw_mass).toBeCloseTo(0.45 * 0.65, 5);
+
+    // Repeat thumbs_up on an already-boosted article is a no-op and preserves boosted=true
+    const repeatLike = applyArticleState({
+      articleIds: ['boost-up'],
+      action: 'thumbs_up',
+    });
+    expect(repeatLike.changes[0].changed).toBe(false);
+    expect(getArticleState('boost-up')).toMatchObject({
+      thumbsUp: true,
+      boosted: true,
+    });
+
+    // Undoing boost restores thumbsUp=true, boosted=false AND restores the 45-day decayed thumbs_up contribution (0.5 * 0.156 = 0.078)
+    undoArticleState({ operationId: boostOp.operationId });
+    expect(getArticleState('boost-up')).toMatchObject({
+      thumbsUp: true,
+      boosted: false,
+    });
+    const afterUndoBoost = db
+      .prepare(
+        "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'author:grace_hopper' AND polarity = 'positive'",
+      )
+      .get() as { raw_mass: number; evidence_count: number };
+    expect(afterUndoBoost.evidence_count).toBe(1);
+    expect(afterUndoBoost.raw_mass).toBeCloseTo(0.5 * 0.24 * 0.65, 4);
+
+    // Legacy pre-migration-15 article_state_history rows without boosted default cleanly to boosted=false on undo
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, saved, state_version, fetched_at, created_at, updated_at)
+       VALUES ('legacy-hist', 'feed-state', 'https://example.com/legacy-hist', 'Legacy History Item', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_state_history
+         (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at)
+       VALUES ('lh-1', 'legacy-op-1', 'legacy-ik-1', 'legacy-hist', 'save', ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        read: false,
+        readAt: null,
+        saved: false,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: false,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 0,
+      }),
+      JSON.stringify({
+        read: false,
+        readAt: null,
+        saved: true,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: false,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 1,
+      }),
+      now,
+    );
+    const legacyUndo = undoArticleState({ operationId: 'legacy-op-1' });
+    expect(legacyUndo.restoredArticleIds).toEqual(['legacy-hist']);
+    expect(getArticleState('legacy-hist')).toMatchObject({
+      saved: false,
+      boosted: false,
+    });
+  });
+
+  it('maintains consistent state, provenance, and preference mass across reversal and replay on all entry points', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState } = await import('./article-state');
+    const { getArticleHideReason } = await import('./preferences');
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { POST: postUndoState } =
+      await import('../../routes/api/article-state/undo/+server');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { POST: postSettings } =
+      await import('../../routes/api/settings/+server');
+    const { load: loadReaderArticle } =
+      await import('../../routes/articles/[id]/+page.server');
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, author, categories, state_version, fetched_at, created_at, updated_at)
+       VALUES ('ep-article', 'feed-state', 'https://example.com/ep-article', 'Distributed Consensus Walkthrough', 'Barbara Liskov', '["distributed_systems"]', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const readAuthorPref = (polarity: 'positive' | 'negative') =>
+      db
+        .prepare(
+          'SELECT strength, raw_mass, evidence_count FROM user_preference_memory WHERE label = ? AND polarity = ?',
+        )
+        .get('author:barbara_liskov', polarity) as
+        | { strength: number; raw_mass: number; evidence_count: number }
+        | undefined;
+
+    // 1. Reader SSR load (/articles/[id]) records open + hide_on_open, exposes hide_reason='hide_on_open'
+    const loaded1 = (await loadReaderArticle({
+      params: { id: 'ep-article' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/ep-article'),
+    } as never)) as {
+      article: {
+        read: number;
+        hidden: number;
+        hide_reason: string | null;
+        explicitly_hidden: boolean;
+      };
+    };
+    expect(loaded1.article).toMatchObject({
+      read: 1,
+      hidden: 1,
+      hide_reason: 'hide_on_open',
+      explicitly_hidden: false,
+    });
+    expect(readAuthorPref('positive')?.evidence_count).toBe(1);
+
+    // 2. POST /api/interactions online 'unread' rolls back hide_on_open + open learning
+    const unreadRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: 'ep-article', type: 'unread' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(unreadRes.status).toBe(200);
+    expect(getArticleState('ep-article')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleHideReason('ep-article')).toBeNull();
+    expect(readAuthorPref('positive')?.evidence_count ?? 0).toBe(0);
+
+    // 3. Re-opening via POST /api/interactions 'open' re-applies open learning once
+    const reopenRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: 'ep-article', type: 'open' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(await reopenRes.json()).toEqual({
+      success: true,
+      read: true,
+      hidden: true,
+    });
+    expect(readAuthorPref('positive')?.evidence_count).toBe(1);
+
+    // 4. Offline outbox replay via POST /api/interactions with x-offline-idempotency-key + x-offline-protocol: 1
+    const queuedAt = Date.now() + 50;
+    const makeOfflineReq = (key: string, type: string, ts: number) =>
+      postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': key,
+            'x-offline-protocol': 'v1',
+            'x-offline-queued-at': String(ts),
+          },
+          body: JSON.stringify({
+            articleId: 'ep-article',
+            type,
+            queuedAt: ts,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    const offlineBoost1 = await makeOfflineReq(
+      'mut-boost-1',
+      'boost',
+      queuedAt,
+    );
+    expect(offlineBoost1.status).toBe(200);
+    const boostBody1 = (await offlineBoost1.json()) as {
+      idempotent: boolean;
+      operationId: string;
+    };
+    expect(boostBody1.idempotent).toBe(false);
+    expect(getArticleState('ep-article')).toMatchObject({
+      thumbsUp: true,
+      boosted: true,
+      hidden: false,
+    });
+    const massAfterBoost = readAuthorPref('positive')!;
+    expect(massAfterBoost.evidence_count).toBe(2); // open + boost
+
+    // Duplicate offline replay with same x-offline-idempotency-key is strictly idempotent
+    const offlineBoostReplay = await makeOfflineReq(
+      'mut-boost-1',
+      'boost',
+      queuedAt,
+    );
+    expect(offlineBoostReplay.status).toBe(200);
+    expect((await offlineBoostReplay.json()).idempotent).toBe(true);
+    expect(readAuthorPref('positive')?.raw_mass).toBeCloseTo(
+      massAfterBoost.raw_mass,
+      6,
+    );
+
+    // Undo offline mutation via POST /api/article-state/undo using idempotencyKey ('offline:mut-boost-1')
+    const undoByKeyRes = await postUndoState({
+      request: new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idempotencyKey: 'offline:mut-boost-1' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(undoByKeyRes.status).toBe(200);
+    expect(getArticleState('ep-article')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+      hidden: true,
+    });
+    expect(readAuthorPref('positive')?.evidence_count).toBe(1); // back to open only
+
+    // Stale offline mutation queued BEFORE latest server mutation returns 409 conflict
+    const staleOfflineRes = await makeOfflineReq('mut-stale-1', 'save', 1000);
+    expect(staleOfflineRes.status).toBe(409);
+
+    // Declarative POST /api/article-state { state: { boosted: true/false } } + idempotent replay
+    const declBoostRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'idempotency-key': 'decl-boost-1',
+        },
+        body: JSON.stringify({
+          articleId: 'ep-article',
+          state: { boosted: true },
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(declBoostRes.status).toBe(200);
+    expect(getArticleState('ep-article')).toMatchObject({
+      thumbsUp: true,
+      boosted: true,
+      hidden: false,
+    });
+    const declUnboostRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: 'ep-article',
+          state: { boosted: false },
+          idempotencyKey: 'decl-unboost-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(declUnboostRes.status).toBe(200);
+    expect(getArticleState('ep-article')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+    });
+
+    // 5. POST /api/article-state idempotent replay + undo by operationId + duplicate undo replay
+    const stateRejectReq = () =>
+      postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleId: 'ep-article',
+            action: 'reject',
+            idempotencyKey: 'online-reject-1',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    const rej1 = await stateRejectReq();
+    const rej1Json = (await rej1.json()) as {
+      operationId: string;
+      idempotent: boolean;
+    };
+    expect(rej1Json.idempotent).toBe(false);
+    const rejReplay = await stateRejectReq();
+    expect(
+      ((await rejReplay.json()) as { idempotent: boolean }).idempotent,
+    ).toBe(true);
+    expect(readAuthorPref('negative')?.evidence_count).toBe(1);
+
+    // Restore via POST /api/article-state clears rejection and retracts negative delta
+    const restoreRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: 'ep-article',
+          action: 'restore',
+          idempotencyKey: 'online-restore-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    const restoreJson = (await restoreRes.json()) as { operationId: string };
+    expect(getArticleState('ep-article')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbsDown: false,
+    });
+    expect(readAuthorPref('negative')?.evidence_count ?? 0).toBe(0);
+
+    // Undo restore by operationId restores rejected state AND negative delta; second undo is alreadyUndone=true
+    const undoRestore1 = await postUndoState({
+      request: new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: restoreJson.operationId }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(
+      ((await undoRestore1.json()) as { alreadyUndone: boolean }).alreadyUndone,
+    ).toBe(false);
+    expect(getArticleState('ep-article')).toMatchObject({
+      hidden: true,
+      rejected: true,
+      thumbsDown: true,
+    });
+    expect(readAuthorPref('negative')?.evidence_count).toBe(1);
+
+    const undoRestoreReplay = await postUndoState({
+      request: new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: restoreJson.operationId }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(
+      ((await undoRestoreReplay.json()) as { alreadyUndone: boolean })
+        .alreadyUndone,
+    ).toBe(true);
+    expect(readAuthorPref('negative')?.evidence_count).toBe(1);
+
+    // 6. Settings /settings/memory delete_pref_* -> restore_pref_* and reset_training -> restore_archived_training
+    const negRow = db
+      .prepare(
+        "SELECT id FROM user_preference_memory WHERE label = 'author:barbara_liskov' AND polarity = 'negative'",
+      )
+      .get() as { id: string };
+    const delPrefRes = await postSettings({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `delete_pref_${negRow.id}`,
+          value: 'true',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(delPrefRes.status).toBe(200);
+    expect(readAuthorPref('negative')).toBeUndefined();
+
+    const restorePrefRes = await postSettings({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `restore_pref_${negRow.id}`,
+          value: 'true',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(restorePrefRes.status).toBe(200);
+    expect(readAuthorPref('negative')?.evidence_count).toBe(1);
+
+    const resetRes = await postSettings({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'reset_training', value: 'true' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(resetRes.status).toBe(200);
+    expect(
+      db.prepare('SELECT COUNT(*) AS n FROM user_preference_memory').get(),
+    ).toEqual({ n: 0 });
+
+    const restoreAllRes = await postSettings({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'restore_archived_training',
+          value: 'true',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(restoreAllRes.status).toBe(200);
+    expect(readAuthorPref('negative')?.evidence_count).toBe(1);
   });
 });

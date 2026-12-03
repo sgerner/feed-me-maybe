@@ -856,4 +856,99 @@ describe('interaction side effects', () => {
         .get('model-hidden-item'),
     ).toEqual({ hidden: 1, thumbs_up: 1 });
   });
+
+  it('rolls back hide_on_open via recordInteraction unread, re-learns on subsequent open, and upgrades thumbs_up to boost', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-open-rollback',
+      'https://example.com/open-rollback.xml',
+      'Open Rollback Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, state_version, fetched_at, created_at, updated_at)
+       VALUES ('open-rb-1', 'feed-open-rollback', 'https://example.com/open-rb-1', 'Kernel Scheduler Analysis', 'Ken Thompson', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // 1. Reader SSR load marks read + hide_on_open and exposes hide_reason='hide_on_open'
+    const loaded = (await load({
+      params: { id: 'open-rb-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/open-rb-1'),
+    } as never)) as {
+      article: {
+        read: number;
+        hidden: number;
+        hide_reason: string | null;
+        explicitly_hidden: boolean;
+      };
+    };
+    expect(loaded.article.read).toBe(1);
+    expect(loaded.article.hidden).toBe(1);
+    expect(loaded.article.hide_reason).toBe('hide_on_open');
+    expect(loaded.article.explicitly_hidden).toBe(false);
+
+    // 2. recordInteraction('unread') clears read, hidden, and reverses open learning
+    recordInteraction('open-rb-1', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('open-rb-1'),
+    ).toEqual({ read: 0, hidden: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:ken_thompson' AND polarity = 'positive'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    // 3. Re-opening after unread reactivates open learning exactly once
+    expect(recordInteraction('open-rb-1', 'open')).toEqual({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:ken_thompson' AND polarity = 'positive'",
+        )
+        .get(),
+    ).toEqual({ evidence_count: 1 });
+
+    // 4. Upgrading thumbs_up -> boost via recordInteraction persists boosted=1 and clears boosted on unthumbs_up
+    recordInteraction('open-rb-1', 'unhide');
+    recordInteraction('open-rb-1', 'thumbs_up');
+    expect(
+      db
+        .prepare('SELECT thumbs_up, boosted FROM articles WHERE id = ?')
+        .get('open-rb-1'),
+    ).toEqual({ thumbs_up: 1, boosted: 0 });
+
+    recordInteraction('open-rb-1', 'boost');
+    expect(
+      db
+        .prepare('SELECT thumbs_up, boosted FROM articles WHERE id = ?')
+        .get('open-rb-1'),
+    ).toEqual({ thumbs_up: 1, boosted: 1 });
+
+    recordInteraction('open-rb-1', 'unthumbs_up');
+    expect(
+      db
+        .prepare('SELECT thumbs_up, boosted FROM articles WHERE id = ?')
+        .get('open-rb-1'),
+    ).toEqual({ thumbs_up: 0, boosted: 0 });
+  });
 });

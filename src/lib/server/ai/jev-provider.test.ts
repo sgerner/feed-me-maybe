@@ -557,9 +557,15 @@ describe('selected ranking provider', () => {
         decayMissingFromEpoch: true,
       }),
     ).toBeCloseTo(0.4, 2);
-    expect(getDecayedStrength(1.4, now, { decayMissingFromEpoch: true })).toBe(
-      1,
-    );
+    expect(
+      getDecayedStrength(1.4, now, { now, decayMissingFromEpoch: true }),
+    ).toBe(1);
+    expect(
+      getDecayedStrength(1.4, now - fortyFiveDaysMs, {
+        now,
+        decayMissingFromEpoch: true,
+      }),
+    ).toBeCloseTo(0.5, 5);
     expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
       0,
     );
@@ -867,5 +873,99 @@ describe('selected ranking provider', () => {
       { id: 'cache-art-1', jev_score: 0.75 },
       { id: 'cache-art-2', jev_score: 0.75 },
     ]);
+  });
+
+  it('retains positive AI preference in reader profile after eight boosts and three rejects', async () => {
+    await insertArticle('asymmetric-ai-candidate');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { updatePreferenceMemoryFromInteraction } =
+      await import('#lib/server/preferences.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    for (let i = 1; i <= 11; i++) {
+      const id = `jev-asym-${i}`;
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'provider-feed',
+        `https://example.com/${id}`,
+        `Story ${i}`,
+        'Summary',
+        'Content',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.8, 0.5, 0.7, 'high', '[]', '', 'ready', ?, ?)",
+      ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
+    }
+
+    for (let i = 1; i <= 8; i++) {
+      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'boost');
+    }
+    for (let i = 9; i <= 11; i++) {
+      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'thumbs_down');
+    }
+
+    refreshRankingAfterGlobalProfileMutation();
+    let sentState: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: Record<string, unknown>;
+      };
+      sentState = body.state;
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.84 } } }),
+        { status: 200 },
+      );
+    });
+
+    expect(await processJevArticle('asymmetric-ai-candidate')).toEqual({
+      model: 'jev-latest',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('asymmetric-ai-candidate'),
+    ).toBe(0.84);
+    const profile = (
+      sentState as unknown as {
+        reader_profile: {
+          positive_preferences: Array<{
+            type: string;
+            value: string;
+            strength: number;
+            evidence_count: number;
+          }>;
+          negative_preferences?: Array<{
+            type: string;
+            value: string;
+            strength: number;
+            evidence_count: number;
+          }>;
+        };
+      }
+    ).reader_profile;
+
+    const aiPositive = profile.positive_preferences.find(
+      (p) => p.type === 'topic' && p.value === 'ai',
+    );
+    const aiNegative = (profile.negative_preferences ?? []).find(
+      (p) => p.type === 'topic' && p.value === 'ai',
+    );
+    expect(aiPositive).toEqual({
+      type: 'topic',
+      value: 'ai',
+      strength: 1,
+      evidence_count: 8,
+    });
+    expect(aiNegative).toBeUndefined();
   });
 });

@@ -36,6 +36,9 @@ export type OfflineJsonValue =
   | OfflineJsonValue[]
   | { [key: string]: OfflineJsonValue };
 
+export type OfflineHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
 export interface OfflineArticle {
   id: string;
   url: string;
@@ -56,8 +59,10 @@ export interface OfflineArticle {
   read?: boolean | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
+  boosted?: boolean | null;
   rejected?: boolean | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
