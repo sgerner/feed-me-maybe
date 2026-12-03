@@ -8,6 +8,7 @@ import {
   fetchSafe,
   isPermanentSafeFetchError,
   readResponseText,
+  retryAtFromHeader,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
@@ -423,20 +424,12 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
 export const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
 export function readRetryAt(
-  value: string | null,
+  value: string | null | undefined,
   now = Date.now(),
+  maxDelayMs = MAX_RETRY_AFTER_MS,
 ): number | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) return undefined;
-  if (/^\d+$/.test(trimmed)) {
-    if (/^0+$/.test(trimmed)) return undefined;
-    const delayMs = Math.min(MAX_RETRY_AFTER_MS, Number(trimmed) * 1000);
-    return Number.isSafeInteger(now + delayMs) ? now + delayMs : undefined;
-  }
-  const time = Date.parse(trimmed);
-  if (!Number.isFinite(time) || time <= now) return undefined;
-  const capped = Math.min(now + MAX_RETRY_AFTER_MS, time);
-  return Number.isSafeInteger(capped) ? capped : undefined;
+  const parsed = retryAtFromHeader(value, now, maxDelayMs);
+  return parsed !== undefined && parsed > now ? parsed : undefined;
 }
 
 function safeCommentsHttpUrl(value: unknown, baseUrl: string): string {

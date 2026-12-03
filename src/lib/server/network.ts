@@ -41,12 +41,51 @@ export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
   return err instanceof SafeFetchError && err.code !== 'dns_failure';
 }
 
-export function retryAtFromHeader(value: string | null): number | undefined {
+export function retryAtFromHeader(
+  value: string | null | undefined,
+  now = Date.now(),
+  maxDelayMs?: number,
+): number | undefined {
   if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
-  return Number.isSafeInteger(time) && time > 0 ? time : undefined;
+  const parts = value
+    .split(/,(?!\s*\d{1,2}\s+[A-Za-z]{3}\b)/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  let maxTarget: number | undefined;
+  for (const trimmed of parts) {
+    let candidate: number | undefined;
+    if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+      const seconds = Number(trimmed);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        candidate = now + Math.ceil(seconds * 1000);
+      }
+    } else {
+      const parsed = Date.parse(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed > now) {
+        candidate = parsed;
+      }
+    }
+    if (
+      candidate !== undefined &&
+      Number.isSafeInteger(candidate) &&
+      candidate > 0
+    ) {
+      maxTarget =
+        maxTarget === undefined ? candidate : Math.max(maxTarget, candidate);
+    }
+  }
+
+  if (maxTarget === undefined) return undefined;
+  if (
+    maxDelayMs !== undefined &&
+    Number.isFinite(maxDelayMs) &&
+    maxDelayMs >= 0
+  ) {
+    const capped = Math.min(maxTarget, now + Math.floor(maxDelayMs));
+    return Number.isSafeInteger(capped) ? capped : undefined;
+  }
+  return maxTarget;
 }
 
 const PRIVATE_IP_BLOCKLIST = new net.BlockList();

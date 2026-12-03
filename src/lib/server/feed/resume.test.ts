@@ -832,7 +832,7 @@ describe('synchronous feed resume reconciliation', () => {
   it('bounds article work per request and stays responsive when toggling 500 feeds in batch', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { MAX_RESUME_RECONCILE_ARTICLES } =
+    const { MAX_RESUME_AI_JOBS, MAX_RESUME_RECONCILE_ARTICLES } =
       await import('#lib/server/feed/resume.ts');
     const { POST: batchPost } =
       await import('../../../routes/api/feeds/batch/+server');
@@ -1013,7 +1013,7 @@ describe('synchronous feed resume reconciliation', () => {
       )
       .pluck()
       .get() as number;
-    expect(aiQueuedCount).toBe(MAX_RESUME_RECONCILE_ARTICLES - 50);
+    expect(aiQueuedCount).toBe(MAX_RESUME_AI_JOBS);
     expect(aiQueuedCount).toBeLessThanOrEqual(MAX_RESUME_RECONCILE_ARTICLES);
 
     // Disabling all 500 feeds in batch also succeeds cleanly and cancels queued article work
@@ -1039,9 +1039,10 @@ describe('synchronous feed resume reconciliation', () => {
     ).toBe(0);
   });
 
-  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl and AI jobs to 100 non-saved items', async () => {
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding immediate crawl and AI wave sizes', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { MAX_RESUME_AI_JOBS } = await import('./resume');
     const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
     const db = getDb();
     const now = Date.now();
@@ -1149,7 +1150,7 @@ describe('synchronous feed resume reconciliation', () => {
       .pluck()
       .get() as number;
     expect(crawlCount).toBe(100);
-    expect(aiCount).toBe(100);
+    expect(aiCount).toBe(MAX_RESUME_AI_JOBS);
   });
 
   it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {

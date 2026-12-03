@@ -268,16 +268,21 @@ describe('Feed Fetcher', () => {
         }),
       ),
     );
-    const { fetchFeed, readRetryAt } = await import('./fetcher');
+    const { MAX_RETRY_AFTER_MS, fetchFeed, readRetryAt } =
+      await import('./fetcher');
     const result = await fetchFeed('https://example.com/feeds');
     expect(result.httpStatus).toBe(429);
     expect(result.retryAt).toBeGreaterThanOrEqual(before + 120_000);
 
     expect(readRetryAt('Thu, 01 Jan 1970 00:00:00 GMT')).toBeUndefined();
     expect(readRetryAt('Wed, 31 Dec 1969 23:59:59 GMT')).toBeUndefined();
-    expect(readRetryAt('Tue, 02 Jan 2035 00:00:00 GMT')).toBe(
-      Date.parse('Tue, 02 Jan 2035 00:00:00 GMT'),
+    const future2035 = Date.parse('Tue, 02 Jan 2035 00:00:00 GMT');
+    expect(readRetryAt('Tue, 02 Jan 2035 00:00:00 GMT', before)).toBe(
+      before + MAX_RETRY_AFTER_MS,
     );
+    expect(
+      readRetryAt('Tue, 02 Jan 2035 00:00:00 GMT', future2035 - 60_000),
+    ).toBe(future2035);
   });
 
   it('rejects non-feed content types', async () => {

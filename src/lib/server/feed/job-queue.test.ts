@@ -3813,4 +3813,523 @@ describe('feed job queue', () => {
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
   });
+
+  it('discards stale writes and preserves lease-scoped settlement when lease expiry, follow-up wakeup, and late completion or failure overlap', async () => {
+    const fetcher = await import('./fetcher');
+    const {
+      AI_PROCESS_LEASE_MS,
+      FEED_FETCH_LEASE_MS,
+      enqueueAiProcess,
+      enqueueFeedFetch,
+      getJob,
+      getNextQueuedJobAt,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = 200_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, etag, last_fetch_status, created_at, updated_at)
+       VALUES ('feed-overlap-coalesce', 'https://overlap.example/rss', 'Overlap Feed', 1, '"v0"', 'never', ?, ?)`,
+    ).run(t0, t0);
+
+    let markAttempt1Entered!: () => void;
+    const attempt1Entered = new Promise<void>((resolve) => {
+      markAttempt1Entered = resolve;
+    });
+    let releaseAttempt1!: () => void;
+    const attempt1Gate = new Promise<void>((resolve) => {
+      releaseAttempt1 = resolve;
+    });
+
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed');
+    fetchSpy
+      .mockImplementationOnce(async () => {
+        markAttempt1Entered();
+        await attempt1Gate;
+        return {
+          success: true,
+          etag: '"v1-stale"',
+          items: [
+            {
+              guid: 'stale-1',
+              url: 'https://overlap.example/stale-1',
+              title: 'Stale Loser Item',
+              categories: [],
+            },
+          ],
+        };
+      })
+      .mockImplementationOnce(async () => ({
+        success: true,
+        etag: '"v2-fresh"',
+        items: [
+          {
+            guid: 'fresh-1',
+            url: 'https://overlap.example/fresh-1',
+            title: 'Fresh Winner Item',
+            categories: [],
+          },
+        ],
+      }));
+
+    const activeRunsToDrain: Array<Promise<unknown>> = [];
+    const cleanupGates: Array<() => void> = [];
+    cleanupGates.push(() => releaseAttempt1?.());
+
+    try {
+      // Scenario A1: Same-ID feed_fetch lease expires, a follow-up wakeup re-claims the SAME job ID,
+      // and Attempt 1 completes late while Attempt 2 is still in flight on that same job ID.
+      let markAttempt2Entered!: () => void;
+      const attempt2Entered = new Promise<void>((resolve) => {
+        markAttempt2Entered = resolve;
+      });
+      let releaseAttempt2!: () => void;
+      const attempt2Gate = new Promise<void>((resolve) => {
+        releaseAttempt2 = resolve;
+      });
+      cleanupGates.push(() => releaseAttempt2?.());
+
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockImplementationOnce(async () => {
+          markAttempt1Entered();
+          await attempt1Gate;
+          return {
+            success: true,
+            etag: '"v1-stale"',
+            items: [
+              {
+                guid: 'stale-1',
+                url: 'https://overlap.example/stale-1',
+                title: 'Stale Loser Item',
+                categories: [],
+              },
+            ],
+          };
+        })
+        .mockImplementationOnce(async () => {
+          markAttempt2Entered();
+          await attempt2Gate;
+          return {
+            success: true,
+            etag: '"v2-fresh"',
+            items: [
+              {
+                guid: 'fresh-1',
+                url: 'https://overlap.example/fresh-1',
+                title: 'Fresh Winner Item',
+                categories: [],
+              },
+            ],
+          };
+        });
+
+      const initialJob = enqueueFeedFetch('feed-overlap-coalesce', { now: t0 });
+      const runPromise = runDueJobs({ now: t0, maxJobs: 1 });
+      activeRunsToDrain.push(runPromise);
+      await attempt1Entered;
+
+      expect(getJob(initialJob.id)).toMatchObject({
+        status: 'processing',
+        attempts: 1,
+        startedAt: t0,
+      });
+      expect(getNextQueuedJobAt(t0 + 5_000)).toBe(t0 + FEED_FETCH_LEASE_MS);
+
+      // 1) Advance past Attempt 1's lease while Attempt 1 is still stalled in flight:
+      //    mid-run recoverAbandonedJobs + releaseExpiredTaskSlots returns initialJob.id to queued (scheduled at +30s feed backoff)
+      const tExpired = t0 + FEED_FETCH_LEASE_MS + 1_000;
+      await new Promise<void>((resolve) => {
+        void runDueJobs({ now: tExpired, maxJobs: 2, onPark: resolve });
+      });
+      expect(getJob(initialJob.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: tExpired + 30_000,
+      });
+
+      // 2) A follow-up manual wakeup advances initialJob.id to now and claims Attempt 2 on the SAME job ID
+      const wokenFollowUp = enqueueFeedFetch('feed-overlap-coalesce', {
+        force: true,
+        now: tExpired + 500,
+      });
+      expect(wokenFollowUp.id).toBe(initialJob.id);
+      expect(wokenFollowUp.scheduledAt).toBe(tExpired + 500);
+
+      void runDueJobs({ now: tExpired + 500, maxJobs: 2 });
+      await attempt2Entered;
+      expect(getJob(initialJob.id)).toMatchObject({
+        status: 'processing',
+        attempts: 2,
+        startedAt: tExpired + 500,
+      });
+
+      // 3) Attempt 1 completes late WHILE Attempt 2 owns the processing lease on initialJob.id:
+      //    its stale articles, ETag, and markJobCompleted(startedAt = t0) must all be ignored!
+      releaseAttempt1();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(getJob(initialJob.id)).toMatchObject({
+        status: 'processing',
+        attempts: 2,
+        startedAt: tExpired + 500,
+      });
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('feed-overlap-coalesce'),
+      ).toBe(0);
+
+      // 4) Release Attempt 2 and verify fresh ETag, articles, fetch logs, and completed job settlement
+      releaseAttempt2();
+      const combinedRun = await runPromise;
+      expect(combinedRun).toMatchObject({
+        completed: expect.any(Number),
+        failed: 0,
+      });
+      expect(getJob(initialJob.id)).toMatchObject({
+        status: 'completed',
+        attempts: 2,
+      });
+
+      const storedUrls = db
+        .prepare('SELECT url FROM articles WHERE feed_id = ? ORDER BY url ASC')
+        .pluck()
+        .all('feed-overlap-coalesce') as string[];
+      expect(storedUrls).toEqual(['https://overlap.example/fresh-1']);
+      expect(
+        db
+          .prepare(
+            'SELECT etag, last_fetch_status, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-overlap-coalesce'),
+      ).toEqual({
+        etag: '"v2-fresh"',
+        last_fetch_status: 'success',
+        error_count: 0,
+      });
+      const logStatuses = db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .pluck()
+        .all('feed-overlap-coalesce') as string[];
+      expect(logStatuses).toEqual(['error', 'success']);
+
+      // Scenario B: Same-ID re-claimed AI processing lease survives both late completion and late failure
+      // Mark fresh-1 and test articles as already Jev-scored so background Jev backfill does not add unrelated jobs
+      db.prepare(
+        "DELETE FROM jobs WHERE type IN ('ai_process', 'jev_process')",
+      ).run();
+      db.prepare('UPDATE articles SET jev_score = 0.5 WHERE feed_id = ?').run(
+        'feed-overlap-coalesce',
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (article_id, analysis_status, processed_at, created_at)
+         SELECT id, 'ready', ?, ? FROM articles WHERE feed_id = ?`,
+      ).run(t0, t0, 'feed-overlap-coalesce');
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
+         VALUES
+          ('art-overlap-ok', 'feed-overlap-coalesce', 'https://overlap.example/ai-ok', 'AI Overlap OK', 'Summary text', '<p>Body text</p>', 0.5, ?, ?, ?),
+          ('art-overlap-err', 'feed-overlap-coalesce', 'https://overlap.example/ai-err', 'AI Overlap Err', 'Summary text', '<p>Body text</p>', 0.5, ?, ?, ?)`,
+      ).run(t0, t0, t0, t0, t0, t0);
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (article_id, analysis_status, processed_at, created_at)
+         VALUES
+          ('art-overlap-ok', 'ready', ?, ?),
+          ('art-overlap-err', 'ready', ?, ?)`,
+      ).run(t0, t0, t0, t0);
+
+      for (const [articleId, rejectLateAttempt1] of [
+        ['art-overlap-ok', false],
+        ['art-overlap-err', true],
+      ] as const) {
+        let markAi1Entered!: () => void;
+        const ai1Entered = new Promise<void>((resolve) => {
+          markAi1Entered = resolve;
+        });
+        let settleAi1!: () => void;
+        let ai1Settled = false;
+        const ai1Gate = new Promise<void>((resolve, reject) => {
+          settleAi1 = () => {
+            if (ai1Settled) return;
+            ai1Settled = true;
+            if (rejectLateAttempt1) {
+              reject(new Error('Late stale attempt 1 failure'));
+            } else {
+              resolve();
+            }
+          };
+        });
+        let markAi2Entered!: () => void;
+        const ai2Entered = new Promise<void>((resolve) => {
+          markAi2Entered = resolve;
+        });
+        let releaseAi2!: () => void;
+        const ai2Gate = new Promise<void>((resolve) => {
+          releaseAi2 = resolve;
+        });
+        cleanupGates.push(() => {
+          if (!ai1Settled) {
+            ai1Settled = true;
+          }
+          releaseAi2?.();
+        });
+
+        aiMocks.processArticle
+          .mockReset()
+          .mockImplementationOnce(async () => {
+            markAi1Entered();
+            await ai1Gate;
+          })
+          .mockImplementationOnce(async () => {
+            markAi2Entered();
+            await ai2Gate;
+          });
+
+        const sameJob = enqueueAiProcess(articleId, {
+          feedId: 'feed-overlap-coalesce',
+          now: t0,
+        })!;
+        const aiRunPromise = runDueJobs({ now: t0, maxJobs: 1 });
+        activeRunsToDrain.push(aiRunPromise);
+        await ai1Entered;
+        expect(getJob(sameJob.id)).toMatchObject({
+          status: 'processing',
+          attempts: 1,
+          startedAt: t0,
+        });
+
+        const tAiExpired = t0 + AI_PROCESS_LEASE_MS + 1_000;
+        await new Promise<void>((resolve) => {
+          void runDueJobs({ now: tAiExpired, maxJobs: 2, onPark: resolve });
+        });
+        expect(getJob(sameJob.id)).toMatchObject({
+          status: 'queued',
+          attempts: 1,
+        });
+
+        const tAiAttempt2 = tAiExpired + 60_000;
+        void runDueJobs({ now: tAiAttempt2, maxJobs: 2 });
+        await ai2Entered;
+        expect(getJob(sameJob.id)).toMatchObject({
+          status: 'processing',
+          attempts: 2,
+          startedAt: tAiAttempt2,
+        });
+
+        // Resolve or reject Attempt 1 (startedAt = t0) while Attempt 2 (startedAt = tAiAttempt2) owns the lease
+        settleAi1();
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(getJob(sameJob.id)).toMatchObject({
+          status: 'processing',
+          attempts: 2,
+          startedAt: tAiAttempt2,
+        });
+
+        releaseAi2();
+        const aiRun = await aiRunPromise;
+        expect(aiRun).toMatchObject({ processed: 2, completed: 1, failed: 0 });
+        expect(getJob(sameJob.id)).toMatchObject({
+          status: 'completed',
+          attempts: 2,
+        });
+      }
+    } finally {
+      for (const fn of cleanupGates) fn();
+      await Promise.allSettled(activeRunsToDrain);
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('caps AI and ranking provider cooldowns at 1 hour while preserving multi-hour publisher Retry-After deadlines up to 24 hours', async () => {
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { reconcileResumedFeeds } = await import('./resume');
+    const {
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_LEASE_MS,
+      FEED_FETCH_LEASE_MS,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      enqueueAiProcess,
+      enqueueArticleCrawl,
+      enqueueFeedFetch,
+      enqueueJevProcess,
+      getJob,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+      setProviderCooldown,
+      settleArticleCrawlJob,
+      shouldExtractArticleCrawlInAppMode,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 300_000_000;
+    const sevenDaysLater = now + 7 * 24 * 60 * 60 * 1_000;
+    const sixHoursLater = now + 6 * 60 * 60 * 1_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-cooldown-cap', 'https://cooldown.example/rss', 'Cooldown Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-ai-7d', 'feed-cooldown-cap', 'https://cooldown.example/ai', 'AI 7d 429', 'Summary', '<p>Body</p>', ?, ?, ?),
+        ('art-jev-7d', 'feed-cooldown-cap', 'https://cooldown.example/jev', 'Jev 7d 429', 'Summary', '<p>Body</p>', ?, ?, ?),
+        ('art-crawl-6h', 'feed-cooldown-cap', 'https://cooldown.example/crawl', 'Crawl 6h 429', 'Summary', '<p>Summary</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+    // Mark crawl completed for AI/Jev articles so they are not crawl-gated
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES
+        ('done-crawl-ai', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+        ('done-crawl-jev', 'article_crawl', 'completed', ?, 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-ai-7d', feedId: 'feed-cooldown-cap' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-jev-7d', feedId: 'feed-cooldown-cap' }),
+      now,
+      now,
+    );
+
+    // 1. Upstream 7-day Retry-After on AI and Jev 429s clamps both provider cooldown and job scheduled_at to 1h
+    aiMocks.processArticle.mockRejectedValueOnce(
+      new ProviderHttpError('Upstream 429', 429, sevenDaysLater),
+    );
+    jevMocks.processJevArticle.mockRejectedValueOnce(
+      new ProviderHttpError('Ranking 429', 429, sevenDaysLater),
+    );
+    const aiJob = enqueueAiProcess('art-ai-7d', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+    const jevJob = enqueueJevProcess('art-jev-7d', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+
+    await runDueJobs({ now, maxJobs: 4 });
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getJob(aiJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+    expect(getJob(jevJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+
+    // Direct oversized app_settings & queued AI/Jev schedules self-heal to 1h
+    db.prepare(
+      "UPDATE app_settings SET value = ? WHERE key = 'provider_cooldown_ai_process'",
+    ).run(String(sevenDaysLater));
+    db.prepare('UPDATE jobs SET scheduled_at = ? WHERE id IN (?, ?)').run(
+      sevenDaysLater,
+      aiJob.id,
+      jevJob.id,
+    );
+    setProviderCooldown(JEV_PROCESS_JOB_TYPE, sevenDaysLater, now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    // 2. Publisher 6-hour Retry-After (> 1h MAX_RETRY_DELAY_MS, <= 24h MAX_RETRY_AFTER_MS) is preserved!
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+
+    const feedJob = enqueueFeedFetch('feed-cooldown-cap', { now });
+    db.prepare(
+      'UPDATE jobs SET attempts = 1, scheduled_at = ?, result = ? WHERE id = ?',
+    ).run(
+      sixHoursLater,
+      JSON.stringify({ retryAt: sixHoursLater }),
+      feedJob.id,
+    );
+
+    const crawlJob = enqueueArticleCrawl('art-crawl-6h', {
+      feedId: 'feed-cooldown-cap',
+      now,
+    })!;
+    db.prepare(
+      'UPDATE jobs SET attempts = 1, scheduled_at = ?, result = ? WHERE id = ?',
+    ).run(
+      sixHoursLater,
+      JSON.stringify({ retryAt: sixHoursLater }),
+      crawlJob.id,
+    );
+
+    // getNextQueuedJobAt (clampQueuedJobSchedules) and manual force refresh both preserve 6h publisher Retry-After
+    expect(getNextQueuedJobAt(now)).toBe(sixHoursLater);
+    const manualWake = enqueueFeedFetch('feed-cooldown-cap', {
+      force: true,
+      now: now + 1_000,
+    });
+    expect(manualWake.scheduledAt).toBe(sixHoursLater);
+
+    // Startup reclaim preserves 6h publisher Retry-After on both feed_fetch and article_crawl
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', started_at = ? WHERE id IN (?, ?)",
+    ).run(now + 2_000, feedJob.id, crawlJob.id);
+    reclaimInterruptedProcessingJobs(now + 3_000);
+    expect(getJob(feedJob.id)?.scheduledAt).toBe(sixHoursLater);
+    expect(getJob(crawlJob.id)?.scheduledAt).toBe(sixHoursLater);
+
+    // Lease-expiry recovery preserves 6h publisher Retry-After on both feed_fetch and article_crawl
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 1, started_at = ? WHERE id IN (?, ?)",
+    ).run(now + 4_000, feedJob.id, crawlJob.id);
+    recoverAbandonedJobs(
+      now +
+        4_000 +
+        Math.max(FEED_FETCH_LEASE_MS, ARTICLE_CRAWL_LEASE_MS) +
+        1_000,
+    );
+    expect(getJob(feedJob.id)?.scheduledAt).toBe(sixHoursLater);
+    expect(getJob(crawlJob.id)?.scheduledAt).toBe(sixHoursLater);
+
+    // Synchronous feed resume reconciliation resets attempts = 0 while still honoring 6h publisher Retry-After
+    reconcileResumedFeeds(['feed-cooldown-cap'], { now: now + 10_000 });
+    expect(getJob(feedJob.id)).toMatchObject({
+      attempts: 0,
+      scheduledAt: sixHoursLater,
+    });
+
+    // Publisher article_crawl 6h Retry-After is also preserved in app-mode extraction cooldown
+    db.prepare('DELETE FROM jobs WHERE id = ?').run(crawlJob.id);
+    settleArticleCrawlJob('art-crawl-6h', 'failed', {
+      feedId: 'feed-cooldown-cap',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: sixHoursLater,
+      recordIfMissing: true,
+      now,
+    });
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-crawl-6h', now + 2 * 3_600_000),
+    ).toBe('skip');
+    expect(
+      shouldExtractArticleCrawlInAppMode('art-crawl-6h', sixHoursLater + 1),
+    ).toBe('extract_missing');
+  });
 });

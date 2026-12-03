@@ -11,7 +11,12 @@ import {
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
-import { ProviderHttpError, retryAtFromHeader } from './provider-error';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  parseRetryValue,
+  ProviderHttpError,
+  retryAtFromHeader,
+} from './provider-error';
 import { redactSecrets } from './redact';
 
 const ERROR_BODY_MAX_BYTES = 16 * 1024;
@@ -234,39 +239,6 @@ function hasInlineError(value: unknown): boolean {
   return true;
 }
 
-function parseRetryValue(value: unknown): number | undefined {
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value <= 0) return undefined;
-    const resolved =
-      value >= 1_000_000_000_000
-        ? Math.round(value)
-        : value >= 1_000_000_000
-          ? Math.round(value * 1000)
-          : Date.now() + Math.round(value * 1000);
-    return Number.isSafeInteger(resolved) && resolved > 0
-      ? resolved
-      : undefined;
-  }
-
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    return parseRetryValue(Number(trimmed));
-  }
-  const durationMatch = /^(\d+(?:\.\d+)?)\s*(ms|s|m)$/i.exec(trimmed);
-  if (durationMatch) {
-    const amount = Number(durationMatch[1]);
-    const unit = durationMatch[2].toLowerCase();
-    const multiplier = unit === 'ms' ? 1 : unit === 'm' ? 60_000 : 1000;
-    const resolved = Date.now() + Math.round(amount * multiplier);
-    return Number.isSafeInteger(resolved) && resolved > 0
-      ? resolved
-      : undefined;
-  }
-  return retryAtFromHeader(trimmed);
-}
-
 function getHeaderCaseInsensitive(
   headers: Record<string, unknown>,
   name: string,
@@ -281,6 +253,8 @@ function getHeaderCaseInsensitive(
 function resolveInlineErrorRetryAt(
   rawError: unknown,
   responseHeaders: Headers,
+  now = Date.now(),
+  maxDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
 ): number | undefined {
   const record = isObjectRecord(rawError) ? rawError : undefined;
   const metadata =
@@ -288,7 +262,7 @@ function resolveInlineErrorRetryAt(
   const metaHeaders =
     metadata && isObjectRecord(metadata.headers) ? metadata.headers : undefined;
 
-  const candidates: unknown[] = [
+  const valueCandidates: unknown[] = [
     record?.retryAt,
     record?.retry_at,
     record?.retryAfter,
@@ -301,21 +275,50 @@ function resolveInlineErrorRetryAt(
     metadata?.retry_after,
     metadata?.resetAt,
     metadata?.reset_at,
-    metaHeaders ? getHeaderCaseInsensitive(metaHeaders, 'retry-after') : null,
+  ];
+  for (const candidate of valueCandidates) {
+    const parsed = parseRetryValue(candidate, now, maxDelayMs);
+    if (parsed !== undefined) return parsed;
+  }
+
+  const metaRetryAfter = metaHeaders
+    ? getHeaderCaseInsensitive(metaHeaders, 'retry-after')
+    : undefined;
+  if (typeof metaRetryAfter === 'string') {
+    const parsed = retryAtFromHeader(metaRetryAfter, now, maxDelayMs);
+    if (parsed !== undefined) return parsed;
+  } else if (typeof metaRetryAfter === 'number') {
+    const parsed = retryAtFromHeader(String(metaRetryAfter), now, maxDelayMs);
+    if (parsed !== undefined) return parsed;
+  }
+
+  for (const resetHeader of [
     metaHeaders
       ? getHeaderCaseInsensitive(metaHeaders, 'x-ratelimit-reset')
       : null,
     metaHeaders
       ? getHeaderCaseInsensitive(metaHeaders, 'ratelimit-reset')
       : null,
-    responseHeaders.get('retry-after'),
-    responseHeaders.get('x-ratelimit-reset'),
-  ];
-
-  for (const candidate of candidates) {
-    const parsed = parseRetryValue(candidate);
+  ]) {
+    const parsed = parseRetryValue(resetHeader, now, maxDelayMs);
     if (parsed !== undefined) return parsed;
   }
+
+  const headerRetryAfter = retryAtFromHeader(
+    responseHeaders.get('retry-after'),
+    now,
+    maxDelayMs,
+  );
+  if (headerRetryAfter !== undefined) return headerRetryAfter;
+
+  for (const resetHeader of [
+    responseHeaders.get('x-ratelimit-reset'),
+    responseHeaders.get('ratelimit-reset'),
+  ]) {
+    const parsed = parseRetryValue(resetHeader, now, maxDelayMs);
+    if (parsed !== undefined) return parsed;
+  }
+
   return undefined;
 }
 
@@ -403,9 +406,15 @@ function buildInlineProviderHttpError(
   rawError: unknown,
   responseHeaders: Headers,
   apiKey: string,
+  now = Date.now(),
 ): ProviderHttpError {
   const status = resolveInlineErrorStatus(rawError);
-  const retryAt = resolveInlineErrorRetryAt(rawError, responseHeaders);
+  const retryAt = resolveInlineErrorRetryAt(
+    rawError,
+    responseHeaders,
+    now,
+    DEFAULT_MAX_RETRY_DELAY_MS,
+  );
 
   let rawDetail = '';
   if (typeof rawError === 'string') {
@@ -619,19 +628,37 @@ export function createAiClient(config: AiClientConfig) {
     );
 
     if (!res.ok) {
+      const now = Date.now();
       const rawError = await readResponseText(res, ERROR_BODY_MAX_BYTES).catch(
         () => '',
       );
+      let envelopeError: unknown;
+      try {
+        const parsedError = JSON.parse(rawError) as unknown;
+        if (isObjectRecord(parsedError) && hasInlineError(parsedError.error)) {
+          envelopeError = parsedError.error;
+        }
+      } catch {
+        // Non-JSON upstream error body.
+      }
+      const retryAt =
+        retryAtFromHeader(
+          res.headers.get('retry-after'),
+          now,
+          DEFAULT_MAX_RETRY_DELAY_MS,
+        ) ??
+        resolveInlineErrorRetryAt(
+          envelopeError,
+          res.headers,
+          now,
+          DEFAULT_MAX_RETRY_DELAY_MS,
+        );
       const detail = redactSecrets(
         rawError.slice(0, 300).replace(/\s+/g, ' '),
         [apiKey],
       );
       const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-      throw new ProviderHttpError(
-        message,
-        res.status,
-        retryAtFromHeader(res.headers.get('retry-after')),
-      );
+      throw new ProviderHttpError(message, res.status, retryAt);
     }
 
     const rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);

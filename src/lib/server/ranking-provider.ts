@@ -39,8 +39,10 @@ export function getRankingProvider(db = getDb()): RankingProvider {
   return getRankingProviderSnapshot(db).provider;
 }
 
-export function advanceRankingProviderRevision(now = Date.now()): number {
-  const db = getDb();
+export function advanceRankingProviderRevision(
+  now = Date.now(),
+  db = getDb(),
+): number {
   db.prepare(
     `INSERT INTO app_settings (key, value, updated_at)
      VALUES (?, '1', ?)
@@ -48,5 +50,5 @@ export function advanceRankingProviderRevision(now = Date.now()): number {
        value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
        updated_at = excluded.updated_at`,
   ).run(RANKING_PROVIDER_REVISION_SETTING, now);
-  return getRankingProviderSnapshot().revision;
+  return getRankingProviderSnapshot(db).revision;
 }

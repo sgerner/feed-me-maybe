@@ -1,6 +1,6 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -40,6 +40,10 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      failureReason?: archiveModule.PublisherFetchFailure['reason'];
     };
 
 export type ArticleCrawlRow = {
@@ -124,7 +128,7 @@ export async function fetchArticlePublisherContent(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
+  const extracted = await archiveModule.fetchPublisherArticle(
     targetUrl,
     proxyBaseUrl,
     cssSelector,
@@ -139,6 +143,7 @@ export function updateArticleExtractedContent(
     imageUrl?: string | null;
     now?: number;
     clearJev?: boolean;
+    clearAiJobs?: boolean;
     expectedContent?: string | null;
     resetAiMetadata?: boolean;
   },
@@ -196,6 +201,18 @@ export function updateArticleExtractedContent(
     ).run(articleId);
   }
 
+  if (options.clearAiJobs || options.resetAiMetadata) {
+    db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = 'ai_process'
+          AND status IN ('completed', 'failed')
+          AND json_valid(payload) = 1
+          AND json_extract(payload, '$.articleId') = ?
+      `,
+    ).run(articleId);
+  }
+
   if (options.resetAiMetadata) {
     db.prepare(
       `
@@ -226,7 +243,7 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
-    now?: number;
+    now?: number | (() => number);
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
@@ -247,21 +264,41 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
-  const extracted = await fetchArticlePublisherContent(initial);
+  const runPublisherFetch = () => fetchArticlePublisherContent(initial);
+  const { value: extracted, failure } =
+    'withPublisherFetchDiagnostics' in archiveModule &&
+    typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+      ? await archiveModule.withPublisherFetchDiagnostics(runPublisherFetch, {
+          now: options.now,
+        })
+      : {
+          value: await runPublisherFetch(),
+          failure: undefined,
+        };
   if (!extracted) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: failure?.error || 'Failed to extract full text from publisher',
+      retryable: failure?.retryable ?? false,
+      ...(failure?.httpStatus !== undefined
+        ? { httpStatus: failure.httpStatus }
+        : {}),
+      ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+      ...(failure?.reason ? { failureReason: failure.reason } : {}),
     };
   }
 
   const extractedPlainLength = stripHtml(extracted.content).length;
   const queueAi = isAiProcessingConfigured();
-  const commitNow = options.now ?? Date.now();
+  const commitNow =
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
 
   const txResult = db
     .transaction(() => {
@@ -285,6 +322,12 @@ export async function crawlAndSaveArticleFullText(
         fresh.summary,
       );
       if (extractedPlainLength <= previousLength) {
+        const isVisible =
+          Boolean(fresh.feed_enabled) &&
+          fresh.cleared_at == null &&
+          !fresh.hidden &&
+          !fresh.rejected &&
+          !fresh.thumbs_down;
         return {
           outcome: {
             status: 'unchanged',
@@ -294,7 +337,7 @@ export async function crawlAndSaveArticleFullText(
             extractedLength: extractedPlainLength,
             previousLength,
           } satisfies ArticleCrawlOutcome,
-          shouldQueueScoring: false,
+          shouldQueueScoring: isVisible,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -310,6 +353,7 @@ export async function crawlAndSaveArticleFullText(
           imageUrl: extracted.imageUrl,
           now: commitNow,
           clearJev: true,
+          clearAiJobs: true,
           resetAiMetadata: queueAi,
         },
         db,
@@ -364,6 +408,54 @@ export async function crawlAndSaveArticleFullText(
       enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     } else {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
+    }
+  } else if (
+    txResult.outcome.status === 'unchanged' &&
+    txResult.shouldQueueScoring
+  ) {
+    if (
+      queueAi &&
+      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
+    ) {
+      const alreadySettledAi = db
+        .prepare(
+          `SELECT 1
+           FROM articles a
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id = ?
+             AND (
+               am.analysis_status IN ('ready', 'failed', 'skipped')
+               OR EXISTS (
+                 SELECT 1 FROM jobs ai_done
+                 WHERE ai_done.type = 'ai_process'
+                   AND ai_done.status IN ('completed', 'failed')
+                   AND CASE WHEN json_valid(ai_done.payload) = 1
+                            THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                   AND COALESCE(
+                     CASE WHEN json_valid(ai_done.result) = 1
+                          THEN json_extract(ai_done.result, '$.skipped') END,
+                     0
+                   ) != 1
+               )
+             )`,
+        )
+        .get(articleId);
+      if (!alreadySettledAi) {
+        enqueueAiProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      }
+    } else {
+      const unscored = db
+        .prepare('SELECT 1 FROM articles WHERE id = ? AND jev_score IS NULL')
+        .get(articleId);
+      if (unscored) {
+        enqueueJevProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      }
     }
   }
 
