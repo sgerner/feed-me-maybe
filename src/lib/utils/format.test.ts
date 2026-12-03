@@ -11,6 +11,7 @@ import {
   formatContent,
   normalizeFragmentHref,
   normalizeUserContentId,
+  parseSrcsetCandidates,
   renderContent,
   resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
@@ -122,6 +123,77 @@ describe('formatContent', () => {
     expect(html).not.toContain('href="#user-content-col-name" target="_blank"');
     expect(html).toContain('aria-label="Revenue chart"');
     expect(html).toContain('aria-label="https://example.com/raw"');
+    expect(html).toContain(
+      '<a href="https://example.com/chart" target="_blank" rel="noopener noreferrer" aria-label="Revenue chart" data-image-link="true">',
+    );
+    expect(html).toContain(
+      '<a href="https://example.com/raw" target="_blank" rel="noopener noreferrer" aria-label="https://example.com/raw" data-image-link="true">',
+    );
+  });
+
+  it('parses srcset candidates consistently and marks only standalone web image anchors with data-image-link', () => {
+    const candidates = parseSrcsetCandidates(
+      'javascript:alert(1) 1x, /img/small.webp 400w,//cdn.example.com/large.webp 1200w, data:image/gif;base64,AAAA 2x, /img/retina.webp 2x',
+      (raw) => {
+        if (!raw) return undefined;
+        if (raw.startsWith('//')) return `https:${raw}`;
+        try {
+          return new URL(raw, 'https://example.com/posts/1').href;
+        } catch {
+          return raw;
+        }
+      },
+    );
+
+    expect(candidates).toEqual([
+      {
+        url: 'https://example.com/img/small.webp',
+        descriptor: '400w',
+        width: 400,
+      },
+      {
+        url: 'https://cdn.example.com/large.webp',
+        descriptor: '1200w',
+        width: 1200,
+      },
+      {
+        url: 'https://example.com/img/retina.webp',
+        descriptor: '2x',
+        density: 2,
+      },
+    ]);
+
+    const mixedHtml = [
+      '<a href="https://example.com/full.jpg" aria-label="Author label"><picture><source srcset="/img/pic.webp 800w" type="image/webp"><img src="/img/pic.jpg" alt="Pic"></picture></a>',
+      '<a href="https://example.com/article" data-image-link="true"><img src="/img/icon.png" alt=""> Read article</a>',
+      '<a href="#section-1"><img src="/img/jump.png" alt="Jump"></a>',
+      '<a href="mailto:test@example.com"><img src="/img/mail.png" alt="Email"></a>',
+      '<a href="https://example.com/broken"><img src="javascript:alert(1)" alt="Broken"></a>',
+      '<a href="https://example.com/text" data-image-link="true">Plain link</a>',
+    ].join('');
+
+    const once = sanitizeHtml(mixedHtml, 'https://example.com/blog/');
+    const twice = renderContent(once, 'https://example.com/blog/');
+
+    expect(once).toBe(twice);
+    expect(once).toContain(
+      '<a href="https://example.com/full.jpg" aria-label="Author label" target="_blank" rel="noopener noreferrer" data-image-link="true">',
+    );
+    expect(once).not.toContain(
+      'href="https://example.com/article" target="_blank" rel="noopener noreferrer" data-image-link',
+    );
+    expect(once).not.toContain(
+      'href="#user-content-section-1" aria-label="Jump" data-image-link',
+    );
+    expect(once).not.toContain(
+      'mailto:test@example.com" target="_blank" rel="noopener noreferrer" aria-label="Email" data-image-link',
+    );
+    expect(once).not.toContain(
+      'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" aria-label="Broken" data-image-link',
+    );
+    expect(once).toContain(
+      '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer">Plain link</a>',
+    );
   });
 
   it('prefixes safe footnote IDs idempotently across elements and rewrites #fragment links without target="_blank"', () => {
