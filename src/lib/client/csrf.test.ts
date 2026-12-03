@@ -89,5 +89,35 @@ describe('fetchWithCsrf', () => {
     });
     expect(unchanged.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Clones Request inputs so body and headers survive a single 403 retry
+    fetchMock.mockReset();
+    doc.cookie = 'feed-me-maybe-csrf=old-req-token';
+    fetchMock
+      .mockImplementationOnce(async (reqInput) => {
+        if (reqInput instanceof Request) {
+          await reqInput.text();
+        }
+        doc.cookie = 'feed-me-maybe-csrf=new-req-token';
+        return new Response('CSRF mismatch', { status: 403 });
+      })
+      .mockImplementationOnce(async (reqInput, reqInit) => {
+        const retriedBody =
+          reqInput instanceof Request ? await reqInput.text() : '';
+        expect(retriedBody).toBe('{"action":"save"}');
+        const headers = new Headers(reqInit?.headers);
+        expect(headers.get('x-custom')).toBe('keep-me');
+        expect(headers.get('x-csrf-token')).toBe('new-req-token');
+        return new Response('ok', { status: 200 });
+      });
+
+    const req = new Request('http://localhost/api/article-state', {
+      method: 'POST',
+      headers: { 'X-Custom': 'keep-me' },
+      body: '{"action":"save"}',
+    });
+    const reqRes = await fetchWithCsrf(req);
+    expect(reqRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

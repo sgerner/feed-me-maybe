@@ -908,6 +908,9 @@
     if (dedupeGroupForType(incoming) === dedupeGroupForType(prior)) {
       return true;
     }
+    if (incoming === 'open') {
+      return prior === 'read' || prior === 'unread';
+    }
     if (incoming === 'boost') {
       return (
         prior === 'hide' ||
@@ -955,6 +958,15 @@
       article.hidden = true;
     }
     article.updatedAt = Date.now();
+  }
+
+  /**
+   * @param {string} prefix
+   * @returns {string}
+   */
+  function createId(prefix) {
+    const uuid = globalThis.crypto?.randomUUID?.();
+    return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
   }
 
   /**
@@ -1007,11 +1019,10 @@
               ...existing.map((item) => Number(item.sequence) || 0),
             ) + 1;
           const now = Date.now();
-          const rand = Math.random().toString(36).slice(2);
           /** @type {OfflineMutation} */
           const mutation = {
-            id: `offline-mutation-${now}-${rand}`,
-            idempotencyKey: `offline-idempotency-${now}-${rand}`,
+            id: createId('offline-mutation'),
+            idempotencyKey: createId('offline-idempotency'),
             scope,
             articleId: article.id,
             type,

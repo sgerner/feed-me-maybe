@@ -191,5 +191,27 @@ describe('interaction API freshness context', () => {
     );
     expect(duplicate.status).toBe(200);
     expect(recordInteractionMock).not.toHaveBeenCalled();
+
+    applyArticleStateMock.mockClear();
+    recordInteractionMock.mockClear();
+    applyArticleStateMock.mockReturnValueOnce({
+      updatedCount: 1,
+      idempotent: false,
+    } as unknown as { updatedCount: number });
+    const onlineOpen = await post(
+      { articleId: 'article-open-2', type: 'open' },
+      'session-1',
+      { 'Idempotency-Key': 'tab-open-key-1' },
+    );
+    expect(onlineOpen.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-open-2'],
+      action: 'read',
+      idempotencyKey: 'open:tab-open-key-1',
+    });
+    expect(recordInteractionMock).toHaveBeenCalledWith(
+      'article-open-2',
+      'open',
+    );
   });
 });

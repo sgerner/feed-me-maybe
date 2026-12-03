@@ -44,6 +44,9 @@ export function supersedesMutationType(
   if (mutationDedupeKey('', incoming) === mutationDedupeKey('', prior)) {
     return true;
   }
+  if (incoming === 'open') {
+    return prior === 'read' || prior === 'unread';
+  }
   if (incoming === 'boost') {
     return (
       prior === 'hide' ||

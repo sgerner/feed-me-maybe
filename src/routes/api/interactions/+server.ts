@@ -104,11 +104,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       : Number(request.headers.get('x-offline-queued-at') || NaN);
   const queuedAt =
     Number.isFinite(rawQueuedAt) && rawQueuedAt > 0 ? rawQueuedAt : undefined;
+  const rawIdempotencyKey =
+    request.headers.get('idempotency-key') ??
+    request.headers.get('x-idempotency-key') ??
+    (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null);
+  const onlineOpenIdempotencyKey =
+    type === 'open' &&
+    typeof rawIdempotencyKey === 'string' &&
+    rawIdempotencyKey.trim().length > 0 &&
+    rawIdempotencyKey.trim().length <= 180
+      ? `open:${rawIdempotencyKey.trim()}`
+      : undefined;
 
   // The service worker replays mutations through this compatibility endpoint
   // so older clients and the installed PWA share one queue contract. Route
-  // those requests through the versioned state API for exactly-once behavior.
-  if (hasOfflineProtocol && offlineKey) {
+  // those requests (plus idempotent online `open` intents) through the
+  // versioned state API for exactly-once behavior.
+  if ((hasOfflineProtocol && offlineKey) || onlineOpenIdempotencyKey) {
     const actions: Partial<Record<string, ArticleStateAction>> = {
       open: 'read',
       read: 'read',
@@ -130,12 +142,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         { status: 400 },
       );
     }
+    const resolvedIdempotencyKey =
+      hasOfflineProtocol && offlineKey
+        ? `offline:${offlineKey}`
+        : onlineOpenIdempotencyKey!;
     try {
       const result = applyArticleState({
         articleIds: [articleId],
         action,
-        idempotencyKey: `offline:${offlineKey}`,
-        ...(queuedAt !== undefined ? { queuedAt } : {}),
+        idempotencyKey: resolvedIdempotencyKey,
+        ...(hasOfflineProtocol && queuedAt !== undefined ? { queuedAt } : {}),
         ...(type === 'thumbs_down' || type === 'thumbs_up' || type === 'boost'
           ? visibleArticleIds.length
             ? { visibleArticleIds }

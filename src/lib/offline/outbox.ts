@@ -272,6 +272,12 @@ export function requeueBlockedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
 ): OfflineMutation[] {
+  const conflictQueuedAt = Math.max(
+    now,
+    ...mutations
+      .filter((mutation) => mutation.state === 'conflict')
+      .map((mutation) => mutation.queuedAt + 1),
+  );
   return mutations.map((mutation) =>
     mutation.state === 'blocked' || mutation.state === 'conflict'
       ? {
@@ -279,7 +285,7 @@ export function requeueBlockedMutations(
           ...(mutation.state === 'conflict'
             ? {
                 idempotencyKey: createId('offline-idempotency'),
-                queuedAt: now,
+                queuedAt: conflictQueuedAt,
               }
             : {}),
           attempts: 0,
@@ -693,13 +699,23 @@ export async function retryBlockedOfflineMutations(
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
   const now = options.now ?? Date.now();
-  const mutations = await getOfflineMutations(scope);
-  const blocked = mutations.filter(
-    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
-  );
-  const requeued = requeueBlockedMutations(blocked, now);
-  await putRecords('outbox', requeued);
-  return replayOfflineMutations(scope, { ...options, now });
+  return withOutboxLock(scope, async () => {
+    const mutations = await getOfflineMutations(scope);
+    const blocked = mutations.filter(
+      (mutation) =>
+        mutation.state === 'blocked' || mutation.state === 'conflict',
+    );
+    const requeued = requeueBlockedMutations(blocked, now);
+    await putRecords('outbox', requeued);
+    for (const mutation of requeued) {
+      await applyMutationToCachedArticle(
+        scope,
+        mutation.articleId,
+        mutation.type,
+      );
+    }
+    return replayScopedMutations(scope, { ...options, now });
+  });
 }
 
 export async function getOfflineSyncStatus(

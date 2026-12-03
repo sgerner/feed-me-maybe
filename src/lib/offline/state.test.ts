@@ -101,5 +101,9 @@ describe('offline article visibility', () => {
     expect(supersedesMutationType('restore', 'boost')).toBe(false);
     expect(supersedesMutationType('save', 'unsave')).toBe(true);
     expect(supersedesMutationType('save', 'read')).toBe(false);
+    expect(supersedesMutationType('open', 'read')).toBe(true);
+    expect(supersedesMutationType('open', 'unread')).toBe(true);
+    expect(supersedesMutationType('unread', 'open')).toBe(false);
+    expect(supersedesMutationType('restore', 'open')).toBe(false);
   });
 });
