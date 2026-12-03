@@ -12,7 +12,10 @@ import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
-import { canProcessAiForExistingArticle } from '#lib/server/feed/job-queue.ts';
+import {
+  isArticleEligibleForAiEnrichment,
+  settlePendingAiMetadataAsSkipped,
+} from './eligibility';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
 import { redactSecrets } from './redact';
@@ -52,7 +55,7 @@ function shouldSkipArticleAnalysis(
   if (!article.hidden) {
     return false;
   }
-  return !canProcessAiForExistingArticle(articleId);
+  return !isArticleEligibleForAiEnrichment(articleId);
 }
 
 type CachedAiMetadataRow = {
@@ -270,6 +273,10 @@ export async function processArticle(
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
   if (!article || shouldSkipArticleAnalysis(articleId, article)) {
+    settlePendingAiMetadataAsSkipped(
+      [articleId],
+      'Skipped because article is hidden or inactive',
+    );
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -352,8 +359,14 @@ export async function processArticle(
       if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(articleId, current))
+      if (!current || shouldSkipArticleAnalysis(articleId, current)) {
+        settlePendingAiMetadataAsSkipped(
+          [articleId],
+          'Skipped because article became hidden or inactive',
+          { db },
+        );
         return false;
+      }
       if (
         current.content !== article.content ||
         current.summary !== article.summary

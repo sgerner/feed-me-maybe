@@ -1,0 +1,306 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+describe('articles/[id]/+page.server archive mode', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-article-archive-load-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('serves stored upgraded full text right away in archive mode with zero external archive requests', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-arch-1', 'https://example.com/rss', 'Archive Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-upgraded-archive',
+      'feed-arch-1',
+      'https://example.com/upgraded-story',
+      'Upgraded Story',
+      'Short feed summary.',
+      '<p>Short feed summary.</p><p>Substantial already-upgraded full article body stored locally in SQLite so archive navigation is instantaneous.</p>',
+      now,
+      now,
+      now,
+    );
+
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    const loaded = (await load({
+      params: { id: 'art-upgraded-archive' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-upgraded-archive?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).not.toHaveBeenCalled();
+    expect(loaded.archiveFailed).toBe(false);
+    expect(loaded.article.content).toContain(
+      'Substantial already-upgraded full article body stored locally',
+    );
+  });
+
+  it('fetches archive mirrors for summary-only articles, settles queued crawl jobs, and skips mirrors on revisit', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-arch-2',
+      'https://example.com/rss-2',
+      'Archive Feed 2',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-summary-only',
+      'feed-arch-2',
+      'https://example.com/summary-story',
+      'Summary Story',
+      'Brief teaser from RSS feed.',
+      '<p>Brief teaser from RSS feed.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('queued-crawl-arch', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-summary-only',
+        feedId: 'feed-arch-2',
+      }),
+      now,
+    );
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl:
+          'https://archive.is/newest/https://example.com/summary-story',
+        title: 'Summary Story',
+        content:
+          '<p>Complete archived article body retrieved from mirror with full paragraphs and details exceeding the feed summary.</p>',
+        imageUrl: 'https://example.com/archive-hero.jpg',
+      });
+
+    const firstVisit = (await load({
+      params: { id: 'art-summary-only' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-summary-only?mode=archive'),
+    } as never)) as {
+      article: { content: string; image_url: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(firstVisit.archiveFailed).toBe(false);
+    expect(firstVisit.article.content).toContain(
+      'Complete archived article body retrieved from mirror',
+    );
+    expect(firstVisit.article.image_url).toBe(
+      'https://example.com/archive-hero.jpg',
+    );
+    expect(
+      db
+        .prepare("SELECT status FROM jobs WHERE id = 'queued-crawl-arch'")
+        .get(),
+    ).toEqual({ status: 'completed' });
+
+    archiveSpy.mockClear();
+
+    const secondVisit = (await load({
+      params: { id: 'art-summary-only' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-summary-only?mode=archive'),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).not.toHaveBeenCalled();
+    expect(secondVisit.archiveFailed).toBe(false);
+    expect(secondVisit.article.content).toContain(
+      'Complete archived article body retrieved from mirror',
+    );
+  });
+
+  it('still queries archive mirrors when stored content is garbage error text', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-arch-3',
+      'https://example.com/rss-3',
+      'Archive Feed 3',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-garbage-stored',
+      'feed-arch-3',
+      'https://example.com/garbage-story',
+      'Garbage Story',
+      'Short summary',
+      '<p>Target URL returned error 404: Page not found on this server</p>',
+      now,
+      now,
+      now,
+    );
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl:
+          'https://web.archive.org/web/2026/https://example.com/garbage-story',
+        title: 'Garbage Story',
+        content:
+          '<p>Recovered valid archived body from Wayback Machine with complete narrative paragraphs.</p>',
+      });
+
+    const loaded = (await load({
+      params: { id: 'art-garbage-stored' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-garbage-stored?mode=archive'),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(loaded.archiveFailed).toBe(false);
+    expect(loaded.article.content).toContain('Recovered valid archived body');
+  });
+
+  it('forwards feed css_selector to fetchArchivedArticle and still fetches mirrors when >500-char content has summary provenance', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const longSummary =
+      'This RSS feed entry includes a lengthy multi-sentence teaser paragraph exceeding five hundred characters while still representing only a summary stub rather than the full publisher article body. '.repeat(
+        4,
+      );
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-arch-css',
+      'https://example.com/rss-css',
+      'Archive CSS Feed',
+      '.entry-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-long-summary-arch',
+      'feed-arch-css',
+      'https://example.com/long-summary-story',
+      'Long Summary Story',
+      longSummary,
+      `<p>${longSummary}</p>`,
+      now,
+      now,
+      now,
+    );
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl:
+          'https://archive.is/newest/https://example.com/long-summary-story',
+        title: 'Long Summary Story',
+        content: `<p>${longSummary}</p><p>${'Complete archived article continuation with deep technical analysis. '.repeat(10)}</p>`,
+      });
+
+    const firstVisit = (await load({
+      params: { id: 'art-long-summary-arch' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-long-summary-arch?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledWith(
+      'https://example.com/long-summary-story',
+      'Long Summary Story',
+      undefined,
+      '.entry-body',
+    );
+    expect(firstVisit.archiveFailed).toBe(false);
+    expect(firstVisit.article.content).toContain(
+      'Complete archived article continuation',
+    );
+
+    archiveSpy.mockClear();
+    const revisit = (await load({
+      params: { id: 'art-long-summary-arch' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-long-summary-arch?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveSpy).not.toHaveBeenCalled();
+    expect(revisit.archiveFailed).toBe(false);
+  });
+});

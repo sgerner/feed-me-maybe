@@ -1,5 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligible } from '#lib/server/ai/eligibility.ts';
+import { recoverIncompleteAiEnrichment } from '#lib/server/feed/job-queue.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
@@ -316,14 +319,28 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
-        return { skipped: false as const };
+        if (type === 'hide' || type === 'thumbs_down') {
+          settlePendingAiMetadataIfIneligible(
+            articleId,
+            type === 'thumbs_down'
+              ? 'Skipped because article was disliked'
+              : 'Skipped because article was hidden',
+            { now, db },
+          );
+          return { skipped: false as const, recoveredAi: 0 };
+        }
+        const recoveredAi = recoverIncompleteAiEnrichment([articleId], {
+          now,
+          db,
+        });
+        return { skipped: false as const, recoveredAi };
       }
 
       if (type === 'open' && !firstOpen) {
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
-        return { skipped: false as const };
+        return { skipped: false as const, recoveredAi: 0 };
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
@@ -359,11 +376,27 @@ export function recordInteraction(
       } else {
         updateHeuristicScore(articleId);
       }
-      return { skipped: false as const };
+
+      if (type === 'unsave') {
+        settlePendingAiMetadataIfIneligible(
+          articleId,
+          'Skipped because article is hidden',
+          { now, db },
+        );
+      }
+      const recoveredAi =
+        type === 'unhide'
+          ? recoverIncompleteAiEnrichment([articleId], { now, db })
+          : 0;
+      return { skipped: false as const, recoveredAi };
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (outcome.skipped) return;
+  if (outcome.recoveredAi > 0) {
+    wakePoller();
+  }
+  if (!pendingWebhook) return;
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;

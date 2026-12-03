@@ -6,16 +6,23 @@ import {
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  commitArticleContentUpgrade,
+  applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  getStoredPlainTextLength,
 } from '#lib/server/feed/article-crawl.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
+  doesCrawlPayloadMatchSettings,
+  normalizeCrawlSettings,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
-import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
@@ -37,9 +44,21 @@ function refreshArticleUpgradeState(
         WHERE a.id = ?
       `,
     )
-    .get(articleId) as Record<string, unknown> | undefined;
+    .get(articleId) as
+    | {
+        heuristic_score: number | null;
+        jev_score: number | null;
+        combined_score: number | null;
+        updated_at: number | null;
+        ai_summary: string | null;
+      }
+    | undefined;
   if (refreshed) {
-    Object.assign(article, refreshed);
+    article.heuristic_score = refreshed.heuristic_score;
+    article.jev_score = refreshed.jev_score;
+    article.combined_score = refreshed.combined_score;
+    article.updated_at = refreshed.updated_at;
+    article.ai_summary = refreshed.ai_summary ?? null;
   }
 }
 
@@ -57,44 +76,112 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
+function isStoredGarbageContent(value: unknown): boolean {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  try {
+    return (
+      typeof archiveModule.isGarbageContent === 'function' &&
+      archiveModule.isGarbageContent(value)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasStoredFullText(article: Record<string, unknown>): boolean {
+  const contentHtml =
+    typeof article.content === 'string' ? article.content : '';
+  const contentText = stripHtmlToText(contentHtml);
+  if (!contentText || isStoredGarbageContent(contentHtml)) {
+    return false;
+  }
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: typeof article.summary === 'string' ? article.summary : null,
+    content: contentHtml,
+  });
+  return origin === 'crawled' || origin === 'full';
+}
+
 function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
 ): boolean {
+  const contentHtml =
+    typeof article.content === 'string' ? article.content : '';
+  const contentText = stripHtmlToText(contentHtml);
+  const garbageContent = isStoredGarbageContent(contentHtml);
+
+  if (article.saved && contentText.length > 0 && !garbageContent) {
+    return false;
+  }
+
   const existingJobs = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, payload FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
+        ORDER BY COALESCE(completed_at, started_at, created_at) DESC, rowid DESC
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    payload: string;
+  }>;
 
+  if (existingJobs.some((job) => job.status === 'processing')) {
+    return false;
+  }
   if (existingJobs.some((job) => job.status === 'queued')) {
     return true;
   }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
-  ) {
-    return false;
+
+  const currentSettings = normalizeCrawlSettings({
+    cssSelector:
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector
+        : null,
+    useProxy: Boolean(article.feed_use_proxy),
+  });
+
+  const latestSettled = existingJobs.find(
+    (job) => job.status === 'completed' || job.status === 'failed',
+  );
+  if (latestSettled && !garbageContent) {
+    if (doesCrawlPayloadMatchSettings(latestSettled.payload, currentSettings)) {
+      return false;
+    }
+    if (!article.feed_fetch_full_text) {
+      return false;
+    }
+    const origin = resolveArticleBodyOrigin({
+      bodyOrigin: article.body_origin,
+      summary: typeof article.summary === 'string' ? article.summary : null,
+      content: contentHtml,
+    });
+    if (latestSettled.status === 'failed' || origin !== 'crawled') {
+      return true;
+    }
+    return Boolean(currentSettings.cssSelector);
   }
 
   if (!article.feed_fetch_full_text) {
     return false;
   }
 
-  const contentLength = stripHtmlToText(article.content).length;
-  const summaryLength = stripHtmlToText(article.summary).length;
-  return contentLength <= summaryLength;
+  if (!contentText || garbageContent) {
+    return true;
+  }
+
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: typeof article.summary === 'string' ? article.summary : null,
+    content: contentHtml,
+  });
+  return shouldCrawlArticleBody(origin, currentSettings.cssSelector);
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -173,6 +260,13 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         {
           feedId: String(article.feed_id || ''),
           recordIfMissing: true,
+          settings: {
+            cssSelector:
+              typeof article.feed_css_selector === 'string'
+                ? article.feed_css_selector
+                : null,
+            useProxy: Boolean(article.feed_use_proxy),
+          },
           result: {
             upgraded: outcome.upgraded,
             status: outcome.status,
@@ -186,6 +280,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     }
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      if ('body_origin' in article) {
+        article.body_origin = 'crawled';
+      }
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -195,58 +292,97 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   let archiveFailed = false;
-  if (url.searchParams.get('mode') === 'archive') {
-    const cssSelector =
-      typeof article.feed_css_selector === 'string'
-        ? article.feed_css_selector.trim() || undefined
-        : undefined;
-    const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
-      String(article.title || 'Archived Article'),
-      article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-      ...(cssSelector ? [cssSelector] : []),
-    );
-
-    if (archived && archived.content && !isGarbageContent(archived.content)) {
-      const existingLength = Math.max(
-        stripHtmlToText(article.content).length,
-        stripHtmlToText(article.summary).length,
+  if (effectiveMode === 'archive') {
+    if (!hasStoredFullText(article)) {
+      const cssSelector =
+        typeof article.feed_css_selector === 'string'
+          ? article.feed_css_selector.trim() || undefined
+          : undefined;
+      const crawlSettings = {
+        cssSelector: cssSelector ?? null,
+        useProxy: Boolean(article.feed_use_proxy),
+      };
+      const archived = await archiveModule.fetchArchivedArticle(
+        String(article.external_url || article.url || ''),
+        String(article.title || 'Archived Article'),
+        article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
+        ...(cssSelector ? [cssSelector] : []),
       );
-      const archivedLength = stripHtmlToText(archived.content).length;
-      article.archive_url = archived.archiveUrl;
-      article.image_url = archived.imageUrl || article.image_url;
 
-      if (archivedLength >= existingLength || !existingLength) {
-        article.title = archived.title || article.title;
-        article.content = archived.content;
-        const commitOutcome = commitArticleContentUpgrade(params.id, {
-          content: archived.content,
-          imageUrl: archived.imageUrl ?? null,
-          interactive: true,
-          source: 'archive',
-          settleCrawl: true,
-          allowFootnoteIdRestore: true,
-        });
-        if (commitOutcome.upgraded) {
-          refreshArticleUpgradeState(db, article, params.id);
+      if (
+        archived &&
+        archived.content &&
+        !isStoredGarbageContent(archived.content)
+      ) {
+        const existingLength = getStoredPlainTextLength(
+          typeof article.content === 'string' ? article.content : null,
+          typeof article.summary === 'string' ? article.summary : null,
+        );
+        const archivedLength = stripHtmlToText(archived.content).length;
+        article.archive_url = archived.archiveUrl;
+        article.image_url = archived.imageUrl || article.image_url;
+
+        if (archivedLength >= existingLength || !existingLength) {
+          article.title = archived.title || article.title;
+          const commitOutcome = applyArticleContentUpgrade(params.id, {
+            content: archived.content,
+            imageUrl: archived.imageUrl ?? null,
+            interactive: true,
+            source: 'archive',
+            settleCrawl: true,
+            recordCrawlIfMissing: true,
+            allowFootnoteIdRepair: true,
+          });
+          article.content = commitOutcome.upgraded
+            ? commitOutcome.content
+            : archived.content;
+          if ('body_origin' in article) {
+            article.body_origin = 'crawled';
+          }
+          if (commitOutcome.upgraded) {
+            refreshArticleUpgradeState(db, article, params.id);
+          } else {
+            settleArticleCrawlJob(params.id, 'completed', {
+              feedId: String(article.feed_id || ''),
+              recordIfMissing: true,
+              settings: crawlSettings,
+              result: {
+                upgraded: false,
+                status: commitOutcome.status,
+                source: 'archive',
+              },
+            });
+          }
+          if (commitOutcome.queuedWork) {
+            wakePoller();
+          }
         } else {
+          archiveFailed = true;
           settleArticleCrawlJob(params.id, 'completed', {
             feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            settings: crawlSettings,
             result: {
               upgraded: false,
-              status: commitOutcome.status,
+              status: 'unchanged',
               source: 'archive',
             },
           });
         }
-        if (commitOutcome.queuedWork) {
-          wakePoller();
-        }
       } else {
         archiveFailed = true;
+        settleArticleCrawlJob(params.id, 'failed', {
+          feedId: String(article.feed_id || ''),
+          recordIfMissing: true,
+          settings: crawlSettings,
+          errorMessage: 'Archive snapshot unavailable or unreadable',
+          result: {
+            upgraded: false,
+            status: 'failed',
+            source: 'archive',
+          },
+        });
       }
-    } else {
-      archiveFailed = true;
     }
   }
 

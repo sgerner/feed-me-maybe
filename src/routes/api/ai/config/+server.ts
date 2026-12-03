@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
+import { AI_ELIGIBLE_VISIBILITY_SQL } from '#lib/server/ai/eligibility.ts';
 import {
   enqueueAiBackfill,
   enqueueAiProcess,
@@ -111,12 +112,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            FROM article_ai_metadata am
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('failed', 'skipped')
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+           WHERE ${AI_ELIGIBLE_VISIBILITY_SQL}
+             AND (
+               am.analysis_status IN ('failed', 'skipped')
+               OR (
+                 am.analysis_status = 'pending'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM jobs ai
+                   WHERE ai.type = 'ai_process'
+                     AND ai.status IN ('queued', 'processing')
+                     AND CASE WHEN json_valid(ai.payload) = 1
+                              THEN json_extract(ai.payload, '$.articleId') END = +a.id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM jobs crawl
+                   WHERE crawl.type = 'article_crawl'
+                     AND crawl.status IN ('queued', 'processing')
+                     AND CASE WHEN json_valid(crawl.payload) = 1
+                              THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+                 )
+               )
+             )
            UNION
            SELECT a.id AS article_id, a.feed_id,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
@@ -126,12 +142,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              THEN json_extract(j.payload, '$.articleId')
            END
            JOIN feeds f ON f.id = a.feed_id
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE j.type = 'ai_process' AND j.status = 'failed'
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+             AND ${AI_ELIGIBLE_VISIBILITY_SQL}
+             AND (am.analysis_status IS NULL OR am.analysis_status != 'ready')
          )
          GROUP BY article_id, feed_id
          ORDER BY MAX(failed_at) DESC

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { recoverIncompleteAiEnrichment } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -1331,6 +1333,35 @@ export function applyArticleState(
         }
       }
     }
+
+    const mutatedArticleIds = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (mutatedArticleIds.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(
+        mutatedArticleIds,
+        input.action === 'reject'
+          ? 'Skipped because article was disliked'
+          : 'Skipped because article was hidden',
+        { now, db },
+      );
+      const recoveryCandidateIds = output
+        .filter(
+          (change) =>
+            change.changed &&
+            !change.after.rejected &&
+            !change.after.thumbsDown &&
+            (!change.after.hidden || change.after.saved),
+        )
+        .map((change) => change.articleId);
+      if (recoveryCandidateIds.length > 0) {
+        const recovered = recoverIncompleteAiEnrichment(recoveryCandidateIds, {
+          now,
+          db,
+        });
+        shouldWakePoller ||= recovered > 0;
+      }
+    }
     return output;
   })();
 
@@ -1689,6 +1720,16 @@ export function undoArticleState(
         });
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
+      settlePendingAiMetadataIfIneligibleForArticles(
+        changedRestored,
+        'Skipped because article was hidden',
+        { now, db },
+      );
+      const recovered = recoverIncompleteAiEnrichment(changedRestored, {
+        now,
+        db,
+      });
+      shouldWakePoller ||= recovered > 0;
     }
     return restored;
   })();

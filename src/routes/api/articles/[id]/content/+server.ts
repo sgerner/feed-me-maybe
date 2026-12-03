@@ -1,9 +1,10 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  commitArticleContentUpgrade,
+  applyArticleContentUpgrade,
   fetchArticlePublisherContent,
   getArticleCrawlRow,
+  getStoredPlainTextLength,
 } from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
@@ -25,9 +26,9 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const existingLength = Math.max(
-    stripHtmlToText(article.content).length,
-    stripHtmlToText(article.summary).length,
+  const existingLength = getStoredPlainTextLength(
+    article.content,
+    article.summary,
   );
   const nextLength = stripHtmlToText(result.content).length;
   const restoresMissingIds = restoresUserContentIds(
@@ -50,14 +51,15 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const outcome = commitArticleContentUpgrade(params.id, {
+  const outcome = applyArticleContentUpgrade(params.id, {
     content: result.content,
     imageUrl: result.imageUrl ?? null,
     interactive: true,
     source: 'manual',
     settleCrawl: true,
-    expectedContent: article.content,
-    allowFootnoteIdRestore: true,
+    recordCrawlIfMissing: true,
+    expectedCurrentContent: article.content,
+    allowFootnoteIdRepair: true,
   });
   if (outcome.status === 'conflict') {
     return Response.json(
@@ -78,5 +80,13 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   if (outcome.queuedWork) {
     wakePoller();
   }
-  return Response.json({ content: result.content });
+  const readyAi = db
+    .prepare(
+      "SELECT summary FROM article_ai_metadata WHERE article_id = ? AND analysis_status = 'ready'",
+    )
+    .get(params.id) as { summary: string | null } | undefined;
+  return Response.json({
+    content: outcome.content,
+    ai_summary: readyAi?.summary ?? null,
+  });
 };
