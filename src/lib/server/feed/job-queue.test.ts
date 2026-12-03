@@ -3180,10 +3180,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at current migration version 14
+    // The lookup index and Reddit comments migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(15);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
