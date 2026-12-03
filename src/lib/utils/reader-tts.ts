@@ -11,6 +11,7 @@ export const MAX_SPEECH_RATE = 2;
 export const DEFAULT_SPEECH_RATE = 1;
 export const SPEECH_RATE_STEP = 0.25;
 export const MAX_SPEECH_CHUNK_LENGTH = 1800;
+export const READER_SPEECH_DESCRIPTION_ID = 'reader-tts-active-block-state';
 
 export type SpeechPlaybackState = 'idle' | 'speaking' | 'paused';
 
@@ -29,12 +30,18 @@ export type ExtractReaderSpeechOptions = {
 
 export type ScrollViewportLike = {
   scrollTop?: number;
+  scrollHeight?: number;
   clientHeight?: number;
   getBoundingClientRect?: () => {
     top: number;
     height: number;
     bottom?: number;
   };
+};
+
+export type InitialSpeechBlockOptions = {
+  completed?: boolean;
+  readingProgress?: number;
 };
 
 export type ReaderSpeechShortcutAction =
@@ -517,17 +524,200 @@ export function extractReaderSpeechBlocks(
   return blocks;
 }
 
+const MAX_PAUSED_PREVIEW_LENGTH = 80;
+
+function splitAriaTokenList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/\s+/u)
+    .map((token) => token.trim())
+    .filter(Boolean);
+}
+
+function resolveValidBlockPosition(
+  index: number,
+  total: number,
+): { current: number; count: number } | null {
+  if (
+    !Number.isFinite(index) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    index < 0 ||
+    index >= total
+  ) {
+    return null;
+  }
+  return {
+    current: Math.floor(index) + 1,
+    count: Math.floor(total),
+  };
+}
+
+function truncateSpeechPreview(rawText: string): string {
+  const normalized = normalizeSpeechText(rawText);
+  if (!normalized) return '';
+  if (normalized.length <= MAX_PAUSED_PREVIEW_LENGTH) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_PAUSED_PREVIEW_LENGTH - 1).trimEnd()}…`;
+}
+
+export function formatSpokenBlockDescription(
+  state: SpeechPlaybackState,
+  index: number,
+  total: number,
+): string {
+  if (state === 'idle') return '';
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return '';
+  const prefix =
+    state === 'paused' ? 'Paused reading aloud' : 'Currently reading aloud';
+  return `${prefix}, block ${position.current} of ${position.count}`;
+}
+
+export function formatPausedSpeechStatus(
+  state: SpeechPlaybackState,
+  index: number,
+  total: number,
+  block?: Pick<ReaderSpeechBlock, 'text' | 'isTitle'> | null,
+): string {
+  if (state !== 'paused') return '';
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return '';
+  const base = `Paused reading aloud, block ${position.current} of ${position.count}`;
+  const preview = block?.text ? truncateSpeechPreview(block.text) : '';
+  return preview ? `${base}: ${preview}` : base;
+}
+
+export function formatSpeechJumpToolbarLabel(
+  index: number,
+  total: number,
+): string {
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return 'Jump to spoken block';
+  return `Jump to spoken block (${position.current} of ${position.count})`;
+}
+
+export function formatSpeechJumpMenuLabels(
+  index: number,
+  total: number,
+): {
+  visibleLabel: string;
+  ariaLabel: string;
+  title: string;
+} {
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) {
+    return {
+      visibleLabel: 'Jump',
+      ariaLabel: 'Jump to spoken block',
+      title: 'Jump to spoken block',
+    };
+  }
+  const compact = `${position.current}/${position.count}`;
+  return {
+    visibleLabel: `Jump (${compact})`,
+    ariaLabel: `Jump (${compact}) to spoken block`,
+    title: `Jump to spoken block (${position.current} of ${position.count})`,
+  };
+}
+
+export function setActiveSpeechBlockState(
+  element: Element | null | undefined,
+  descriptionId = READER_SPEECH_DESCRIPTION_ID,
+): void {
+  if (!element) return;
+  element.setAttribute('data-tts-active', 'true');
+  element.setAttribute('aria-current', 'step');
+
+  const trimmedId = descriptionId.trim();
+  if (!trimmedId) return;
+
+  const tokens = splitAriaTokenList(element.getAttribute('aria-describedby'));
+  if (!tokens.includes(trimmedId)) {
+    tokens.push(trimmedId);
+  }
+  element.setAttribute('aria-describedby', tokens.join(' '));
+}
+
+export function clearActiveSpeechBlockState(
+  element: Element | null | undefined,
+  descriptionId = READER_SPEECH_DESCRIPTION_ID,
+): void {
+  if (!element) return;
+  element.removeAttribute('data-tts-active');
+  if (element.getAttribute('aria-current') === 'step') {
+    element.removeAttribute('aria-current');
+  }
+
+  const trimmedId = descriptionId.trim();
+  if (!trimmedId) return;
+
+  const existing = element.getAttribute('aria-describedby');
+  if (existing === null) return;
+
+  const remaining = splitAriaTokenList(existing).filter(
+    (token) => token !== trimmedId,
+  );
+  if (remaining.length > 0) {
+    element.setAttribute('aria-describedby', remaining.join(' '));
+  } else {
+    element.removeAttribute('aria-describedby');
+  }
+}
+
+export function isScrollViewportAtCompletion(
+  scrollContainer?: ScrollViewportLike | null,
+  readingProgress?: number,
+): boolean {
+  if (typeof readingProgress === 'number' && readingProgress >= 100) {
+    return true;
+  }
+  if (
+    !scrollContainer ||
+    typeof scrollContainer.scrollTop !== 'number' ||
+    typeof scrollContainer.scrollHeight !== 'number'
+  ) {
+    return false;
+  }
+
+  const viewportHeight =
+    scrollContainer.clientHeight ||
+    scrollContainer.getBoundingClientRect?.().height ||
+    0;
+  if (viewportHeight <= 0) {
+    return false;
+  }
+
+  const maxScroll = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+  if (maxScroll <= 0) {
+    return false;
+  }
+
+  return (
+    scrollContainer.scrollTop >= maxScroll - 2 ||
+    Math.round((scrollContainer.scrollTop / maxScroll) * 100) >= 100
+  );
+}
+
 /**
  * Selects the starting block index for speech playback based on `#main-content`.
- * Starts at index 0 (including `article.title`) when `#main-content` is unscrolled at
- * the top, and selects the first visible block spanning or immediately below the
- * viewport vertical center when scrolled partway through the article.
+ * Starts at index 0 (including `article.title`) when the title remains near the top
+ * or when scroll progress reaches completion, and selects the first visible prose
+ * block below the top reading margin when scrolled partway through the article.
  */
 export function findInitialSpeechBlockIndex(
   blocks: readonly Pick<ReaderSpeechBlock, 'element'>[],
   scrollContainer?: ScrollViewportLike | null,
+  options: InitialSpeechBlockOptions = {},
 ): number {
   if (blocks.length === 0) return 0;
+  if (
+    options.completed ||
+    isScrollViewportAtCompletion(scrollContainer, options.readingProgress)
+  ) {
+    return 0;
+  }
   if (
     !scrollContainer ||
     typeof scrollContainer.getBoundingClientRect !== 'function'
@@ -543,7 +733,8 @@ export function findInitialSpeechBlockIndex(
     return 0;
   }
   const viewportBottom = containerRect.bottom ?? viewportTop + viewportHeight;
-  const centerY = viewportTop + viewportHeight / 2;
+  const topReadingMargin = Math.min(40, Math.round(viewportHeight * 0.1));
+  const readingTop = viewportTop + topReadingMargin;
 
   const seenElements = new Set<HTMLElement>();
   const candidates: Array<{
@@ -579,8 +770,15 @@ export function findInitialSpeechBlockIndex(
 
   const scrollTop = scrollContainer.scrollTop;
   if (
+    candidates[0].index === 0 &&
+    candidates[0].bottom > readingTop &&
+    candidates[0].top < viewportBottom
+  ) {
+    return 0;
+  }
+  if (
     typeof scrollTop === 'number' &&
-    scrollTop <= 24 &&
+    scrollTop <= 80 &&
     candidates[0].top >= viewportTop - 8
   ) {
     return 0;
@@ -593,12 +791,12 @@ export function findInitialSpeechBlockIndex(
     return 0;
   }
 
-  const centeredOrBelow = visible.find((item) => item.bottom >= centerY);
-  if (centeredOrBelow) {
-    return centeredOrBelow.index;
+  const firstBelowTopMargin = visible.find((item) => item.bottom > readingTop);
+  if (firstBelowTopMargin) {
+    return firstBelowTopMargin.index;
   }
 
-  return visible[visible.length - 1].index;
+  return visible[0].index;
 }
 
 export function isSpeechSkipIgnoredTarget(target: unknown): boolean {

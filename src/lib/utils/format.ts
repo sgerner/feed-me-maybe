@@ -151,16 +151,150 @@ export function normalizeUserContentId(
   return `${USER_CONTENT_ID_PREFIX}${token}`;
 }
 
+const TRACKING_SEARCH_PARAM_RE =
+  /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
+
+function normalizeComparableHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function decodeNonDelimiterPathSegment(segment: string): string {
+  return segment
+    .split(/%2[fF]/)
+    .map((part) =>
+      part.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+        try {
+          return decodeURIComponent(run).replace(/%/g, '%25');
+        } catch {
+          return run.toUpperCase();
+        }
+      }),
+    )
+    .join('%2F');
+}
+
+export function normalizeComparablePathname(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, '') || '/';
+  if (trimmed === '/') return '/';
+  return trimmed.split('/').map(decodeNonDelimiterPathSegment).join('/');
+}
+
+function stripTrackingSearchParams(search: string): string {
+  if (!search) return '';
+  const params = new URLSearchParams(search);
+  const kept: Array<[string, string]> = [];
+  for (const [key, val] of params.entries()) {
+    if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
+      kept.push([key, val]);
+    }
+  }
+  if (kept.length === 0) return '';
+  kept.sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+  return new URLSearchParams(kept).toString();
+}
+
+function urlsReferToSameDocument(candidate: URL, reference: URL): boolean {
+  if (
+    (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+    (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparableHostname(candidate.hostname) !==
+      normalizeComparableHostname(reference.hostname) ||
+    candidate.port !== reference.port
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparablePathname(candidate.pathname) !==
+    normalizeComparablePathname(reference.pathname)
+  ) {
+    return false;
+  }
+  return (
+    stripTrackingSearchParams(candidate.search) ===
+    stripTrackingSearchParams(reference.search)
+  );
+}
+
+export function extractSameDocumentFragment(
+  rawHref: string | null | undefined,
+  baseUrl?: string | null,
+  alternateSameDocUrl?: string | null,
+): string | null {
+  if (!rawHref) return null;
+  const hashPrefixMatch = /^\s*#/.exec(rawHref);
+  if (hashPrefixMatch) {
+    const fragmentStart = hashPrefixMatch[0].length;
+    if (rawHref.length - fragmentStart > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return '';
+    }
+    return rawHref.slice(fragmentStart).trim();
+  }
+  if (/^\s*(?:mailto|tel|javascript|data|blob|about):/i.test(rawHref)) {
+    return null;
+  }
+  const hashIndex = rawHref.indexOf('#');
+  if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return null;
+  }
+  const isExplicitHttpUrl = /^\s*(?:https?:)?\/\//i.test(rawHref);
+  const candidateBases: string[] = [];
+  if (baseUrl?.trim()) {
+    candidateBases.push(baseUrl.trim());
+  }
+  if (isExplicitHttpUrl && alternateSameDocUrl?.trim()) {
+    candidateBases.push(alternateSameDocUrl.trim());
+  }
+  if (candidateBases.length === 0) return null;
+
+  for (const candidateBase of candidateBases) {
+    try {
+      const base = new URL(candidateBase);
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+        continue;
+      }
+      if (rawHref.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        const resolvedPrefix = new URL(
+          rawHref.slice(0, hashIndex).trim(),
+          base,
+        );
+        if (urlsReferToSameDocument(resolvedPrefix, base)) {
+          return '';
+        }
+        continue;
+      }
+      const trimmed = rawHref.trim();
+      const resolved = new URL(trimmed, base);
+      if (urlsReferToSameDocument(resolved, base)) {
+        const trimmedHashIndex = trimmed.indexOf('#');
+        const fragment = resolved.hash
+          ? resolved.hash.slice(1)
+          : trimmed.slice(trimmedHashIndex + 1);
+        return fragment.trim();
+      }
+    } catch {
+      // Ignore malformed candidate base or href and check remaining bases.
+    }
+  }
+  return null;
+}
+
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
+  baseUrl?: string | null,
+  alternateSameDocUrl?: string | null,
 ): string | undefined {
-  if (!rawHref || rawHref.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+  const rawFragment = extractSameDocumentFragment(
+    rawHref,
+    baseUrl,
+    alternateSameDocUrl,
+  );
+  if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
     return undefined;
   }
-  const trimmed = rawHref.trim();
-  if (!trimmed || !trimmed.startsWith('#')) return undefined;
-  const rawFragment = trimmed.slice(1);
-  if (!rawFragment) return undefined;
   let decoded = rawFragment;
   try {
     decoded = decodeURIComponent(rawFragment);
@@ -172,7 +306,7 @@ export function normalizeFragmentHref(
 }
 
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
-  a: new Set(['href', 'target', 'rel', 'id', 'aria-label']),
+  a: new Set(['href', 'target', 'rel', 'id', 'aria-label', 'data-image-link']),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -284,12 +418,20 @@ function hasAllowedScheme(
   return allowedSchemes.includes(schemeMatch[1].toLowerCase());
 }
 
-function parseSrcsetCandidates(
+export type SrcsetCandidate = {
+  url: string;
+  descriptor: string;
+  width?: number;
+  density?: number;
+};
+
+export function parseSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
-): string | undefined {
+  resolveUrl: (value: string | undefined) => string | undefined = (value) =>
+    value?.trim() || undefined,
+): SrcsetCandidate[] {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const entries: string[] = [];
+  const entries: SrcsetCandidate[] = [];
   let i = 0;
   while (i < tokens.length) {
     let urlToken = tokens[i++];
@@ -319,12 +461,23 @@ function parseSrcsetCandidates(
     }
 
     let descriptor = '';
+    let width: number | undefined;
+    let density: number | undefined;
     if (!hadTrailingComma && i < tokens.length) {
       const next = tokens[i];
       const commaIdx = next.indexOf(',');
       const candidateDesc = commaIdx === -1 ? next : next.slice(0, commaIdx);
-      if (/^\d+(?:\.\d+)?[wx]$/i.test(candidateDesc)) {
+      const descMatch = candidateDesc.match(/^(\d+(?:\.\d+)?)([wx])$/i);
+      if (descMatch) {
         descriptor = candidateDesc;
+        const numeric = Number.parseFloat(descMatch[1]);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          if (descMatch[2].toLowerCase() === 'w') {
+            width = numeric;
+          } else {
+            density = numeric;
+          }
+        }
         if (commaIdx !== -1 && commaIdx < next.length - 1) {
           tokens[i] = next.slice(commaIdx + 1);
         } else {
@@ -333,10 +486,26 @@ function parseSrcsetCandidates(
       }
     }
     if (validUrl) {
-      entries.push(descriptor ? `${validUrl} ${descriptor}` : validUrl);
+      entries.push({
+        url: validUrl,
+        descriptor,
+        ...(width !== undefined ? { width } : {}),
+        ...(density !== undefined ? { density } : {}),
+      });
     }
   }
-  return entries.length ? entries.join(', ') : undefined;
+  return entries;
+}
+
+function serializeSrcsetCandidates(
+  raw: string,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): string | undefined {
+  const entries = parseSrcsetCandidates(raw, resolveUrl);
+  if (!entries.length) return undefined;
+  return entries
+    .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url))
+    .join(', ');
 }
 
 function parseTagAttributes(attrSource: string): Record<string, string> {
@@ -371,19 +540,46 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
     (fullMatch, rawAttrs: string, innerHtml: string) => {
-      if (/\baria-label\s*=/i.test(rawAttrs)) return fullMatch;
-      if (!/<img\b/i.test(innerHtml)) return fullMatch;
+      const cleanedAttrs = rawAttrs.replace(/\s+data-image-link="[^"]*"/gi, '');
+      if (!/<img\b/i.test(innerHtml)) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
       const textContent = decodeHtmlEntities(
         innerHtml.replace(/<[^>]*>/g, ' '),
       ).trim();
-      if (textContent) return fullMatch;
+      if (textContent) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
 
-      const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
-      const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
-      const hrefMatch = rawAttrs.match(/\bhref="([^"]*)"/i);
+      const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
-      const label = altText || hrefText || 'Linked image';
-      return `<a${rawAttrs} aria-label="${escapeAttribute(label)}">${innerHtml}</a>`;
+      const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
+        innerHtml,
+      );
+      const isStandaloneImageLink = Boolean(
+        hasRenderableImage &&
+        hrefText &&
+        !hrefText.startsWith('#') &&
+        !/^(?:mailto|tel):/i.test(hrefText),
+      );
+
+      let nextAttrs = cleanedAttrs;
+      if (!/\baria-label\s*=/i.test(nextAttrs)) {
+        const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
+        const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
+        const label = altText || hrefText || 'Linked image';
+        nextAttrs += ` aria-label="${escapeAttribute(label)}"`;
+      }
+      if (isStandaloneImageLink) {
+        nextAttrs += ' data-image-link="true"';
+      }
+      return nextAttrs === rawAttrs
+        ? fullMatch
+        : `<a${nextAttrs}>${innerHtml}</a>`;
     },
   );
 }
@@ -398,6 +594,7 @@ export const MAX_OPEN_TAG_DEPTH = 256;
 export function sanitizeHtml(
   html: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!html) return '';
 
@@ -567,9 +764,15 @@ export function sanitizeHtml(
 
     if (tagName === 'a') {
       const rawHref = attrs.href;
-      const isFragment = Boolean(rawHref && /^\s*#/.test(rawHref));
+      const isFragment =
+        extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
+        null;
       if (isFragment) {
-        const normalizedFragment = normalizeFragmentHref(rawHref);
+        const normalizedFragment = normalizeFragmentHref(
+          rawHref,
+          baseUrl,
+          alternateSameDocUrl,
+        );
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
         } else {
@@ -612,7 +815,7 @@ export function sanitizeHtml(
 
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;
@@ -622,7 +825,7 @@ export function sanitizeHtml(
     } else if (tagName === 'source') {
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;
@@ -676,6 +879,28 @@ function looksLikeRawHtml(text: string): boolean {
   return HTML_TAG_PATTERN.test(withoutCodeSpans);
 }
 
+const markdownRenderer = new marked.Renderer();
+
+markdownRenderer.link = function ({ href, title, tokens, text: linkText }) {
+  const renderedText = this.parser ? this.parser.parseInline(tokens) : linkText;
+  const isFragment = Boolean(href && /^\s*#/.test(href));
+  if (isFragment) {
+    const normalizedFragment = normalizeFragmentHref(href);
+    const hrefAttr = normalizedFragment
+      ? ` href="${escapeAttribute(normalizedFragment)}"`
+      : '';
+    return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
+  }
+  return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
+};
+
+const MARKDOWN_PARSE_OPTIONS = {
+  renderer: markdownRenderer,
+  gfm: true,
+  breaks: true,
+  async: false as const,
+};
+
 /**
  * Formats non-HTML content by:
  * 1. Converting Markdown to HTML
@@ -685,34 +910,13 @@ function looksLikeRawHtml(text: string): boolean {
 export function formatContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
-  const renderer = new marked.Renderer();
+  const html = marked.parse(text, MARKDOWN_PARSE_OPTIONS) as string;
 
-  renderer.link = function ({ href, title, tokens, text: linkText }) {
-    const renderedText = this.parser
-      ? this.parser.parseInline(tokens)
-      : linkText;
-    const isFragment = Boolean(href && /^\s*#/.test(href));
-    if (isFragment) {
-      const normalizedFragment = normalizeFragmentHref(href);
-      const hrefAttr = normalizedFragment
-        ? ` href="${escapeAttribute(normalizedFragment)}"`
-        : '';
-      return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
-    }
-    return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
-  };
-
-  const html = marked.parse(text, {
-    renderer,
-    gfm: true,
-    breaks: true,
-    async: false,
-  }) as string;
-
-  return sanitizeHtml(html, baseUrl);
+  return sanitizeHtml(html, baseUrl, alternateSameDocUrl);
 }
 
 /**
@@ -724,22 +928,23 @@ export function formatContent(
 export function renderContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
   if (looksLikeRawHtml(text)) {
-    return sanitizeHtml(text, baseUrl);
+    return sanitizeHtml(text, baseUrl, alternateSameDocUrl);
   }
 
   // Support feeds whose entire payload was entity-encoded HTML with zero raw tags
   if (/^\s*&lt;[a-zA-Z]/.test(text)) {
     const decoded = decodeHtmlEntities(text);
     if (looksLikeRawHtml(decoded)) {
-      return sanitizeHtml(decoded, baseUrl);
+      return sanitizeHtml(decoded, baseUrl, alternateSameDocUrl);
     }
   }
 
-  return formatContent(text, baseUrl);
+  return formatContent(text, baseUrl, alternateSameDocUrl);
 }
 
 export type ReaderHeading = {
