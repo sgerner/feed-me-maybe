@@ -263,7 +263,7 @@ describe('Webhooks', () => {
     }
   });
 
-  it('falls back to unattributed legacy target errors and cleans them up on recovery, URL update, and deletion', async () => {
+  it('clears id-attributed errors and preserves ambiguous legacy target errors', async () => {
     const db = getDb();
     const firstOriginUrl = 'https://1.1.1.1/legacy-hook';
     const secondOriginUrl = 'https://8.8.8.8/migrated-hook';
@@ -289,6 +289,25 @@ describe('Webhooks', () => {
       '',
       Date.now(),
     );
+    expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+    expect(
+      getWebhooks().find((h) => h.id === siblingId)?.last_error,
+    ).toBeNull();
+
+    insertError.run(
+      'attributed-hook-err',
+      'webhooks',
+      'Hook HTTP 502',
+      JSON.stringify({
+        webhookId: hookId,
+        target: 'https://1.1.1.1',
+        event: 'article.saved',
+      }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
     insertError.run(
       'attributed-sibling-err',
       'webhooks',
@@ -305,33 +324,30 @@ describe('Webhooks', () => {
     );
 
     expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBe(
-      'Legacy HTTP 500',
+      'Hook HTTP 502',
     );
 
-    // Recovery via testWebhook clears unattributed legacy target error without touching sibling's attributed error
+    // Recovery clears this hook's attributed row but leaves ambiguous legacy and sibling diagnostics intact.
     const recovery = await testWebhook(hookId);
     expect(recovery.ok).toBe(true);
     expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
     expect(getWebhooks().find((h) => h.id === siblingId)?.last_error).toBe(
       'Sibling HTTP 504',
     );
+    expect(
+      db
+        .prepare('SELECT id FROM app_error_logs WHERE id IN (?, ?, ?)')
+        .pluck()
+        .all('legacy-err-1', 'attributed-hook-err', 'attributed-sibling-err')
+        .sort(),
+    ).toEqual(['attributed-sibling-err', 'legacy-err-1']);
 
-    // URL update clears unattributed legacy errors for both old and new origins
+    // A URL change must not clear the shared old-origin legacy diagnostic.
     insertError.run(
       'legacy-old-origin',
       'webhook.dispatch',
       'Old origin error',
       JSON.stringify({ target: 'https://1.1.1.1', event: 'article.saved' }),
-      '',
-      '',
-      '',
-      Date.now(),
-    );
-    insertError.run(
-      'legacy-new-origin',
-      'webhook.dispatch',
-      'New origin error',
-      JSON.stringify({ target: 'https://8.8.8.8', event: 'article.saved' }),
       '',
       '',
       '',
@@ -343,8 +359,28 @@ describe('Webhooks', () => {
       db
         .prepare('SELECT id FROM app_error_logs WHERE id IN (?, ?)')
         .pluck()
-        .all('legacy-old-origin', 'legacy-new-origin'),
-    ).toEqual([]);
+        .all('legacy-err-1', 'legacy-old-origin')
+        .sort(),
+    ).toEqual(['legacy-err-1', 'legacy-old-origin']);
+
+    // Once the new origin is uniquely owned, a configuration update can clear its legacy row.
+    insertError.run(
+      'legacy-new-origin',
+      'webhook.dispatch',
+      'New origin error',
+      JSON.stringify({ target: 'https://8.8.8.8', event: 'article.saved' }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+    await updateWebhook(hookId, { name: 'Updated Legacy Hook' });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM app_error_logs WHERE id = ?')
+        .pluck()
+        .get('legacy-new-origin'),
+    ).toBe(0);
 
     // Deletion clears unattributed legacy errors for the deleted webhook's origin
     insertError.run(
