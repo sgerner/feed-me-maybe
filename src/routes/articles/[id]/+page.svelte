@@ -5,7 +5,14 @@
   import {
     closeDisclosureMenu,
     disclosureMenu,
+    isDisclosureOpen,
   } from '#lib/utils/disclosure-menu.ts';
+  import {
+    createFocusGuard,
+    focusContentElement,
+    focusElement,
+    type FocusGuard,
+  } from '#lib/utils/focus.ts';
   import {
     attachFocusTrap,
     handleFocusTrapKeydown,
@@ -19,14 +26,22 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampSpeechRate,
+    clearActiveSpeechBlockState,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
     findInitialSpeechBlockIndex,
+    formatPausedSpeechStatus,
+    formatSpeechJumpMenuLabels,
+    formatSpeechJumpToolbarLabel,
     formatSpeechRate,
+    formatSpokenBlockDescription,
+    isScrollViewportAtCompletion,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     parseStoredSpeechRate,
+    READER_SPEECH_DESCRIPTION_ID,
     resolveReaderSpeechShortcut,
+    setActiveSpeechBlockState,
     SPEECH_RATE_STEP,
     SPEECH_RATE_STORAGE_KEY,
     type ReaderSpeechBlock,
@@ -38,13 +53,20 @@
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
+    parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
-  import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    extractArticleImages,
+    getCanonicalImageKey,
+    normalizeArticleImageUrl,
+    shouldShowArticleHero,
+    type ArticleImage,
+  } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -132,13 +154,23 @@
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
+  let mediaPictureSources = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
+  let readerMoreDetailsEl = $state<HTMLDetailsElement | null>(null);
   let readerMoreSummaryEl = $state<HTMLElement | null>(null);
+  let fetchFullTextButtonEl = $state<HTMLButtonElement | null>(null);
+  let ttsControlsEl = $state<HTMLDivElement | null>(null);
+  let ttsToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let readAloudButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreListenButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreStopButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechNavGroupEl = $state<HTMLDivElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -251,10 +283,38 @@
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
   let speechRate = $state(DEFAULT_SPEECH_RATE);
+  let pausedSpeechStatus = $state('');
   let speechSessionToken = 0;
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
+  let speechCompletedNaturally = false;
+  let speechCompletedScrollTop: number | null = null;
+  let pendingSpeechStartGuard: FocusGuard | null = null;
+  let isReaderDestroyed = false;
+
+  const activeSpeechDescription = $derived(
+    formatSpokenBlockDescription(
+      speechState,
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+    ),
+  );
+  const toolbarSpeechJumpLabel = $derived(
+    formatSpeechJumpToolbarLabel(currentSpeechBlockIndex, speechBlocks.length),
+  );
+  const menuSpeechJumpLabels = $derived(
+    formatSpeechJumpMenuLabels(currentSpeechBlockIndex, speechBlocks.length),
+  );
+  const atFirstSpeechBlock = $derived(currentSpeechBlockIndex <= 0);
+  const atLastSpeechBlock = $derived(
+    currentSpeechBlockIndex >= speechBlocks.length - 1,
+  );
+  const atMinSpeechRate = $derived(speechRate <= MIN_SPEECH_RATE);
+  const atMaxSpeechRate = $derived(speechRate >= MAX_SPEECH_RATE);
+  const fetchFullTextInactive = $derived(
+    fetchingContent || Boolean(fetchedContent) || fullTextConfirmed,
+  );
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -448,8 +508,13 @@
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
+      mediaPictureSources = {};
+      resetLightboxSwipeState();
+      lightboxSuppressClickUntil = 0;
       iframeLoading = true;
-      stopSpeech();
+      speechCompletedNaturally = false;
+      speechCompletedScrollTop = null;
+      stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
@@ -475,14 +540,29 @@
   const renderedArticleContent = $derived(
     activeBodyContent ? renderContent(activeBodyContent, article.url) : '',
   );
-  const articleImages = $derived(
-    extractArticleImages({
+  const showHero = $derived(
+    shouldShowArticleHero({
       articleUrl: article.url,
       heroUrl: heroImageBroken ? null : article.image_url,
       content: activeBodyContent,
     }),
   );
+  const articleImages = $derived(
+    extractArticleImages({
+      articleUrl: article.url,
+      heroUrl: showHero ? article.image_url : null,
+      content: activeBodyContent,
+    }),
+  );
   const activeLightboxImage = $derived(articleImages[lightboxIndex] ?? null);
+  const activeLightboxSrc = $derived(
+    activeLightboxImage
+      ? mediaPictureSources[lightboxIndex] || activeLightboxImage.src
+      : '',
+  );
+  const activeLightboxCaption = $derived(
+    (activeLightboxImage?.caption || activeLightboxImage?.alt || '').trim(),
+  );
   const sourceHref = $derived(
     mode === 'archive'
       ? article.archive_url ||
@@ -557,6 +637,7 @@
   }
 
   onMount(() => {
+    isReaderDestroyed = false;
     try {
       referrerStream = extractSameOriginReferrer(
         document.referrer,
@@ -627,11 +708,12 @@
     });
 
     return () => {
+      isReaderDestroyed = true;
       unregisterShortcuts?.();
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
-      stopSpeech();
+      stopSpeech({ restoreFocus: false });
     };
   });
 
@@ -727,12 +809,17 @@
 
   function clearActiveSpeechHighlight(): void {
     if (activeSpeechElement) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
       activeSpeechElement = null;
     }
     if (readerArticleEl) {
-      for (const el of readerArticleEl.querySelectorAll('[data-tts-active]')) {
-        el.removeAttribute('data-tts-active');
+      for (const el of readerArticleEl.querySelectorAll(
+        '[data-tts-active], [aria-current="step"]',
+      )) {
+        clearActiveSpeechBlockState(el, READER_SPEECH_DESCRIPTION_ID);
       }
     }
   }
@@ -760,8 +847,14 @@
     if (main) {
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
+      const actionBar =
+        document.querySelector<HTMLElement>('.reader-action-bar');
+      const barTop = actionBar?.getBoundingClientRect().top;
       const topComfort = mainRect.top + 72;
-      const bottomComfort = mainRect.bottom - 116;
+      const bottomComfort =
+        typeof barTop === 'number' && barTop > mainRect.top
+          ? Math.min(mainRect.bottom - 116, barTop - 16)
+          : mainRect.bottom - 116;
       if (
         !force &&
         targetRect.top >= topComfort &&
@@ -781,7 +874,11 @@
           main.scrollTop + (targetRect.top - mainRect.top) - targetOffset,
         ),
       );
-      main.scrollTo({ top: nextTop, behavior });
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: nextTop, behavior });
+      } else {
+        main.scrollTop = nextTop;
+      }
     } else {
       targetEl.scrollIntoView({ behavior, block: 'center' });
     }
@@ -791,20 +888,53 @@
     index: number,
     options: { scroll?: boolean; forceScroll?: boolean } = {},
   ): void {
-    const nextEl = speechBlocks[index]?.element ?? null;
+    const candidateEl = speechBlocks[index]?.element ?? null;
+    const nextEl =
+      candidateEl && candidateEl.isConnected !== false ? candidateEl : null;
     if (activeSpeechElement && activeSpeechElement !== nextEl) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
     }
     activeSpeechElement = nextEl;
     if (nextEl) {
-      nextEl.setAttribute('data-tts-active', 'true');
+      setActiveSpeechBlockState(nextEl, READER_SPEECH_DESCRIPTION_ID);
       if (options.scroll !== false) {
         scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
       }
     }
   }
 
-  function stopSpeech(): void {
+  function isReaderMoreCurrentlyOpen(): boolean {
+    return (
+      readerMoreOpen ||
+      Boolean(readerMoreDetailsEl && isDisclosureOpen(readerMoreDetailsEl))
+    );
+  }
+
+  function stopSpeech(options: { restoreFocus?: boolean } = {}): void {
+    const inFlightStartGuard = pendingSpeechStartGuard;
+    pendingSpeechStartGuard = null;
+    const shouldRestoreFocus =
+      options.restoreFocus !== false && !isReaderDestroyed;
+    const ttsBarGuard = shouldRestoreFocus
+      ? createFocusGuard(ttsControlsEl)
+      : null;
+    const moreSpeechGuard = shouldRestoreFocus
+      ? createFocusGuard([
+          () => moreSpeechToggleButtonEl,
+          () => moreStopButtonEl,
+          () => moreSpeechNavGroupEl,
+        ])
+      : null;
+    const hadSpeechControlFocus = Boolean(
+      ttsBarGuard?.hadFocus ||
+      moreSpeechGuard?.hadFocus ||
+      inFlightStartGuard?.shouldRestore(),
+    );
+    const stoppedArticleId = article.id;
+
     speechSessionToken += 1;
     clearSpeechResumeTimer();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -817,7 +947,44 @@
     speechState = 'idle';
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
+    pausedSpeechStatus = '';
     clearActiveSpeechHighlight();
+
+    if (shouldRestoreFocus && hadSpeechControlFocus) {
+      void tick().then(() => {
+        if (
+          isReaderDestroyed ||
+          article.id !== stoppedArticleId ||
+          speechState !== 'idle'
+        ) {
+          return;
+        }
+        if (moreSpeechGuard?.shouldRestore()) {
+          const restoreTargets = isReaderMoreCurrentlyOpen()
+            ? [
+                () => moreListenButtonEl,
+                () => readAloudButtonEl,
+                () => readerMoreSummaryEl,
+              ]
+            : [() => readAloudButtonEl, () => readerMoreSummaryEl];
+          moreSpeechGuard.restore(restoreTargets);
+          return;
+        }
+        const activeGuard =
+          [ttsBarGuard, inFlightStartGuard].find((guard) =>
+            guard?.shouldRestore(),
+          ) ?? null;
+        if (!activeGuard) return;
+        const restoreTargets = isReaderMoreCurrentlyOpen()
+          ? [
+              () => moreListenButtonEl,
+              () => readAloudButtonEl,
+              () => readerMoreSummaryEl,
+            ]
+          : [() => readAloudButtonEl, () => readerMoreSummaryEl];
+        activeGuard.restore(restoreTargets);
+      });
+    }
   }
 
   function speakBlockAt(
@@ -843,6 +1010,7 @@
     const block = speechBlocks[index];
     currentSpeechBlockIndex = index;
     speechState = 'speaking';
+    pausedSpeechStatus = '';
 
     const shouldScroll =
       Boolean(options.forceScroll) || block.element !== previousEl;
@@ -861,17 +1029,25 @@
     utterance.onstart = () => {
       if (token !== speechSessionToken) return;
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     };
     utterance.onpause = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'speaking') {
         speechState = 'paused';
+        pausedSpeechStatus = formatPausedSpeechStatus(
+          'paused',
+          currentSpeechBlockIndex,
+          speechBlocks.length,
+          speechBlocks[currentSpeechBlockIndex],
+        );
       }
     };
     utterance.onresume = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'paused') {
         speechState = 'speaking';
+        pausedSpeechStatus = '';
       }
     };
     utterance.onend = () => {
@@ -880,6 +1056,12 @@
       if (nextIndex < speechBlocks.length) {
         speakBlockAt(nextIndex);
       } else {
+        const main =
+          typeof document !== 'undefined'
+            ? document.querySelector<HTMLElement>('#main-content, main')
+            : null;
+        speechCompletedNaturally = true;
+        speechCompletedScrollTop = main ? main.scrollTop : null;
         stopSpeech();
       }
     };
@@ -924,17 +1106,81 @@
       return;
     }
 
+    const startedArticleId = article.id;
+    const startFocusGuard = createFocusGuard([
+      () => readAloudButtonEl,
+      () => moreListenButtonEl,
+    ]);
+    if (startFocusGuard.hadFocus) {
+      pendingSpeechStartGuard = startFocusGuard;
+    }
+
     lastSpeechContentSignature = currentSpeechSignature();
     speechBlocks = blocks;
     const main = document.querySelector<HTMLElement>('#main-content, main');
-    const initialIndex = findInitialSpeechBlockIndex(blocks, main);
-    speakBlockAt(initialIndex);
+    const scrolledAwayAfterCompletion =
+      speechCompletedNaturally &&
+      speechCompletedScrollTop !== null &&
+      main !== null &&
+      main.scrollTop < speechCompletedScrollTop - 48;
+    const restartingFromCompletion =
+      (speechCompletedNaturally && !scrolledAwayAfterCompletion) ||
+      isScrollViewportAtCompletion(main, readingProgress);
+    speechCompletedNaturally = false;
+    speechCompletedScrollTop = null;
+
+    const initialIndex = findInitialSpeechBlockIndex(blocks, main, {
+      completed: restartingFromCompletion,
+      readingProgress,
+    });
+    if (restartingFromCompletion && !blocks[initialIndex]?.element && main) {
+      const prefersReducedMotion = Boolean(
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+      );
+      const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: 0, behavior });
+      } else {
+        main.scrollTop = 0;
+      }
+    }
+    speakBlockAt(initialIndex, { forceScroll: restartingFromCompletion });
+
+    if (startFocusGuard.hadFocus && speechState !== 'idle') {
+      void tick().then(() => {
+        if (pendingSpeechStartGuard !== startFocusGuard) {
+          return;
+        }
+        pendingSpeechStartGuard = null;
+        if (
+          isReaderDestroyed ||
+          article.id !== startedArticleId ||
+          speechState === 'idle'
+        ) {
+          return;
+        }
+        const restoreTargets = isReaderMoreCurrentlyOpen()
+          ? [
+              () => moreSpeechToggleButtonEl,
+              () => ttsToggleButtonEl,
+              () => readerMoreSummaryEl,
+            ]
+          : [() => ttsToggleButtonEl, () => readerMoreSummaryEl];
+        startFocusGuard.restore(restoreTargets);
+      });
+    }
   }
 
   function pauseSpeech(): void {
     if (speechState !== 'speaking') return;
     clearSpeechResumeTimer();
     speechState = 'paused';
+    pausedSpeechStatus = formatPausedSpeechStatus(
+      'paused',
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+      speechBlocks[currentSpeechBlockIndex],
+    );
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.pause();
@@ -964,6 +1210,7 @@
     try {
       synth.resume();
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     } catch {
       speakBlockAt(currentSpeechBlockIndex);
       return;
@@ -1008,19 +1255,30 @@
       }
       currentSpeechBlockIndex = targetIndex;
       highlightSpeechBlock(targetIndex, { scroll: true });
+      pausedSpeechStatus = formatPausedSpeechStatus(
+        'paused',
+        targetIndex,
+        speechBlocks.length,
+        speechBlocks[targetIndex],
+      );
     }
   }
 
-  function jumpToSpokenBlock(): void {
-    if (speechState === 'idle' || speechBlocks.length === 0) return;
+  function jumpToSpokenBlock(): boolean {
+    if (speechState === 'idle' || speechBlocks.length === 0) return false;
+    const blockEl = speechBlocks[currentSpeechBlockIndex]?.element ?? null;
     const activeEl =
-      speechBlocks[currentSpeechBlockIndex]?.element ?? activeSpeechElement;
-    if (activeEl) {
-      highlightSpeechBlock(currentSpeechBlockIndex, {
-        scroll: true,
-        forceScroll: true,
-      });
-    }
+      blockEl && blockEl.isConnected !== false
+        ? blockEl
+        : activeSpeechElement && activeSpeechElement.isConnected !== false
+          ? activeSpeechElement
+          : null;
+    if (!activeEl) return false;
+    highlightSpeechBlock(currentSpeechBlockIndex, {
+      scroll: true,
+      forceScroll: true,
+    });
+    return focusContentElement(activeEl, { preventScroll: true });
   }
 
   function adjustSpeechRate(delta: number): void {
@@ -1095,24 +1353,119 @@
     };
   });
 
+  function findArticleImageIndex(
+    images: readonly ArticleImage[],
+    image: HTMLImageElement | null,
+    anchorHref?: string | null,
+  ): number {
+    const lookupUrls: string[] = [];
+    const pushCandidate = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const normalized = normalizeArticleImageUrl(raw, article.url);
+      if (normalized && !lookupUrls.includes(normalized)) {
+        lookupUrls.push(normalized);
+      }
+    };
+
+    if (image) {
+      pushCandidate(image.currentSrc);
+      pushCandidate(image.getAttribute('src'));
+      pushCandidate(image.getAttribute('data-src'));
+      pushCandidate(image.getAttribute('data-lazy-src'));
+      pushCandidate(image.getAttribute('data-original'));
+    }
+    pushCandidate(anchorHref);
+
+    if (!lookupUrls.length) return -1;
+
+    const exactIndex = images.findIndex((item) =>
+      lookupUrls.some(
+        (url) => item.src === url || item.matchUrls.includes(url),
+      ),
+    );
+    if (exactIndex >= 0) return exactIndex;
+
+    const lookupKeys = lookupUrls.map((url) => getCanonicalImageKey(url));
+    return images.findIndex((item) =>
+      [item.src, ...item.matchUrls].some((url) =>
+        lookupKeys.includes(getCanonicalImageKey(url)),
+      ),
+    );
+  }
+
+  function syncMediaPictureSource(
+    index: number,
+    image: HTMLImageElement | null,
+    anchor?: HTMLAnchorElement | null,
+  ): void {
+    if (index < 0 || !image) return;
+    const picture = image.closest('picture');
+    if (!picture?.querySelector('source[media]')) return;
+
+    if (anchor) {
+      const href = normalizeArticleImageUrl(
+        anchor.getAttribute('href') ?? '',
+        article.url,
+      );
+      const slide = untrack(() => articleImages[index]);
+      if (href && slide && slide.src === href && !slide.linkHref) {
+        const pictureUrls = [
+          image.currentSrc,
+          image.getAttribute('src') ?? '',
+          ...Array.from(picture.querySelectorAll('source')).flatMap(
+            (sourceEl) =>
+              parseSrcsetCandidates(sourceEl.getAttribute('srcset') ?? '').map(
+                (entry) => entry.url,
+              ),
+          ),
+        ]
+          .map((raw) =>
+            raw ? normalizeArticleImageUrl(raw, article.url) : null,
+          )
+          .filter((url): url is string => Boolean(url));
+        if (!pictureUrls.includes(href)) {
+          return;
+        }
+      }
+    }
+
+    const current = normalizeArticleImageUrl(image.currentSrc, article.url);
+    const prev = untrack(() => mediaPictureSources);
+    if (current && prev[index] !== current) {
+      mediaPictureSources = { ...prev, [index]: current };
+    }
+  }
+
   $effect(() => {
     const content = articleContentEl;
     const images = articleImages;
     // Rebuild controls when Svelte replaces the rendered article HTML.
-    if (!content || !renderedArticleContent) return;
+    if (!content || !renderedArticleContent) {
+      mediaPictureSources = {};
+      return;
+    }
 
-    const buttons = [...content.querySelectorAll('img')].flatMap((image) => {
-      if (image.closest('a, button')) return [];
-      const source = image.getAttribute('src');
-      if (!source) return [];
-      let absoluteSource: string;
-      try {
-        absoluteSource = new URL(source, article.url).href;
-      } catch {
-        return [];
+    mediaPictureSources = {};
+    const cleanups: (() => void)[] = [];
+    const buttons: HTMLButtonElement[] = [];
+
+    for (const image of content.querySelectorAll('img')) {
+      const anchor = image.closest('a');
+      const index = findArticleImageIndex(
+        images,
+        image,
+        anchor?.getAttribute('href'),
+      );
+      const picture = image.closest('picture');
+      if (index >= 0 && picture?.querySelector('source[media]')) {
+        const sync = () => syncMediaPictureSource(index, image, anchor);
+        sync();
+        image.addEventListener('load', sync);
+        cleanups.push(() => image.removeEventListener('load', sync));
       }
-      const index = images.findIndex((item) => item.src === absoluteSource);
-      if (index < 0) return [];
+
+      const wrapperTarget = picture ?? image;
+      if (wrapperTarget.closest('a, button') || index < 0) continue;
 
       const button = document.createElement('button');
       button.type = 'button';
@@ -1124,22 +1477,35 @@
           ? `Enlarge image: ${image.alt}`
           : `Enlarge article image ${index + 1}`,
       );
-      button.onclick = () => openLightbox(index, button);
-      image.replaceWith(button);
-      button.append(image);
-      return [button];
-    });
+      button.onclick = () => {
+        syncMediaPictureSource(index, image, null);
+        openLightbox(index, button);
+      };
+      wrapperTarget.replaceWith(button);
+      button.append(wrapperTarget);
+      buttons.push(button);
+    }
+
+    const onResize = () => {
+      for (const image of content.querySelectorAll('picture img')) {
+        if (!(image instanceof HTMLImageElement)) continue;
+        const anchor = image.closest('a');
+        const index = findArticleImageIndex(
+          images,
+          image,
+          anchor?.getAttribute('href'),
+        );
+        syncMediaPictureSource(index, image, anchor);
+      }
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+
     return () => {
+      window.removeEventListener('resize', onResize);
+      for (const cleanup of cleanups) cleanup();
       for (const button of buttons) button.replaceWith(...button.childNodes);
     };
   });
-
-  function escapeCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
 
   function syncActiveHeading(
     mainEl?: HTMLElement | null,
@@ -1155,7 +1521,7 @@
     let current = headings[0]?.id ?? '';
     for (const heading of headings) {
       const el = articleContentEl.querySelector<HTMLElement>(
-        `#${escapeCssIdent(heading.id)}`,
+        `#${CSS.escape(heading.id)}`,
       );
       if (!el) continue;
       if (el.getBoundingClientRect().top <= threshold) {
@@ -1183,7 +1549,7 @@
     if (!normalizedId) return false;
 
     const targetEl = readerArticleEl.querySelector<HTMLElement>(
-      `#${escapeCssIdent(normalizedId)}`,
+      `#${CSS.escape(normalizedId)}`,
     );
     if (!targetEl) return false;
 
@@ -1280,6 +1646,22 @@
       const target = event.target instanceof Element ? event.target : null;
       const anchor = target?.closest('a');
       if (!anchor) return;
+
+      if (anchor.getAttribute('data-image-link') === 'true') {
+        const image = anchor.querySelector('img');
+        const index = findArticleImageIndex(
+          articleImages,
+          image,
+          anchor.getAttribute('href'),
+        );
+        if (index >= 0) {
+          event.preventDefault();
+          syncMediaPictureSource(index, image, anchor);
+          openLightbox(index, anchor);
+          return;
+        }
+      }
+
       const rawHref = anchor.getAttribute('href')?.trim();
       if (!rawHref || !rawHref.startsWith('#')) return;
 
@@ -1295,11 +1677,155 @@
     };
   });
 
+  let lightboxSwipeStartX: number | null = null;
+  let lightboxSwipeStartY: number | null = null;
+  let lightboxSwipePointerId: number | null = null;
+  let lightboxSwipeMoved = false;
+  let lightboxTouchActive = false;
+  let lightboxSuppressClickUntil = 0;
+  const LIGHTBOX_SWIPE_THRESHOLD = 48;
+  const LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT = 96;
+  const LIGHTBOX_KEEP_OPEN_SELECTOR =
+    'img, button, a, [role="status"], [data-lightbox-keep-open]';
+
+  function resetLightboxSwipeState() {
+    lightboxSwipeStartX = null;
+    lightboxSwipeStartY = null;
+    lightboxSwipePointerId = null;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = false;
+  }
+
+  function finishLightboxSwipeGesture(endX: number, endY: number) {
+    if (lightboxSwipeStartX === null || lightboxSwipeStartY === null) {
+      resetLightboxSwipeState();
+      return;
+    }
+    const dx = endX - lightboxSwipeStartX;
+    const dy = endY - lightboxSwipeStartY;
+    const wasDrag = lightboxSwipeMoved || Math.hypot(dx, dy) > 10;
+    resetLightboxSwipeState();
+
+    if (wasDrag) {
+      lightboxSuppressClickUntil = Date.now() + 400;
+    }
+
+    if (
+      articleImages.length > 1 &&
+      Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD &&
+      Math.abs(dy) <= LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT &&
+      Math.abs(dx) > Math.abs(dy) * 1.2
+    ) {
+      goToLightboxImage(dx < 0 ? 1 : -1);
+    }
+  }
+
+  function handleLightboxPointerDown(event: PointerEvent) {
+    if (
+      !event.isPrimary ||
+      (event.pointerType === 'mouse' && event.button !== 0) ||
+      (event.target instanceof Element && Boolean(event.target.closest('a')))
+    ) {
+      return;
+    }
+    lightboxSwipeStartX = event.clientX;
+    lightboxSwipeStartY = event.clientY;
+    lightboxSwipePointerId = event.pointerId;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = false;
+  }
+
+  function handleLightboxPointerMove(event: PointerEvent) {
+    if (
+      event.pointerId !== lightboxSwipePointerId ||
+      lightboxSwipeStartX === null ||
+      lightboxSwipeStartY === null
+    ) {
+      return;
+    }
+    const dx = event.clientX - lightboxSwipeStartX;
+    const dy = event.clientY - lightboxSwipeStartY;
+    if (Math.hypot(dx, dy) > 10) {
+      lightboxSwipeMoved = true;
+    }
+  }
+
+  function handleLightboxPointerUp(event: PointerEvent) {
+    if (event.pointerId !== lightboxSwipePointerId) return;
+    finishLightboxSwipeGesture(event.clientX, event.clientY);
+  }
+
+  function handleLightboxPointerCancel() {
+    if (lightboxSwipeMoved) {
+      lightboxSuppressClickUntil = Date.now() + 400;
+    }
+    resetLightboxSwipeState();
+  }
+
+  function handleLightboxTouchStart(event: TouchEvent) {
+    if (lightboxSwipePointerId !== null || event.touches.length !== 1) return;
+    if (event.target instanceof Element && Boolean(event.target.closest('a'))) {
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    lightboxSwipeStartX = touch.clientX;
+    lightboxSwipeStartY = touch.clientY;
+    lightboxSwipeMoved = false;
+    lightboxTouchActive = true;
+  }
+
+  function handleLightboxTouchMove(event: TouchEvent) {
+    if (
+      !lightboxTouchActive ||
+      lightboxSwipeStartX === null ||
+      lightboxSwipeStartY === null
+    ) {
+      return;
+    }
+    if (event.touches.length !== 1) {
+      lightboxSwipeMoved = true;
+      resetLightboxSwipeState();
+      lightboxSuppressClickUntil = Date.now() + 400;
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    if (
+      Math.hypot(
+        touch.clientX - lightboxSwipeStartX,
+        touch.clientY - lightboxSwipeStartY,
+      ) > 10
+    ) {
+      lightboxSwipeMoved = true;
+    }
+  }
+
+  function handleLightboxTouchEnd(event: TouchEvent) {
+    if (!lightboxTouchActive) return;
+    const touch = event.changedTouches[0];
+    if (!touch) {
+      resetLightboxSwipeState();
+      return;
+    }
+    finishLightboxSwipeGesture(touch.clientX, touch.clientY);
+  }
+
   $effect(() => {
     if (!lightboxBackdropEl) return;
 
     const onClick = (event: MouseEvent) => {
-      if (event.target === lightboxBackdropEl) {
+      if (Date.now() < lightboxSuppressClickUntil) {
+        lightboxSuppressClickUntil = 0;
+        return;
+      }
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (target && !target.closest(LIGHTBOX_KEEP_OPEN_SELECTOR)) {
         closeLightbox();
       }
     };
@@ -1311,54 +1837,31 @@
     };
   });
 
-  // Check if the hero image is already the first thing in the content to avoid duplicates
-  function contentFirstImg(): string | null {
-    const sourceContent = activeBodyContent;
-    if (!sourceContent) return null;
-
-    const imgTagMatch = sourceContent.match(/<img\b[^>]*>/i);
-    if (imgTagMatch) {
-      const tag = imgTagMatch[0];
-      const srcAttr = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
-      const lazyAttr = tag.match(
-        /\bdata-(?:src|lazy-src|original)=["']([^"']+)["']/i,
-      )?.[1];
-      const candidate =
-        srcAttr && !/^(?:data:|blob:|about:)/i.test(srcAttr.trim())
-          ? srcAttr
-          : lazyAttr || srcAttr;
-      if (candidate) return candidate;
-    }
-
-    const markdownMatch = sourceContent.match(
-      /!\[[^\]]*]\(([^)\s]+)(?:\s+"[^"]*")?\)/,
+  $effect(() => {
+    if (!lightboxOpen || !lightboxBackdropEl) return;
+    void lightboxIndex;
+    const activeThumb = lightboxBackdropEl.querySelector<HTMLElement>(
+      '[data-lightbox-keep-open] button[aria-pressed="true"]',
     );
-    return markdownMatch ? markdownMatch[1] : null;
-  }
+    activeThumb?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
 
   function shouldShowHero(): boolean {
-    if (!article.image_url || heroImageBroken) return false;
-    const firstImg = contentFirstImg();
-    if (!firstImg) return true;
-
-    // Normalize against article.url so relative first-image paths deduplicate properly
-    try {
-      const heroUrl = new URL(article.image_url, article.url);
-      const firstUrl = new URL(firstImg, article.url);
-      return heroUrl.pathname !== firstUrl.pathname;
-    } catch {
-      return article.image_url !== firstImg;
-    }
+    return showHero;
   }
 
   function openLightbox(index: number, trigger: HTMLElement) {
     if (!articleImages.length) return;
+    resetLightboxSwipeState();
+    lightboxSuppressClickUntil = 0;
     lightboxIndex = Math.max(0, Math.min(index, articleImages.length - 1));
     lightboxPreviouslyFocused = trigger;
     lightboxOpen = true;
   }
 
   function closeLightbox() {
+    resetLightboxSwipeState();
+    lightboxSuppressClickUntil = 0;
     lightboxOpen = false;
   }
 
@@ -1493,11 +1996,12 @@
     return false;
   }
 
-  function closeReaderMore(): void {
+  function closeReaderMore(options: { focusSummary?: boolean } = {}): void {
     const target =
       readerMoreSummaryEl ??
       document.querySelector<HTMLDetailsElement>('[data-reader-more]');
     closeDisclosureMenu(target, {
+      focusSummary: options.focusSummary,
       onOpenChange: (open) => {
         readerMoreOpen = open;
       },
@@ -1773,6 +2277,22 @@
     }
   }
 
+  function runGuardedButtonClick(
+    event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
+    inactive: boolean,
+    action: () => void,
+  ): void {
+    if (
+      inactive ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    action();
+  }
+
   async function loadFullText() {
     if (fetchingContent) return;
     if (fetchedContent || fullTextConfirmed) {
@@ -1781,6 +2301,7 @@
       return;
     }
     const requestedId = article.id;
+    const focusGuard = createFocusGuard(fetchFullTextButtonEl);
     loadFullTextController?.abort();
     const controller = new AbortController();
     loadFullTextController = controller;
@@ -1806,11 +2327,10 @@
           fullTextConfirmed = true;
           fetchContentError = '';
           addToast('Full article text is already loaded', 'info');
-          return;
+        } else {
+          throw new Error(result.error);
         }
-        throw new Error(result.error);
-      }
-      if (result.content) {
+      } else if (result.content) {
         fetchedContent = result.content;
         fullTextConfirmed = true;
         showSummaryInstead = false;
@@ -1837,6 +2357,17 @@
       }
       if (article.id === requestedId) {
         fetchingContent = false;
+      }
+    }
+    if (
+      !controller.signal.aborted &&
+      !isReaderDestroyed &&
+      article.id === requestedId &&
+      focusGuard.hadFocus
+    ) {
+      await tick();
+      if (!isReaderDestroyed && article.id === requestedId) {
+        focusGuard.restore(() => fetchFullTextButtonEl);
       }
     }
   }
@@ -1996,12 +2527,17 @@
 
       <div class="flex flex-wrap items-center gap-2 px-4 pt-4 md:px-8 md:pt-6">
         <button
+          bind:this={fetchFullTextButtonEl}
           type="button"
-          class="btn preset-tonal"
-          onclick={loadFullText}
-          disabled={fetchingContent ||
-            Boolean(fetchedContent) ||
-            fullTextConfirmed}
+          class="btn preset-tonal {fetchFullTextInactive
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={fetchFullTextInactive}
+          aria-busy={fetchingContent}
+          onclick={(event) =>
+            runGuardedButtonClick(event, fetchFullTextInactive, () => {
+              void loadFullText();
+            })}
         >
           {fetchingContent
             ? 'Fetching full text…'
@@ -2308,7 +2844,7 @@
         {/if}
 
         <div
-          class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words [&_img]:cursor-zoom-in"
+          class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
           bind:this={articleContentEl}
           style="font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
@@ -2339,6 +2875,20 @@
             />
           {/key}
         {/if}
+      </div>
+
+      <span id={READER_SPEECH_DESCRIPTION_ID} class="sr-only" data-tts-ignore
+        >{activeSpeechDescription}</span
+      >
+      <div
+        id="reader-tts-status"
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-tts-ignore
+      >
+        {speechState === 'paused' ? pausedSpeechStatus : ''}
       </div>
     </article>
   {/if}
@@ -2383,12 +2933,23 @@
         </div>
 
         <div
-          class="flex min-h-0 flex-1 items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
+          class="relative flex min-h-0 flex-1 select-none items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
+          role="group"
+          aria-label="Image stage"
+          style:touch-action="pinch-zoom"
+          onpointerdown={handleLightboxPointerDown}
+          onpointermove={handleLightboxPointerMove}
+          onpointerup={handleLightboxPointerUp}
+          onpointercancel={handleLightboxPointerCancel}
+          ontouchstart={handleLightboxTouchStart}
+          ontouchmove={handleLightboxTouchMove}
+          ontouchend={handleLightboxTouchEnd}
+          ontouchcancel={handleLightboxPointerCancel}
         >
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute left-3 top-1/2 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:left-6"
+              class="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:left-6"
               onclick={() => goToLightboxImage(-1)}
               aria-label="Previous image"
             >
@@ -2410,8 +2971,9 @@
             class="flex h-full w-full min-h-0 min-w-0 items-center justify-center"
           >
             <img
-              src={activeLightboxImage.src}
+              src={activeLightboxSrc}
               alt={activeLightboxImage.alt ||
+                activeLightboxImage.caption ||
                 (activeLightboxImage.source === 'hero'
                   ? `Illustration for ${article.title}`
                   : `Article image ${lightboxIndex + 1}`)}
@@ -2424,7 +2986,7 @@
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute right-3 top-1/2 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:right-6"
+              class="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:right-6"
               onclick={() => goToLightboxImage(1)}
               aria-label="Next image"
             >
@@ -2443,33 +3005,81 @@
           {/if}
         </div>
 
-        {#if articleImages.length > 1}
+        {#if activeLightboxCaption || activeLightboxImage.linkHref || articleImages.length > 1}
           <div
-            class="border-t border-white/10 bg-black/65 px-3 py-3 backdrop-blur-md md:px-6"
+            data-lightbox-keep-open
+            class="border-t border-white/10 bg-black/65 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md md:px-6"
           >
-            <div class="flex gap-2 overflow-x-auto pb-1">
-              {#each articleImages as image, index (image.src)}
-                <button
-                  type="button"
-                  class="relative h-16 w-24 flex-none overflow-hidden rounded-sm border transition md:h-20 md:w-28 {index ===
-                  lightboxIndex
-                    ? 'border-primary-400 ring-1 ring-primary-400'
-                    : 'border-white/10 opacity-70 hover:opacity-100'}"
-                  onclick={() => (lightboxIndex = index)}
-                  aria-label={`Show image ${index + 1}`}
-                  aria-pressed={index === lightboxIndex}
-                >
-                  <img
-                    src={image.src}
-                    alt=""
-                    class="h-full w-full object-cover"
-                    draggable="false"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </button>
-              {/each}
-            </div>
+            {#if activeLightboxCaption || activeLightboxImage.linkHref}
+              <div
+                class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 {articleImages.length >
+                1
+                  ? 'mb-3'
+                  : ''}"
+              >
+                {#if activeLightboxCaption}
+                  <p
+                    class="max-h-24 min-w-0 flex-1 overflow-y-auto text-sm leading-relaxed text-white/85"
+                  >
+                    {activeLightboxCaption}
+                  </p>
+                {/if}
+                {#if activeLightboxImage.linkHref}
+                  <a
+                    href={activeLightboxImage.linkHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                  >
+                    <span>Open link</span>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                      />
+                      <polyline points="15 3 21 3 21 9" />
+                      <line x1="10" y1="14" x2="21" y2="3" />
+                    </svg>
+                  </a>
+                {/if}
+              </div>
+            {/if}
+
+            {#if articleImages.length > 1}
+              <div class="flex gap-2 overflow-x-auto pb-1">
+                {#each articleImages as image, index (image.src)}
+                  <button
+                    type="button"
+                    class="relative h-16 w-24 flex-none overflow-hidden rounded-sm border transition md:h-20 md:w-28 {index ===
+                    lightboxIndex
+                      ? 'border-primary-400 ring-1 ring-primary-400'
+                      : 'border-white/10 opacity-70 hover:opacity-100'}"
+                    onclick={() => (lightboxIndex = index)}
+                    aria-label={`Show image ${index + 1}`}
+                    aria-pressed={index === lightboxIndex}
+                  >
+                    <img
+                      src={mediaPictureSources[index] || image.src}
+                      alt=""
+                      class="h-full w-full object-cover"
+                      draggable="false"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       </div>
@@ -2499,6 +3109,7 @@
   >
     {#if isReaderMode && speechState !== 'idle'}
       <div
+        bind:this={ttsControlsEl}
         class="reader-tts-controls"
         role="group"
         aria-label="Speech playback controls"
@@ -2506,8 +3117,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex <= 0}
-          onclick={() => skipSpeechBlock(-1)}
+          aria-disabled={atFirstSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+              skipSpeechBlock(-1),
+            )}
           aria-label="Previous spoken block"
           title="Previous spoken block (←)"
         >
@@ -2532,6 +3146,7 @@
         </button>
 
         <button
+          bind:this={ttsToggleButtonEl}
           type="button"
           class="reader-bar-btn reader-bar-btn-active"
           onclick={toggleSpeech}
@@ -2573,8 +3188,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex >= speechBlocks.length - 1}
-          onclick={() => skipSpeechBlock(1)}
+          aria-disabled={atLastSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atLastSpeechBlock, () =>
+              skipSpeechBlock(1),
+            )}
           aria-label="Next spoken block"
           title="Next spoken block (→)"
         >
@@ -2601,7 +3219,7 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={stopSpeech}
+          onclick={() => stopSpeech()}
           aria-label="Stop reading aloud"
           title="Stop reading aloud (Shift+P)"
         >
@@ -2619,9 +3237,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={jumpToSpokenBlock}
-          aria-label="Jump to spoken block"
-          title="Jump to spoken block"
+          onclick={() => {
+            jumpToSpokenBlock();
+          }}
+          aria-label={toolbarSpeechJumpLabel}
+          title={toolbarSpeechJumpLabel}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -2655,8 +3275,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate <= MIN_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+          aria-disabled={atMinSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMinSpeechRate, () =>
+              adjustSpeechRate(-SPEECH_RATE_STEP),
+            )}
           aria-label="Decrease speech speed"
           title="Decrease speech speed (,)"
         >
@@ -2689,8 +3312,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate >= MAX_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+          aria-disabled={atMaxSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMaxSpeechRate, () =>
+              adjustSpeechRate(SPEECH_RATE_STEP),
+            )}
           aria-label="Increase speech speed"
           title="Increase speech speed (.)"
         >
@@ -2788,8 +3414,9 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-saved"
+        busy={pendingAction === 'save'}
         disabled={Boolean(pendingAction)}
-        onclick={() => interact('save')}
+        onclick={() => void interact('save')}
         pressed={saved}
         label="Save article"
         iconOnly
@@ -2817,6 +3444,7 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-read"
+        busy={pendingAction === 'read' || pendingAction === 'unread'}
         disabled={Boolean(pendingAction)}
         onclick={() => void toggleRead()}
         pressed={read}
@@ -2860,6 +3488,7 @@
 
       {#if isReaderMode && speechState === 'idle'}
         <button
+          bind:this={readAloudButtonEl}
           type="button"
           class="reader-bar-btn"
           onclick={startSpeech}
@@ -2915,6 +3544,7 @@
       {/if}
 
       <details
+        bind:this={readerMoreDetailsEl}
         class="reader-bar-more"
         data-reader-more
         bind:open={readerMoreOpen}
@@ -2952,12 +3582,13 @@
           class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
           role="group"
           aria-label="Additional reader controls"
-          style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+          style="max-height: max(5rem, min(28rem, calc(100dvh - var(--fmm-reader-toast-bottom, 6rem) - 1rem - env(safe-area-inset-top)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
         >
           <div class="flex w-full items-center gap-1">
             <ToggleButton
               class="action-btn min-h-11 flex-1 rounded-full px-3"
               pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+              busy={pendingAction === 'thumbs_up'}
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
                 closeReaderMore();
@@ -2990,11 +3621,17 @@
               class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
                 ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
                 : ''}"
-              disabled={Boolean(pendingAction) || reactionsLocked}
-              onclick={() => {
-                closeReaderMore();
-                void interact('thumbs_down');
-              }}
+              aria-disabled={Boolean(pendingAction) || reactionsLocked}
+              aria-busy={pendingAction === 'thumbs_down'}
+              onclick={(event) =>
+                runGuardedButtonClick(
+                  event,
+                  Boolean(pendingAction) || reactionsLocked,
+                  () => {
+                    closeReaderMore();
+                    void interact('thumbs_down');
+                  },
+                )}
               aria-label="Dislike and hide article"
               title="Dislike and hide"
             >
@@ -3074,32 +3711,24 @@
               aria-label="Read aloud controls"
             >
               <div class="flex w-full items-center gap-1">
-                <ToggleButton
-                  class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
-                  onclick={() => {
-                    closeReaderMore();
-                    if (speechState === 'idle') {
+                {#if speechState === 'idle'}
+                  <button
+                    bind:this={moreListenButtonEl}
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
                       startSpeech();
-                    } else {
-                      stopSpeech();
-                    }
-                  }}
-                  pressed={speechState !== 'idle'}
-                  label="Listen"
-                  accessibleLabel="Listen to article"
-                  labelClass="ml-1.5"
-                  title={speechState !== 'idle'
-                    ? 'Stop reading aloud (Shift+P)'
-                    : 'Listen to article (p)'}
-                >
-                  {#snippet icon()}
+                    }}
+                    aria-label="Listen to article"
+                    title="Listen to article (p)"
+                  >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
                       width="16"
                       height="16"
                       viewBox="0 0 24 24"
-                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
+                      fill="none"
                       stroke="currentColor"
                       stroke-width="2"
                       stroke-linecap="round"
@@ -3109,11 +3738,11 @@
                         d="M19.07 4.93a10 10 0 0 1 0 14.14"
                       /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
                     >
-                  {/snippet}
-                </ToggleButton>
-
-                {#if speechState !== 'idle'}
+                    <span class="ml-1.5">Listen</span>
+                  </button>
+                {:else}
                   <button
+                    bind:this={moreSpeechToggleButtonEl}
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-3"
                     onclick={toggleSpeech}
@@ -3154,16 +3783,45 @@
                       <span class="ml-1.5">Resume</span>
                     {/if}
                   </button>
+
+                  <button
+                    bind:this={moreStopButtonEl}
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
+                      stopSpeech();
+                    }}
+                    aria-label="Stop reading aloud"
+                    title="Stop reading aloud (Shift+P)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+                    >
+                    <span class="ml-1.5">Stop</span>
+                  </button>
                 {/if}
               </div>
 
               {#if speechState !== 'idle'}
-                <div class="flex w-full items-center gap-1">
+                <div
+                  bind:this={moreSpeechNavGroupEl}
+                  class="flex w-full items-center gap-1"
+                >
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex <= 0}
-                    onclick={() => skipSpeechBlock(-1)}
+                    aria-disabled={atFirstSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+                        skipSpeechBlock(-1),
+                      )}
                     aria-label="Previous spoken block"
                     title="Previous spoken block (←)"
                   >
@@ -3172,9 +3830,11 @@
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex >=
-                      speechBlocks.length - 1}
-                    onclick={() => skipSpeechBlock(1)}
+                    aria-disabled={atLastSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atLastSpeechBlock, () =>
+                        skipSpeechBlock(1),
+                      )}
                     aria-label="Next spoken block"
                     title="Next spoken block (→)"
                   >
@@ -3184,16 +3844,15 @@
                     type="button"
                     class="action-btn min-h-11 flex-[1.3] rounded-full px-2.5"
                     onclick={() => {
-                      closeReaderMore();
-                      jumpToSpokenBlock();
+                      closeReaderMore({ focusSummary: false });
+                      if (!jumpToSpokenBlock()) {
+                        focusElement(readerMoreSummaryEl);
+                      }
                     }}
-                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
-                    title="Jump to spoken block"
+                    aria-label={menuSpeechJumpLabels.ariaLabel}
+                    title={menuSpeechJumpLabels.title}
                   >
-                    <span
-                      >Jump ({currentSpeechBlockIndex +
-                        1}/{speechBlocks.length})</span
-                    >
+                    <span>{menuSpeechJumpLabels.visibleLabel}</span>
                   </button>
                 </div>
               {/if}
@@ -3202,8 +3861,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate <= MIN_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+                  aria-disabled={atMinSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMinSpeechRate, () =>
+                      adjustSpeechRate(-SPEECH_RATE_STEP),
+                    )}
                   aria-label="Slower speech speed"
                   title="Decrease speech speed (,)"
                 >
@@ -3234,8 +3896,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate >= MAX_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+                  aria-disabled={atMaxSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMaxSpeechRate, () =>
+                      adjustSpeechRate(SPEECH_RATE_STEP),
+                    )}
                   aria-label="Faster speech speed"
                   title="Increase speech speed (.)"
                 >
@@ -3264,7 +3929,7 @@
             target="_blank"
             rel="noopener noreferrer"
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-            onclick={closeReaderMore}
+            onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
               ? 'Source (archived)'
               : 'Source (original)'}
@@ -3298,11 +3963,13 @@
             class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
               ? '!text-success-400 hover:!text-success-300'
               : 'hover:!text-error-400'}"
-            disabled={Boolean(pendingAction)}
-            onclick={() => {
-              closeReaderMore();
-              void interact('hide');
-            }}
+            aria-disabled={Boolean(pendingAction)}
+            aria-busy={pendingAction === 'hide'}
+            onclick={(event) =>
+              runGuardedButtonClick(event, Boolean(pendingAction), () => {
+                closeReaderMore();
+                void interact('hide');
+              })}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >
@@ -3369,6 +4036,11 @@
     overflow-x: auto;
   }
 
+  :global(.prose-glass a[data-image-link='true']),
+  :global(.prose-glass a[data-image-link='true'] img) {
+    cursor: zoom-in;
+  }
+
   :global(.prose-glass.prose h1) {
     font-size: 1.6em;
   }
@@ -3393,18 +4065,16 @@
     list-style-type: decimal;
   }
 
-  @media (max-width: 767px) {
-    :global(#main-content:has(.reader-action-bar-tts)) {
-      padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          0.75rem
-      );
-      scroll-padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          1.25rem
-      );
-    }
+  :global(#main-content:has(.reader-action-bar-tts)) {
+    padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 0.75rem
+    );
+    scroll-padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 1.25rem
+    );
+  }
 
+  @media (max-width: 767px) {
     .reader-article,
     .reader-article:hover {
       border: 0;
@@ -3419,8 +4089,20 @@
     :global(#main-content:has(.reader-action-bar)) {
       padding-top: max(2rem, env(safe-area-inset-top));
       padding-inline: 2rem;
-      padding-bottom: 2rem;
-      scroll-padding-bottom: 6rem;
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+    }
+
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(8rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(8.75rem + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (min-width: 1024px) {
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
     }
   }
 </style>

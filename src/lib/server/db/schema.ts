@@ -294,6 +294,11 @@ export const jobs = sqliteTable(
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_article_lookup').on(
+        table.type,
+        jobArticleIdExpr,
+        table.status,
+      ),
       index('idx_jobs_active_article_lookup')
         .on(table.type, jobArticleIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),
