@@ -41,6 +41,7 @@ export type FeedFormat = 'rss' | 'atom' | 'json';
 
 export interface DiscoveredFeedLinkResult {
   url: string;
+  redirectedFromUrl?: string;
   linkTitle?: string;
   mimeType: string;
   format: FeedFormat;
@@ -52,6 +53,7 @@ export interface DiscoveredFeedLinkResult {
 export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
+  permanentRedirect?: boolean;
   title?: string;
   description?: string;
   link?: string;
@@ -1522,7 +1524,7 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
-    const { response, finalUrl } = await fetchSafe(
+    const { response, finalUrl, permanentRedirect } = await fetchSafe(
       parsedUrl.href,
       {
         headers,
@@ -1547,9 +1549,19 @@ export async function fetchFeed(
         ],
       },
     );
+    const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
 
     if (response.status === 304) {
-      return { success: true, items: [], notModified: true, httpStatus: 304 };
+      return {
+        success: true,
+        subscriptionUrl,
+        permanentRedirect,
+        items: [],
+        notModified: true,
+        httpStatus: 304,
+        etag: response.headers.get('etag') || undefined,
+        lastModified: response.headers.get('last-modified') || undefined,
+      };
     }
 
     if (!response.ok) {
@@ -1668,8 +1680,18 @@ export async function fetchFeed(
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
             return null;
           }
+          const normalizedCandidateHref = normalizeFeedSourceUrl(candidate.url);
+          const normalizedSubscriptionHref = normalizeFeedSourceUrl(
+            candidateResult.subscriptionUrl,
+          );
+          const redirectedFromUrl =
+            candidateResult.permanentRedirect === true &&
+            normalizedSubscriptionHref !== normalizedCandidateHref
+              ? normalizedCandidateHref
+              : undefined;
           return {
             url: candidateResult.subscriptionUrl,
+            ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
             linkTitle: candidate.linkTitle,
             mimeType: candidate.mimeType,
             format:
@@ -1868,7 +1890,9 @@ export async function fetchFeed(
 
     return {
       success: true,
-      subscriptionUrl: parsedUrl.href,
+      subscriptionUrl,
+      permanentRedirect,
+      httpStatus: response.status,
       title: coercedTitle,
       description: coercedDescription,
       link: safeHttpUrl(channelLink, finalUrl) || undefined,
