@@ -1,10 +1,11 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import {
-  isArticleOpenMode,
-  type ArticleOpenMode,
-} from '#lib/constants/article-open-modes.ts';
-import { isArticleEligibleForAiEnrichment } from '#lib/server/ai/eligibility.ts';
+  hasPreferenceModelAutoHide,
+  isArticleEligibleForInteractiveAi,
+} from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -12,7 +13,9 @@ import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
   hasArticleBodyOriginColumn,
+  hasNonEmptyArticleBody,
   hasStoredFullArticleText,
+  readReaderVisibleAiSummary,
   shouldExtractArticleFullText,
 } from '#lib/server/feed/article-crawl.ts';
 import {
@@ -42,17 +45,13 @@ function refreshArticleUpgradeState(
   articleId: string,
 ): void {
   const bodyOriginSelect = hasArticleBodyOriginColumn(db)
-    ? 'a.body_origin,'
+    ? ', a.body_origin'
     : '';
   const refreshed = db
     .prepare(
       `
-        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
-               ${bodyOriginSelect}
-               am.summary AS ai_summary
+        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at${bodyOriginSelect}
         FROM articles a
-        LEFT JOIN article_ai_metadata am
-          ON am.article_id = a.id AND am.analysis_status = 'ready'
         WHERE a.id = ?
       `,
     )
@@ -60,20 +59,33 @@ function refreshArticleUpgradeState(
   if (refreshed) {
     Object.assign(article, refreshed);
   }
+  article.ai_summary = readReaderVisibleAiSummary(articleId, db);
+}
+
+type ReaderRenderMode = Exclude<ArticleOpenMode, 'tab'> | 'archive';
+
+function isReaderRenderMode(value: unknown): value is ReaderRenderMode {
+  return (
+    value === 'app' ||
+    value === 'iframe' ||
+    value === 'proxy' ||
+    value === 'archive'
+  );
 }
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
   requestedMode: string | null,
   feedOpenMode: unknown,
-): ArticleOpenMode | 'archive' {
-  if (requestedMode === 'archive') return 'archive';
-  if (isArticleOpenMode(requestedMode)) return requestedMode;
-  if (isArticleOpenMode(feedOpenMode)) return feedOpenMode;
+): ReaderRenderMode {
+  if (isReaderRenderMode(requestedMode)) return requestedMode;
+  if (requestedMode === 'tab') return 'app';
+  if (isReaderRenderMode(feedOpenMode)) return feedOpenMode;
+  if (feedOpenMode === 'tab') return 'app';
   const globalRow = db
     .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
     .get() as { value: string | null } | undefined;
-  return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
+  return isReaderRenderMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
 function parseJobResultRecord(
@@ -96,7 +108,7 @@ function shouldExtractImmediatelyInAppMode(
   articleId: string,
   now = Date.now(),
 ): boolean {
-  if (article.saved && stripHtmlText(article.content).length > 0) {
+  if (article.saved && hasNonEmptyArticleBody(article.content)) {
     return false;
   }
 
@@ -173,7 +185,12 @@ function shouldExtractImmediatelyInAppMode(
   return shouldExtractArticleFullText(article);
 }
 
-export const load: PageServerLoad = async ({ params, locals, url }) => {
+export const load: PageServerLoad = async ({
+  params,
+  locals,
+  url,
+  isDataRequest,
+}) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
   }
@@ -184,11 +201,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
-           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
-           am.summary as ai_summary
+           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
-    LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
     WHERE a.id = ?
   `,
     )
@@ -199,19 +214,28 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
+  article.ai_summary = readReaderVisibleAiSummary(params.id, db);
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  const { neighbors, returnPath } = resolveStreamNeighbors(
-    db,
-    {
-      id: String(article.id),
-      feed_id: String(article.feed_id),
-      published_at: (article.published_at as number | null) ?? null,
-      fetched_at: (article.fetched_at as number | null) ?? null,
-    },
-    url.searchParams.get('from'),
-  );
+  // Skip server neighbor SQL when an active client queue drives a `/__data.json` transition.
+  const rawFrom = url.searchParams.get('from');
+  const { neighbors, returnPath } =
+    Boolean(isDataRequest) && url.searchParams.get('queued') === '1'
+      ? {
+          neighbors: { previous: null, next: null },
+          returnPath: validateStreamOrigin(rawFrom) ?? '/',
+        }
+      : resolveStreamNeighbors(
+          db,
+          {
+            id: String(article.id),
+            feed_id: String(article.feed_id),
+            published_at: (article.published_at as number | null) ?? null,
+            fetched_at: (article.fetched_at as number | null) ?? null,
+          },
+          rawFrom,
+        );
 
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
     recordInteraction(params.id, 'open');
@@ -304,6 +328,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       if (archivedLength >= existingLength || !existingLength) {
         article.title = archived.title || article.title;
         const upgradeOutcome = applyArticleContentUpgrade(params.id, {
+          title: String(article.title || ''),
           content: sanitizedArchivedContent,
           imageUrl: archived.imageUrl,
           archiveUrl: archived.archiveUrl,
@@ -343,7 +368,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (
     !upgradedReaderContent &&
     Boolean(article.hidden) &&
+    (Boolean(article.read) || Boolean(article.saved)) &&
     !article.explicitly_hidden &&
+    !hasPreferenceModelAutoHide(params.id, db) &&
     !article.rejected &&
     !article.thumbs_down &&
     isAiProcessingConfigured() &&
@@ -351,28 +378,21 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       typeof article.summary === 'string' ? article.summary : null,
       typeof article.content === 'string' ? article.content : null,
     ) &&
-    isArticleEligibleForAiEnrichment(params.id)
+    isArticleEligibleForInteractiveAi(params.id, db)
   ) {
-    const hasActiveInteractiveCrawl = db
+    const hasActiveCrawl = db
       .prepare(
         `
           SELECT 1 FROM jobs
           WHERE type = ?
+            AND status IN ('queued', 'processing')
             AND CASE WHEN json_valid(payload) = 1
                      THEN json_extract(payload, '$.articleId') END = ?
-            AND (
-              status = 'processing'
-              OR (
-                status = 'queued'
-                AND CASE WHEN json_valid(payload) = 1
-                         THEN json_extract(payload, '$.interactive') END IN (1, true)
-              )
-            )
           LIMIT 1
         `,
       )
       .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
-    if (!hasActiveInteractiveCrawl) {
+    if (!hasActiveCrawl) {
       db.prepare(
         `
           UPDATE article_ai_metadata
@@ -386,15 +406,18 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       if (
         enqueueAiProcess(params.id, {
           feedId: String(article.feed_id || ''),
+          interactive: true,
         })
       ) {
         wakePoller();
       }
+      article.ai_summary = readReaderVisibleAiSummary(params.id, db);
     }
   }
 
   return {
     article,
+    effectiveMode,
     neighbors,
     returnPath,
     archiveFailed,

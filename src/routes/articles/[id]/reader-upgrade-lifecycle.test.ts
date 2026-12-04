@@ -422,7 +422,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       content: string;
       ai_summary: string | null;
     };
-    expect(manualBody.ai_summary).toBeNull();
+    expect(manualBody.ai_summary).toBe('Old stub AI summary.');
 
     // Revision must remain unchanged while manual content fetch runs
     expect(getRankingFeedbackRevision()).toBe(revisionBeforeManualFetch);
@@ -502,7 +502,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       summary: 'Keep this ready summary intact.',
       topics: '["preserved"]',
       analysis_status: 'ready',
-      processed_at: preservedTimestamp,
+      processed_at: null,
     });
   });
 
@@ -551,6 +551,9 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     recordInteraction('art-archive', 'open');
     db.prepare('DELETE FROM ranking_refresh_queue').run();
     db.prepare(
+      "UPDATE articles SET jev_score = 0.42 WHERE id = 'art-archive'",
+    ).run();
+    db.prepare(
       "UPDATE articles SET jev_score = 0.77 WHERE id = 'art-sibling'",
     ).run();
     const revisionBefore = getRankingFeedbackRevision();
@@ -598,7 +601,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       '.archive-body',
     );
     expect(loaded.archiveFailed).toBe(false);
-    expect(loaded.article.ai_summary).toBeNull();
+    expect(loaded.article.ai_summary).toBe('Stale paywall teaser summary.');
     expect(loaded.article.content).toContain(
       'semiconductor supply chain capacity through 2027',
     );
@@ -616,7 +619,13 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         )
         .pluck()
         .all(),
-    ).toEqual(['art-archive']);
+    ).toEqual([]);
+    expect(
+      db
+        .prepare("SELECT jev_score FROM articles WHERE id = 'art-archive'")
+        .pluck()
+        .get(),
+    ).toBeCloseTo(0.42, 5);
     expect(
       db
         .prepare("SELECT jev_score FROM articles WHERE id = 'art-sibling'")
@@ -857,6 +866,45 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       }),
     ).toBe(true);
 
+    // Rich-media full/crawled bodies and saved rich-media snapshots (0 plain text) are preserved,
+    // while <1200-char single-block ellipsis teasers still extract full text
+    expect(
+      hasStoredFullArticleText({
+        body_origin: 'full',
+        summary: '',
+        content:
+          '<figure><img src="https://example.com/comic.png" alt="Comic"></figure>',
+      }),
+    ).toBe(true);
+    expect(
+      hasStoredFullArticleText({
+        summary: '',
+        content:
+          '<figure><img src="https://example.com/comic.png" alt="Comic"></figure>',
+      }),
+    ).toBe(true);
+    expect(
+      shouldExtractArticleFullText({
+        saved: 1,
+        summary: '',
+        content:
+          '<figure><img src="https://example.com/comic.png" alt="Comic"></figure>',
+      }),
+    ).toBe(false);
+    const ellipsisTeaser = `${'Extended publisher teaser paragraph over four hundred eighty characters that cuts off mid-thought'.repeat(6)}…`;
+    expect(
+      hasStoredFullArticleText({
+        summary: '',
+        content: `<p>${ellipsisTeaser}</p>`,
+      }),
+    ).toBe(false);
+    expect(
+      shouldExtractArticleFullText({
+        summary: '',
+        content: `<p>${ellipsisTeaser}</p>`,
+      }),
+    ).toBe(true);
+
     // Settings-keyed crawl tombstones allow re-extraction when feed css_selector changes
     db.prepare(
       `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, open_mode, created_at, updated_at)
@@ -902,6 +950,144 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(retried.article.content).toContain(
       'Recovered full article body after configuring custom CSS selector',
     );
+
+    // Dynamic articles.body_origin column coordination (#188): upgrades write body_origin='crawled'
+    // when articles.body_origin is present
+    const {
+      applyArticleContentUpgrade,
+      hasArticleBodyOriginColumn,
+      updateArticleExtractedContent,
+    } = await import('#lib/server/feed/article-crawl.ts');
+    const Database = (await import('better-sqlite3')).default;
+    const memDb = new Database(':memory:');
+    try {
+      memDb.exec(`
+        CREATE TABLE articles (
+          id TEXT PRIMARY KEY,
+          content TEXT,
+          body_origin TEXT NOT NULL DEFAULT 'summary',
+          image_url TEXT,
+          jev_score REAL,
+          jev_processed_at INTEGER,
+          jev_error TEXT,
+          updated_at INTEGER
+        );
+        INSERT INTO articles (id, content, body_origin, updated_at)
+        VALUES ('bo-1', '<p>Teaser</p>', 'summary', 1);
+      `);
+      expect(hasArticleBodyOriginColumn(memDb)).toBe(true);
+      expect(
+        updateArticleExtractedContent(
+          'bo-1',
+          { content: '<p>Full crawled text</p>', now: 2 },
+          memDb,
+        ),
+      ).toBe(true);
+      expect(
+        memDb
+          .prepare('SELECT body_origin, content FROM articles WHERE id = ?')
+          .get('bo-1'),
+      ).toEqual({
+        body_origin: 'crawled',
+        content: '<p>Full crawled text</p>',
+      });
+    } finally {
+      memDb.close();
+    }
+
+    // Also verify 1,600-char prompt equivalence vs 2,200-char ranking excerpt window on unread visible upgrades:
+    // keeping chars 1..1,600 identical while expanding chars 1,601..2,200 preserves ready AI metadata
+    // while refreshing ranking without bumping ranking_feedback_revision
+    await configureAiProvider(true);
+    const { getRankingFeedbackRevision } =
+      await import('#lib/server/ranking-freshness.ts');
+    const prefix1700 = 'Kernel memory allocator benchmark observation. '.repeat(
+      38,
+    );
+    expect(prefix1700.length).toBeGreaterThan(1650);
+    expect(prefix1700.length).toBeLessThan(1900);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-1600-window', 'feed-settings', 'https://example.com/1600-win', 'Allocator Study', 'Short summary.', ?, 0.75, 81, ?, ?, ?)`,
+    ).run(`<p>${prefix1700}</p>`, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-1600-win', 'art-1600-window', 'Preserved 1600-char summary.', '["kernel"]', 0.88, 0.85, 0.8, 'ready', ?, ?)`,
+    ).run(now - 3_000, now - 3_000);
+
+    const revBefore1600 = getRankingFeedbackRevision();
+    const winOutcome = applyArticleContentUpgrade('art-1600-window', {
+      content: `<p>${prefix1700} Newly extracted benchmark results in characters 1700 through 2150 that affect ranking excerpt.</p>`,
+      source: 'manual',
+      now,
+    });
+    expect(winOutcome.status).toBe('upgraded');
+    expect(getRankingFeedbackRevision()).toBe(revBefore1600);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-1600-window'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved 1600-char summary.',
+      processed_at: now - 3_000,
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-1600-window'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-1600-window'",
+        )
+        .get(),
+    ).toEqual({ article_id: 'art-1600-window' });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-1600-window'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    // Contrast with an unanalyzed article whose >2,200-char lead is identical and only the tail expands:
+    // even when both the 1,600-char prompt window and 2,200-char ranking excerpt are unchanged,
+    // an unanalyzed article still queues 1 initial ai_process enrichment run (#221 + #266 policy).
+    const prefix2300 =
+      'Distributed consensus latency trace measurement. '.repeat(48);
+    expect(prefix2300.length).toBeGreaterThan(2250);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-2300-unanalyzed', 'feed-settings', 'https://example.com/2300-un', 'Consensus Trace', 'Short summary.', ?, 0.72, 79, ?, ?, ?)`,
+    ).run(`<p>${prefix2300}</p>`, now, now, now);
+    const unanalyzedTailOutcome = applyArticleContentUpgrade(
+      'art-2300-unanalyzed',
+      {
+        content: `<p>${prefix2300} Tail appendix beyond character 2300 with methodology notes.</p>`,
+        source: 'manual',
+        now,
+      },
+    );
+    expect(unanalyzedTailOutcome.status).toBe('upgraded');
+    expect(unanalyzedTailOutcome.queuedWork).toBe(true);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'art-2300-unanalyzed'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-2300-unanalyzed'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
   });
 
   it('triggers exactly one initial AI enrichment for a previously unanalyzed hidden open without re-analyzing once ready or bypassing publisher Retry-After', async () => {

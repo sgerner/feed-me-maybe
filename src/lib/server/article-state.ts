@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -20,10 +22,6 @@ import {
   SearchQueryError,
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
-import {
-  recoverIncompleteAiEnrichmentForArticles,
-  settlePendingAiMetadataIfIneligibleForArticles,
-} from '#lib/server/ai/eligibility.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -1504,6 +1502,25 @@ export function applyArticleState(
         }
       }
     }
+    const changedForAi = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (changedForAi.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedForAi, now, db);
+      if (
+        input.action === 'save' ||
+        input.action === 'unhide' ||
+        input.action === 'unreject' ||
+        input.action === 'restore' ||
+        input.action === 'boost' ||
+        input.action === 'thumbs_up' ||
+        input.action === 'state_change'
+      ) {
+        if (enqueueAiForEligibleArticles(changedForAi, { now }) > 0) {
+          shouldWakePoller = true;
+        }
+      }
+    }
     return output;
   })();
 
@@ -1565,46 +1582,6 @@ export function applyArticleState(
       }
     }
   }
-  const changedIds = changes
-    .filter((change) => change.changed)
-    .map((change) => change.articleId);
-  if (changedIds.length > 0) {
-    if (
-      input.action === 'restore' ||
-      input.action === 'unhide' ||
-      input.action === 'unreject' ||
-      input.action === 'boost' ||
-      input.action === 'save' ||
-      input.action === 'thumbs_up'
-    ) {
-      recoverIncompleteAiEnrichmentForArticles(changedIds, now);
-    } else if (input.action === 'hide' || input.action === 'reject') {
-      settlePendingAiMetadataIfIneligibleForArticles(changedIds, now);
-    } else if (input.action === 'state_change') {
-      const recoveredPatchIds = changes
-        .filter(
-          (change) =>
-            change.changed &&
-            ((change.before.hidden && !change.after.hidden) ||
-              (change.before.rejected && !change.after.rejected) ||
-              (!change.before.saved && change.after.saved)),
-        )
-        .map((change) => change.articleId);
-      if (recoveredPatchIds.length > 0) {
-        recoverIncompleteAiEnrichmentForArticles(recoveredPatchIds, now);
-      }
-      const settledPatchIds = changes
-        .filter(
-          (change) =>
-            change.changed && (change.after.hidden || change.after.rejected),
-        )
-        .map((change) => change.articleId);
-      if (settledPatchIds.length > 0) {
-        settlePendingAiMetadataIfIneligibleForArticles(settledPatchIds, now);
-      }
-    }
-  }
-
   return { operationId, idempotencyKey, idempotent: false, changes };
 }
 
@@ -1888,6 +1865,10 @@ export function undoArticleState(
     }
 
     if (changedRestored.length) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedRestored, now, db);
+      if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
+        shouldWakePoller = true;
+      }
       if (reversedFeatures.size > 0 || includeFeedSiblings) {
         const refresh = refreshRankingAfterReversal({
           articleIds: changedRestored,
@@ -1914,11 +1895,6 @@ export function undoArticleState(
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))
     .map((row) => row.article_id);
-
-  if (restoredArticleIds.length > 0) {
-    recoverIncompleteAiEnrichmentForArticles(restoredArticleIds, now);
-    settlePendingAiMetadataIfIneligibleForArticles(restoredArticleIds, now);
-  }
 
   return {
     operationId: rows[0].operation_id,
@@ -2442,13 +2418,12 @@ export function listRecoveryArticles(
     effectiveReason,
     options.kind,
   );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
-    ...(baseRowCondition !==
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
-      ? [baseRowCondition]
-      : []),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

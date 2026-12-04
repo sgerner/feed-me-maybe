@@ -303,4 +303,55 @@ describe('articles/[id]/+page.server archive mode', () => {
     expect(loaded.article.content).toContain('href="#user-content-fnref1"');
     expect(loaded.article.content).toContain('id="user-content-fn1"');
   });
+
+  it('maps tab open_mode to app effectiveMode for automatic extraction and skips neighbor SQL on queued=1 data requests', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const neighborsMod = await import('#lib/server/reader-neighbors.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at)
+       VALUES ('feed-tab-mode', 'https://example.com/tab-rss', 'Tab Mode Feed', 1, 1, 'tab', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES ('art-tab-open', 'feed-tab-mode', 'https://example.com/tab-story', 'Tab Mode Story', 'Short teaser.', '<p>Short teaser.</p>', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Tab Mode Story',
+        content:
+          '<p>Extracted full article body when navigating in-app to an item from a tab-configured feed.</p>',
+        imageUrl: undefined,
+      });
+    const neighborSpy = vi.spyOn(neighborsMod, 'resolveStreamNeighbors');
+
+    const loaded = (await load({
+      params: { id: 'art-tab-open' },
+      locals: { sessionId: 'sess-1' },
+      isDataRequest: true,
+      url: new URL(
+        'http://localhost/articles/art-tab-open?from=%2Finbox&queued=1',
+      ),
+    } as never)) as {
+      article: { content: string };
+      effectiveMode: string;
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+
+    expect(loaded.effectiveMode).toBe('app');
+    expect(publisherSpy).toHaveBeenCalledTimes(1);
+    expect(loaded.article.content).toContain(
+      'Extracted full article body when navigating in-app',
+    );
+    expect(neighborSpy).not.toHaveBeenCalled();
+    expect(loaded.neighbors).toEqual({ previous: null, next: null });
+    expect(loaded.returnPath).toBe('/inbox');
+  });
 });
