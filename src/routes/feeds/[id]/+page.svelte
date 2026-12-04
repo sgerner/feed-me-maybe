@@ -79,6 +79,10 @@
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
+    auth_username?: string | null;
+    has_auth_password?: boolean;
+    has_cookie_header?: boolean;
+    user_agent?: string | null;
     remove_selector?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
@@ -148,7 +152,14 @@
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
 
   type SaveSettingsField =
-    'url' | 'poll_interval_mins' | 'css_selector' | 'remove_selector';
+    | 'url'
+    | 'poll_interval_mins'
+    | 'css_selector'
+    | 'auth_username'
+    | 'auth_password'
+    | 'cookie_header'
+    | 'user_agent'
+    | 'remove_selector';
 
   // Settings form state
   let title = $state('');
@@ -162,6 +173,23 @@
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let authUsername = $state('');
+  let authPassword = $state('');
+  let clearAuthPassword = $state(false);
+  let cookieHeader = $state('');
+  let clearCookieHeader = $state(false);
+  let userAgent = $state('');
+
+  const hasConfiguredSensitiveHeaders = $derived(
+    Boolean(
+      authUsername.trim() ||
+      authPassword.length > 0 ||
+      (feed.has_auth_password && !clearAuthPassword) ||
+      cookieHeader.trim().length > 0 ||
+      (feed.has_cookie_header && !clearCookieHeader),
+    ),
+  );
+
   let removeSelector = $state('');
   let reloadingArticles = $state(false);
 
@@ -273,6 +301,10 @@
       explicitField === 'url' ||
       explicitField === 'poll_interval_mins' ||
       explicitField === 'css_selector' ||
+      explicitField === 'auth_username' ||
+      explicitField === 'auth_password' ||
+      explicitField === 'cookie_header' ||
+      explicitField === 'user_agent' ||
       explicitField === 'remove_selector'
     ) {
       return explicitField;
@@ -286,6 +318,18 @@
     }
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
+    }
+    if (lower.includes('username')) {
+      return 'auth_username';
+    }
+    if (lower.includes('password')) {
+      return 'auth_password';
+    }
+    if (lower.includes('cookie')) {
+      return 'cookie_header';
+    }
+    if (lower.includes('user-agent') || lower.includes('user_agent')) {
+      return 'user_agent';
     }
     if (
       lower.includes('url') ||
@@ -497,6 +541,12 @@
       useProxy = Boolean(incomingFeed.use_proxy);
       fetchFullText = Boolean(incomingFeed.fetch_full_text);
       cssSelector = String(incomingFeed.css_selector ?? '');
+      authUsername = String(incomingFeed.auth_username ?? '');
+      userAgent = String(incomingFeed.user_agent ?? '');
+      authPassword = '';
+      clearAuthPassword = false;
+      cookieHeader = '';
+      clearCookieHeader = false;
       removeSelector = String(incomingFeed.remove_selector ?? '');
     }
   });
@@ -621,8 +671,20 @@
         use_proxy: useProxy,
         fetch_full_text: fetchFullText,
         css_selector: cssSelector.trim(),
+        auth_username: authUsername.trim(),
+        user_agent: userAgent.trim(),
         remove_selector: removeSelector.trim(),
       };
+      if (authPassword.length > 0) {
+        payload.auth_password = authPassword;
+      } else if (clearAuthPassword) {
+        payload.auth_password = null;
+      }
+      if (cookieHeader.trim().length > 0) {
+        payload.cookie_header = cookieHeader.trim();
+      } else if (clearCookieHeader) {
+        payload.cookie_header = null;
+      }
       if (title.trim() !== existingTitle) {
         payload.title = title;
       }
@@ -725,6 +787,12 @@
         useProxy = Boolean(data.feed.use_proxy);
         fetchFullText = Boolean(data.feed.fetch_full_text);
         cssSelector = String(data.feed.css_selector ?? '');
+        authUsername = String(data.feed.auth_username ?? '');
+        userAgent = String(data.feed.user_agent ?? '');
+        authPassword = '';
+        clearAuthPassword = false;
+        cookieHeader = '';
+        clearCookieHeader = false;
         removeSelector = String(data.feed.remove_selector ?? '');
         saving = false;
       }
@@ -1105,7 +1173,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.has_cookie_header || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -1152,6 +1220,27 @@
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
               >Full Text</span
+            >
+          {/if}
+          {#if feed.auth_username || feed.has_auth_password}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              >Basic Auth</span
+            >
+          {/if}
+          {#if feed.has_cookie_header}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
+              >Cookie</span
+            >
+          {/if}
+          {#if feed.user_agent}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-surface-200) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              >User-Agent</span
             >
           {/if}
           {#if pageData.showHiddenContent}
@@ -1644,6 +1733,12 @@
             <p class="text-xs" style="color: var(--color-surface-300);">
               Set <code>PROXY_BASE_URL</code> to enable proxy fetching for this feed.
             </p>
+          {:else if useProxy && hasConfiguredSensitiveHeaders}
+            <p class="text-xs" style="color: var(--color-warning-300);">
+              Direct requests are used automatically while Basic Auth or Cookie
+              headers are configured so credentials are not stripped by the
+              proxy.
+            </p>
           {/if}
         </div>
         <div class="flex flex-col gap-2 pt-5">
@@ -1695,6 +1790,255 @@
             blank to use automatic Readability extraction.
           </span>
         </label>
+
+        <div
+          class="rounded-sm border border-white/10 bg-white/[0.03] p-4 md:col-span-2"
+        >
+          <div class="mb-4">
+            <h2 class="text-sm font-semibold text-surface-100">
+              Authentication &amp; Request Headers
+            </h2>
+            <p class="mt-0.5 text-xs text-surface-300">
+              Passwords and cookies are encrypted at rest and omitted from OPML
+              exports. Leave secret fields blank to keep saved values.
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <label class="label block">
+              <span class="mb-1 block text-sm font-medium">
+                HTTP Basic Auth Username
+              </span>
+              <input
+                class="input glass-input"
+                type="text"
+                maxlength={256}
+                autocomplete="off"
+                bind:value={authUsername}
+                oninput={() => {
+                  if (saveErrorField === 'auth_username') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder="Optional username"
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'auth_username'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'auth_username' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+
+            <div class="label block">
+              <div
+                class="mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <label
+                  for="feed-settings-auth-password"
+                  class="text-sm font-medium"
+                >
+                  HTTP Basic Auth Password
+                </label>
+                {#if feed.has_auth_password}
+                  <div class="flex items-center gap-2">
+                    {#if clearAuthPassword}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Will clear on save
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearAuthPassword = false;
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Keep saved
+                      </button>
+                    {:else}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
+                      >
+                        Saved ••••••••
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearAuthPassword = true;
+                          authPassword = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear password
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <input
+                id="feed-settings-auth-password"
+                class="input glass-input"
+                type="password"
+                maxlength={512}
+                autocomplete="new-password"
+                bind:value={authPassword}
+                oninput={() => {
+                  if (authPassword.length > 0) clearAuthPassword = false;
+                  if (saveErrorField === 'auth_password') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder={clearAuthPassword
+                  ? 'Password will be removed on save'
+                  : feed.has_auth_password
+                    ? 'Leave blank to keep saved password'
+                    : 'Optional password'}
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'auth_password'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'auth_password' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </div>
+
+            <div class="label block">
+              <div
+                class="mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <label
+                  for="feed-settings-cookie-header"
+                  class="text-sm font-medium"
+                >
+                  Cookie Header
+                </label>
+                {#if feed.has_cookie_header}
+                  <div class="flex items-center gap-2">
+                    {#if clearCookieHeader}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Will clear on save
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearCookieHeader = false;
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Keep saved
+                      </button>
+                    {:else}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
+                      >
+                        Saved ••••••••
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearCookieHeader = true;
+                          cookieHeader = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear cookie
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <input
+                id="feed-settings-cookie-header"
+                class="input glass-input"
+                type="password"
+                maxlength={4096}
+                autocomplete="off"
+                bind:value={cookieHeader}
+                oninput={() => {
+                  if (cookieHeader.length > 0) clearCookieHeader = false;
+                  if (saveErrorField === 'cookie_header') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder={clearCookieHeader
+                  ? 'Cookie will be removed on save'
+                  : feed.has_cookie_header
+                    ? 'Leave blank to keep saved cookie'
+                    : 'e.g., session=...; tier=subscriber'}
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'cookie_header'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'cookie_header' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </div>
+
+            <label class="label block">
+              <span class="mb-1 block text-sm font-medium">
+                Custom User-Agent
+              </span>
+              <input
+                class="input glass-input"
+                type="text"
+                maxlength={512}
+                autocomplete="off"
+                bind:value={userAgent}
+                oninput={() => {
+                  if (saveErrorField === 'user_agent') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder="Use default Feed Me Maybe User-Agent"
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'user_agent'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'user_agent' && saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+          </div>
+        </div>
         <label class="label">
           <span class="mb-1 block text-sm font-medium"
             >Remove Elements Selector (optional)</span

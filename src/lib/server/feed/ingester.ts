@@ -48,6 +48,11 @@ import {
   parseRedditSourceMetadata,
   reconcileFeedFetchStatus,
 } from '#lib/server/feed-management.ts';
+import {
+  isSameHttpOrigin,
+  redactUrlCredentials,
+  resolveStoredFeedOutboundHeaders,
+} from '#lib/server/feed-auth.ts';
 import crypto from 'node:crypto';
 
 export const MAX_CONSECUTIVE_POLL_ERRORS = 10;
@@ -355,7 +360,7 @@ export async function ingestFeed(
 
   const feedRecord = db
     .prepare(
-      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, error_count, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?',
+      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, error_count, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -369,6 +374,10 @@ export async function ingestFeed(
         source_metadata: string | null;
         use_proxy: number | null;
         error_count: number | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        user_agent: string | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
       }
@@ -512,7 +521,21 @@ export async function ingestFeed(
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
         : normalizeFeedUrl(feedRecord.url);
-    const proxyBaseUrl = getConfiguredProxyBaseUrl();
+    const outboundHeaders = resolveStoredFeedOutboundHeaders(feedRecord, {
+      strictSecretRead: true,
+    });
+    const authFetchOptions = {
+      ...(outboundHeaders.authorization
+        ? { authorization: outboundHeaders.authorization }
+        : {}),
+      ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+      ...(outboundHeaders.userAgent
+        ? { userAgent: outboundHeaders.userAgent }
+        : {}),
+    };
+    const proxyBaseUrl = outboundHeaders.hasSensitiveAuthHeaders
+      ? undefined
+      : getConfiguredProxyBaseUrl();
     const proxyEnabled =
       Boolean(feedRecord.use_proxy && proxyBaseUrl) &&
       (sourceType !== 'reddit' ||
@@ -538,6 +561,7 @@ export async function ingestFeed(
         lastModified: options.force
           ? undefined
           : feedRecord.last_modified_header || undefined,
+        ...authFetchOptions,
       });
     } else {
       fetchResult = await fetchFeed(canonicalUrl, {
@@ -546,7 +570,98 @@ export async function ingestFeed(
           ? undefined
           : feedRecord.last_modified_header || undefined,
         proxyBaseUrl: feedRecord.use_proxy ? proxyBaseUrl : undefined,
+        ...authFetchOptions,
       });
+    }
+
+    const suspendRedirectFailure = (
+      reason: 'duplicate_redirect' | 'auth_redirect',
+      rawMessage: string,
+    ): IngestResult => {
+      const safeError = redactSecrets(rawMessage);
+      const increment = options.countFailure === false ? 0 : 1;
+      const nextErrorCount =
+        Math.max(0, Number(feedRecord.error_count || 0)) + increment;
+      const suspendOutcome = db
+        .transaction(() => {
+          const completedAt = Date.now();
+          const state = isFetchLogStillActive(
+            db,
+            feedId,
+            logId,
+            effectiveExpectedUrl,
+          );
+          if (!state.active) {
+            cancelFetchLogIfActive(
+              db,
+              feedId,
+              logId,
+              completedAt,
+              state.feedExists,
+            );
+            return { canceled: true as const, disabled: state.disabled };
+          }
+          db.prepare(
+            'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
+          ).run('error', safeError, completedAt, logId);
+          db.prepare(
+            `UPDATE feeds
+             SET last_fetch_status = 'error',
+                 last_fetch_at = ?,
+                 last_error = ?,
+                 error_count = ?,
+                 last_http_status = ?,
+                 poll_suspended_reason = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(
+            completedAt,
+            safeError,
+            nextErrorCount,
+            fetchResult.httpStatus ?? 200,
+            reason,
+            completedAt,
+            feedId,
+          );
+          cancelNonForcedFeedFetchJobs(feedId, completedAt);
+          return { canceled: false as const };
+        })
+        .immediate();
+
+      if (suspendOutcome.canceled) {
+        return makeCanceledIngestResult(suspendOutcome.disabled);
+      }
+      return {
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: safeError,
+        permanentFailure: true,
+      };
+    };
+
+    const suspendDuplicateRedirect = (targetUrl: string): IngestResult =>
+      suspendRedirectFailure(
+        'duplicate_redirect',
+        `Feed permanently redirects to existing subscription (${targetUrl})`,
+      );
+
+    const suspendCrossOriginAuthRedirect = (targetUrl: string): IngestResult =>
+      suspendRedirectFailure(
+        'auth_redirect',
+        `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`,
+      );
+
+    if (
+      sourceType !== 'reddit' &&
+      fetchResult.permanentRedirect &&
+      fetchResult.subscriptionUrl &&
+      !isSameHttpOrigin(fetchResult.subscriptionUrl, canonicalUrl) &&
+      feedHasStoredSensitiveCredentials(db, feedId)
+    ) {
+      return suspendCrossOriginAuthRedirect(
+        redactUrlCredentials(fetchResult.subscriptionUrl),
+      );
     }
 
     if (!fetchResult.success) {
@@ -646,84 +761,6 @@ export async function ingestFeed(
       };
     }
 
-    const suspendRedirectFailure = (
-      reason: 'duplicate_redirect' | 'auth_redirect',
-      rawMessage: string,
-    ): IngestResult => {
-      const safeError = redactSecrets(rawMessage);
-      const increment = options.countFailure === false ? 0 : 1;
-      const nextErrorCount =
-        Math.max(0, Number(feedRecord.error_count || 0)) + increment;
-      const suspendOutcome = db
-        .transaction(() => {
-          const completedAt = Date.now();
-          const state = isFetchLogStillActive(
-            db,
-            feedId,
-            logId,
-            effectiveExpectedUrl,
-          );
-          if (!state.active) {
-            cancelFetchLogIfActive(
-              db,
-              feedId,
-              logId,
-              completedAt,
-              state.feedExists,
-            );
-            return { canceled: true as const, disabled: state.disabled };
-          }
-          db.prepare(
-            'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-          ).run('error', safeError, completedAt, logId);
-          db.prepare(
-            `UPDATE feeds
-             SET last_fetch_status = 'error',
-                 last_fetch_at = ?,
-                 last_error = ?,
-                 error_count = ?,
-                 last_http_status = ?,
-                 poll_suspended_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-          ).run(
-            completedAt,
-            safeError,
-            nextErrorCount,
-            fetchResult.httpStatus ?? 200,
-            reason,
-            completedAt,
-            feedId,
-          );
-          cancelNonForcedFeedFetchJobs(feedId, completedAt);
-          return { canceled: false as const };
-        })
-        .immediate();
-
-      if (suspendOutcome.canceled) {
-        return makeCanceledIngestResult(suspendOutcome.disabled);
-      }
-      return {
-        success: false,
-        articlesFound: 0,
-        articlesNew: 0,
-        error: safeError,
-        permanentFailure: true,
-      };
-    };
-
-    const suspendDuplicateRedirect = (targetUrl: string): IngestResult =>
-      suspendRedirectFailure(
-        'duplicate_redirect',
-        `Feed permanently redirects to existing subscription (${targetUrl})`,
-      );
-
-    const suspendCrossOriginAuthRedirect = (targetUrl: string): IngestResult =>
-      suspendRedirectFailure(
-        'auth_redirect',
-        `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`,
-      );
-
     let migratedRedirect: {
       url: string;
       redirectedFromUrl: string | null;
@@ -780,16 +817,6 @@ export async function ingestFeed(
           .get(targetUrl, feedId) as { id: string } | undefined;
         if (duplicateFeed) {
           return suspendDuplicateRedirect(targetUrl);
-        }
-        let crossesOrigin: boolean;
-        try {
-          crossesOrigin =
-            new URL(targetUrl).origin !== new URL(canonicalUrl).origin;
-        } catch {
-          crossesOrigin = true;
-        }
-        if (crossesOrigin && feedHasStoredSensitiveCredentials(db, feedId)) {
-          return suspendCrossOriginAuthRedirect(targetUrl);
         }
         const priorOriginUrl = feedRecord.redirected_from_url
           ? normalizeFeedUrl(feedRecord.redirected_from_url)
@@ -1086,11 +1113,11 @@ export function commitFetchedFeedResult(options: {
   }
   if (fetchResult.link) {
     metadataUpdates.push('site_url = ?');
-    metadataValues.push(fetchResult.link);
+    metadataValues.push(redactUrlCredentials(fetchResult.link));
   }
   if (fetchResult.imageUrl) {
     metadataUpdates.push('icon_url = ?');
-    metadataValues.push(fetchResult.imageUrl);
+    metadataValues.push(redactUrlCredentials(fetchResult.imageUrl));
   }
 
   metadataUpdates.push('etag = ?', 'last_modified_header = ?');

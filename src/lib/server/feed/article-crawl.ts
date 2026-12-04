@@ -8,12 +8,12 @@ import {
 } from '#lib/server/ai/prompts.ts';
 import {
   fetchPublisherArticle,
-  isSamePublisherOrigin,
   type PublisherArticleRequestOptions,
   type PublisherArticleResult,
   type PublisherFetchFailure,
 } from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
@@ -84,9 +84,14 @@ export type ArticleCrawlRow = {
   thumbs_down: number | null;
   cleared_at: number | null;
   feed_enabled: number | null;
+  feed_url: string;
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
+  feed_auth_username: string | null;
+  feed_auth_password: string | null;
+  feed_cookie_header: string | null;
+  feed_user_agent: string | null;
   feed_remove_selector: string | null;
   ai_analysis_status: string | null;
   ai_summary: string | null;
@@ -97,10 +102,15 @@ const ARTICLE_CRAWL_SELECT_SQL = `
          a.categories, a.summary, a.content, a.body_origin,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
          a.cleared_at,
+         f.url AS feed_url,
          f.enabled AS feed_enabled,
          f.use_proxy AS feed_use_proxy,
          f.fetch_full_text AS feed_fetch_full_text,
          f.css_selector AS feed_css_selector,
+         f.auth_username AS feed_auth_username,
+         f.auth_password AS feed_auth_password,
+         f.cookie_header AS feed_cookie_header,
+         f.user_agent AS feed_user_agent,
          f.remove_selector AS feed_remove_selector,
          am.analysis_status AS ai_analysis_status,
          am.summary AS ai_summary
@@ -276,7 +286,7 @@ export function readSchemaTolerantFeedPublisherAuth(
   const allowCredentials =
     Boolean(feedOrigin) &&
     row.poll_suspended_reason !== 'auth_redirect' &&
-    isSamePublisherOrigin(targetUrl, feedOrigin);
+    isSameHttpOrigin(targetUrl, feedOrigin);
 
   const authorization =
     allowCredentials && (authUsername || authPassword)

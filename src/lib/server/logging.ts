@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { redactSecrets } from './ai/redact';
 import { getDb } from './db';
 
 type AppErrorDetails = Record<string, unknown>;
@@ -47,10 +48,19 @@ export function recordAppError(input: {
   method?: string;
 }): void {
   const serialized = serializeError(input.error);
+  const redactedMessage = redactSecrets(serialized.message);
+  const redactedStack = serialized.stack ? redactSecrets(serialized.stack) : '';
+  const redactedPath = input.path ? redactSecrets(input.path) : '';
   const details = {
     ...(input.details || {}),
     errorName: serialized.name,
   };
+  let serializedDetails: string;
+  try {
+    serializedDetails = redactSecrets(JSON.stringify(details));
+  } catch {
+    serializedDetails = JSON.stringify({ errorName: serialized.name });
+  }
 
   try {
     const db = getDb();
@@ -59,18 +69,18 @@ export function recordAppError(input: {
     ).run(
       crypto.randomUUID(),
       input.source,
-      serialized.message,
-      JSON.stringify(details),
-      input.path || '',
+      redactedMessage,
+      serializedDetails,
+      redactedPath,
       input.method || '',
-      serialized.stack || '',
+      redactedStack,
       Date.now(),
     );
   } catch (logError) {
     console.error('[logging] Failed to persist application error', logError, {
       source: input.source,
-      message: serialized.message,
-      details,
+      message: redactedMessage,
+      details: serializedDetails,
     });
   }
 }

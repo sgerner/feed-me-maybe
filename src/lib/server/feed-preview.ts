@@ -5,6 +5,11 @@ import type {
 } from '#lib/feed-preview.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  buildFeedAuthCacheFingerprint,
+  isSameHttpOrigin,
+  redactUrlCredentials,
+} from '#lib/server/feed-auth.ts';
+import {
   findExistingRedditFeedId,
   normalizeFeedUrl,
   type DiscoveredFeedSource,
@@ -47,8 +52,35 @@ type CacheRecord = {
 const previewStreamCache = new Map<string, CacheRecord>();
 const aliasToCanonicalKey = new Map<string, string>();
 
-function buildCacheKey(url: string, proxyBaseUrl?: string): string {
-  return `${proxyBaseUrl?.trim() || ''}::${url}`;
+export function isSameFeedAuthScope(
+  candidateUrl: string | null | undefined,
+  referenceUrl: string | null | undefined,
+): boolean {
+  if (!candidateUrl || !referenceUrl) return false;
+  if (isSameHttpOrigin(candidateUrl, referenceUrl)) return true;
+  if (!isRedditUrl(candidateUrl) || !isRedditUrl(referenceUrl)) return false;
+  try {
+    const candidateParsed = new URL(candidateUrl);
+    const referenceParsed = new URL(referenceUrl);
+    if (
+      referenceParsed.protocol === 'https:' &&
+      candidateParsed.protocol !== 'https:'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildCacheKey(
+  url: string,
+  proxyBaseUrl?: string,
+  authFingerprint = '',
+): string {
+  const baseKey = `${proxyBaseUrl?.trim() || ''}::${url}`;
+  return authFingerprint ? `${baseKey}::${authFingerprint}` : baseKey;
 }
 
 function stripDiscoveredFeeds(fetchResult: FetchResult): FetchResult {
@@ -80,7 +112,9 @@ function upsertCachedStream(
   stream: CachedPreviewStream,
   options: {
     proxyBaseUrl?: string;
+    authFingerprint?: string;
     aliasUrls?: string[];
+    extraAliasKeys?: string[];
     nowMs: number;
   },
 ): void {
@@ -89,6 +123,7 @@ function upsertCachedStream(
   const canonicalKey = buildCacheKey(
     stream.normalizedUrl,
     options.proxyBaseUrl,
+    options.authFingerprint,
   );
   if (previewStreamCache.has(canonicalKey)) {
     removeCacheRecord(canonicalKey);
@@ -97,9 +132,18 @@ function upsertCachedStream(
   const aliases: string[] = [canonicalKey];
   for (const aliasUrl of options.aliasUrls ?? []) {
     if (!aliasUrl) continue;
-    const aliasKey = buildCacheKey(aliasUrl, options.proxyBaseUrl);
+    const aliasKey = buildCacheKey(
+      aliasUrl,
+      options.proxyBaseUrl,
+      options.authFingerprint,
+    );
     if (!aliases.includes(aliasKey)) {
       aliases.push(aliasKey);
+    }
+  }
+  for (const extraAliasKey of options.extraAliasKeys ?? []) {
+    if (extraAliasKey && !aliases.includes(extraAliasKey)) {
+      aliases.push(extraAliasKey);
     }
   }
 
@@ -119,17 +163,32 @@ export function cacheDiscoveredFeedPreview(input: {
   requestedUrl: string;
   discovered: Extract<DiscoveredFeedSource, { ok: true }>;
   proxyBaseUrl?: string;
+  outboundHeaders?: {
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
+  };
+  authFingerprint?: string;
   nowMs?: number;
 }): void {
   const nowMs = input.nowMs ?? Date.now();
   const expiresAt = nowMs + PREVIEW_CACHE_TTL_MS;
-  const { discovered, proxyBaseUrl, requestedUrl } = input;
+  const { discovered, proxyBaseUrl } = input;
+  const cleanRequestedUrl = redactUrlCredentials(input.requestedUrl);
+  const fullFingerprint =
+    input.authFingerprint ??
+    buildFeedAuthCacheFingerprint(input.outboundHeaders);
+  const nonSensitiveFingerprint =
+    input.authFingerprint ??
+    buildFeedAuthCacheFingerprint({
+      userAgent: input.outboundHeaders?.userAgent,
+    });
 
   if (discovered.sourceType === 'reddit') {
     upsertCachedStream(
       {
         sourceType: 'reddit',
-        normalizedUrl: discovered.normalizedUrl,
+        normalizedUrl: redactUrlCredentials(discovered.normalizedUrl),
         sourceMetadata: discovered.sourceMetadata,
         useProxy: discovered.useProxy,
         autoEnabledProxy: discovered.autoEnabledProxy,
@@ -141,7 +200,8 @@ export function cacheDiscoveredFeedPreview(input: {
       },
       {
         proxyBaseUrl,
-        aliasUrls: [requestedUrl],
+        authFingerprint: fullFingerprint,
+        aliasUrls: [cleanRequestedUrl],
         nowMs,
       },
     );
@@ -149,23 +209,31 @@ export function cacheDiscoveredFeedPreview(input: {
   }
 
   const singleStream = discovered.candidates.length === 1;
+  const hasSensitiveOutbound = Boolean(
+    input.outboundHeaders?.authorization || input.outboundHeaders?.cookie,
+  );
   for (const candidate of discovered.candidates) {
+    const cleanCandidateUrl = redactUrlCredentials(candidate.url);
     const candidateFeedTitle = coerceText(candidate.fetchResult.title);
     const defaultTitle = candidate.hasStreamTitle
       ? candidate.title
       : candidateFeedTitle ||
         (candidate.title !== candidate.url ? candidate.title : '');
-    const redirectedFromUrl = candidate.redirectedFromUrl ?? null;
-    const aliasUrls: string[] = [];
-    if (singleStream) aliasUrls.push(requestedUrl);
-    if (redirectedFromUrl && !aliasUrls.includes(redirectedFromUrl)) {
-      aliasUrls.push(redirectedFromUrl);
-    }
+    const usedSensitive =
+      input.authFingerprint !== undefined
+        ? true
+        : hasSensitiveOutbound
+          ? (candidate.usedSensitiveAuthHeaders ??
+            isSameFeedAuthScope(cleanCandidateUrl, cleanRequestedUrl))
+          : false;
+    const candidateFingerprint = usedSensitive
+      ? fullFingerprint
+      : nonSensitiveFingerprint;
     upsertCachedStream(
       {
         sourceType: 'rss',
-        normalizedUrl: candidate.url,
-        redirectedFromUrl,
+        normalizedUrl: cleanCandidateUrl,
+        redirectedFromUrl: candidate.redirectedFromUrl ?? null,
         sourceMetadata: '{}',
         useProxy: candidate.useProxy,
         autoEnabledProxy: candidate.autoEnabledProxy,
@@ -178,7 +246,17 @@ export function cacheDiscoveredFeedPreview(input: {
       },
       {
         proxyBaseUrl,
-        aliasUrls,
+        authFingerprint: candidateFingerprint,
+        aliasUrls:
+          singleStream && candidateFingerprint === fullFingerprint
+            ? [cleanRequestedUrl]
+            : [],
+        extraAliasKeys:
+          singleStream &&
+          candidateFingerprint !== fullFingerprint &&
+          cleanRequestedUrl
+            ? [buildCacheKey(cleanRequestedUrl, proxyBaseUrl, fullFingerprint)]
+            : [],
         nowMs,
       },
     );
@@ -189,10 +267,11 @@ export function getCachedFeedPreview(
   url: string,
   proxyBaseUrl?: string,
   nowMs = Date.now(),
+  authFingerprint = '',
 ): CachedPreviewStream | null {
   pruneExpiredPreviewEntries(nowMs);
 
-  const normalizedInput = normalizeFeedUrl(url);
+  const normalizedInput = normalizeFeedUrl(redactUrlCredentials(url));
   const lookupUrls = [normalizedInput];
   if (isRedditUrl(normalizedInput)) {
     const redditCanonical = normalizeRedditUrl(normalizedInput).normalizedUrl;
@@ -202,7 +281,7 @@ export function getCachedFeedPreview(
   }
 
   for (const lookupUrl of lookupUrls) {
-    const aliasKey = buildCacheKey(lookupUrl, proxyBaseUrl);
+    const aliasKey = buildCacheKey(lookupUrl, proxyBaseUrl, authFingerprint);
     const canonicalKey = aliasToCanonicalKey.get(aliasKey);
     if (!canonicalKey) continue;
     const record = previewStreamCache.get(canonicalKey);
@@ -226,8 +305,9 @@ export function getCachedFeedPreview(
 export function deleteCachedFeedPreview(
   url: string,
   proxyBaseUrl?: string,
+  authFingerprint?: string,
 ): void {
-  const normalizedInput = normalizeFeedUrl(url);
+  const normalizedInput = normalizeFeedUrl(redactUrlCredentials(url));
   const lookupUrls = [normalizedInput];
   if (isRedditUrl(normalizedInput)) {
     const redditCanonical = normalizeRedditUrl(normalizedInput).normalizedUrl;
@@ -235,9 +315,25 @@ export function deleteCachedFeedPreview(
       lookupUrls.push(redditCanonical);
     }
   }
+  const matchingCanonicalKeys = new Set<string>();
   for (const lookupUrl of lookupUrls) {
-    const aliasKey = buildCacheKey(lookupUrl, proxyBaseUrl);
-    const canonicalKey = aliasToCanonicalKey.get(aliasKey) ?? aliasKey;
+    const baseKey = buildCacheKey(lookupUrl, proxyBaseUrl);
+    const exactKey = buildCacheKey(lookupUrl, proxyBaseUrl, authFingerprint);
+    for (const candidateAlias of [baseKey, exactKey]) {
+      const canonicalKey =
+        aliasToCanonicalKey.get(candidateAlias) ?? candidateAlias;
+      if (previewStreamCache.has(canonicalKey)) {
+        matchingCanonicalKeys.add(canonicalKey);
+      }
+    }
+    const prefix = `${baseKey}::`;
+    for (const [aliasKey, canonicalKey] of aliasToCanonicalKey) {
+      if (aliasKey === baseKey || aliasKey.startsWith(prefix)) {
+        matchingCanonicalKeys.add(canonicalKey);
+      }
+    }
+  }
+  for (const canonicalKey of matchingCanonicalKeys) {
     removeCacheRecord(canonicalKey);
   }
 }
@@ -257,6 +353,8 @@ function sanitizeExternalHttpUrl(rawUrl: unknown): string {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      parsed.username = '';
+      parsed.password = '';
       return parsed.href;
     }
     return '';
@@ -406,11 +504,12 @@ export function buildFeedPreviewCandidates(
   const nowMs = options.nowMs ?? Date.now();
 
   if (discovered.sourceType === 'reddit') {
+    const cleanNormalizedUrl = redactUrlCredentials(discovered.normalizedUrl);
     const activity = computeStreamActivity(discovered.fetchResult.items, nowMs);
     const title =
       cleanPreviewText(discovered.fetchResult.title, 160) ||
       cleanPreviewText(discovered.defaultTitle, 160) ||
-      discovered.normalizedUrl;
+      cleanNormalizedUrl;
     const description =
       cleanPreviewText(
         discovered.fetchResult.description,
@@ -418,18 +517,18 @@ export function buildFeedPreviewCandidates(
       ) || buildFallbackRedditDescription(discovered.sourceMetadata);
     const siteUrl =
       sanitizeExternalHttpUrl(discovered.fetchResult.link) ||
-      sanitizeExternalHttpUrl(discovered.normalizedUrl);
+      sanitizeExternalHttpUrl(cleanNormalizedUrl);
 
     return [
       {
-        url: discovered.normalizedUrl,
+        url: cleanNormalizedUrl,
         title,
         description,
         siteUrl,
         format: 'reddit',
         type: 'reddit',
         alreadySubscribed: Boolean(
-          findExistingRedditFeedId(discovered.normalizedUrl, db),
+          findExistingRedditFeedId(cleanNormalizedUrl, db),
         ),
         ...activity,
       },
@@ -437,7 +536,7 @@ export function buildFeedPreviewCandidates(
   }
 
   const nonRedditUrls = discovered.candidates
-    .map((candidate) => candidate.url)
+    .map((candidate) => redactUrlCredentials(candidate.url))
     .filter((candidateUrl) => !isRedditUrl(candidateUrl));
   const existingNonRedditUrls = new Set<string>();
   if (nonRedditUrls.length > 0) {
@@ -451,23 +550,32 @@ export function buildFeedPreviewCandidates(
   }
 
   return discovered.candidates.map((candidate) => {
+    const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+    const cleanTitle =
+      candidate.title === candidate.url
+        ? cleanCandidateUrl
+        : cleanPreviewText(candidate.title, 160) || cleanCandidateUrl;
     const activity = computeStreamActivity(candidate.fetchResult.items, nowMs);
     const format: FeedPreviewFormat = candidate.format;
-    const alreadySubscribed = isRedditUrl(candidate.url)
+    const alreadySubscribed = isRedditUrl(cleanCandidateUrl)
       ? Boolean(
           findExistingRedditFeedId(
-            normalizeRedditUrl(candidate.url).normalizedUrl,
+            normalizeRedditUrl(cleanCandidateUrl).normalizedUrl,
             db,
           ),
         )
-      : existingNonRedditUrls.has(candidate.url);
+      : existingNonRedditUrls.has(cleanCandidateUrl);
 
     return {
-      url: candidate.url,
+      url: cleanCandidateUrl,
+      title: cleanTitle,
       ...(candidate.redirectedFromUrl
-        ? { redirectedFromUrl: candidate.redirectedFromUrl }
+        ? {
+            redirectedFromUrl: redactUrlCredentials(
+              candidate.redirectedFromUrl,
+            ),
+          }
         : {}),
-      title: cleanPreviewText(candidate.title, 160) || candidate.url,
       description: cleanPreviewText(
         candidate.description ?? candidate.fetchResult.description,
         MAX_PREVIEW_DESCRIPTION_LENGTH,

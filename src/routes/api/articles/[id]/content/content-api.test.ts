@@ -1161,4 +1161,89 @@ describe('POST /api/articles/[id]/content', () => {
       db.prepare(`SELECT status FROM jobs WHERE id = 'job-perm-404'`).get(),
     ).toEqual({ status: 'completed' });
   });
+  it('forwards feed User-Agent and attaches decrypted Authorization and Cookie only to matching feed origins', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, site_url, title, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-auth-content',
+      'https://members.example.com/feed.xml',
+      'https://external.example.net',
+      'Members Feed',
+      'alice',
+      protectFeedSecret('secret-pw'),
+      protectFeedSecret('sid=999'),
+      'ReaderUA/2.0',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Stub', '<p>Stub</p>', ?, ?, ?),
+              (?, ?, ?, ?, 'Stub', '<p>Stub</p>', ?, ?, ?)`,
+    ).run(
+      'art-auth-same',
+      'feed-auth-content',
+      'https://members.example.com/stories/42',
+      'Protected Story',
+      now,
+      now,
+      now,
+      'art-auth-cross',
+      'feed-auth-content',
+      'https://external.example.net/stories/42',
+      'Outbound Link Story',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'Full Story',
+      content:
+        '<p>Full authenticated story body extracted from publisher with detailed paragraphs.</p>',
+      imageUrl: undefined,
+    });
+
+    const sameRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-auth-same' },
+    } as Parameters<typeof POST>[0]);
+    expect(sameRes.status).toBe(200);
+    expect(fetchPublisherArticle).toHaveBeenLastCalledWith(
+      'https://members.example.com/stories/42',
+      undefined,
+      undefined,
+      {
+        authorization: buildBasicAuthorizationHeader('alice', 'secret-pw'),
+        cookie: 'sid=999',
+        userAgent: 'ReaderUA/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+
+    const crossRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-auth-cross' },
+    } as Parameters<typeof POST>[0]);
+    expect(crossRes.status).toBe(200);
+    expect(fetchPublisherArticle).toHaveBeenLastCalledWith(
+      'https://external.example.net/stories/42',
+      undefined,
+      undefined,
+      {
+        userAgent: 'ReaderUA/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+  });
 });
