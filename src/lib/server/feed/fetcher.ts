@@ -86,6 +86,7 @@ export interface FetchedItem {
 
 const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
 const MAX_AUTHOR_LENGTH = 512;
+const RICH_MEDIA_ITEM_RE = /<(?:img|picture|video|audio|iframe|figure|svg)\b/i;
 
 export type RawFetchedBodies = {
   rawSummary: string;
@@ -634,8 +635,7 @@ export function populateRedditAtomLinks(items: FetchedItem[]): void {
     }
     if (item.externalUrl && item.bodyOrigin === 'full') {
       item.bodyOrigin =
-        stripHtml(rawHtml).length > 0 ||
-        /<(?:img|picture|video|audio|iframe|figure|svg)\b/i.test(rawHtml)
+        stripHtml(rawHtml).length > 0 || RICH_MEDIA_ITEM_RE.test(rawHtml)
           ? 'summary'
           : 'empty';
     }
@@ -1753,31 +1753,62 @@ export async function fetchFeed(
           coerceText(item.content) ||
           coerceText(item.contentSnippet);
         const content = explicitFullBody || coerceText(item.content) || summary;
-        const richMediaPattern =
-          /<(?:img|picture|video|audio|iframe|figure|svg)\b/i;
-        const explicitFullPlain = explicitFullBody
-          ? stripHtml(explicitFullBody)
-          : '';
-        const explicitSummaryPlain = explicitSummary
-          ? stripHtml(explicitSummary)
-          : '';
-        const explicitFullHasMedia = richMediaPattern.test(explicitFullBody);
-        const explicitSummaryHasMedia = richMediaPattern.test(explicitSummary);
+        const hasMedia = (html: string) =>
+          html.length > 0 && RICH_MEDIA_ITEM_RE.test(html);
+        const explicitFullHasMedia = hasMedia(explicitFullBody);
+        const explicitSummaryHasMedia =
+          explicitSummary === explicitFullBody
+            ? explicitFullHasMedia
+            : hasMedia(explicitSummary);
+        let explicitFullPlain: string | undefined;
+        const getExplicitFullPlain = () =>
+          (explicitFullPlain ??= explicitFullBody
+            ? stripHtml(explicitFullBody)
+            : '');
+        let explicitSummaryPlain: string | undefined;
+        const getExplicitSummaryPlain = () =>
+          (explicitSummaryPlain ??=
+            explicitSummary === explicitFullBody
+              ? getExplicitFullPlain()
+              : explicitSummary
+                ? stripHtml(explicitSummary)
+                : '');
         const duplicatesSummaryTeaser =
           explicitFullBody.length > 0 &&
           explicitSummary.length > 0 &&
-          explicitFullPlain === explicitSummaryPlain &&
-          (!explicitFullHasMedia || explicitSummaryHasMedia);
+          (!explicitFullHasMedia || explicitSummaryHasMedia) &&
+          (explicitFullBody === explicitSummary ||
+            getExplicitFullPlain() === getExplicitSummaryPlain());
         const hasExplicitFullBody =
           explicitFullBody.length > 0 &&
           !duplicatesSummaryTeaser &&
-          (explicitFullPlain.length > 0 || explicitFullHasMedia);
+          (explicitFullHasMedia || getExplicitFullPlain().length > 0);
+        const contentHasMedia =
+          content === explicitFullBody
+            ? explicitFullHasMedia
+            : content === explicitSummary
+              ? explicitSummaryHasMedia
+              : hasMedia(content);
+        const summaryHasMedia =
+          summary === content
+            ? contentHasMedia
+            : summary === explicitSummary
+              ? explicitSummaryHasMedia
+              : summary === explicitFullBody
+                ? explicitFullHasMedia
+                : hasMedia(summary);
+        const getPlain = (html: string): string => {
+          if (!html) return '';
+          if (html === explicitFullBody) return getExplicitFullPlain();
+          if (html === explicitSummary) return getExplicitSummaryPlain();
+          return stripHtml(html);
+        };
         const hasAnyBody =
           hasExplicitFullBody ||
-          stripHtml(content).length > 0 ||
-          stripHtml(summary).length > 0 ||
-          richMediaPattern.test(content) ||
-          richMediaPattern.test(summary);
+          contentHasMedia ||
+          summaryHasMedia ||
+          getPlain(content).length > 0 ||
+          (summary !== content && getPlain(summary).length > 0);
 
         const identifier = coerceText(item.guid) || coerceText(item.id);
         const enclosure = item.enclosure as { url?: unknown } | undefined;

@@ -201,20 +201,21 @@ function isSelfClosingTagEnd(
 }
 
 function findRawTagEnd(source: string, searchFrom: number): number {
-  let quote = 0;
+  if (searchFrom >= source.length) return -1;
+  if (source.charCodeAt(searchFrom) === 0x3e) return searchFrom;
+  if (source.indexOf('>', searchFrom) === -1) return -1;
+
   for (let i = searchFrom; i < source.length; i++) {
     const ch = source.charCodeAt(i);
-    if (quote !== 0) {
-      if (ch === quote) {
-        quote = 0;
-      }
-      continue;
-    }
     if (ch === 0x3e) {
       return i;
     }
     if (ch === 0x22 || ch === 0x27) {
-      quote = ch;
+      const closeQuote = source.indexOf(ch === 0x22 ? '"' : "'", i + 1);
+      if (closeQuote === -1) {
+        return -1;
+      }
+      i = closeQuote;
     }
   }
   return -1;

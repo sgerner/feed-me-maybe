@@ -535,20 +535,44 @@ export function isHtmlWhitespace(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
+function isHtmlOpenTagDelimiterCode(code: number): boolean {
+  return (
+    code === 0x3e ||
+    code === 0x2f ||
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0c
+  );
+}
+
 export function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
   return ch === '>' || ch === '/' || isHtmlWhitespace(ch);
 }
 
 export function toAsciiLowerCase(value: string): string {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0x41 && code <= 0x5a) {
-      return value.replace(/[A-Z]/g, (ch) =>
-        String.fromCharCode(ch.charCodeAt(0) + 32),
-      );
+  if (value.length <= 64) {
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code >= 0x41 && code <= 0x5a) {
+        return value.replace(/[A-Z]/g, (ch) =>
+          String.fromCharCode(ch.charCodeAt(0) + 32),
+        );
+      }
     }
+    return value;
   }
-  return value;
+  const lower = value.toLowerCase();
+  if (lower === value) {
+    return value;
+  }
+  if (lower.length === value.length && !/[\u0080-\uffff]/.test(value)) {
+    return lower;
+  }
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
 }
 
 function findUnclosedQuoteRecoveryGt(
@@ -661,22 +685,64 @@ export function scanNamedOpeningTags(
   const needle = `<${toAsciiLowerCase(tagName)}`;
   if (html.length <= needle.length || html.indexOf('<') === -1) return;
 
+  const lastGt = html.lastIndexOf('>');
+  if (lastGt < needle.length) return;
+
   const lower = options?.lowerHtml ?? toAsciiLowerCase(html);
+  const recover = options?.recoverUnclosedQuotes === true;
+  const restartOnLt = options?.restartOnUnquotedLt !== false;
   let cursor = 0;
 
-  while (cursor < lower.length) {
+  while (cursor <= lastGt) {
     const openIndex = lower.indexOf(needle, cursor);
     if (openIndex === -1) break;
 
     const afterName = openIndex + needle.length;
-    if (afterName >= html.length) break;
+    if (afterName > lastGt) break;
 
-    if (!isHtmlOpenTagDelimiter(html[afterName])) {
+    if (!isHtmlOpenTagDelimiterCode(html.charCodeAt(afterName))) {
       cursor = afterName;
       continue;
     }
 
-    const { tagEnd, nextIndex } = scanOpeningTagEnd(html, afterName, options);
+    let tagEnd = -1;
+    let nextIndex = html.length;
+    for (let i = afterName; i <= lastGt; i++) {
+      const code = html.charCodeAt(i);
+      if (code === 0x3e) {
+        tagEnd = i;
+        nextIndex = i + 1;
+        break;
+      }
+      if (code === 0x3c && restartOnLt) {
+        nextIndex = i;
+        break;
+      }
+      if (code === 0x22 || code === 0x27) {
+        const quoteChar = code === 0x22 ? '"' : "'";
+        const closeQuote = html.indexOf(quoteChar, i + 1);
+        if (closeQuote === -1) {
+          if (recover) {
+            const fallbackGt = html.indexOf('>', i + 1);
+            if (fallbackGt !== -1) {
+              tagEnd = fallbackGt;
+              nextIndex = fallbackGt + 1;
+            }
+          }
+          break;
+        }
+        if (recover) {
+          const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
+          if (recoveryGt !== -1) {
+            tagEnd = recoveryGt;
+            nextIndex = recoveryGt + 1;
+            break;
+          }
+        }
+        i = closeQuote;
+      }
+    }
+
     cursor = nextIndex;
     if (tagEnd === -1) {
       continue;
