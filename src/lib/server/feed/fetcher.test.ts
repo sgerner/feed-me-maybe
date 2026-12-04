@@ -1531,6 +1531,123 @@ describe('Feed Fetcher', () => {
     expect(res.retryAt).toBeLessThanOrEqual(after + 30 * 86_400_000);
   });
 
+  it('sends Basic Authorization, Cookie, and User-Agent headers to authenticate HTTP 401 feeds and bypass HTTP 403 bot filters', async () => {
+    const expectedAuth = `Basic ${Buffer.from('reader:secret-pass', 'utf8').toString('base64')}`;
+    const fetchMock = vi.fn(
+      async (_input: string | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        if (headers.get('user-agent') !== 'CustomFeedBot/2.0') {
+          return new Response('Forbidden bot filter', { status: 403 });
+        }
+        if (
+          headers.get('authorization') !== expectedAuth ||
+          headers.get('cookie') !== 'session=valid-token'
+        ) {
+          return new Response('Unauthorized', {
+            status: 401,
+            headers: { 'www-authenticate': 'Basic realm="Members"' },
+          });
+        }
+        return new Response(
+          '<rss version="2.0"><channel><title>Authenticated Feed</title><item><title>Protected Story</title><link>https://example.com/p/1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    // Without custom User-Agent -> 403
+    const blocked = await fetchFeed('https://example.com/private.xml');
+    expect(blocked.success).toBe(false);
+    expect(blocked.httpStatus).toBe(403);
+
+    // With User-Agent but without Basic Auth -> 401
+    const unauth = await fetchFeed('https://example.com/private.xml', {
+      userAgent: 'CustomFeedBot/2.0',
+    });
+    expect(unauth.success).toBe(false);
+    expect(unauth.httpStatus).toBe(401);
+
+    // With User-Agent, Authorization, and Cookie -> 200
+    const authed = await fetchFeed('https://example.com/private.xml', {
+      authorization: expectedAuth,
+      cookie: 'session=valid-token',
+      userAgent: 'CustomFeedBot/2.0',
+    });
+    expect(authed.success).toBe(true);
+    expect(authed.title).toBe('Authenticated Feed');
+    expect(authed.items).toHaveLength(1);
+  });
+
+  it('forwards Authorization and Cookie only to same-origin HTML autodiscovery candidates while keeping User-Agent on cross-origin candidates', async () => {
+    const seenRequests: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const target = String(input);
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url: target,
+        authorization: headers.get('authorization'),
+        cookie: headers.get('cookie'),
+        userAgent: headers.get('user-agent'),
+      });
+
+      if (target === 'https://members.example.com/') {
+        return new Response(
+          `<!doctype html><html><head>
+            <link rel="alternate" type="application/rss+xml" title="Same Origin" href="/member-feed.xml">
+            <link rel="alternate" type="application/rss+xml" title="CDN Mirror" href="https://cdn.other.example/public-feed.xml">
+          </head></html>`,
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response(
+        `<rss version="2.0"><channel><title>${target}</title></channel></rss>`,
+        { headers: { 'content-type': 'application/rss+xml' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const basicHeader = `Basic ${Buffer.from(['user', 'pass'].join(':')).toString('base64')}`;
+    const result = await fetchFeed('https://members.example.com/', {
+      discover: true,
+      authorization: basicHeader,
+      cookie: 'sid=secret',
+      userAgent: 'CustomUA/3.0',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.discoveredFeeds).toHaveLength(2);
+
+    const sameOriginReq = seenRequests.find(
+      (r) => r.url === 'https://members.example.com/member-feed.xml',
+    );
+    expect(sameOriginReq).toEqual({
+      url: 'https://members.example.com/member-feed.xml',
+      authorization: basicHeader,
+      cookie: 'sid=secret',
+      userAgent: 'CustomUA/3.0',
+    });
+
+    const crossOriginReq = seenRequests.find(
+      (r) => r.url === 'https://cdn.other.example/public-feed.xml',
+    );
+    expect(crossOriginReq).toEqual({
+      url: 'https://cdn.other.example/public-feed.xml',
+      authorization: null,
+      cookie: null,
+      userAgent: 'CustomUA/3.0',
+    });
+  });
+
   it('unwraps entity-only Atom HTML titles and bodies once, leaves text and JSON Feed entries unaltered, and escapes angle brackets in capped summaries', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { formatContent } = await import('#lib/utils/format.ts');
@@ -1547,7 +1664,7 @@ describe('Feed Fetcher', () => {
               <id>atom-double-html</id>
               <title type="html">&amp;lt;b&amp;gt;Guide:&amp;lt;/b&amp;gt; &amp;lt;code&amp;gt;Vec&amp;amp;lt;String&amp;amp;gt;&amp;lt;/code&amp;gt;</title>
               <link href="https://example.com/a1"/>
-              <summary type="html">&lt;p&gt;Use &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; and &lt;code&gt;&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;&lt;/code&gt; safely ${longTail}&lt;/p&gt;</summary>
+              <summary type="html">&lt;p&gt;Use &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; and &lt;code&gt;&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;&amp;lt;/code&gt; safely ${longTail}&lt;/p&gt;</summary>
               <content type="html">&amp;lt;p&amp;gt;Unwrapped &amp;lt;code&amp;gt;Result&amp;amp;lt;T, E&amp;amp;gt;&amp;lt;/code&amp;gt; body.&amp;lt;/p&amp;gt;</content>
             </entry>
             <entry>
@@ -2238,6 +2355,208 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.title).toBeUndefined();
     expect(emptyResult.description).toBeUndefined();
     expect(emptyResult.link).toBeUndefined();
+  });
+
+  it('preserves Authorization and Cookie on same-origin redirects and drops sensitive headers on cross-origin or scheme-downgrade redirects', async () => {
+    const hopLog: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const target = String(input);
+      const headers = new Headers(init?.headers);
+      hopLog.push({
+        url: target,
+        authorization: headers.get('authorization'),
+        cookie: headers.get('cookie'),
+        userAgent: headers.get('user-agent'),
+      });
+
+      if (target === 'https://members.example.com/feed.xml') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: '/v2/feed.xml' },
+        });
+      }
+      if (target === 'https://members.example.com/v2/feed.xml') {
+        return new Response(null, {
+          status: 301,
+          headers: { location: 'https://cdn.other-host.example/feed.xml' },
+        });
+      }
+      if (target === 'https://cdn.other-host.example/feed.xml') {
+        return new Response(
+          '<rss version="2.0"><channel><title>Cross-Origin Redirected Feed</title><item><title>Redirected Item</title><link>https://cdn.other-host.example/posts/1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+
+      if (target === 'https://members.example.com/downgrade.xml') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://members.example.com/downgrade.xml' },
+        });
+      }
+      if (target === 'http://members.example.com/downgrade.xml') {
+        return new Response(
+          '<rss version="2.0"><channel><title>Downgraded Feed</title></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+
+      if (target === 'https://members.example.com/moved-site') {
+        return new Response(null, {
+          status: 301,
+          headers: { location: 'https://moved.other-host.example/' },
+        });
+      }
+      if (target === 'https://moved.other-host.example/') {
+        return new Response(
+          '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" title="Backlink" href="https://members.example.com/backlink.xml"></head></html>',
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response(
+        '<rss version="2.0"><channel><title>Backlink Feed</title></channel></rss>',
+        { headers: { 'content-type': 'application/rss+xml' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const memberAuthHeader = `Basic ${Buffer.from(['user', 'secret'].join(':')).toString('base64')}`;
+
+    // 1. Same-origin redirect keeps Authorization + Cookie; subsequent cross-origin redirect drops both while keeping User-Agent
+    const crossOriginResult = await fetchFeed(
+      'https://members.example.com/feed.xml',
+      {
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    );
+    expect(crossOriginResult).toMatchObject({
+      success: true,
+      title: 'Cross-Origin Redirected Feed',
+      permanentRedirect: false,
+      subscriptionUrl: 'https://members.example.com/feed.xml',
+    });
+    expect(hopLog).toEqual([
+      {
+        url: 'https://members.example.com/feed.xml',
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://members.example.com/v2/feed.xml',
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://cdn.other-host.example/feed.xml',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    ]);
+
+    // 1b. Pure 301/308 cross-origin permanent redirect drops Authorization + Cookie and updates subscriptionUrl
+    hopLog.length = 0;
+    const purePermanentResult = await fetchFeed(
+      'https://members.example.com/v2/feed.xml',
+      {
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    );
+    expect(purePermanentResult).toMatchObject({
+      success: true,
+      title: 'Cross-Origin Redirected Feed',
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn.other-host.example/feed.xml',
+    });
+    expect(hopLog).toEqual([
+      {
+        url: 'https://members.example.com/v2/feed.xml',
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://cdn.other-host.example/feed.xml',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    ]);
+
+    // 2. HTTPS -> HTTP scheme change is a distinct origin and drops Authorization + Cookie
+    hopLog.length = 0;
+    const downgradeResult = await fetchFeed(
+      'https://members.example.com/downgrade.xml',
+      {
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    );
+    expect(downgradeResult.success).toBe(true);
+    expect(hopLog).toEqual([
+      {
+        url: 'https://members.example.com/downgrade.xml',
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'http://members.example.com/downgrade.xml',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    ]);
+
+    // 3. HTML autodiscovery after a cross-origin redirect does not forward sensitive headers
+    hopLog.length = 0;
+    const discoveryRedirectResult = await fetchFeed(
+      'https://members.example.com/moved-site',
+      {
+        discover: true,
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    );
+    expect(discoveryRedirectResult.success).toBe(true);
+    expect(
+      discoveryRedirectResult.discoveredFeeds?.[0]?.usedSensitiveAuthHeaders,
+    ).toBe(false);
+    expect(hopLog).toEqual([
+      {
+        url: 'https://members.example.com/moved-site',
+        authorization: memberAuthHeader,
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://moved.other-host.example/',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://members.example.com/backlink.xml',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    ]);
   });
 
   it('normalizes decimal, HTTP-date, and multi-hour publisher Retry-After headers without capping to 1 hour', async () => {

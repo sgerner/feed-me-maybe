@@ -55,6 +55,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
         DELETE FROM user_preference_memory;
         DELETE FROM user_preference_memory_archive;
         DELETE FROM provider_configs;
+        DELETE FROM webhook_deliveries;
         DELETE FROM webhooks;
         DELETE FROM app_error_logs;
         DELETE FROM sessions;

@@ -7,34 +7,125 @@
 
   const EVENT_OPTIONS = [
     { value: 'article.saved', label: 'Article Saved' },
+    { value: 'article.manual_save', label: 'Send to External Service' },
     { value: 'article.ingested', label: 'Article Ingested' },
     { value: 'article.thumbs_up', label: 'Article Liked' },
     { value: 'article.read', label: 'Article Read' },
   ] as const;
 
+  type PresetOption = {
+    value: 'json' | 'linkding' | 'karakeep' | 'wallabag' | 'readwise';
+    label: string;
+    urlPlaceholder: string;
+    defaultUrl?: string;
+    authScheme: 'Token' | 'Bearer' | null;
+    authLabel: string;
+    authHelp: string;
+    description: string;
+  };
+
+  const PRESET_OPTIONS: readonly PresetOption[] = [
+    {
+      value: 'json',
+      label: 'Standard JSON',
+      urlPlaceholder: 'https://your-api.com/webhook',
+      authScheme: null,
+      authLabel: 'Bearer / API Token (Optional)',
+      authHelp:
+        'Optional Authorization header value (encrypted at rest with AES-256-GCM).',
+      description:
+        'Sends the full Feed Me Maybe JSON event envelope ({ type, timestamp, payload }) including feed metadata.',
+    },
+    {
+      value: 'linkding',
+      label: 'Linkding',
+      urlPlaceholder: 'https://linkding.example.com/api/bookmarks/',
+      authScheme: 'Token',
+      authLabel: 'Linkding REST API Token',
+      authHelp:
+        'Stored encrypted as Authorization: Token <token>. Create one in Linkding → Settings → Integrations.',
+      description:
+        'Formats payloads for Linkding (/api/bookmarks/) with url, title, description, and feed attribution.',
+    },
+    {
+      value: 'karakeep',
+      label: 'Karakeep',
+      urlPlaceholder: 'https://karakeep.example.com/api/v1/bookmarks',
+      authScheme: 'Bearer',
+      authLabel: 'Karakeep API Key',
+      authHelp:
+        'Stored encrypted as Authorization: Bearer <key>. Generate an API key in Karakeep user settings.',
+      description:
+        'Formats payloads for Karakeep / Hoarder (/api/v1/bookmarks) with type: "link", url, title, and note.',
+    },
+    {
+      value: 'wallabag',
+      label: 'Wallabag',
+      urlPlaceholder: 'https://wallabag.example.com/api/entries.json',
+      authScheme: 'Bearer',
+      authLabel: 'Wallabag OAuth Access Token',
+      authHelp:
+        'Stored encrypted as Authorization: Bearer <token> for Wallabag /api/entries.json.',
+      description:
+        'Formats payloads for Wallabag (/api/entries.json) with url, title, and article content.',
+    },
+    {
+      value: 'readwise',
+      label: 'Readwise Reader',
+      urlPlaceholder: 'https://readwise.io/api/v3/save/',
+      defaultUrl: 'https://readwise.io/api/v3/save/',
+      authScheme: 'Token',
+      authLabel: 'Readwise Access Token',
+      authHelp:
+        'Stored encrypted as Authorization: Token <token> from readwise.io/access_token.',
+      description:
+        'Formats payloads for Readwise Reader API v3 (/api/v3/save/) with url, title, summary, author, and saved_using.',
+    },
+  ];
+
+  type HeaderRow = { id: number; name: string; value: string };
+
   let { data } = $props();
 
+  let headerRowSeq = 1;
+  function createHeaderRow(name = '', value = ''): HeaderRow {
+    return { id: headerRowSeq++, name, value };
+  }
+
   let name = $state('');
+  let preset = $state<PresetOption['value']>('json');
   let url = $state('');
   let secret = $state('');
-  let selectedEvents = $state(['article.saved']);
+  let authToken = $state('');
+  let customHeaders = $state<HeaderRow[]>([]);
+  let selectedEvents = $state(['article.saved', 'article.manual_save']);
   let addError = $state('');
-  let addErrorField = $state<'name' | 'url' | 'events' | 'form' | null>(null);
+  let addErrorField = $state<
+    'name' | 'url' | 'events' | 'headers' | 'preset' | 'form' | null
+  >(null);
   let isSubmitting = $state(false);
 
   type WebhookEditDraft = {
     name: string;
+    preset: PresetOption['value'];
     url: string;
     secret: string;
     clearSecret: boolean;
+    authToken: string;
+    customHeaders: HeaderRow[];
+    clearHeaders: boolean;
     events: string[];
   };
 
   let editingHookId = $state<string | null>(null);
   let editName = $state('');
+  let editPreset = $state<PresetOption['value']>('json');
   let editUrl = $state('');
   let editSecret = $state('');
   let editClearSecret = $state(false);
+  let editAuthToken = $state('');
+  let editCustomHeaders = $state<HeaderRow[]>([]);
+  let editClearHeaders = $state(false);
   let editEvents = $state<string[]>([]);
   let editDrafts = $state<Record<string, WebhookEditDraft>>({});
   let editError = $state('');
@@ -44,6 +135,7 @@
   let deletingId = $state<string | null>(null);
   let togglingId = $state<string | null>(null);
   let testingId = $state<string | null>(null);
+  let replayingDeliveryIds = $state<Record<string, boolean>>({});
   let actionError = $state('');
   let testResults = $state<
     Record<
@@ -56,6 +148,108 @@
       }
     >
   >({});
+
+  const activePresetInfo = $derived(
+    PRESET_OPTIONS.find((item) => item.value === preset) ?? PRESET_OPTIONS[0],
+  );
+  const editPresetInfo = $derived(
+    PRESET_OPTIONS.find((item) => item.value === editPreset) ??
+      PRESET_OPTIONS[0],
+  );
+
+  function presetLabel(value: string | null | undefined): string {
+    return (
+      PRESET_OPTIONS.find((item) => item.value === value)?.label ??
+      'Standard JSON'
+    );
+  }
+
+  function handlePresetChange(nextPreset: PresetOption['value']) {
+    const prevDefault = activePresetInfo.defaultUrl;
+    preset = nextPreset;
+    const nextOption = PRESET_OPTIONS.find((item) => item.value === nextPreset);
+    if (
+      nextOption?.defaultUrl &&
+      (!url.trim() || (prevDefault && url.trim() === prevDefault))
+    ) {
+      url = nextOption.defaultUrl;
+    }
+    if (!name.trim() && nextPreset !== 'json' && nextOption) {
+      name = nextOption.label;
+    }
+  }
+
+  function buildHeadersMap(
+    selectedPreset: PresetOption['value'],
+    rawToken: string,
+    rows: HeaderRow[],
+  ): { headers?: Record<string, string>; error?: string } {
+    const map: Record<string, string> = {};
+    const option =
+      PRESET_OPTIONS.find((item) => item.value === selectedPreset) ??
+      PRESET_OPTIONS[0];
+    const trimmedToken = rawToken.trim();
+
+    if (trimmedToken) {
+      if (option.authScheme) {
+        const prefixRegex = new RegExp(`^${option.authScheme}\\s+`, 'i');
+        const normalized = prefixRegex.test(trimmedToken)
+          ? trimmedToken.replace(prefixRegex, `${option.authScheme} `)
+          : `${option.authScheme} ${trimmedToken}`;
+        map.Authorization = normalized;
+      } else {
+        map.Authorization = /^(Bearer|Token|Basic)\s+/i.test(trimmedToken)
+          ? trimmedToken
+          : `Bearer ${trimmedToken}`;
+      }
+    }
+
+    for (const row of rows) {
+      const headerName = row.name.trim();
+      const headerValue = row.value.trim();
+      if (!headerName && !headerValue) continue;
+      if (!headerName) {
+        return { error: 'Enter a header name for every custom header.' };
+      }
+      if (!headerValue) {
+        return { error: `Enter a value for custom header "${headerName}".` };
+      }
+      map[headerName] = headerValue;
+    }
+
+    return Object.keys(map).length > 0 ? { headers: map } : {};
+  }
+
+  function addCustomHeaderRow(isEdit = false) {
+    if (isEdit) {
+      editCustomHeaders = [...editCustomHeaders, createHeaderRow()];
+    } else {
+      customHeaders = [...customHeaders, createHeaderRow()];
+    }
+  }
+
+  function removeCustomHeaderRow(id: number, isEdit = false) {
+    if (isEdit) {
+      editCustomHeaders = editCustomHeaders.filter((row) => row.id !== id);
+    } else {
+      customHeaders = customHeaders.filter((row) => row.id !== id);
+    }
+  }
+
+  function formatTimestamp(ts: number | null | undefined): string {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    } catch {
+      return '';
+    }
+  }
 
   async function handleAdd(event: SubmitEvent) {
     event.preventDefault();
@@ -79,6 +273,13 @@
       return;
     }
 
+    const builtHeaders = buildHeadersMap(preset, authToken, customHeaders);
+    if (builtHeaders.error) {
+      addError = builtHeaders.error;
+      addErrorField = 'headers';
+      return;
+    }
+
     isSubmitting = true;
 
     try {
@@ -88,16 +289,21 @@
         body: JSON.stringify({
           name: name.trim(),
           url: url.trim(),
+          preset,
           secret,
           events: selectedEvents,
+          ...(builtHeaders.headers ? { headers: builtHeaders.headers } : {}),
         }),
       });
 
       if (res.ok) {
         name = '';
+        preset = 'json';
         url = '';
         secret = '';
-        selectedEvents = ['article.saved'];
+        authToken = '';
+        customHeaders = [];
+        selectedEvents = ['article.saved', 'article.manual_save'];
         addError = '';
         addErrorField = null;
         addToast('Webhook added successfully', 'success');
@@ -105,7 +311,9 @@
       } else {
         const err = await res.json().catch(() => ({}));
         addError = err.error || 'Failed to add webhook';
-        addErrorField = ['name', 'url', 'events'].includes(err.field)
+        addErrorField = ['name', 'url', 'events', 'headers', 'preset'].includes(
+          err.field,
+        )
           ? err.field
           : 'form';
       }
@@ -124,9 +332,13 @@
       ...editDrafts,
       [editingHookId]: {
         name: editName,
+        preset: editPreset,
         url: editUrl,
         secret: editSecret,
         clearSecret: editClearSecret,
+        authToken: editAuthToken,
+        customHeaders: editCustomHeaders.map((row) => ({ ...row })),
+        clearHeaders: editClearHeaders,
         events: [...editEvents],
       },
     };
@@ -153,15 +365,25 @@
     const draft = editDrafts[hook.id];
     if (draft) {
       editName = draft.name;
+      editPreset = draft.preset;
       editUrl = draft.url;
       editSecret = draft.secret;
       editClearSecret = draft.clearSecret;
+      editAuthToken = draft.authToken;
+      editCustomHeaders = draft.customHeaders.map((row) => ({ ...row }));
+      editClearHeaders = draft.clearHeaders;
       editEvents = [...draft.events];
     } else {
       editName = hook.name || '';
+      editPreset = PRESET_OPTIONS.some((item) => item.value === hook.preset)
+        ? hook.preset
+        : 'json';
       editUrl = hook.url || '';
       editSecret = '';
       editClearSecret = false;
+      editAuthToken = '';
+      editCustomHeaders = [];
+      editClearHeaders = false;
       editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
     }
     editError = '';
@@ -183,6 +405,9 @@
     editError = '';
     editSecret = '';
     editClearSecret = false;
+    editAuthToken = '';
+    editCustomHeaders = [];
+    editClearHeaders = false;
     if (options.restoreFocus !== false) {
       await tick();
       document.getElementById(`webhook-edit-trigger-${closingId}`)?.focus();
@@ -229,17 +454,38 @@
       return;
     }
 
+    const builtHeaders = buildHeadersMap(
+      editPreset,
+      editAuthToken,
+      editCustomHeaders,
+    );
+    if (builtHeaders.error) {
+      editError = builtHeaders.error;
+      return;
+    }
+
     editSaving = true;
     try {
+      const currentHookPreset = PRESET_OPTIONS.some(
+        (item) => item.value === hook.preset,
+      )
+        ? hook.preset
+        : 'json';
       const payload: Record<string, unknown> = {
         name: editName.trim(),
         url: editUrl.trim(),
+        ...(editPreset !== currentHookPreset ? { preset: editPreset } : {}),
         events: editEvents,
       };
       if (editSecret.trim()) {
         payload.secret = editSecret.trim();
       } else if (editClearSecret) {
         payload.secret = null;
+      }
+      if (editClearHeaders) {
+        payload.headers = null;
+      } else if (builtHeaders.headers) {
+        payload.headers = builtHeaders.headers;
       }
       const res = await fetchWithCsrf(`/api/webhooks/${hook.id}`, {
         method: 'PATCH',
@@ -252,6 +498,9 @@
         editingHookId = null;
         editSecret = '';
         editClearSecret = false;
+        editAuthToken = '';
+        editCustomHeaders = [];
+        editClearHeaders = false;
         editError = '';
         editSaving = false;
         addToast(`Updated webhook "${payload.name}"`, 'success');
@@ -353,6 +602,58 @@
     }
   }
 
+  async function replayDelivery(hook: any, delivery: any) {
+    if (replayingDeliveryIds[delivery.id]) return;
+    replayingDeliveryIds = { ...replayingDeliveryIds, [delivery.id]: true };
+    actionError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/webhooks/${encodeURIComponent(hook.id)}/deliveries/${encodeURIComponent(delivery.id)}/replay`,
+        { method: 'POST' },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        delivery?: {
+          status: string;
+          response_status: number | null;
+          error_message: string;
+        };
+        error?: string;
+      };
+
+      if (!res.ok) {
+        const message = body.error || 'Failed to replay delivery';
+        actionError = message;
+        addToast(message, 'error');
+        return;
+      }
+
+      if (body.delivery?.status === 'delivered') {
+        addToast(
+          `Replayed delivery to "${hook.name}" (HTTP ${body.delivery.response_status ?? 200})`,
+          'success',
+        );
+      } else if (body.delivery?.status === 'retrying') {
+        addToast(
+          `Replay failed (${body.delivery.error_message || 'temporary error'}) — scheduled for retry`,
+          'warning',
+        );
+      } else {
+        addToast(
+          body.delivery?.error_message || 'Replay delivery failed',
+          'error',
+        );
+      }
+      await refreshAll();
+    } catch {
+      actionError = 'Failed to replay delivery';
+      addToast(actionError, 'error');
+    } finally {
+      const { [delivery.id]: _done, ...rest } = replayingDeliveryIds;
+      replayingDeliveryIds = rest;
+    }
+  }
+
   async function promptDelete(id: string) {
     if (editingHookId !== null) {
       if (editSaving) return;
@@ -392,6 +693,9 @@
           editError = '';
           editSecret = '';
           editClearSecret = false;
+          editAuthToken = '';
+          editCustomHeaders = [];
+          editClearHeaders = false;
         }
         confirmingDeleteId = null;
         addToast('Webhook deleted', 'success');
@@ -458,7 +762,29 @@
         ? 'webhook-add-error'
         : undefined}
     >
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <label class="label">
+          <span class="mb-1 block font-medium opacity-80">Service Preset</span>
+          <select
+            id="webhook-preset"
+            value={preset}
+            onchange={(e) =>
+              handlePresetChange(
+                (e.currentTarget as HTMLSelectElement)
+                  .value as PresetOption['value'],
+              )}
+            class="select glass-input text-sm"
+            aria-describedby="webhook-preset-help"
+          >
+            {#each PRESET_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+          <span id="webhook-preset-help" class="mt-1 block text-xs opacity-60">
+            {activePresetInfo.description}
+          </span>
+        </label>
+
         <label class="label">
           <span class="mb-1 block font-medium opacity-80">Name</span>
           <input
@@ -471,7 +797,7 @@
                 addErrorField = null;
               }
             }}
-            placeholder="e.g. OpenCCLaw Research"
+            placeholder="e.g. Linkding Bookmarks"
             class="input glass-input text-sm"
             aria-invalid={addErrorField === 'name' ? 'true' : undefined}
             aria-describedby={addErrorField === 'name'
@@ -483,6 +809,7 @@
             Required. Use a label you will recognize later.
           </span>
         </label>
+
         <label class="label">
           <span class="mb-1 block font-medium opacity-80">Target URL</span>
           <input
@@ -495,7 +822,7 @@
                 addErrorField = null;
               }
             }}
-            placeholder="https://your-api.com/webhook"
+            placeholder={activePresetInfo.urlPlaceholder}
             class="input glass-input text-sm"
             aria-invalid={addErrorField === 'url' ? 'true' : undefined}
             aria-describedby={addErrorField === 'url'
@@ -504,29 +831,108 @@
             required
           />
           <span id="webhook-url-help" class="mt-1 block text-xs opacity-60">
-            Required. Use a public HTTP or HTTPS endpoint.
+            Required. Public HTTP/HTTPS endpoint ({activePresetInfo.urlPlaceholder}).
           </span>
         </label>
       </div>
 
-      <label class="label">
-        <span class="mb-1 block font-medium opacity-80"
-          >Signing Secret (Optional)</span
-        >
-        <input
-          id="webhook-secret"
-          type="password"
-          bind:value={secret}
-          placeholder="A secret key for HMAC-SHA256"
-          class="input glass-input text-sm"
-          aria-describedby="webhook-secret-help"
-        />
-        <p id="webhook-secret-help" class="mt-1 text-sm opacity-50">
-          If provided, payloads will be signed with HMAC-SHA256 (<code
-            >sha256=&lt;hex&gt;</code
-          >) in the <code>X-Feed-Me-Maybe-Signature</code> header.
-        </p>
-      </label>
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <label class="label">
+          <span class="mb-1 block font-medium opacity-80"
+            >{activePresetInfo.authLabel}</span
+          >
+          <input
+            id="webhook-auth-token"
+            type="password"
+            bind:value={authToken}
+            oninput={() => {
+              if (addErrorField === 'headers' || addErrorField === 'form') {
+                addError = '';
+                addErrorField = null;
+              }
+            }}
+            placeholder={activePresetInfo.authScheme
+              ? `${activePresetInfo.authScheme} <your-api-token>`
+              : 'Optional Authorization token'}
+            class="input glass-input text-sm"
+            aria-describedby="webhook-auth-help"
+          />
+          <p id="webhook-auth-help" class="mt-1 text-xs opacity-60">
+            {activePresetInfo.authHelp}
+          </p>
+        </label>
+
+        <label class="label">
+          <span class="mb-1 block font-medium opacity-80"
+            >Signing Secret (Optional)</span
+          >
+          <input
+            id="webhook-secret"
+            type="password"
+            bind:value={secret}
+            placeholder="A secret key for HMAC-SHA256"
+            class="input glass-input text-sm"
+            aria-describedby="webhook-secret-help"
+          />
+          <p id="webhook-secret-help" class="mt-1 text-xs opacity-60">
+            If provided, payloads are signed with HMAC-SHA256 (<code
+              >sha256=&lt;hex&gt;</code
+            >) in <code>X-Feed-Me-Maybe-Signature</code>.
+          </p>
+        </label>
+      </div>
+
+      <div class="space-y-2 rounded border border-white/10 bg-white/[0.02] p-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="block text-xs font-semibold text-surface-200"
+              >Encrypted Custom Headers (Optional)</span
+            >
+            <span class="block text-xs opacity-60"
+              >Encrypted at rest using AES-256-GCM and never returned by the
+              API.</span
+            >
+          </div>
+          <button
+            type="button"
+            onclick={() => addCustomHeaderRow(false)}
+            class="btn preset-tonal px-2.5 py-1 text-xs"
+          >
+            + Add Header
+          </button>
+        </div>
+
+        {#if customHeaders.length > 0}
+          <div class="grid gap-2 pt-1">
+            {#each customHeaders as row (row.id)}
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                <input
+                  type="text"
+                  bind:value={row.name}
+                  placeholder="Header-Name (e.g. X-API-Key)"
+                  aria-label="Custom header name"
+                  class="input glass-input text-xs"
+                />
+                <input
+                  type="password"
+                  bind:value={row.value}
+                  placeholder="Secret header value"
+                  aria-label="Custom header value"
+                  class="input glass-input text-xs"
+                />
+                <button
+                  type="button"
+                  onclick={() => removeCustomHeaderRow(row.id, false)}
+                  aria-label="Remove custom header"
+                  class="btn preset-tonal-error px-2.5 py-1 text-xs"
+                >
+                  Remove
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
 
       <fieldset
         class="space-y-2"
@@ -542,7 +948,10 @@
       >
         <legend class="font-medium opacity-80">Events (required)</legend>
         <p id="webhook-events-help" class="text-xs opacity-60">
-          Choose at least one event to receive.
+          Choose at least one event to receive. Include
+          <code>Send to External Service</code> for on-demand outbound saves (<kbd
+            >Shift + S</kbd
+          >).
         </p>
         <div class="flex flex-wrap gap-4">
           {#each EVENT_OPTIONS as option (option.value)}
@@ -654,6 +1063,22 @@
                       >Active</span
                     >
                   {/if}
+                  <span
+                    class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-200"
+                  >
+                    {presetLabel(hook.preset)}
+                  </span>
+                  {#if hook.headers_unreadable}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >Headers unreadable</span
+                    >
+                  {:else if hook.has_headers}
+                    <span
+                      class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
+                      >Encrypted headers</span
+                    >
+                  {/if}
                   {#if hook.secret_unreadable}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
@@ -670,10 +1095,18 @@
                       >Unsigned</span
                     >
                   {/if}
-                  {#if hook.last_error && (!hook.secret_unreadable || hook.last_error_at)}
+                  {#if hook.last_error && ((!hook.secret_unreadable && !hook.headers_unreadable) || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
                       >Delivery failed</span
+                    >
+                  {:else if hook.failed_deliveries_count > 0}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >{hook.failed_deliveries_count} failed {hook.failed_deliveries_count ===
+                      1
+                        ? 'delivery'
+                        : 'deliveries'}</span
                     >
                   {/if}
                 </div>
@@ -785,6 +1218,99 @@
               </div>
             </div>
 
+            {#if Array.isArray(hook.deliveries) && hook.deliveries.length > 0}
+              <div
+                role="group"
+                class="mt-3 space-y-2 border-t border-white/10 pt-3"
+                aria-label="Recent deliveries for {hook.name}"
+              >
+                <div class="flex items-center justify-between">
+                  <span
+                    class="text-xs font-semibold uppercase tracking-wider text-surface-300"
+                  >
+                    Recent Deliveries ({hook.deliveries.length})
+                  </span>
+                </div>
+                <div class="grid gap-1.5">
+                  {#each hook.deliveries as delivery (delivery.id)}
+                    <div
+                      class="flex flex-col gap-2 rounded border border-white/10 bg-black/20 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
+                      data-delivery-id={delivery.id}
+                    >
+                      <div class="min-w-0 flex-1 space-y-0.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span
+                            class="rounded px-2 py-0.5 font-semibold uppercase tracking-wider {delivery.status ===
+                            'delivered'
+                              ? 'bg-success-500/15 text-success-300'
+                              : delivery.status === 'retrying'
+                                ? 'bg-warning-500/15 text-warning-300'
+                                : delivery.status === 'failed'
+                                  ? 'bg-error-500/15 text-error-300'
+                                  : 'bg-surface-200/15 text-surface-300'}"
+                          >
+                            {delivery.status}
+                          </span>
+                          <code class="text-primary-300"
+                            >{delivery.event_type}</code
+                          >
+                          {#if delivery.response_status != null}
+                            <span class="text-surface-300"
+                              >HTTP {delivery.response_status}</span
+                            >
+                          {/if}
+                          {#if delivery.duration_ms != null}
+                            <span class="text-surface-400"
+                              >{delivery.duration_ms}ms</span
+                            >
+                          {/if}
+                          <span class="text-surface-400">
+                            attempt {delivery.attempts}/{delivery.max_attempts}
+                          </span>
+                          {#if delivery.created_at}
+                            <span class="text-surface-400">
+                              · {formatTimestamp(delivery.created_at)}
+                            </span>
+                          {/if}
+                        </div>
+                        {#if delivery.article_title || delivery.article_url}
+                          <p class="truncate text-surface-200">
+                            {delivery.article_title || delivery.article_url}
+                          </p>
+                        {/if}
+                        {#if delivery.error_message}
+                          <p class="text-error-300">
+                            {delivery.error_message}
+                            {#if delivery.status === 'retrying' && delivery.next_retry_at}
+                              (next retry {formatTimestamp(
+                                delivery.next_retry_at,
+                              )})
+                            {/if}
+                          </p>
+                        {/if}
+                      </div>
+                      <div class="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(replayingDeliveryIds[delivery.id])}
+                          aria-busy={Boolean(replayingDeliveryIds[delivery.id])}
+                          onclick={() => void replayDelivery(hook, delivery)}
+                          aria-label={replayingDeliveryIds[delivery.id]
+                            ? `Replaying… ${delivery.event_type} delivery for ${hook.name}`
+                            : `Replay ${delivery.event_type} delivery for ${hook.name}`}
+                          class="btn preset-tonal px-2.5 py-1 text-xs"
+                        >
+                          {replayingDeliveryIds[delivery.id]
+                            ? 'Replaying…'
+                            : 'Replay'}
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
             {#if editingHookId === hook.id}
               <form
                 id="webhook-edit-form-{hook.id}"
@@ -792,7 +1318,21 @@
                 class="mt-4 grid gap-3 border-t border-white/10 pt-4"
                 onsubmit={(event) => saveEdit(event, hook)}
               >
-                <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <label class="label">
+                    <span
+                      class="mb-1 block text-xs font-medium text-surface-200"
+                      >Service Preset</span
+                    >
+                    <select
+                      bind:value={editPreset}
+                      class="select glass-input text-sm"
+                    >
+                      {#each PRESET_OPTIONS as option (option.value)}
+                        <option value={option.value}>{option.label}</option>
+                      {/each}
+                    </select>
+                  </label>
                   <label class="label">
                     <span
                       class="mb-1 block text-xs font-medium text-surface-200"
@@ -814,48 +1354,139 @@
                     <input
                       type="url"
                       bind:value={editUrl}
+                      placeholder={editPresetInfo.urlPlaceholder}
                       class="input glass-input text-sm"
                       required
                     />
                   </label>
                 </div>
-                <label class="label">
-                  <span class="mb-1 block text-xs font-medium text-surface-200">
-                    Rotate Signing Secret (Optional)
-                  </span>
-                  <input
-                    type="password"
-                    bind:value={editSecret}
-                    oninput={() => {
-                      if (editSecret.trim()) {
-                        editClearSecret = false;
-                      }
-                    }}
-                    placeholder={hook.secret_unreadable
-                      ? 'Enter a new secret to replace the unreadable secret'
-                      : hook.has_secret
-                        ? 'Leave blank to keep existing signing secret'
-                        : 'Enter a secret to enable HMAC-SHA256 signing'}
-                    class="input glass-input text-sm"
-                  />
-                </label>
-                {#if hook.has_secret || hook.secret_unreadable}
-                  <label class="flex min-h-7 items-center gap-2 text-xs">
-                    <input
-                      type="checkbox"
-                      bind:checked={editClearSecret}
-                      onchange={() => {
-                        if (editClearSecret) {
-                          editSecret = '';
-                        }
-                      }}
-                      class="checkbox"
-                    />
-                    <span class="text-surface-200">
-                      Clear stored signing secret (send unsigned webhooks)
+                <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div class="space-y-2">
+                    <label class="label">
+                      <span
+                        class="mb-1 block text-xs font-medium text-surface-200"
+                      >
+                        Rotate Signing Secret (Optional)
+                      </span>
+                      <input
+                        type="password"
+                        bind:value={editSecret}
+                        oninput={() => {
+                          if (editSecret.trim()) {
+                            editClearSecret = false;
+                          }
+                        }}
+                        placeholder={hook.secret_unreadable
+                          ? 'Enter a new secret to replace the unreadable secret'
+                          : hook.has_secret
+                            ? 'Leave blank to keep existing signing secret'
+                            : 'Enter a secret to enable HMAC-SHA256 signing'}
+                        class="input glass-input text-sm"
+                      />
+                    </label>
+                    {#if hook.has_secret || hook.secret_unreadable}
+                      <label class="flex min-h-7 items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          bind:checked={editClearSecret}
+                          onchange={() => {
+                            if (editClearSecret) {
+                              editSecret = '';
+                            }
+                          }}
+                          class="checkbox"
+                        />
+                        <span class="text-surface-200">
+                          Clear stored signing secret (send unsigned webhooks)
+                        </span>
+                      </label>
+                    {/if}
+                  </div>
+                  <label class="label">
+                    <span
+                      class="mb-1 block text-xs font-medium text-surface-200"
+                    >
+                      Rotate {editPresetInfo.authLabel}
                     </span>
+                    <input
+                      type="password"
+                      bind:value={editAuthToken}
+                      disabled={editClearHeaders}
+                      placeholder={hook.headers_unreadable
+                        ? 'Enter a new token to replace unreadable encrypted headers'
+                        : hook.has_headers
+                          ? 'Leave blank to keep existing encrypted headers'
+                          : editPresetInfo.authScheme
+                            ? `${editPresetInfo.authScheme} <your-api-token>`
+                            : 'Optional Authorization token'}
+                      class="input glass-input text-sm"
+                    />
                   </label>
-                {/if}
+                </div>
+
+                <div
+                  class="space-y-2 rounded border border-white/10 bg-white/[0.02] p-3"
+                >
+                  <div
+                    class="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span class="text-xs font-medium text-surface-200">
+                      Replace Custom Encrypted Headers
+                    </span>
+                    <button
+                      type="button"
+                      disabled={editClearHeaders}
+                      onclick={() => addCustomHeaderRow(true)}
+                      class="btn preset-tonal px-2.5 py-1 text-xs"
+                    >
+                      + Add Header
+                    </button>
+                  </div>
+                  {#if editCustomHeaders.length > 0 && !editClearHeaders}
+                    <div class="grid gap-2">
+                      {#each editCustomHeaders as row (row.id)}
+                        <div
+                          class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]"
+                        >
+                          <input
+                            type="text"
+                            bind:value={row.name}
+                            placeholder="Header-Name"
+                            aria-label="Edit custom header name"
+                            class="input glass-input text-xs"
+                          />
+                          <input
+                            type="password"
+                            bind:value={row.value}
+                            placeholder="Secret header value"
+                            aria-label="Edit custom header value"
+                            class="input glass-input text-xs"
+                          />
+                          <button
+                            type="button"
+                            onclick={() => removeCustomHeaderRow(row.id, true)}
+                            aria-label="Remove custom header"
+                            class="btn preset-tonal-error px-2.5 py-1 text-xs"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if hook.has_headers || hook.headers_unreadable}
+                    <label class="flex items-center gap-2 pt-1 text-xs">
+                      <input
+                        type="checkbox"
+                        bind:checked={editClearHeaders}
+                        class="checkbox"
+                      />
+                      <span class="text-surface-300"
+                        >Clear stored encrypted headers on save</span
+                      >
+                    </label>
+                  {/if}
+                </div>
                 <fieldset class="space-y-1.5">
                   <legend class="text-xs font-medium text-surface-200"
                     >Events</legend
@@ -929,13 +1560,16 @@
     </h2>
     <div class="prose prose-sm max-w-none dark:prose-invert">
       <p class="opacity-70">
-        Webhooks send real-time POST notifications to your services. For
-        example, use them to push saved articles to <a
+        Webhooks run through a durable SQLite delivery queue with automatic
+        exponential-backoff retries and one-click replay. Use built-in presets
+        for Linkding, Karakeep, Wallabag, Readwise Reader, or Standard JSON
+        (e.g.
+        <a
           href="https://github.com/opencclaw"
           target="_blank"
           rel="noreferrer"
           class="text-primary-400 hover:underline">OpenCCLaw</a
-        > for automated research reports.
+        >).
       </p>
 
       <div class="mt-4 grid grid-cols-1 gap-6 sm:grid-cols-2">
@@ -946,7 +1580,11 @@
           <ul class="m-0 list-none space-y-1 p-0 text-sm opacity-70">
             <li><code>article.saved</code> — When an article is bookmarked</li>
             <li>
-              <code>article.ingested</code> — When a new article is discovered
+              <code>article.manual_save</code> — When you trigger
+              <strong>Send to external service</strong> (<code>Shift + S</code>)
+            </li>
+            <li>
+              <code>article.ingested</code> — When a visible new article is discovered
             </li>
             <li><code>article.thumbs_up</code> — When an article is liked</li>
             <li><code>article.read</code> — When an article is opened/read</li>
@@ -970,6 +1608,10 @@
               <code>X-Feed-Me-Maybe-Signature</code> —
               <code>sha256=&lt;hex&gt;</code> HMAC-SHA256 of raw JSON body
             </li>
+            <li>
+              Custom headers &amp; preset tokens — Encrypted at rest via
+              AES-256-GCM
+            </li>
           </ul>
         </div>
       </div>
@@ -979,7 +1621,7 @@
           id="webhook-payload-example-heading"
           class="text-sm font-bold uppercase tracking-wider opacity-40"
         >
-          Payload Example
+          Standard JSON Payload Example
         </h3>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
@@ -988,13 +1630,22 @@
           tabindex="0"
           class="m-0 overflow-auto rounded bg-black/30 p-3 text-xs text-primary-200 sm:text-sm"><code
             >{`{
-  "type": "article.saved",
+  "type": "article.manual_save",
   "timestamp": 1732147200000,
   "payload": {
     "article": {
       "id": "...",
       "title": "...",
-      "url": "..."
+      "url": "...",
+      "feed_title": "Engineering Blog",
+      "feed_url": "https://example.com/feed.xml"
+    },
+    "feed": {
+      "id": "...",
+      "title": "Engineering Blog",
+      "url": "https://example.com/feed.xml",
+      "site_url": "https://example.com",
+      "category": "Tech"
     }
   }
 }`}</code
