@@ -56,6 +56,9 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
+    expect(serviceWorker).toContain("routePath === '/history'");
+    expect(serviceWorker).toContain("routePath === '/search'");
+    expect(serviceWorker).toContain('savedSearches: 1');
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
@@ -101,6 +104,7 @@ describe('offline PWA contract', () => {
     expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
+    expect(offlinePage).toContain('<a href="/history">History</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
@@ -111,6 +115,8 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain("'feed-me-maybe-offline'");
     expect(offlineScript).toContain("get('active-scope')");
     expect(offlineScript).toContain('item.scope === scope');
+    expect(offlineScript).toContain("'/history': 'Reading history'");
+    expect(offlineScript).toContain("path === '/history'");
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
   });
@@ -756,6 +762,7 @@ describe('offline PWA contract', () => {
         document,
         LinkedomEvent,
         heading: document.getElementById('heading') as HTMLElement,
+        status: document.getElementById('status') as HTMLElement,
         reconnect: document.getElementById('reconnect') as HTMLButtonElement,
         searchLabel: document.getElementById('search-label') as HTMLElement,
         query: document.getElementById('query') as HTMLInputElement,
@@ -1163,6 +1170,120 @@ describe('offline PWA contract', () => {
       expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
     });
 
+    it('enforces strict is: validation, last-recognized-state-wins, pure hide_on_open read visibility, and read-order sorting on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=is%3Aunread+is%3Aread',
+        articles: [
+          {
+            id: 'unread-1',
+            title: 'Unread Systems Story',
+            read: false,
+            offline_rank_score: 50,
+          },
+          {
+            id: 'read-older',
+            title: 'Older Read Story',
+            read: true,
+            read_at: 1_000,
+            offline_rank_score: 90,
+          },
+          {
+            id: 'read-hide-on-open',
+            title: 'Newer Hide On Open Read Story',
+            read: true,
+            read_at: 5_000,
+            hidden: true,
+            hide_on_open: true,
+            hide_reason: 'hide_on_open',
+            offline_rank_score: 10,
+          },
+          {
+            id: 'saved-paused',
+            title: 'Saved Paused Feed Story',
+            read: false,
+            saved: true,
+            feed_enabled: 0,
+            offline_rank_score: 30,
+          },
+          {
+            id: 'manual-hidden',
+            title: 'Manually Hidden Story',
+            read: true,
+            read_at: 9_000,
+            hidden: true,
+            hide_reason: 'manual_hide',
+            offline_rank_score: 40,
+          },
+          {
+            id: 'rejected-item',
+            title: 'Rejected Story',
+            read: false,
+            rejected: true,
+            offline_rank_score: 20,
+          },
+        ],
+      });
+
+      // Last recognized state wins (`is:unread is:read` -> `read`), includes pure hide_on_open reads,
+      // excludes manual_hide, and orders by read_at DESC rather than offline_rank_score
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-hide-on-open', 'read-older']);
+      expect(env.status.textContent).toBe('2 cached matches');
+
+      // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
+      env.query.value = 'is:unread,saved';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['saved-paused']);
+
+      // `-is:hidden` excludes pure hide_on_open hidden stories as well
+      env.query.value = '-is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-older', 'unread-1']);
+
+      // `is:hidden` and `is:rejected` target recovery scopes explicitly
+      env.query.value = 'is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['manual-hidden', 'read-hide-on-open']);
+
+      env.query.value = 'is:rejected';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['rejected-item']);
+
+      // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
+      for (const [invalidQuery, expectedMessage] of [
+        ['is:starred', 'Unsupported is:starred filter'],
+        ['is:unread,unknown', 'Unsupported is:unknown filter'],
+        ['is:', 'is requires a value'],
+        ['-is:saved', 'Unsupported -is:saved filter'],
+        ['NOT is:saved', 'Unsupported -is:saved filter'],
+      ] as const) {
+        env.query.value = invalidQuery;
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        expect(env.results.querySelectorAll('article').length).toBe(0);
+        expect(env.status.textContent).toBe(expectedMessage);
+      }
+    });
+
     it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
       // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
       const feedEnv = await bootOfflinePage({
@@ -1558,7 +1679,10 @@ describe('offline PWA contract', () => {
       expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
         userId: 'user-42',
       });
-      expect(searchJson.nodes[1]).toBeNull();
+      expect(searchJson.nodes[1]).toMatchObject({
+        type: 'data',
+        data: [{ savedSearches: 1 }, []],
+      });
 
       const feedsRes = buildFallback(
         new URL(

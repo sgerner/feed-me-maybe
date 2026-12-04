@@ -34,7 +34,10 @@ function buildOfflineSvelteKitDataResponse(
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
   const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
   const isStreamRoute =
-    routePath === '/' || routePath === '/inbox' || routePath === '/saved';
+    routePath === '/' ||
+    routePath === '/inbox' ||
+    routePath === '/saved' ||
+    routePath === '/history';
   const isSearchRoute = routePath === '/search';
   const isFeedsListRoute = routePath === '/feeds';
   if (
@@ -108,6 +111,12 @@ function buildOfflineSvelteKitDataResponse(
         false,
       ],
       uses: { url: 1 },
+    };
+  } else if (isSearchRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ savedSearches: 1 }, []],
+      uses: { dependencies: ['app:reader-counts'] },
     };
   } else if (isFeedsListRoute) {
     pageNode = {
