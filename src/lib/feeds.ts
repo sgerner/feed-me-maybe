@@ -556,11 +556,18 @@ export function resolveFeedDisplayStatus(feed: {
 
 export function isErroredFeed(feed: {
   enabled?: boolean | number | null;
+  poll_suspended_reason?: string | null;
   health_status?: string | null;
   error_count?: number | null;
   last_fetch_status?: string | null;
 }): boolean {
   if (!feed.enabled) return false;
+  if (
+    feed.poll_suspended_reason?.trim() ||
+    feed.health_status === 'suspended'
+  ) {
+    return false;
+  }
   return (
     feed.health_status === 'error' ||
     Number(feed.error_count || 0) > 0 ||

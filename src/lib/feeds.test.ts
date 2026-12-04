@@ -1150,4 +1150,31 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     await vi.advanceTimersByTimeAsync(800);
     await expect(inFlightSync).resolves.toBe('completed');
   });
+
+  it('excludes suspended feeds from isErroredFeed so Suspended and Errored triage tabs stay disjoint', () => {
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        error_count: 1,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        health_status: 'suspended',
+        error_count: 10,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        poll_suspended_reason: null,
+        error_count: 2,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(true);
+  });
 });
