@@ -8,6 +8,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import {
   fetchSafe,
+  isLoopbackUrl,
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
@@ -262,7 +263,7 @@ function resolveInlineErrorRetryAt(
   const metaHeaders =
     metadata && isObjectRecord(metadata.headers) ? metadata.headers : undefined;
 
-  const valueCandidates: unknown[] = [
+  const typedCandidates: unknown[] = [
     record?.retryAt,
     record?.retry_at,
     record?.retryAfter,
@@ -276,32 +277,35 @@ function resolveInlineErrorRetryAt(
     metadata?.resetAt,
     metadata?.reset_at,
   ];
-  for (const candidate of valueCandidates) {
+  for (const candidate of typedCandidates) {
     const parsed = parseRetryValue(candidate, now, maxDelayMs);
     if (parsed !== undefined) return parsed;
   }
 
-  const metaRetryAfter = metaHeaders
-    ? getHeaderCaseInsensitive(metaHeaders, 'retry-after')
-    : undefined;
-  if (typeof metaRetryAfter === 'string') {
-    const parsed = retryAtFromHeader(metaRetryAfter, now, maxDelayMs);
-    if (parsed !== undefined) return parsed;
-  } else if (typeof metaRetryAfter === 'number') {
-    const parsed = retryAtFromHeader(String(metaRetryAfter), now, maxDelayMs);
-    if (parsed !== undefined) return parsed;
-  }
-
-  for (const resetHeader of [
-    metaHeaders
-      ? getHeaderCaseInsensitive(metaHeaders, 'x-ratelimit-reset')
-      : null,
-    metaHeaders
-      ? getHeaderCaseInsensitive(metaHeaders, 'ratelimit-reset')
-      : null,
-  ]) {
-    const parsed = parseRetryValue(resetHeader, now, maxDelayMs);
-    if (parsed !== undefined) return parsed;
+  if (metaHeaders) {
+    const rawMetaRetryAfter = getHeaderCaseInsensitive(
+      metaHeaders,
+      'retry-after',
+    );
+    if (typeof rawMetaRetryAfter === 'string') {
+      const parsed = retryAtFromHeader(rawMetaRetryAfter, now, maxDelayMs);
+      if (parsed !== undefined) return parsed;
+    } else if (typeof rawMetaRetryAfter === 'number') {
+      const parsed = retryAtFromHeader(
+        String(rawMetaRetryAfter),
+        now,
+        maxDelayMs,
+      );
+      if (parsed !== undefined) return parsed;
+    }
+    for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
+      const parsed = parseRetryValue(
+        getHeaderCaseInsensitive(metaHeaders, resetHeader),
+        now,
+        maxDelayMs,
+      );
+      if (parsed !== undefined) return parsed;
+    }
   }
 
   const headerRetryAfter = retryAtFromHeader(
@@ -311,14 +315,14 @@ function resolveInlineErrorRetryAt(
   );
   if (headerRetryAfter !== undefined) return headerRetryAfter;
 
-  for (const resetHeader of [
-    responseHeaders.get('x-ratelimit-reset'),
-    responseHeaders.get('ratelimit-reset'),
-  ]) {
-    const parsed = parseRetryValue(resetHeader, now, maxDelayMs);
+  for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
+    const parsed = parseRetryValue(
+      responseHeaders.get(resetHeader),
+      now,
+      maxDelayMs,
+    );
     if (parsed !== undefined) return parsed;
   }
-
   return undefined;
 }
 
@@ -442,13 +446,14 @@ function buildInlineProviderHttpError(
   return new ProviderHttpError(message, status, retryAt);
 }
 
-interface AiClientConfig {
+export interface AiClientConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
   providerId?: string;
   defaultHeaders?: Record<string, string>;
   supportsTemperature?: boolean;
+  allowLoopback?: boolean;
 }
 
 function normalizeText(value: string, limit: number): string {
@@ -573,6 +578,7 @@ export function createAiClient(config: AiClientConfig) {
     providerId = '',
     defaultHeaders = {},
     supportsTemperature = true,
+    allowLoopback = false,
   } = config;
   const isDeepSeek =
     providerId.toLowerCase() === 'deepseek' ||
@@ -612,19 +618,26 @@ export function createAiClient(config: AiClientConfig) {
       ? AbortSignal.any([timeoutSignal, options.signal])
       : timeoutSignal;
 
+    const trimmedApiKey = apiKey.trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(trimmedApiKey ? { Authorization: `Bearer ${trimmedApiKey}` } : {}),
+      ...defaultHeaders,
+    };
+
     const { response: res } = await fetchSafe(
       endpoint,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          ...defaultHeaders,
-        },
+        headers,
         body: JSON.stringify(requestBody),
         signal,
       },
-      { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
+      {
+        maxRedirects: 0,
+        maxBytes: MAX_JSON_RESPONSE_BYTES,
+        allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
+      },
     );
 
     if (!res.ok) {

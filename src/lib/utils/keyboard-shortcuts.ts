@@ -75,6 +75,32 @@ export function hasShortcutModifiers(
   );
 }
 
+export function isQuickJumpShortcut(
+  event: Pick<
+    ShortcutKeyEvent,
+    | 'key'
+    | 'shiftKey'
+    | 'altKey'
+    | 'ctrlKey'
+    | 'metaKey'
+    | 'isComposing'
+    | 'repeat'
+    | 'defaultPrevented'
+  >,
+): boolean {
+  if (event.defaultPrevented || event.repeat || event.isComposing) {
+    return false;
+  }
+  if (event.altKey || event.shiftKey) {
+    return false;
+  }
+  const hasPrimaryModifier = Boolean(event.metaKey || event.ctrlKey);
+  if (!hasPrimaryModifier) {
+    return false;
+  }
+  return event.key.toLowerCase() === 'k';
+}
+
 function asElementLike(value: unknown): ElementLike | null {
   return value && typeof value === 'object' ? (value as ElementLike) : null;
 }
@@ -330,7 +356,8 @@ export function createGChordTracker<T = string>(
 
 export const SHORTCUT_SHELL_CONTEXT_KEY = 'feed-me-maybe:shortcut-shell';
 
-export type ShortcutGlobalAction = 'help' | 'add-feed' | 'sync' | 'search';
+export type ShortcutGlobalAction =
+  'help' | 'add-feed' | 'sync' | 'search' | 'toggle-unread';
 
 export type ShortcutMenuElementLike = {
   open?: boolean;
@@ -382,13 +409,13 @@ function getOpenMenus(
   return [];
 }
 
-export function createShortcutDispatcher(options: {
-  chordRoutes: Record<string, string>;
-  onChordNavigate: (route: string) => void;
+export function createShortcutDispatcher<T = string>(options: {
+  chordRoutes: Record<string, T>;
+  onChordNavigate: (route: T) => void;
   onGlobalShortcut?: (
     action: ShortcutGlobalAction,
     event: ShortcutKeyEvent,
-  ) => void;
+  ) => boolean | void;
   isModalOpen?: () => boolean;
   enabled?: () => boolean;
   timeoutMs?: number;
@@ -515,6 +542,14 @@ export function createShortcutDispatcher(options: {
         event.preventDefault();
         options.onGlobalShortcut('search', event);
         return true;
+      }
+      if (event.key === '\\' && options.onGlobalShortcut) {
+        if (options.onGlobalShortcut('toggle-unread', event) !== false) {
+          if (!event.defaultPrevented) {
+            event.preventDefault();
+          }
+          return true;
+        }
       }
     }
 

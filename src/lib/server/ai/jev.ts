@@ -515,8 +515,12 @@ async function requestRankingScore(
         DEFAULT_MAX_RETRY_DELAY_MS,
       ) ??
         parseRetryValue(
-          response.headers.get('x-ratelimit-reset') ??
-            response.headers.get('ratelimit-reset'),
+          response.headers.get('x-ratelimit-reset'),
+          now,
+          DEFAULT_MAX_RETRY_DELAY_MS,
+        ) ??
+        parseRetryValue(
+          response.headers.get('ratelimit-reset'),
           now,
           DEFAULT_MAX_RETRY_DELAY_MS,
         ),

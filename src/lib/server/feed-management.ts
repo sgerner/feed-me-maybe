@@ -285,6 +285,73 @@ function buildFeedHealthFromRow(
   };
 }
 
+export function reconcileFeedFetchStatus(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = [
+    ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (uniqueIds.length === 0) return 0;
+  const serializedIds = JSON.stringify(uniqueIds);
+  return db
+    .prepare(
+      `
+        UPDATE feeds
+        SET last_fetch_status = CASE
+              WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+              WHEN EXISTS (
+                SELECT 1 FROM feed_fetch_logs l
+                WHERE l.feed_id = feeds.id
+                  AND l.status = 'success'
+              ) THEN 'success'
+              WHEN EXISTS (
+                SELECT 1 FROM feed_fetch_logs l
+                WHERE l.feed_id = feeds.id
+                  AND l.status = 'error'
+              ) THEN 'never'
+              WHEN last_fetch_at IS NOT NULL THEN 'success'
+              ELSE 'never'
+            END,
+            updated_at = ?
+        WHERE id IN (SELECT value FROM json_each(?))
+          AND last_fetch_status IN ('pending', 'fetching')
+          AND NOT EXISTS (
+            SELECT 1 FROM feed_fetch_logs l
+            WHERE l.feed_id = feeds.id
+              AND l.status IN ('pending', 'fetching')
+          )
+      `,
+    )
+    .run(now, serializedIds).changes;
+}
+
+export function cancelActiveFetchLogsForFeeds(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = [
+    ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (uniqueIds.length === 0) return 0;
+  const serializedIds = JSON.stringify(uniqueIds);
+  const canceled = db
+    .prepare(
+      `
+        UPDATE feed_fetch_logs
+        SET status = 'canceled',
+            completed_at = COALESCE(completed_at, ?)
+        WHERE feed_id IN (SELECT value FROM json_each(?))
+          AND status IN ('pending', 'fetching')
+      `,
+    )
+    .run(now, serializedIds).changes;
+  reconcileFeedFetchStatus(uniqueIds, now, db);
+  return canceled;
+}
+
 export function getFeedHealth(
   feedId: string,
   now = Date.now(),
@@ -345,48 +412,6 @@ export function getLatestFeedFetchLog(
     completedAt: row.completed_at == null ? null : Number(row.completed_at),
     createdAt: Number(row.created_at),
   };
-}
-
-export function cancelActiveFetchLogsForFeeds(
-  feedIds: string[],
-  now = Date.now(),
-  db = getDb(),
-): number {
-  if (feedIds.length === 0) return 0;
-  const placeholders = feedIds.map(() => '?').join(', ');
-  const result = db
-    .prepare(
-      `
-        UPDATE feed_fetch_logs
-        SET status = 'canceled',
-            error_message = 'Fetch canceled after feed settings changed',
-            completed_at = ?
-        WHERE feed_id IN (${placeholders})
-          AND status IN ('pending', 'fetching')
-      `,
-    )
-    .run(now, ...feedIds);
-  db.prepare(
-    `
-      UPDATE feeds
-      SET last_fetch_status = CASE
-            WHEN last_fetch_status IN ('pending', 'fetching') THEN COALESCE(
-              (
-                SELECT status FROM feed_fetch_logs
-                WHERE feed_id = feeds.id
-                  AND status IN ('success', 'error')
-                ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, rowid DESC
-                LIMIT 1
-              ),
-              'never'
-            )
-            ELSE last_fetch_status
-          END,
-          updated_at = ?
-      WHERE id IN (${placeholders})
-    `,
-  ).run(now, ...feedIds);
-  return result.changes;
 }
 
 export function clearFeedArticles(feedId: string): {

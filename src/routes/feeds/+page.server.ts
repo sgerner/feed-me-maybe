@@ -46,8 +46,14 @@ export const load: PageServerLoad = async ({ locals }) => {
   return {
     feeds: feeds.map((feed) => {
       const health = healthByFeed.get(feed.id);
+      const lastSuccessAt =
+        health?.lastSuccessAt ??
+        (feed.last_fetch_status === 'success'
+          ? (feed.last_fetch_at ?? null)
+          : null);
       return {
         ...feed,
+        last_success_at: lastSuccessAt,
         last_error: health?.lastError ?? feed.last_error,
         health_status: health?.status ?? 'never',
         health_stale: health?.stale ?? false,

@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
@@ -23,6 +24,7 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  cancelQueuedFeedFetchJobsForFeeds,
   deleteJobsForFeeds,
   enqueueArticleCrawlBackfill,
   enqueueFeedFetch,
@@ -137,7 +139,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       return Response.json({ error: 'category must be text' }, { status: 400 });
     }
     updates.push('category = ?');
-    values.push(body.category.trim());
+    values.push(normalizeCategory(body.category));
   }
 
   if (body.enabled !== undefined) {
@@ -173,7 +175,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
-    fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
+    fullTextEnabledNow =
+      !existing.fetch_full_text && Boolean(body.fetch_full_text);
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
@@ -470,6 +473,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
         if (disabledNow) {
           cancelActiveFetchLogsForFeeds([params.id], now, db);
+          cancelQueuedFeedFetchJobsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else {
           if (urlChanged) {
@@ -480,8 +484,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         }
 
-        if (urlChanged || useProxyChanged || reEnabled) {
-          // Retry delays belong to the previous URL, proxy transport, or disabled cycle.
+        if (urlChanged || useProxyChanged) {
+          // Retry delays belong to the previous URL or proxy transport.
           db.prepare(
             `UPDATE jobs
              SET status = 'completed',
@@ -521,7 +525,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         } else if (reEnabled && nextEnabled) {
           reconcileResumedFeeds([params.id], { now, db });
         } else if (useProxyChanged && nextEnabled) {
-          enqueueFeedFetch(params.id, { force: true, now });
+          enqueueFeedFetch(params.id, {
+            force: true,
+            resetAttempts: true,
+            now,
+          });
         }
         if (fullTextEnabledNow && nextEnabled) {
           enqueueArticleCrawlBackfill({ now });

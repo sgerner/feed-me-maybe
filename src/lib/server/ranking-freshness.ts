@@ -541,6 +541,11 @@ export function refreshRankingAfterFeedback(input: {
     : db.transaction(runMemoryUpdate).immediate();
 
   if (!learnedFeatures.size) {
+    if (input.type === 'boost') {
+      return refreshRankingAfterProfileMutations(articleIds, {
+        wakePoller: input.wakePoller,
+      });
+    }
     updateHeuristicScores(articleIds);
     return {
       revision,
@@ -629,7 +634,14 @@ export async function flushRankingRefreshQueue(
   limit = 8,
 ): Promise<number> {
   const db = getDb();
+  const hasAny = db
+    .prepare('SELECT 1 FROM ranking_refresh_queue LIMIT 1')
+    .get();
+  if (!hasAny) return 0;
+
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
@@ -641,9 +653,12 @@ export async function flushRankingRefreshQueue(
        SELECT 1 FROM articles a WHERE a.id = ranking_refresh_queue.article_id
      )`,
   ).run();
+  const maxQueued = Math.max(1, Math.floor(limit));
+  const scanLimit = Math.max(32, maxQueued * 4);
   const rows = db
     .prepare(
-      `WITH ready_rows AS (
+      `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
+       FROM (
          SELECT q.article_id, q.requested_revision, q.heuristic_revision,
                 q.not_before, q.created_at, a.feed_id,
                 CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
@@ -712,17 +727,18 @@ export async function flushRankingRefreshQueue(
                ))
              )
            )
-       )
-       SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
-       FROM ready_rows
-       ORDER BY disabled_first ASC, feed_rank ASC, created_at ASC, article_id ASC
+       ) ranked
+       ORDER BY ranked.disabled_first ASC,
+                ranked.feed_rank ASC,
+                ranked.created_at ASC,
+                ranked.article_id ASC
        LIMIT ?`,
     )
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
       aiConfigured ? 1 : 0,
-      Math.max(1, Math.floor(limit)),
+      scanLimit,
     ) as Array<{
     article_id: string;
     requested_revision: number;
@@ -732,13 +748,11 @@ export async function flushRankingRefreshQueue(
   }>;
   if (!rows.length) return 0;
 
-  const jobQueue = await import('#lib/server/feed/job-queue.ts');
-  const { enqueueJevProcess } = jobQueue;
-  const checkReadyForRanking =
-    'isArticleReadyForRanking' in jobQueue &&
-    typeof jobQueue.isArticleReadyForRanking === 'function'
-      ? jobQueue.isArticleReadyForRanking
-      : null;
+  const {
+    canEnqueueRankingRefreshJevJob,
+    enqueueJevProcess,
+    isArticleReadyForRanking,
+  } = await import('#lib/server/feed/job-queue.ts');
 
   let queued = 0;
   for (const row of rows) {
@@ -749,6 +763,7 @@ export async function flushRankingRefreshQueue(
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?
            AND f.enabled = 1
+           AND a.cleared_at IS NULL
            AND COALESCE(a.hidden, 0) = 0
            AND COALESCE(a.rejected, 0) = 0
            AND COALESCE(a.thumbs_down, 0) = 0`,
@@ -758,14 +773,6 @@ export async function flushRankingRefreshQueue(
       db.prepare(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
       ).run(row.article_id, revision);
-      continue;
-    }
-
-    if (
-      rankingProviderConfigured &&
-      checkReadyForRanking &&
-      !checkReadyForRanking(row.article_id, { waveAware: true })
-    ) {
       continue;
     }
 
@@ -817,6 +824,14 @@ export async function flushRankingRefreshQueue(
       continue;
     }
 
+    if (!canEnqueueRankingRefreshJevJob(row.article_id, row.feed_id, db)) {
+      continue;
+    }
+
+    if (!isArticleReadyForRanking(row.article_id)) {
+      continue;
+    }
+
     const job = enqueueJevProcess(row.article_id, {
       feedId: row.feed_id,
       now,
@@ -829,7 +844,10 @@ export async function flushRankingRefreshQueue(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
       )
       .run(row.article_id, revision, revision);
-    if (deleted.changes === 1) queued += 1;
+    if (deleted.changes === 1) {
+      queued += 1;
+      if (queued >= maxQueued) break;
+    }
   }
   return queued;
 }

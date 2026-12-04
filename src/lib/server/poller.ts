@@ -5,6 +5,7 @@ import {
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
+  refillAiBackfillWave,
   runDueJobs,
   setFeedFetchSettledHandler,
   wakeActiveWorker,
@@ -138,7 +139,7 @@ function getPollableFeeds() {
 
 async function runPollCycle(
   now: number,
-  explicitWorkerNow?: number,
+  explicitNow: number | undefined,
 ): Promise<PollCycleResult> {
   wakeRequested = false;
   if (now >= nextHistoryPruneAt) {
@@ -175,13 +176,15 @@ async function runPollCycle(
     }
   }
 
+  refillAiBackfillWave({ now });
   const worker = await runDueJobs({
-    ...(explicitWorkerNow !== undefined ? { now: explicitWorkerNow } : {}),
+    ...(explicitNow !== undefined ? { now: explicitNow } : {}),
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
     onPark: () => {
       if (pollStarted) scheduleNextPoll();
     },
   });
+  refillAiBackfillWave({ now: explicitNow ?? Date.now() });
 
   return {
     checked: feeds.length,
@@ -192,18 +195,20 @@ async function runPollCycle(
 }
 
 /**
- * Runs one poll cycle. Concurrent calls enqueue newly due feeds and wake or
- * join the shared background worker without creating duplicate job loops.
+ * Runs one poll cycle. Due feeds enqueue synchronously and wake any active
+ * worker immediately so idle fetch slots are claimed without waiting on crawls.
  */
 export function pollFeeds(now?: number): Promise<PollCycleResult> {
-  const cycleStartNow = now ?? Date.now();
+  const effectiveNow = now ?? Date.now();
   // Recovery is intentionally performed before selecting due feeds. This
   // makes a newly restarted process safe even if the first poll interval has
   // not elapsed yet.
-  recoverAbandonedJobs(cycleStartNow);
+  recoverAbandonedJobs(effectiveNow);
   activePollCycles += 1;
-  return runPollCycle(cycleStartNow, now).finally(() => {
+  return runPollCycle(effectiveNow, now).finally(() => {
     activePollCycles = Math.max(0, activePollCycles - 1);
-    if (pollStarted) scheduleNextPoll();
+    if (pollStarted && activePollCycles === 0) {
+      scheduleNextPoll();
+    }
   });
 }
