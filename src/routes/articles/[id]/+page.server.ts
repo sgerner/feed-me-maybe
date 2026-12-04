@@ -13,6 +13,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  getTableColumnNames,
   hasArticleBodyOriginColumn,
   hasNonEmptyArticleBody,
   hasStoredFullArticleText,
@@ -31,12 +32,16 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  getArticleHideReason,
+  hasExplicitHide,
+} from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
+import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function stripHtmlText(value: unknown): string {
@@ -331,13 +336,19 @@ export const load: PageServerLoad = async ({
   }
 
   const db = getDb();
+  const removeSelectorExpr = getTableColumnNames(db, 'feeds').has(
+    'remove_selector',
+  )
+    ? 'f.remove_selector AS feed_remove_selector'
+    : 'NULL AS feed_remove_selector';
   const article = db
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
-           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector
+           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
+           ${removeSelectorExpr}
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?
@@ -386,11 +397,12 @@ export const load: PageServerLoad = async ({
   // any `hide_on_open` state are already committed before extraction runs.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, boosted, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
+  article.hide_reason = getArticleHideReason(params.id);
 
   const effectiveMode = resolveEffectiveOpenMode(
     db,
@@ -537,15 +549,3 @@ export const load: PageServerLoad = async ({
     crawlStatus,
   };
 };
-
-function safeFeedSiteUrl(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  try {
-    const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
-    if (parsed.username || parsed.password) return '';
-    return parsed.href;
-  } catch {
-    return '';
-  }
-}

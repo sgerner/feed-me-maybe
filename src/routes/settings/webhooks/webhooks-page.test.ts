@@ -769,4 +769,104 @@ describe('settings webhooks page disclosure and focus management', () => {
       }),
     );
   });
+
+  it('replays running deliveries and disabled webhooks and clears unreadable headers', async () => {
+    const { target } = renderPage([
+      {
+        id: 'hook-disabled-running',
+        name: 'Disabled Linkding Hook',
+        url: 'https://linkding.example.com/api/bookmarks/',
+        preset: 'linkding',
+        has_secret: 0,
+        has_headers: 0,
+        headers_unreadable: true,
+        events: ['article.manual_save'],
+        enabled: false,
+        last_error:
+          'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
+        last_error_at: null,
+        deliveries: [
+          {
+            id: 'del-running-1',
+            webhook_id: 'hook-disabled-running',
+            event_type: 'article.manual_save',
+            status: 'processing',
+            attempts: 1,
+            max_attempts: 4,
+            response_status: null,
+            duration_ms: null,
+            error_message: '',
+            next_retry_at: null,
+            created_at: 1700000000000,
+            updated_at: 1700000000000,
+            completed_at: null,
+            article_title: 'Running Story',
+            article_url: 'https://example.com/running',
+          },
+        ],
+      } as WebhookFixture & Record<string, unknown>,
+    ]);
+
+    expect(target.textContent).toContain('Disabled');
+    expect(target.textContent).toContain('Headers unreadable');
+    expect(target.textContent).toContain('processing');
+
+    const replayBtn = domDocument.querySelector(
+      '[data-delivery-id="del-running-1"] button',
+    ) as HTMLButtonElement;
+    expect(replayBtn).toBeTruthy();
+    expect(replayBtn.disabled).toBe(false);
+
+    mockFetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        delivery: {
+          status: 'delivered',
+          response_status: 200,
+          error_message: '',
+        },
+      }),
+    );
+    clickElement(replayBtn);
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith(
+      '/api/webhooks/hook-disabled-running/deliveries/del-running-1/replay',
+      { method: 'POST' },
+    );
+
+    const editTrigger = domDocument.getElementById(
+      'webhook-edit-trigger-hook-disabled-running',
+    ) as HTMLButtonElement;
+    clickElement(editTrigger);
+    await flushUi();
+
+    const form = domDocument.getElementById(
+      'webhook-edit-form-hook-disabled-running',
+    ) as HTMLFormElement;
+    const checkboxes = Array.from(
+      form.querySelectorAll('input[type="checkbox"]'),
+    ) as HTMLInputElement[];
+    const clearHeadersCheckbox = checkboxes[0]!;
+    toggleCheckbox(clearHeadersCheckbox, true);
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ ok: true }));
+    form.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/webhooks/hook-disabled-running',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: 'Disabled Linkding Hook',
+          url: 'https://linkding.example.com/api/bookmarks/',
+          events: ['article.manual_save'],
+          headers: null,
+        }),
+      }),
+    );
+  });
 });

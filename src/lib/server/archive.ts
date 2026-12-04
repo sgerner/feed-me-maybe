@@ -32,6 +32,7 @@ import {
   fetchSafe,
   readResponseText,
 } from './network';
+import { stripHtml } from './normalization';
 import {
   PublisherFetchError,
   capturePublisherFetchFailure,
@@ -67,9 +68,82 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
-function buildHeaders(): HeadersInit {
+export type PublisherArticleRequestOptions = {
+  removeSelector?: string | null;
+  feedOrigin?: string;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
+};
+
+type OutboundHeaderOptions = {
+  userAgent?: string;
+  authorization?: string;
+  cookie?: string;
+};
+
+function getHttpOrigin(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function isSamePublisherOrigin(
+  candidateUrl: string | null | undefined,
+  referenceUrl: string | null | undefined,
+): boolean {
+  const candidateOrigin = getHttpOrigin(candidateUrl);
+  const referenceOrigin = getHttpOrigin(referenceUrl);
+  if (!candidateOrigin || !referenceOrigin) return false;
+  return candidateOrigin === referenceOrigin;
+}
+
+function resolvePublisherRequestAuth(
+  targetUrl: string,
+  proxyBaseUrl: string | undefined,
+  options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>,
+): {
+  effectiveProxyBaseUrl: string | undefined;
+  headerOptions: OutboundHeaderOptions | undefined;
+} {
+  if (!options) {
+    return {
+      effectiveProxyBaseUrl: proxyBaseUrl,
+      headerOptions: undefined,
+    };
+  }
+  const allowCredentials =
+    !options.feedOrigin || isSamePublisherOrigin(targetUrl, options.feedOrigin);
+  const authorization = allowCredentials
+    ? options.authorization?.trim() || undefined
+    : undefined;
+  const cookie = allowCredentials
+    ? options.cookie?.trim() || undefined
+    : undefined;
+  const userAgent = options.userAgent?.trim() || undefined;
+  const effectiveProxyBaseUrl =
+    authorization || cookie ? undefined : proxyBaseUrl;
+  const headerOptions =
+    authorization || cookie || userAgent
+      ? {
+          ...(userAgent ? { userAgent } : {}),
+          ...(authorization ? { authorization } : {}),
+          ...(cookie ? { cookie } : {}),
+        }
+      : undefined;
+  return { effectiveProxyBaseUrl, headerOptions };
+}
+
+function buildHeaders(options?: OutboundHeaderOptions): HeadersInit {
   return {
-    'User-Agent': BROWSER_USER_AGENT,
+    'User-Agent': options?.userAgent?.trim() || BROWSER_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
@@ -84,6 +158,8 @@ function buildHeaders(): HeadersInit {
     'Sec-Fetch-Site': 'none',
     'Sec-Fetch-User': '?1',
     'Upgrade-Insecure-Requests': '1',
+    ...(options?.authorization ? { Authorization: options.authorization } : {}),
+    ...(options?.cookie ? { Cookie: options.cookie } : {}),
   };
 }
 
@@ -153,6 +229,7 @@ async function fetchPage(
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
+  headerOptions?: OutboundHeaderOptions,
 ): Promise<FetchPageResult> {
   if (deadline?.aborted) {
     return {
@@ -165,7 +242,7 @@ async function fetchPage(
     const { response, finalUrl } = await fetchSafe(
       url,
       {
-        headers: buildHeaders(),
+        headers: buildHeaders(headerOptions),
         signal: deadline
           ? AbortSignal.any([deadline, AbortSignal.timeout(timeoutMs)])
           : AbortSignal.timeout(timeoutMs),
@@ -1259,13 +1336,181 @@ function extractFromDocumentWithReadability(
   }
 }
 
+export type SelectorPreviewResult = {
+  title: string;
+  content: string;
+  plainTextLength: number;
+  selectorMatches: number;
+  removedMatches: number;
+  matchCounts: {
+    selector: number;
+    removed: number;
+  };
+  mode: 'selector' | 'readability';
+  usedFallback: boolean;
+  finalUrl: string;
+};
+
+export function previewHtmlWithSelectors(
+  html: string,
+  pageUrl: string,
+  options: {
+    cssSelector?: string | null;
+    removeSelector?: string | null;
+  } = {},
+): Omit<SelectorPreviewResult, 'finalUrl'> | null {
+  if (isCloudflareChallenge(html)) return null;
+
+  const trimmedCss = options.cssSelector?.trim() || '';
+  const trimmedRemove = options.removeSelector?.trim() || '';
+
+  let normalizedCss = '';
+  if (trimmedCss) {
+    const cssValidation = validateCssSelector(trimmedCss);
+    if (!cssValidation.valid) return null;
+    normalizedCss = cssValidation.normalized;
+  }
+
+  const domHtml = stripDoctypeDeclarations(html);
+  if (!domHtml.trim()) return null;
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(domHtml));
+  } catch {
+    return null;
+  }
+
+  const cleanedHtml = stripHtmlComments(domHtml);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const removedMatches = stripRemovedElements(document, trimmedRemove);
+  let selectorMatches = 0;
+  let selectorContent: string | null = null;
+
+  if (normalizedCss) {
+    try {
+      const matches = Array.from(document.querySelectorAll(normalizedCss));
+      const topLevelMatches = filterTopLevelMatches(matches);
+      selectorMatches = topLevelMatches.length;
+
+      if (topLevelMatches.length > 0) {
+        const combinedHtml = topLevelMatches
+          .map((element) => element.outerHTML || element.innerHTML || '')
+          .filter(Boolean)
+          .join('\n');
+        if (combinedHtml.trim()) {
+          const normalized = normalizeContent(combinedHtml, pageUrl);
+          if (normalized.trim() && !isGarbageContent(normalized)) {
+            selectorContent = normalized;
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (selectorContent !== null) {
+    return {
+      title: extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      content: selectorContent,
+      plainTextLength: stripHtml(selectorContent).length,
+      selectorMatches,
+      removedMatches,
+      matchCounts: {
+        selector: selectorMatches,
+        removed: removedMatches,
+      },
+      mode: 'selector',
+      usedFallback: false,
+    };
+  }
+
+  const readability = extractFromDocumentWithReadability(document, pageUrl);
+  if (
+    !readability ||
+    !readability.content.trim() ||
+    isGarbageContent(readability.content)
+  ) {
+    return null;
+  }
+
+  return {
+    title:
+      readability.title || extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+    content: readability.content,
+    plainTextLength: stripHtml(readability.content).length,
+    selectorMatches,
+    removedMatches,
+    matchCounts: {
+      selector: selectorMatches,
+      removed: removedMatches,
+    },
+    mode: 'readability',
+    usedFallback: Boolean(normalizedCss),
+  };
+}
+
+export async function previewPublisherArticle(
+  url: string,
+  options: {
+    proxyBaseUrl?: string;
+    cssSelector?: string | null;
+    removeSelector?: string | null;
+    feedOrigin?: string;
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
+  } = {},
+): Promise<SelectorPreviewResult | null> {
+  const { effectiveProxyBaseUrl, headerOptions } = resolvePublisherRequestAuth(
+    url,
+    options.proxyBaseUrl,
+    options,
+  );
+  const page = await fetchPage(
+    url,
+    12000,
+    effectiveProxyBaseUrl,
+    undefined,
+    headerOptions,
+  );
+  if (!page.ok || isCloudflareChallenge(page.html)) return null;
+  const preview = previewHtmlWithSelectors(page.html, page.url, {
+    cssSelector: options.cssSelector,
+    removeSelector: options.removeSelector,
+  });
+  if (!preview) return null;
+  return {
+    ...preview,
+    finalUrl: page.url,
+  };
+}
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-  removeSelector?: string | null,
+  removeSelectorOrOptions?: string | null | PublisherArticleRequestOptions,
 ): Promise<PublisherArticleResult | null> {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
+  const normalizedOptions: PublisherArticleRequestOptions | undefined =
+    typeof removeSelectorOrOptions === 'string'
+      ? { removeSelector: removeSelectorOrOptions }
+      : removeSelectorOrOptions && typeof removeSelectorOrOptions === 'object'
+        ? removeSelectorOrOptions
+        : undefined;
+  const removeSelector = normalizedOptions?.removeSelector ?? null;
+  const { effectiveProxyBaseUrl, headerOptions } = resolvePublisherRequestAuth(
+    url,
+    proxyBaseUrl,
+    normalizedOptions,
+  );
+  const page = await fetchPage(
+    url,
+    12000,
+    effectiveProxyBaseUrl,
+    undefined,
+    headerOptions,
+  );
   if (!page.ok) {
     recordPublisherFailure({
       error: page.error,

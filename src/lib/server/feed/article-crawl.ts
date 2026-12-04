@@ -1,4 +1,5 @@
 import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import { decrypt } from '#lib/server/ai/crypto.ts';
 import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
@@ -8,6 +9,7 @@ import {
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   fetchPublisherArticle,
+  type PublisherArticleRequestOptions,
   type PublisherArticleResult,
   type PublisherFetchFailure,
 } from '#lib/server/archive.ts';
@@ -16,6 +18,7 @@ import {
   isGarbageContent,
 } from '#lib/server/article-content-guards.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
@@ -131,9 +134,15 @@ export type ArticleCrawlRow = {
   thumbs_up: number | null;
   cleared_at: number | null;
   feed_enabled: number | null;
+  feed_url: string;
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
+  feed_auth_username: string | null;
+  feed_auth_password: string | null;
+  feed_cookie_header: string | null;
+  feed_user_agent: string | null;
+  feed_remove_selector: string | null;
   ai_analysis_status: string | null;
   ai_summary: string | null;
 };
@@ -144,6 +153,10 @@ const MULTI_BLOCK_ARTICLE_HTML_RE =
 const bodyOriginColumnCache = new WeakMap<
   object,
   { schemaVersion: number; supported: boolean }
+>();
+const feedColumnsCache = new WeakMap<
+  object,
+  { schemaVersion: number; cols: Set<string> }
 >();
 
 export function hasNonEmptyArticleBody(content: unknown): boolean {
@@ -167,6 +180,19 @@ export function hasArticleBodyOriginColumn(db = getDb()): boolean {
   const supported = columns.some((col) => col.name === 'body_origin');
   bodyOriginColumnCache.set(db, { schemaVersion, supported });
   return supported;
+}
+
+function getCachedFeedColumnNames(db = getDb()): Set<string> {
+  const schemaVersion = Number(
+    db.pragma('schema_version', { simple: true }) ?? 0,
+  );
+  const cached = feedColumnsCache.get(db);
+  if (cached && cached.schemaVersion === schemaVersion) {
+    return cached.cols;
+  }
+  const cols = getTableColumnNames(db, 'feeds');
+  feedColumnsCache.set(db, { schemaVersion, cols });
+  return cols;
 }
 
 /**
@@ -314,6 +340,22 @@ export function getArticleCrawlRow(
   const bodyOriginExpr = hasArticleBodyOriginColumn(db)
     ? 'a.body_origin'
     : "'' AS body_origin";
+  const feedCols = getCachedFeedColumnNames(db);
+  const authUsernameExpr = feedCols.has('auth_username')
+    ? 'f.auth_username AS feed_auth_username'
+    : 'NULL AS feed_auth_username';
+  const authPasswordExpr = feedCols.has('auth_password')
+    ? 'f.auth_password AS feed_auth_password'
+    : 'NULL AS feed_auth_password';
+  const cookieHeaderExpr = feedCols.has('cookie_header')
+    ? 'f.cookie_header AS feed_cookie_header'
+    : 'NULL AS feed_cookie_header';
+  const userAgentExpr = feedCols.has('user_agent')
+    ? 'f.user_agent AS feed_user_agent'
+    : 'NULL AS feed_user_agent';
+  const removeSelectorExpr = feedCols.has('remove_selector')
+    ? 'f.remove_selector AS feed_remove_selector'
+    : 'NULL AS feed_remove_selector';
   return db
     .prepare(
       `
@@ -322,10 +364,16 @@ export function getArticleCrawlRow(
                ${bodyOriginExpr},
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                a.thumbs_up, a.cleared_at,
+               f.url AS feed_url,
                f.enabled AS feed_enabled,
                f.use_proxy AS feed_use_proxy,
                f.fetch_full_text AS feed_fetch_full_text,
                f.css_selector AS feed_css_selector,
+               ${authUsernameExpr},
+               ${authPasswordExpr},
+               ${cookieHeaderExpr},
+               ${userAgentExpr},
+               ${removeSelectorExpr},
                am.analysis_status AS ai_analysis_status,
                am.summary AS ai_summary
         FROM articles a
@@ -366,7 +414,7 @@ function getCrawlSkipOutcome(
     force?: boolean;
     forceOverwrite?: boolean;
     protectSaved?: boolean;
-  },
+  } = {},
 ): Extract<ArticleCrawlOutcome, { status: 'skipped' }> | null {
   if (!row) {
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
@@ -400,11 +448,134 @@ export function getArticlePublisherTargetUrl(
   return (row.external_url || '').trim() || row.url;
 }
 
+const ENCRYPTED_SECRET_PREFIX = 'v1:';
+
+function revealStoredFeedSecret(stored: string | null | undefined): string {
+  if (!stored) return '';
+  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
+  const separator = stored.indexOf(':', ENCRYPTED_SECRET_PREFIX.length);
+  if (separator < 0) return '';
+  return decrypt(
+    stored.slice(separator + 1),
+    stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
+  );
+}
+
+export function getTableColumnNames(
+  db: ReturnType<typeof getDb>,
+  tableName: 'feeds' | 'articles',
+): Set<string> {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+      name?: string;
+    }>;
+    return new Set(
+      rows
+        .map((row) => (typeof row.name === 'string' ? row.name : ''))
+        .filter(Boolean),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function readSchemaTolerantFeedPublisherAuth(
+  db: ReturnType<typeof getDb>,
+  feedId: string | null | undefined,
+  targetUrl: string,
+): {
+  options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
+  hasSensitiveHeaders: boolean;
+  secrets: string[];
+} {
+  if (!feedId) {
+    return { hasSensitiveHeaders: false, secrets: [] };
+  }
+  const cols = getTableColumnNames(db, 'feeds');
+  const hasAuthCols =
+    cols.has('auth_username') ||
+    cols.has('auth_password') ||
+    cols.has('cookie_header') ||
+    cols.has('user_agent');
+  if (!hasAuthCols) {
+    return { hasSensitiveHeaders: false, secrets: [] };
+  }
+
+  const selectCols = ['url'];
+  if (cols.has('auth_username')) selectCols.push('auth_username');
+  if (cols.has('auth_password')) selectCols.push('auth_password');
+  if (cols.has('cookie_header')) selectCols.push('cookie_header');
+  if (cols.has('user_agent')) selectCols.push('user_agent');
+  if (cols.has('poll_suspended_reason')) {
+    selectCols.push('poll_suspended_reason');
+  }
+
+  const row = db
+    .prepare(`SELECT ${selectCols.join(', ')} FROM feeds WHERE id = ?`)
+    .get(feedId) as
+    | {
+        url?: string | null;
+        auth_username?: string | null;
+        auth_password?: string | null;
+        cookie_header?: string | null;
+        user_agent?: string | null;
+        poll_suspended_reason?: string | null;
+      }
+    | undefined;
+  if (!row) {
+    return { hasSensitiveHeaders: false, secrets: [] };
+  }
+
+  const authUsername = row.auth_username?.trim() || '';
+  const authPassword = revealStoredFeedSecret(row.auth_password);
+  const cookieHeader = revealStoredFeedSecret(row.cookie_header).trim();
+  const userAgent = row.user_agent?.trim() || '';
+  const secrets = [authPassword, cookieHeader].filter(Boolean);
+
+  const feedUrl = row.url?.trim() || '';
+  let feedOrigin = '';
+  try {
+    const parsed = new URL(feedUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      feedOrigin = parsed.origin;
+    }
+  } catch {
+    feedOrigin = '';
+  }
+
+  const allowCredentials =
+    Boolean(feedOrigin) &&
+    row.poll_suspended_reason !== 'auth_redirect' &&
+    isSameHttpOrigin(targetUrl, feedOrigin);
+
+  const authorization =
+    allowCredentials && (authUsername || authPassword)
+      ? `Basic ${Buffer.from(`${authUsername}:${authPassword}`, 'utf8').toString('base64')}`
+      : undefined;
+  const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
+  const hasSensitiveHeaders = Boolean(authorization || cookie);
+
+  if (!authorization && !cookie && !userAgent) {
+    return { hasSensitiveHeaders: false, secrets };
+  }
+
+  return {
+    options: {
+      ...(feedOrigin ? { feedOrigin } : {}),
+      ...(authorization ? { authorization } : {}),
+      ...(cookie ? { cookie } : {}),
+      ...(userAgent ? { userAgent } : {}),
+    },
+    hasSensitiveHeaders,
+    secrets,
+  };
+}
+
 async function fetchArticlePublisherWithDiagnostics(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_remove_selector?: string | null },
+  > & { feed_id?: string | null; feed_remove_selector?: string | null },
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -420,20 +591,29 @@ async function fetchArticlePublisherWithDiagnostics(
       },
     };
   }
-  const proxyBaseUrl = row.feed_use_proxy
-    ? getConfiguredProxyBaseUrl()
-    : undefined;
+  const auth = row.feed_id
+    ? readSchemaTolerantFeedPublisherAuth(getDb(), row.feed_id, targetUrl)
+    : { options: undefined, hasSensitiveHeaders: false };
+  const proxyBaseUrl =
+    row.feed_use_proxy && !auth.hasSensitiveHeaders
+      ? getConfiguredProxyBaseUrl()
+      : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
   const removeSelector = row.feed_remove_selector?.trim() || undefined;
   try {
-    const value = removeSelector
-      ? await fetchPublisherArticle(
-          targetUrl,
-          proxyBaseUrl,
-          cssSelector,
-          removeSelector,
-        )
-      : await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
+    const value = auth.options
+      ? await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector, {
+          ...auth.options,
+          ...(removeSelector ? { removeSelector } : {}),
+        })
+      : removeSelector
+        ? await fetchPublisherArticle(
+            targetUrl,
+            proxyBaseUrl,
+            cssSelector,
+            removeSelector,
+          )
+        : await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
     if (value && !value.content?.trim()) {
       const retryable = Boolean(value.retryable);
       return {
@@ -494,7 +674,7 @@ export async function fetchArticlePublisherContent(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_remove_selector?: string | null },
+  > & { feed_id?: string | null; feed_remove_selector?: string | null },
 ): Promise<{
   title: string;
   content: string;
@@ -510,7 +690,7 @@ export async function fetchArticlePublisherOutcome(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_remove_selector?: string | null },
+  > & { feed_id?: string | null; feed_remove_selector?: string | null },
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -529,7 +709,13 @@ export function broadcastArticleUpdated(payload: {
   error?: string;
   retryable?: boolean;
 }): void {
-  broadcast('article_updated', payload);
+  const { content, ...rest } = payload;
+  const boundedPayload =
+    typeof content === 'string' &&
+    content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+      ? { ...rest, content }
+      : rest;
+  broadcast('article_updated', boundedPayload);
 }
 
 export function updateArticleExtractedContent(
@@ -739,6 +925,7 @@ export function applyArticleContentUpgrade(
         freshSummaryPlainLength,
       );
       const hasCssSelector = Boolean(fresh.feed_css_selector?.trim());
+      const hasRemoveSelector = Boolean(fresh.feed_remove_selector?.trim());
       const contentChanged = sanitizedContent !== (fresh.content || '');
       const plainTextChanged = extractedPlainText !== freshContentPlainText;
       const minForcedLength =
@@ -746,12 +933,16 @@ export function applyArticleContentUpgrade(
       const allowShorterReplacement =
         extractedPlainLength > 0 &&
         ((Boolean(options.forceOverwrite) && contentChanged) ||
-          (removedSelectorMatched && contentChanged) ||
+          (removedSelectorMatched &&
+            (options.source === 'manual'
+              ? Boolean(options.force) || plainTextChanged
+              : contentChanged)) ||
           (selectorMatched &&
             (plainTextChanged ||
               (contentChanged &&
                 (Boolean(options.force) || hasCssSelector)))) ||
-          (Boolean(options.force) &&
+          ((Boolean(options.force) ||
+            (options.source === 'manual' && hasRemoveSelector)) &&
             extractedPlainLength >= minForcedLength &&
             extractedPlainLength > freshSummaryPlainLength &&
             (options.source === 'manual' ? plainTextChanged : contentChanged)));
@@ -1064,6 +1255,14 @@ export async function crawlAndSaveArticleFullText(
   if (initialSkip || !initial) {
     if (initial) {
       queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
+      if (options.broadcast !== false) {
+        broadcastArticleUpdated({
+          articleId,
+          feedId: initial.feed_id,
+          status: 'unchanged',
+          upgraded: false,
+        });
+      }
     }
     return (
       initialSkip ?? {
@@ -1122,6 +1321,14 @@ export async function crawlAndSaveArticleFullText(
 
   if (upgraded.status === 'skipped') {
     queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
+    if (options.broadcast !== false) {
+      broadcastArticleUpdated({
+        articleId,
+        feedId: initial.feed_id,
+        status: 'unchanged',
+        upgraded: false,
+      });
+    }
     return {
       status: 'skipped',
       upgraded: false,

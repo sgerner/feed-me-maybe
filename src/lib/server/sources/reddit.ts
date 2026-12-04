@@ -852,6 +852,9 @@ export async function fetchRedditSource(
     etag?: string;
     lastModified?: string;
     deadline?: AbortSignal;
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
   } = {},
 ): Promise<FetchResult> {
   const deadline = options.deadline ?? AbortSignal.timeout(15000);
@@ -890,8 +893,10 @@ export async function fetchRedditSource(
   // If RSS failed or returned nothing, try the JSON API as a fallback
   const jsonUrl = buildRedditJsonFallbackUrl(source.fetchUrl);
   const headers: Record<string, string> = {
-    'User-Agent': getRedditUserAgent(),
+    'User-Agent': options.userAgent?.trim() || getRedditUserAgent(),
     Accept: 'application/json',
+    ...(options.authorization ? { Authorization: options.authorization } : {}),
+    ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
   if (options.etag) {
     headers['If-None-Match'] = options.etag;
@@ -1015,6 +1020,7 @@ export async function fetchRedditSource(
 
     return {
       success: true,
+      httpStatus: response.status,
       items,
       title: title || source.subreddit || source.username || 'Reddit',
       ...(resolvedEtag ? { etag: resolvedEtag } : {}),

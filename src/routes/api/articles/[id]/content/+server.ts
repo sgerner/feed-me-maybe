@@ -16,12 +16,38 @@ import {
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { stripHtmlToText } from '#lib/utils/format.ts';
-export const POST: RequestHandler = async ({ locals, params, request }) => {
+
+export const POST: RequestHandler = async ({
+  locals,
+  params,
+  request,
+  url,
+}) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const body = request ? await readJsonObject(request) : null;
-  const force = body?.force === true;
+  let force =
+    url?.searchParams.get('force') === '1' ||
+    url?.searchParams.get('force') === 'true';
+  if (request) {
+    const contentLength = request.headers.get('content-length');
+    const contentType = request.headers.get('content-type') || '';
+    if (
+      (contentLength && contentLength !== '0') ||
+      contentType.includes('application/json')
+    ) {
+      const body = await readJsonObject(request);
+      if (body && body.force !== undefined) {
+        if (typeof body.force !== 'boolean') {
+          return Response.json(
+            { error: 'force must be a boolean' },
+            { status: 400 },
+          );
+        }
+        if (body.force) force = true;
+      }
+    }
+  }
 
   const db = getDb();
   const article = getArticleCrawlRow(params.id, db);
@@ -108,6 +134,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     source: 'manual',
     allowFootnoteIdRepair: true,
     selectorMatched: Boolean(extracted.selectorMatched),
+    removedSelectorMatched: Boolean(extracted.removedSelectorMatched),
     ...(force ? { force: true } : {}),
   });
 

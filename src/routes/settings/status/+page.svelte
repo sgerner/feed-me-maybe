@@ -85,10 +85,43 @@
         title: string;
         last_error: string;
         error_count: number;
+        last_http_status?: number | null;
+      }>;
+      suspendedFeeds?: Array<{
+        id: string;
+        title: string;
+        url?: string;
+        last_error: string;
+        error_count: number;
+        poll_suspended_reason: string;
+        last_http_status?: number | null;
+        redirected_from_url?: string | null;
       }>;
       recentErrors?: RecentError[];
     };
   }>();
+
+  function suspensionBadgeLabel(reason: string): string {
+    if (reason === 'gone_410') return 'Retired (410)';
+    if (reason === 'auth_redirect') return 'Reauth needed';
+    return 'Auto-paused';
+  }
+
+  function suspensionSummary(feed: {
+    poll_suspended_reason: string;
+    error_count: number;
+    last_error: string;
+  }): string {
+    const prefix =
+      feed.poll_suspended_reason === 'gone_410'
+        ? 'HTTP 410 Gone'
+        : feed.poll_suspended_reason === 'duplicate_redirect'
+          ? 'Duplicate redirect'
+          : feed.poll_suspended_reason === 'auth_redirect'
+            ? 'Cross-origin redirect'
+            : `${feed.error_count} failed ${feed.error_count === 1 ? 'attempt' : 'attempts'}`;
+    return feed.last_error ? `${prefix} · ${feed.last_error}` : prefix;
+  }
 
   let refreshing = $state<string | null>(null);
   let retryingCrawls = $state(false);
@@ -177,6 +210,43 @@
             {feed.error_count} failed {feed.error_count === 1
               ? 'attempt'
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn preset-filled-surface-200-800"
+          aria-label="Retry {feed.title || 'Untitled feed'}"
+          disabled={refreshing !== null}
+          onclick={() => retryFeed(feed.id)}
+        >
+          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
+        </button>
+      </li>
+    {/each}
+  </ul>
+{/if}
+
+{#if pageData.suspendedFeeds?.length}
+  <h3 class="mb-3 mt-8 text-sm font-semibold">Suspended feeds</h3>
+  <ul class="glass-card divide-y divide-white/10 px-3">
+    {#each pageData.suspendedFeeds as feed (feed.id)}
+      <li class="flex items-center justify-between gap-3 py-3 text-sm">
+        <div class="min-w-0 break-words">
+          <div class="flex flex-wrap items-center gap-2">
+            <a class="underline" href="/feeds/{feed.id}"
+              >{feed.title || 'Untitled feed'}</a
+            >
+            <span
+              class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider {feed.poll_suspended_reason ===
+              'gone_410'
+                ? 'bg-error-500/10 text-error-300'
+                : 'bg-warning-500/10 text-warning-300'}"
+            >
+              {suspensionBadgeLabel(feed.poll_suspended_reason)}
+            </span>
+          </div>
+          <p class="mt-0.5 text-xs text-surface-300">
+            {suspensionSummary(feed)}
           </p>
         </div>
         <button

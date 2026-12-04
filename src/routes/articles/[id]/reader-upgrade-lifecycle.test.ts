@@ -127,6 +127,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
       finalUrl: 'https://llm.example/v1/chat/completions',
+      permanentRedirect: false,
     };
   }
 
@@ -140,6 +141,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
       finalUrl: 'https://api.typesafe.ai/v1/systemone',
+      permanentRedirect: false,
     };
   }
 

@@ -18,6 +18,30 @@ const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
+function hasTrainingResetHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  if (!articleId) return false;
+  const row = db
+    .prepare(
+      `SELECT CASE
+         WHEN ui.interaction_type = 'hide'
+           AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.training_reset_at'), 0) != 0
+         THEN 1
+         ELSE 0
+       END AS is_reset_hide
+       FROM user_interactions ui
+       WHERE ui.article_id = ?
+         AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
+       ORDER BY ui.timestamp DESC, ui.rowid DESC
+       LIMIT 1`,
+    )
+    .get(articleId) as { is_reset_hide: number } | undefined;
+  return row?.is_reset_hide === 1;
+}
+
 export function hasPreferenceModelAutoHide(
   articleId: string,
   db: Database.Database = getDb(),
@@ -51,7 +75,7 @@ export function hasInteractiveCrawlUpgrade(
   articleId: string,
   db: Database.Database = getDb(),
 ): boolean {
-  if (!articleId || hasExplicitHide(articleId)) return false;
+  if (!articleId || hasExplicitHide(articleId, db)) return false;
   const rows = db
     .prepare(
       `SELECT result FROM jobs
@@ -124,7 +148,7 @@ function evaluateRowAiEligibility(
     return true;
   }
 
-  if (hasExplicitHide(articleId)) {
+  if (hasExplicitHide(articleId, options.db)) {
     return false;
   }
 
@@ -144,7 +168,9 @@ function evaluateRowAiEligibility(
   }
 
   return (
-    Boolean(row.read) && !hasPreferenceModelAutoHide(articleId, options.db)
+    Boolean(row.read) &&
+    !hasPreferenceModelAutoHide(articleId, options.db) &&
+    !hasTrainingResetHide(articleId, options.db)
   );
 }
 

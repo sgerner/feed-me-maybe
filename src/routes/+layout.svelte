@@ -7,12 +7,14 @@
     extractSameDocumentFragment,
     renderContent,
     resolveReaderAnchorFocusTarget,
+    stripHtmlToText,
   } from '#lib/utils/format.ts';
   import {
     findReaderFragmentTarget,
     openClosedDetailsAncestors,
     scrollElementIntoContainer,
   } from '#lib/client/reader-scroll.ts';
+  import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -93,6 +95,8 @@
     activateOfflineUser,
     applyMutationToArticle,
     cacheLayoutFeedSummary,
+    cacheArticles,
+    getClearGeneration,
     cancelScheduledOfflineArticleBodyRefresh,
     dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
@@ -646,7 +650,10 @@
     if (!anchor || !cachedReader) return;
 
     const rawHref = anchor.getAttribute('href')?.trim();
-    const fragment = extractSameDocumentFragment(rawHref, cachedArticle?.url);
+    const cachedBaseUrl = cachedArticle
+      ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
+      : undefined;
+    const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
     if (fragment === null) {
       return;
     }
@@ -1591,6 +1598,68 @@
     }
 
     let hasConnectedOnce = false;
+    let sawDisconnect =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    function reconcileCachedReaderArticle(targetId: string) {
+      const scope = userId;
+      const generation = getClearGeneration();
+      void fetchWithCsrf('/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [targetId] }),
+      })
+        .then((res) =>
+          res.ok
+            ? (res.json() as Promise<{
+                articles?: Array<
+                  OfflineArticle & {
+                    crawl_status?: string | null;
+                  }
+                >;
+              }>)
+            : null,
+        )
+        .then((payload) => {
+          if (
+            disposed ||
+            userId !== scope ||
+            getClearGeneration() !== generation
+          )
+            return;
+          const found = Array.isArray(payload?.articles)
+            ? payload.articles.find((entry) => entry?.id === targetId)
+            : null;
+          if (!found || typeof found.content !== 'string' || !found.content) {
+            return;
+          }
+          void cacheArticles(scope, [found]).catch(() => {});
+          if (!cachedReader?.open || cachedArticle?.id !== targetId) {
+            return;
+          }
+          const incomingCrawled = found.body_origin === 'crawled';
+          const currentCrawled = cachedArticle.body_origin === 'crawled';
+          const incomingLonger =
+            !currentCrawled &&
+            stripHtmlToText(found.content).length >
+              stripHtmlToText(cachedArticle.content).length;
+          if (!incomingCrawled && !incomingLonger) {
+            return;
+          }
+          cachedArticle = {
+            ...cachedArticle,
+            content: found.content,
+            body_origin:
+              typeof found.body_origin === 'string'
+                ? found.body_origin
+                : cachedArticle.body_origin,
+            ...(found.image_url && !cachedArticle.image_url
+              ? { image_url: found.image_url }
+              : {}),
+          };
+        })
+        .catch(() => {});
+    }
 
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
@@ -1598,8 +1667,9 @@
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
-        const isReconnect = hasConnectedOnce;
+        const isReconnect = hasConnectedOnce || sawDisconnect;
         hasConnectedOnce = true;
+        sawDisconnect = false;
         reconnectAttempt = 0;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
@@ -1611,49 +1681,7 @@
             new CustomEvent('feed-me-maybe:sse-reconnected'),
           );
           if (cachedReader?.open && cachedArticle?.id) {
-            const targetId = cachedArticle.id;
-            void fetchWithCsrf('/api/offline/articles', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ids: [targetId] }),
-            })
-              .then((res) =>
-                res.ok
-                  ? (res.json() as Promise<{
-                      articles?: Array<{
-                        id?: string;
-                        content?: string | null;
-                        body_origin?: string | null;
-                        image_url?: string | null;
-                      }>;
-                    }>)
-                  : null,
-              )
-              .then((payload) => {
-                const found = Array.isArray(payload?.articles)
-                  ? payload.articles.find((entry) => entry?.id === targetId)
-                  : null;
-                if (
-                  found &&
-                  cachedReader?.open &&
-                  cachedArticle?.id === targetId &&
-                  typeof found.content === 'string' &&
-                  found.content
-                ) {
-                  cachedArticle = {
-                    ...cachedArticle,
-                    content: found.content,
-                    body_origin:
-                      typeof found.body_origin === 'string'
-                        ? found.body_origin
-                        : cachedArticle.body_origin,
-                    ...(found.image_url && !cachedArticle.image_url
-                      ? { image_url: found.image_url }
-                      : {}),
-                  };
-                }
-              })
-              .catch(() => {});
+            reconcileCachedReaderArticle(cachedArticle.id);
           }
         }
       };
@@ -1695,17 +1723,22 @@
           if (
             cachedReader?.open &&
             cachedArticle?.id === detail.articleId &&
-            detail.upgraded &&
-            detail.content
+            detail.upgraded
           ) {
-            cachedArticle = {
-              ...cachedArticle,
-              content: detail.content,
-              body_origin: detail.bodyOrigin ?? 'crawled',
-              ...(detail.imageUrl && !cachedArticle.image_url
-                ? { image_url: detail.imageUrl }
-                : {}),
-            };
+            if (detail.content) {
+              const updatedCached: OfflineArticle = {
+                ...cachedArticle,
+                content: detail.content,
+                body_origin: detail.bodyOrigin ?? 'crawled',
+                ...(detail.imageUrl && !cachedArticle.image_url
+                  ? { image_url: detail.imageUrl }
+                  : {}),
+              };
+              cachedArticle = updatedCached;
+              void cacheArticles(userId, [updatedCached]).catch(() => {});
+            } else {
+              reconcileCachedReaderArticle(detail.articleId);
+            }
           }
 
           window.dispatchEvent(
@@ -1722,6 +1755,7 @@
 
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
+        sawDisconnect = true;
         closeConnection();
         void probeAuthOrReconnect();
       };
@@ -1737,6 +1771,7 @@
     };
     const handleOnline = () => connect();
     const handleOffline = () => {
+      sawDisconnect = true;
       cancelScheduledOfflineArticleBodyRefresh();
       closeConnection();
     };
@@ -2714,7 +2749,11 @@
         {#if offlineBody}
           <div class="prose-glass overflow-x-auto">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(offlineBody, cachedArticle.url)}
+            {@html renderContent(
+              offlineBody,
+              resolveArticlePrimaryExternalUrl(cachedArticle) ||
+                cachedArticle.url,
+            )}
           </div>
         {:else}
           <p>This article’s text is unavailable offline.</p>
@@ -2748,14 +2787,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden ||
+                (cachedArticle?.hidden &&
+                  cachedArticle?.hide_reason !== 'hide_on_open') ||
                   cachedArticle?.rejected ||
                   cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden ||
+            {(cachedArticle.hidden &&
+              cachedArticle.hide_reason !== 'hide_on_open') ||
             cachedArticle.rejected ||
             cachedArticle.thumbs_down
               ? 'Restore'

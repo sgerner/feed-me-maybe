@@ -35,7 +35,7 @@ vi.mock('#lib/server/realtime.ts', () => ({
   broadcast: vi.fn(),
 }));
 vi.mock('#lib/server/proxy.ts', () => ({
-  getConfiguredProxyBaseUrl: () => undefined,
+  getConfiguredProxyBaseUrl: vi.fn(() => undefined),
 }));
 
 describe('feed ingester identity and duplicate handling', () => {
@@ -904,6 +904,182 @@ describe('feed ingester identity and duplicate handling', () => {
       ]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
+  it('suppresses article.ingested webhooks for auto-hidden items and includes feed metadata for visible items', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyPreferenceModelToArticle } =
+      await import('#lib/server/preferences.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    vi.mocked(dispatchWebhookEvent).mockClear();
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, site_url, category, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-webhook-vis',
+      'https://example.com/feed.xml',
+      'Engineering Weekly',
+      'https://example.com',
+      'Engineering',
+      'rss',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO webhooks (id, name, url, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'hook-ingested-vis',
+      'Ingested Hook',
+      'https://1.1.1.1/ingested',
+      JSON.stringify(['article.manual_save', 'article.ingested']),
+      now,
+      now,
+    );
+
+    vi.mocked(applyPreferenceModelToArticle).mockImplementation((articleId) => {
+      const row = db
+        .prepare('SELECT guid FROM articles WHERE id = ?')
+        .get(articleId) as { guid: string } | undefined;
+      if (row?.guid === 'auto-hidden-guid') {
+        db.prepare(
+          'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+        ).run(now, articleId);
+      }
+      return {
+        evaluated: true,
+        probability: row?.guid === 'auto-hidden-guid' ? 0.02 : 0.85,
+        hidden: row?.guid === 'auto-hidden-guid',
+        reason: 'test',
+      };
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'auto-hidden-guid',
+          url: 'https://example.com/posts/noise',
+          title: 'Auto Hidden Noise',
+          summary: 'Should not trigger article.ingested.',
+          categories: [],
+        },
+        {
+          guid: 'visible-guid',
+          url: 'https://example.com/posts/signal',
+          title: 'Visible Signal Story',
+          summary: 'Should trigger article.ingested with feed metadata.',
+          categories: [],
+        },
+      ],
+    });
+
+    try {
+      const result = await ingestFeed({ feedId: 'feed-webhook-vis' });
+      expect(result.success).toBe(true);
+      expect(result.articlesNew).toBe(2);
+
+      const calls = vi.mocked(dispatchWebhookEvent).mock.calls;
+      expect(calls).toHaveLength(1);
+      const dispatchedEvent = calls[0]?.[0];
+      expect(dispatchedEvent?.type).toBe('article.ingested');
+      expect(dispatchedEvent?.payload.article).toMatchObject({
+        title: 'Visible Signal Story',
+        url: 'https://example.com/posts/signal',
+        feed_title: 'Engineering Weekly',
+        feed_url: 'https://example.com/feed.xml',
+        feed_site_url: 'https://example.com',
+        feed_category: 'Engineering',
+      });
+      expect(dispatchedEvent?.payload.feed).toEqual({
+        id: 'feed-webhook-vis',
+        title: 'Engineering Weekly',
+        url: 'https://example.com/feed.xml',
+        site_url: 'https://example.com',
+        category: 'Engineering',
+      });
+    } finally {
+      vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
+  it('decrypts stored Basic Auth and Cookie secrets during polling and bypasses external proxy when sensitive headers exist', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getConfiguredProxyBaseUrl } = await import('#lib/server/proxy.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(getConfiguredProxyBaseUrl).mockReturnValue(
+      'https://proxy.example.workers.dev',
+    );
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, enabled, use_proxy, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+        ) VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        'feed-encrypted-poll',
+        'https://members.example.com/private.xml',
+        'reader',
+        protectFeedSecret('poll-pass'),
+        protectFeedSecret('sid=poll-cookie'),
+        'ReaderBot/2.0',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, enabled, use_proxy, user_agent, created_at, updated_at
+        ) VALUES (?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'feed-ua-only-proxy',
+        'https://public.example.com/feed.xml',
+        'PublicBot/1.0',
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValue({
+        success: true,
+        items: [],
+      });
+
+      const authRes = await ingestFeed({ feedId: 'feed-encrypted-poll' });
+      expect(authRes.success).toBe(true);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        'https://members.example.com/private.xml',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          authorization: buildBasicAuthorizationHeader('reader', 'poll-pass'),
+          cookie: 'sid=poll-cookie',
+          userAgent: 'ReaderBot/2.0',
+        }),
+      );
+
+      const uaOnlyRes = await ingestFeed({ feedId: 'feed-ua-only-proxy' });
+      expect(uaOnlyRes.success).toBe(true);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        'https://public.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          userAgent: 'PublicBot/1.0',
+        }),
+      );
+      const uaOnlyCallOpts = vi.mocked(fetchFeed).mock.lastCall?.[1];
+      expect(uaOnlyCallOpts?.authorization).toBeUndefined();
+      expect(uaOnlyCallOpts?.cookie).toBeUndefined();
+    } finally {
+      vi.mocked(getConfiguredProxyBaseUrl).mockReturnValue(undefined);
     }
   });
 
@@ -2240,6 +2416,294 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
+  });
+
+  it('blocks automatic cross-origin permanent redirects on credentialed feeds while migrating same-origin and unauthenticated permanent redirects', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      buildBasicAuthorizationHeader,
+      protectFeedSecret,
+      redactFeedSecrets,
+      revealFeedSecret,
+    } = await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Add #222 lifecycle columns to verify schema-tolerant suspension state coordination
+
+    const encryptedPass = protectFeedSecret('member-secret-pass');
+    const encryptedCookie = protectFeedSecret('sid=member-secret-cookie');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, enabled, source_type, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES
+        (?, ?, 1, 'rss', ?, ?, ?, ?, ?, ?),
+        (?, ?, 1, 'rss', ?, ?, ?, ?, ?, ?),
+        (?, ?, 1, 'rss', ?, ?, ?, ?, ?, ?),
+        (?, ?, 1, 'rss', '', '', '', ?, ?, ?)`,
+    ).run(
+      'feed-perm-cross-200',
+      'https://members.example.com/private-200.xml',
+      'member',
+      encryptedPass,
+      encryptedCookie,
+      'MemberPoller/1.0',
+      now,
+      now,
+      'feed-perm-cross-401',
+      'https://members.example.com/private-401.xml',
+      'member',
+      encryptedPass,
+      encryptedCookie,
+      'MemberPoller/1.0',
+      now,
+      now,
+      'feed-perm-same-origin',
+      'https://members.example.com/old-private.xml',
+      'member',
+      encryptedPass,
+      encryptedCookie,
+      'MemberPoller/1.0',
+      now,
+      now,
+      'feed-perm-ua-only',
+      'https://public-old.example.com/feed.xml',
+      'CustomPublicUA/2.0',
+      now,
+      now,
+    );
+
+    // Queue a non-forced background poll job to verify suspension cancels it while keeping forced jobs
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES
+         ('bg-poll-cross-200', 'feed_fetch', 'queued', ?, 0, 4, ?),
+         ('forced-poll-cross-200', 'feed_fetch', 'queued', ?, 0, 4, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-perm-cross-200' }),
+      now,
+      JSON.stringify({ feedId: 'feed-perm-cross-200', force: true }),
+      now,
+    );
+
+    const observedHops: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        observedHops.push({
+          url: target,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        if (target === 'https://members.example.com/private-200.xml') {
+          return new Response(null, {
+            status: 308,
+            headers: { location: 'https://cdn.public-host.example/feed.xml' },
+          });
+        }
+        if (target === 'https://members.example.com/private-401.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: {
+              location: 'https://new-members.example.org/private.xml',
+            },
+          });
+        }
+        if (target === 'https://new-members.example.org/private.xml') {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (target === 'https://members.example.com/old-private.xml') {
+          return new Response(null, {
+            status: 308,
+            headers: { location: 'https://members.example.com/v2/private.xml' },
+          });
+        }
+        if (target === 'https://public-old.example.com/feed.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://public-new.example.org/feed.xml' },
+          });
+        }
+        return new Response(
+          `<rss version="2.0"><channel><title>Feed ${target}</title><item><guid>${target}-1</guid><title>Post 1</title><link>${target}/1</link></item></channel></rss>`,
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      // 1. Cross-origin 308 -> 200 on credentialed feed strips headers on redirect hop, refuses URL rebind, and preserves masked credentials
+      const cross200 = await ingestFeed({ feedId: 'feed-perm-cross-200' });
+      expect(cross200).toMatchObject({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        permanentFailure: true,
+        error:
+          'Feed permanently redirects to a new origin (https://cdn.public-host.example/feed.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+      });
+      expect(observedHops).toEqual([
+        {
+          url: 'https://members.example.com/private-200.xml',
+          authorization: buildBasicAuthorizationHeader(
+            'member',
+            'member-secret-pass',
+          ),
+          cookie: 'sid=member-secret-cookie',
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://cdn.public-host.example/feed.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
+      ]);
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('feed-perm-cross-200'),
+      ).toBe(0);
+
+      const cross200Row = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, last_http_status, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-perm-cross-200') as Record<string, unknown>;
+      expect(cross200Row).toMatchObject({
+        url: 'https://members.example.com/private-200.xml',
+        auth_username: 'member',
+        user_agent: 'MemberPoller/1.0',
+        poll_suspended_reason: 'auth_redirect',
+        last_http_status: 200,
+      });
+      expect(revealFeedSecret(String(cross200Row.auth_password))).toBe(
+        'member-secret-pass',
+      );
+      expect(revealFeedSecret(String(cross200Row.cookie_header))).toBe(
+        'sid=member-secret-cookie',
+      );
+      expect(redactFeedSecrets(cross200Row)).toMatchObject({
+        url: 'https://members.example.com/private-200.xml',
+        auth_username: 'member',
+        has_auth_password: true,
+        has_cookie_header: true,
+      });
+      expect(
+        db
+          .prepare('SELECT id FROM jobs WHERE id IN (?, ?) ORDER BY id')
+          .pluck()
+          .all('bg-poll-cross-200', 'forced-poll-cross-200'),
+      ).toEqual(['forced-poll-cross-200']);
+
+      // 2. Cross-origin 301 -> 401 (after stripping credentials) also suspends with auth_redirect instead of generic HTTP 401
+      observedHops.length = 0;
+      const cross401 = await ingestFeed({ feedId: 'feed-perm-cross-401' });
+      expect(cross401).toMatchObject({
+        success: false,
+        permanentFailure: true,
+        error:
+          'Feed permanently redirects to a new origin (https://new-members.example.org/private.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT url, poll_suspended_reason, last_http_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-perm-cross-401'),
+      ).toEqual({
+        url: 'https://members.example.com/private-401.xml',
+        poll_suspended_reason: 'auth_redirect',
+        last_http_status: 401,
+      });
+
+      // 3. Same-origin 308 on credentialed feed forwards credentials, migrates feeds.url, and preserves encrypted secrets
+      observedHops.length = 0;
+      const sameOrigin = await ingestFeed({ feedId: 'feed-perm-same-origin' });
+      expect(sameOrigin).toMatchObject({
+        success: true,
+        articlesNew: 1,
+      });
+      expect(observedHops).toEqual([
+        {
+          url: 'https://members.example.com/old-private.xml',
+          authorization: buildBasicAuthorizationHeader(
+            'member',
+            'member-secret-pass',
+          ),
+          cookie: 'sid=member-secret-cookie',
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://members.example.com/v2/private.xml',
+          authorization: buildBasicAuthorizationHeader(
+            'member',
+            'member-secret-pass',
+          ),
+          cookie: 'sid=member-secret-cookie',
+          userAgent: 'MemberPoller/1.0',
+        },
+      ]);
+      const sameOriginRow = db
+        .prepare(
+          'SELECT url, redirected_from_url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-perm-same-origin') as Record<string, string>;
+      expect(sameOriginRow.url).toBe(
+        'https://members.example.com/v2/private.xml',
+      );
+      expect(sameOriginRow.redirected_from_url).toBe(
+        'https://members.example.com/old-private.xml',
+      );
+      expect(sameOriginRow.auth_username).toBe('member');
+      expect(revealFeedSecret(sameOriginRow.auth_password)).toBe(
+        'member-secret-pass',
+      );
+      expect(revealFeedSecret(sameOriginRow.cookie_header)).toBe(
+        'sid=member-secret-cookie',
+      );
+
+      // 4. Unauthenticated / user_agent-only cross-origin 301 migrates feeds.url cleanly while keeping user_agent
+      observedHops.length = 0;
+      const uaOnly = await ingestFeed({ feedId: 'feed-perm-ua-only' });
+      expect(uaOnly).toMatchObject({
+        success: true,
+        articlesNew: 1,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT url, redirected_from_url, user_agent FROM feeds WHERE id = ?',
+          )
+          .get('feed-perm-ua-only'),
+      ).toEqual({
+        url: 'https://public-new.example.org/feed.xml',
+        redirected_from_url: 'https://public-old.example.com/feed.xml',
+        user_agent: 'CustomPublicUA/2.0',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
   });
 
   it('does not let a canceled fetch settling after a newer fetch starts clear active fetching status or commit stale items/errors', async () => {
@@ -4146,5 +4610,558 @@ describe('feed ingester identity and duplicate handling', () => {
     } finally {
       fetchPubSpy.mockRestore();
     }
+  });
+  it('updates feeds.url, redirected_from_url, and conditional headers on uncontested pure 301/308 migrations (200 and 304) while ignoring mixed redirects', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, etag, last_modified_header, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-migrate-200',
+      'https://old-domain.example/rss.xml',
+      '"old-etag"',
+      'Mon, 01 Jan 2026 00:00:00 GMT',
+      now,
+      now,
+    );
+
+    // Non-permanent redirect (subscriptionUrl === feed.url or permanentRedirect: false) keeps old URL
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: false,
+      subscriptionUrl: 'https://old-domain.example/rss.xml',
+      items: [],
+    });
+    await ingestFeed({ feedId: 'feed-migrate-200' });
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-migrate-200'),
+    ).toEqual({
+      url: 'https://old-domain.example/rss.xml',
+      redirected_from_url: null,
+      last_http_status: 200,
+    });
+
+    // Uncontested pure 301 -> 200 updates url, redirected_from_url, and clears stale headers if new endpoint omits them
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://NEW-DOMAIN.example:443/feed.xml#top',
+      etag: '"new-etag"',
+      lastModified: undefined,
+      items: [
+        {
+          guid: 'm-1',
+          url: 'https://new-domain.example/post-1',
+          title: 'Migrated Post',
+          categories: [],
+        },
+      ],
+    });
+    const migrated = await ingestFeed({ feedId: 'feed-migrate-200' });
+    expect(migrated.success).toBe(true);
+    expect(migrated.articlesNew).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, etag, last_modified_header, last_http_status, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-migrate-200'),
+    ).toEqual({
+      url: 'https://new-domain.example/feed.xml',
+      redirected_from_url: 'https://old-domain.example/rss.xml',
+      etag: '"new-etag"',
+      last_modified_header: null,
+      last_http_status: 200,
+      poll_suspended_reason: null,
+    });
+
+    // Uncontested pure 308 -> 304 Not Modified also migrates URL and headers
+    db.prepare(
+      'INSERT INTO feeds (id, url, etag, last_modified_header, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-migrate-304',
+      'https://legacy.example/atom.xml',
+      '"etag-v1"',
+      'Tue, 02 Jan 2026 00:00:00 GMT',
+      now,
+      now,
+    );
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://modern.example/atom.xml',
+      etag: '"etag-v2"',
+      items: [],
+    });
+    expect((await ingestFeed({ feedId: 'feed-migrate-304' })).success).toBe(
+      true,
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, etag, last_modified_header, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-migrate-304'),
+    ).toEqual({
+      url: 'https://modern.example/atom.xml',
+      redirected_from_url: 'https://legacy.example/atom.xml',
+      etag: '"etag-v2"',
+      last_modified_header: null,
+      last_http_status: 304,
+    });
+  });
+
+  it('sets poll_suspended_reason to duplicate_redirect without UNIQUE errors or duplicate articles when a permanent redirect collides with another feed', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-canonical',
+      'https://canonical.example/rss.xml',
+      'Canonical Feed',
+      now,
+      now,
+      'feed-alias',
+      'https://alias.example/rss.xml',
+      'Alias Feed',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical.example/rss.xml',
+      items: [
+        {
+          guid: 'dup-1',
+          url: 'https://canonical.example/posts/1',
+          title: 'Should Not Duplicate',
+          categories: [],
+        },
+      ],
+    });
+
+    const result = await ingestFeed({ feedId: 'feed-alias' });
+    expect(result).toMatchObject({
+      success: false,
+      permanentFailure: true,
+      articlesNew: 0,
+    });
+
+    const aliasRow = db
+      .prepare(
+        'SELECT url, enabled, poll_suspended_reason, last_http_status, last_fetch_status FROM feeds WHERE id = ?',
+      )
+      .get('feed-alias') as {
+      url: string;
+      enabled: number;
+      poll_suspended_reason: string | null;
+      last_http_status: number | null;
+      last_fetch_status: string;
+    };
+    expect(aliasRow).toEqual({
+      url: 'https://alias.example/rss.xml',
+      enabled: 1,
+      poll_suspended_reason: 'duplicate_redirect',
+      last_http_status: 200,
+      last_fetch_status: 'error',
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-alias'),
+    ).toBe(0);
+
+    // Subsequent non-forced ingest skips without calling fetchFeed
+    vi.mocked(fetchFeed).mockClear();
+    expect(await ingestFeed({ feedId: 'feed-alias' })).toMatchObject({
+      success: true,
+      skipped: true,
+    });
+    expect(fetchFeed).not.toHaveBeenCalled();
+  });
+
+  it('suspends polling on HTTP 410 and after 10 consecutive poll errors while keeping enabled = 1 and unread articles visible in main stream', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load: loadHome } = await import('../../../routes/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-410',
+      'https://retired.example/rss',
+      'Retired Blog',
+      now,
+      now,
+      'feed-10err',
+      'https://flaky.example/rss',
+      'Dead Host',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, read, hidden, thumbs_down, fetched_at, created_at, updated_at)
+       VALUES ('art-410', 'feed-410', 'g-410', 'https://retired.example/farewell', 'Farewell Post', 0, 0, 0, ?, ?, ?),
+              ('art-10err', 'feed-10err', 'g-10', 'https://flaky.example/last', 'Last Post', 0, 0, 0, ?, ?, ?)`,
+    ).run(now - 1000, now - 1000, now - 1000, now - 500, now - 500, now - 500);
+
+    // HTTP 410 suspends immediately on the first poll
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 410,
+      permanentFailure: true,
+      error: 'HTTP error 410 (Gone)',
+    });
+    const goneRes = await ingestFeed({ feedId: 'feed-410' });
+    expect(goneRes).toMatchObject({
+      success: false,
+      permanentFailure: true,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, poll_suspended_reason, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-410'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 1,
+      poll_suspended_reason: 'gone_410',
+      last_http_status: 410,
+    });
+
+    // 9 consecutive 502 errors stay active; 10th sets error_limit
+    for (let cycle = 1; cycle <= 9; cycle += 1) {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP error 502',
+      });
+      const r = await ingestFeed({ feedId: 'feed-10err' });
+      expect(r.permanentFailure).toBeFalsy();
+      expect(
+        db
+          .prepare('SELECT poll_suspended_reason FROM feeds WHERE id = ?')
+          .pluck()
+          .get('feed-10err'),
+      ).toBeNull();
+    }
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 502,
+      error: 'HTTP error 502',
+    });
+    const tenthRes = await ingestFeed({ feedId: 'feed-10err' });
+    expect(tenthRes).toMatchObject({
+      success: false,
+      permanentFailure: true,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, poll_suspended_reason, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-10err'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 10,
+      poll_suspended_reason: 'error_limit',
+      last_http_status: 502,
+    });
+
+    // Unread articles from both suspended feeds remain visible in /
+    const homeData = (await loadHome({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/'),
+    } as never)) as { articles: Array<{ id: string }> };
+    const visibleIds = homeData.articles.map((a) => a.id);
+    expect(visibleIds).toContain('art-410');
+    expect(visibleIds).toContain('art-10err');
+
+    // Manual forced probe recovers suspended feed on 200 or 304
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      items: [],
+    });
+    const recovered = await ingestFeed({ feedId: 'feed-410', force: true });
+    expect(recovered.success).toBe(true);
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, poll_suspended_reason, last_http_status, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-410'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 0,
+      poll_suspended_reason: null,
+      last_http_status: 304,
+      last_error: '',
+    });
+  });
+
+  it('preserves original redirected_from_url across multi-hop/rollback redirects, guards against concurrent URL edits, and preserves #196 Retry-After deadlines with redacted errors', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Multi-stage 301 A -> B -> C keeps original A; rollback C -> A clears redirected_from_url to null
+    db.prepare(
+      'INSERT INTO feeds (id, url, redirected_from_url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-chain',
+      'https://hop-b.example/rss.xml',
+      'https://hop-a.example/rss.xml',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://hop-c.example/rss.xml',
+      items: [],
+    });
+    await ingestFeed({ feedId: 'feed-chain' });
+    expect(
+      db
+        .prepare('SELECT url, redirected_from_url FROM feeds WHERE id = ?')
+        .get('feed-chain'),
+    ).toEqual({
+      url: 'https://hop-c.example/rss.xml',
+      redirected_from_url: 'https://hop-a.example/rss.xml',
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://hop-a.example/rss.xml',
+      items: [],
+    });
+    await ingestFeed({ feedId: 'feed-chain' });
+    expect(
+      db
+        .prepare('SELECT url, redirected_from_url FROM feeds WHERE id = ?')
+        .get('feed-chain'),
+    ).toEqual({
+      url: 'https://hop-a.example/rss.xml',
+      redirected_from_url: null,
+    });
+
+    // 2. Concurrent URL edit before commitFetchedFeedResult transaction aborts stale 301 migration cleanly
+    db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
+      'https://user-edited.example/feed.xml',
+      'feed-chain',
+    );
+    const racedCommit = commitFetchedFeedResult({
+      feedId: 'feed-chain',
+      expectedUrl: 'https://hop-a.example/rss.xml',
+      migratedRedirect: {
+        url: 'https://stale-redirect.example/rss.xml',
+        redirectedFromUrl: 'https://hop-a.example/rss.xml',
+      },
+      fetchResult: {
+        success: true,
+        httpStatus: 200,
+        items: [
+          {
+            guid: 'stale-1',
+            url: 'https://stale-redirect.example/1',
+            title: 'Stale Item',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(racedCommit.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare('SELECT url FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-chain'),
+    ).toBe('https://user-edited.example/feed.xml');
+
+    // 3. Hitting error_limit on HTTP 429 with Retry-After preserves retryAt (permanentFailure: false) and redacts secrets in last_error
+    const retryDeadline = now + 4 * 3_600_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 9, ?, ?)',
+    ).run(
+      'feed-429-susp',
+      'https://rate.example/rss.xml?token=super-secret-feed-tok',
+      now,
+      now,
+    );
+    const bearerTok = ['Bearer', 'eyJhbGciOiJIUzI1NiJ9.secret'].join(' ');
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: retryDeadline,
+      error: `HTTP 429 for https://rate.example/rss.xml?token=super-secret-feed-tok (${bearerTok})`,
+    });
+    const rateRes = await ingestFeed({ feedId: 'feed-429-susp' });
+    expect(rateRes).toMatchObject({
+      success: false,
+      permanentFailure: false,
+      retryAt: retryDeadline,
+    });
+    const suspRow = db
+      .prepare(
+        'SELECT enabled, error_count, poll_suspended_reason, last_http_status, last_error FROM feeds WHERE id = ?',
+      )
+      .get('feed-429-susp') as {
+      enabled: number;
+      error_count: number;
+      poll_suspended_reason: string | null;
+      last_http_status: number | null;
+      last_error: string;
+    };
+    expect(suspRow).toMatchObject({
+      enabled: 1,
+      error_count: 10,
+      poll_suspended_reason: 'error_limit',
+      last_http_status: 429,
+    });
+    expect(suspRow.last_error).not.toContain('super-secret-feed-tok');
+    expect(suspRow.last_error).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(suspRow.last_error).toContain('[REDACTED]');
+  });
+
+  it('suspends cross-origin permanent redirects with auth_redirect when feed credential columns hold values while allowing same-origin redirects', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const existingCols = new Set(
+      (
+        db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+      ).map((col) => col.name),
+    );
+    for (const col of ['auth_username', 'auth_password', 'cookie_header']) {
+      if (!existingCols.has(col)) {
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${col} TEXT DEFAULT ''`);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, auth_username, auth_password, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?), (?, ?, ?, 1, ?, ?, ?, ?)`,
+    ).run(
+      'feed-cred-same-origin',
+      'https://private-a.example/v1/rss.xml',
+      'Same Origin Private',
+      'subscriber',
+      'enc-secret',
+      now,
+      now,
+      'feed-cred-cross-origin',
+      'https://private-a.example/member.xml',
+      'Cross Origin Private',
+      'subscriber',
+      'enc-secret',
+      now,
+      now,
+    );
+
+    // 1. Same-origin 301 with stored credentials migrates feeds.url cleanly
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://private-a.example/v2/rss.xml',
+      items: [
+        {
+          guid: 'priv-1',
+          url: 'https://private-a.example/posts/1',
+          title: 'Private Dispatch',
+          categories: [],
+        },
+      ],
+    });
+    const sameOriginRes = await ingestFeed({ feedId: 'feed-cred-same-origin' });
+    expect(sameOriginRes.success).toBe(true);
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-cred-same-origin'),
+    ).toEqual({
+      url: 'https://private-a.example/v2/rss.xml',
+      redirected_from_url: 'https://private-a.example/v1/rss.xml',
+      poll_suspended_reason: null,
+    });
+
+    // 2. Cross-origin 308 with stored credentials refuses automatic URL rebinding and suspends with auth_redirect
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://other-host.example/member.xml',
+      items: [
+        {
+          guid: 'priv-2',
+          url: 'https://other-host.example/posts/2',
+          title: 'Untrusted Target Item',
+          categories: [],
+        },
+      ],
+    });
+    const crossOriginRes = await ingestFeed({
+      feedId: 'feed-cred-cross-origin',
+    });
+    expect(crossOriginRes).toMatchObject({
+      success: false,
+      permanentFailure: true,
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-cred-cross-origin'),
+    ).toEqual({
+      url: 'https://private-a.example/member.xml',
+      redirected_from_url: null,
+      poll_suspended_reason: 'auth_redirect',
+      last_fetch_status: 'error',
+    });
   });
 });

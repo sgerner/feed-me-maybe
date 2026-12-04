@@ -16,6 +16,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import {
   hasShortcutModifiers,
   isEditableTarget,
@@ -27,6 +28,7 @@ import {
   isErroredFeed,
   resolveFeedDisplayStatus,
 } from '#lib/feeds.ts';
+import { load } from './+page.server';
 import {
   applyFeedStateMutationToFeeds,
   completeFeedStateMutation,
@@ -37,6 +39,113 @@ import {
 } from '#lib/utils/sidebar-state.ts';
 import FeedsPage from './+page.svelte';
 
+describe('/feeds +page.server load', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-feeds-page-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('exposes lifecycle columns, suspended health_status, and MAX(a.published_at) as last_published_at while preserving unread counts on suspended feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const olderPostAt = now - 90 * 86_400_000;
+    const latestPostAt = now - 2 * 86_400_000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, error_count,
+        poll_suspended_reason, last_http_status, redirected_from_url,
+        last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+      ) VALUES
+        ('f-active', 'https://canonical.example/rss', 'Active Migrated', 'Tech', 1, 0, NULL, 200, 'https://old.example/rss', 'success', ?, '', ?, ?),
+        ('f-410', 'https://retired.example/rss', 'Retired Blog', 'Essays', 1, 1, 'gone_410', 410, NULL, 'error', ?, 'HTTP error 410 (Gone)', ?, ?),
+        ('f-paused', 'https://paused.example/rss', 'User Paused', 'Archive', 0, 0, NULL, NULL, NULL, 'never', NULL, '', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, published_at, read, hidden, rejected, thumbs_down, fetched_at, created_at, updated_at
+      ) VALUES
+        ('a-1', 'f-active', 'g1', 'https://canonical.example/1', 'Old Post', ?, 1, 0, 0, 0, ?, ?, ?),
+        ('a-2', 'f-active', 'g2', 'https://canonical.example/2', 'Recent Post', ?, 0, 0, 0, 0, ?, ?, ?),
+        ('a-3', 'f-410', 'g3', 'https://retired.example/farewell', 'Farewell Unread', ?, 0, 0, 0, 0, ?, ?, ?),
+        ('a-4', 'f-paused', 'g4', 'https://paused.example/1', 'Paused Unread', ?, 0, 0, 0, 0, ?, ?, ?)`,
+    ).run(
+      olderPostAt,
+      now,
+      now,
+      now,
+      latestPostAt,
+      now,
+      now,
+      now,
+      olderPostAt,
+      now,
+      now,
+      now,
+      olderPostAt,
+      now,
+      now,
+      now,
+    );
+
+    const data = (await load({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof load>[0])) as {
+      feeds: Array<{
+        id: string;
+        enabled: number;
+        poll_suspended_reason: string | null;
+        last_http_status: number | null;
+        redirected_from_url: string | null;
+        last_published_at: number | null;
+        unread_count: number;
+        health_status: string;
+      }>;
+    };
+
+    const active = data.feeds.find((f) => f.id === 'f-active')!;
+    expect(active).toMatchObject({
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: 200,
+      redirected_from_url: 'https://old.example/rss',
+      last_published_at: latestPostAt,
+      unread_count: 1,
+      health_status: 'healthy',
+    });
+
+    const retired = data.feeds.find((f) => f.id === 'f-410')!;
+    expect(retired).toMatchObject({
+      enabled: 1,
+      poll_suspended_reason: 'gone_410',
+      last_http_status: 410,
+      redirected_from_url: null,
+      last_published_at: olderPostAt,
+      unread_count: 1,
+      health_status: 'suspended',
+    });
+
+    // Suspended feed retains enabled=1 so its unread story counts toward totalUnread, while user-paused (enabled=0) does not
+    const totalUnread = data.feeds.reduce(
+      (sum, feed) =>
+        feed.enabled ? sum + Number(feed.unread_count || 0) : sum,
+      0,
+    );
+    expect(totalUnread).toBe(2);
+  });
+});
+
 type TestFeed = {
   id: string;
   url: string;
@@ -45,16 +154,20 @@ type TestFeed = {
   icon_url?: string | null;
   enabled: boolean | number;
   error_count: number;
+  poll_suspended_reason?: string | null;
+  last_http_status?: number | null;
+  redirected_from_url?: string | null;
   last_fetch_status?: string | null;
   last_fetch_at?: number | null;
   last_error?: string | null;
-  poll_interval_mins?: number | null;
   health_status?: string;
   health_stale?: boolean;
+  crawl_failure_count?: number;
+  last_crawl_error?: string | null;
   unread_count: number;
   saved_count?: number;
   visible_count: number;
-  article_count: number;
+  last_published_at?: number | null;
 };
 
 type FeedsPageMocks = {
@@ -62,6 +175,7 @@ type FeedsPageMocks = {
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
+  retryFailedCrawls: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -488,7 +602,6 @@ function sampleFeeds(
       unread_count: 4,
       saved_count: 0,
       visible_count: 10,
-      article_count: 10,
     },
     {
       id: 'feed-2',
@@ -501,7 +614,6 @@ function sampleFeeds(
       unread_count: 2,
       saved_count: 3,
       visible_count: 8,
-      article_count: 8,
     },
   ];
 
@@ -517,11 +629,15 @@ function sampleFeeds(
     last_fetch_status: item.last_fetch_status ?? null,
     last_fetch_at: item.last_fetch_at ?? null,
     last_error: item.last_error ?? null,
+    poll_suspended_reason: item.poll_suspended_reason ?? null,
+    last_http_status: item.last_http_status ?? null,
+    redirected_from_url: item.redirected_from_url ?? null,
+    crawl_failure_count: item.crawl_failure_count ?? 0,
+    last_crawl_error: item.last_crawl_error ?? null,
     health_status: item.health_status ?? 'healthy',
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
     visible_count: item.visible_count ?? 5,
-    article_count: item.article_count ?? 5,
   }));
 }
 
@@ -654,6 +770,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
+        'export const retryFailedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFailedCrawls(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -821,6 +938,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       }),
       importOpmlWithToasts: vi.fn(),
       cancelFeedSync: vi.fn(),
+      retryFailedCrawls: vi.fn().mockResolvedValue(true),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -852,7 +970,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const target = document.getElementById('app') as HTMLElement;
     mountedInstance = svelteClient.mount(FeedsPageComponent, {
       target,
-      props: { data: { feeds, totalUnread: 6 } },
+      props: { data: { feeds } },
       context: new Map([['openAddFeed', mocks.openAddFeed]]),
     });
     svelteClient.flushSync();
@@ -1900,6 +2018,54 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(importOpmlButton.getAttribute('aria-busy')).toBe('false');
   });
 
+  it('matches redirected_from_url in feed search and renders migration provenance and Reauth needed status badges', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-migrated',
+        url: 'https://new-publisher.example/feed.xml',
+        redirected_from_url: 'https://legacy-publisher.example/rss.xml',
+        title: 'Publisher Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'success',
+        health_status: 'healthy',
+        unread_count: 4,
+        saved_count: 0,
+        visible_count: 10,
+      },
+      {
+        id: 'feed-reauth',
+        url: 'https://private-origin.example/member.xml',
+        title: 'Private Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'auth_redirect',
+        last_fetch_status: 'error',
+        last_error: 'Feed permanently redirects to a new origin',
+        health_status: 'suspended',
+        unread_count: 1,
+        saved_count: 0,
+        visible_count: 3,
+      },
+    ]);
+
+    expect(target.textContent).toContain(
+      'Migrated from legacy-publisher.example',
+    );
+    expect(target.textContent).toContain('Reauth needed');
+
+    const searchInput = target.querySelector(
+      'input[type="search"]',
+    ) as HTMLInputElement;
+    setInputValue(searchInput, 'legacy-publisher.example');
+    await flushUi();
+
+    expect(target.textContent).toContain('Publisher Dispatch');
+    expect(target.textContent).not.toContain('Private Dispatch');
+  });
+
   it('synchronizes offline feed state and sidebar folders on category rename and ungroup and survives mid-edit or failing feed-state refreshes', async () => {
     const renameSpy = vi.fn();
     const removeSpy = vi.fn();
@@ -2386,5 +2552,45 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(
       target.querySelector('a[href="/?category=Systems"]')?.textContent,
     ).toBe('Systems');
+  });
+
+  it('renders per-card Retry crawls inside feedCard across category and flat sort views and triggers retryFailedCrawls', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-crawl-err',
+        url: 'https://crawl.example/rss.xml',
+        title: 'Crawl Failure Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        crawl_failure_count: 2,
+        last_crawl_error: 'Publisher rate limited requests (HTTP 429)',
+        health_status: 'healthy',
+        unread_count: 3,
+        saved_count: 0,
+        visible_count: 6,
+      },
+    ]);
+
+    expect(target.textContent).toContain(
+      '2 failed crawls · Publisher rate limited requests (HTTP 429)',
+    );
+    const retryBtn = findButtonByText(target, 'Retry crawls');
+    expect(retryBtn.getAttribute('aria-label')).toBe(
+      'Retry crawls for Crawl Failure Dispatch',
+    );
+    retryBtn.click();
+    await flushUi();
+
+    expect(mocks.retryFailedCrawls).toHaveBeenCalledWith({
+      feedId: 'feed-crawl-err',
+    });
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+
+    // Switch to flat Errors sort and verify feedCard still renders Retry crawls
+    findButtonByText(target, 'Errors').click();
+    await flushUi();
+
+    expect(findButtonByText(target, 'Retry crawls')).not.toBeNull();
   });
 });

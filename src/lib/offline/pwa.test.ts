@@ -1213,6 +1213,55 @@ describe('offline PWA contract', () => {
       ) as HTMLElement;
       expect(recoveryEmpty.getAttribute('tabindex')).toBe('-1');
       expect(recoveryEnv.document.activeElement).toBe(recoveryEmpty);
+
+      // hide_reason is cleared on offline restore and set to manual_hide on offline hide
+      const reasonEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'pm-offline-1',
+            title: 'Auto Hidden Offline',
+            hidden: true,
+            hide_reason: 'preference_model',
+          },
+          {
+            id: 'vis-offline-1',
+            title: 'Visible Offline',
+            hidden: false,
+            hide_reason: null,
+          },
+        ],
+      });
+      const pmRestoreBtn = reasonEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      pmRestoreBtn.click();
+      await reasonEnv.flush();
+      expect(
+        reasonEnv.articleStore.get('admin\u0000pm-offline-1')?.hide_reason,
+      ).toBeNull();
+
+      const inboxReasonEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: [
+          {
+            id: 'vis-offline-2',
+            title: 'Visible Inbox Story',
+            read: false,
+            hidden: false,
+            hide_reason: null,
+          },
+        ],
+      });
+      const inboxHideBtn = inboxReasonEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      inboxHideBtn.click();
+      await inboxReasonEnv.flush();
+      expect(
+        inboxReasonEnv.articleStore.get('admin\u0000vis-offline-2')
+          ?.hide_reason,
+      ).toBe('manual_hide');
     });
 
     it('restores reader focus without overwriting an explicit Mark unread action and falls back to #heading', async () => {
@@ -1296,6 +1345,106 @@ describe('offline PWA contract', () => {
 
       expect(env.document.activeElement).toBe(env.heading);
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+
+      // Opening a hidden/rejected cached article in the offline reader must not auto-queue 'read'
+      const hiddenReaderEnv = await bootOfflinePage({
+        pathname: '/articles/reader-rejected',
+        articles: [
+          {
+            id: 'reader-rejected',
+            title: 'Rejected Cached Story',
+            read: false,
+            saved: true,
+            hidden: true,
+            thumbs_down: true,
+            rejected: true,
+          },
+        ],
+      });
+      expect(
+        hiddenReaderEnv.results.querySelector('button[data-action="read"]')
+          ?.textContent,
+      ).toBe('Mark read');
+      expect(Array.from(hiddenReaderEnv.outboxStore.values())).toEqual([]);
+    });
+
+    it('offers Hide on hide_on_open offline reader items, switches to Restore with preserved focus, and clears open-hide on Mark unread', async () => {
+      const openHiddenEnv = await bootOfflinePage({
+        pathname: '/articles/open-hidden-1',
+        articles: [
+          {
+            id: 'open-hidden-1',
+            title: 'Open Hidden Offline Story',
+            read: true,
+            saved: false,
+            hidden: true,
+            hide_reason: 'hide_on_open',
+          },
+        ],
+      });
+
+      const initialHideBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(initialHideBtn.textContent).toBe('Hide');
+
+      // Explicit Mark unread clears hide_on_open while keeping keyboard focus on [data-action="read"]
+      const initialReadBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      initialReadBtn.focus();
+      initialReadBtn.click();
+      await openHiddenEnv.flush();
+
+      const readBtnAfterUnread = openHiddenEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readBtnAfterUnread.textContent).toBe('Mark read');
+      expect(openHiddenEnv.document.activeElement).toBe(readBtnAfterUnread);
+      const recordAfterUnread = Array.from(
+        openHiddenEnv.articleStore.values(),
+      ).find((item) => item.id === 'open-hidden-1');
+      expect(recordAfterUnread?.hidden).toBe(false);
+      expect(recordAfterUnread?.hide_reason).toBeNull();
+
+      // Explicit Hide on an open-hidden story queues 'hide', switches button to 'Restore', and keeps focus on [data-action="hide"]
+      const explicitHideEnv = await bootOfflinePage({
+        pathname: '/articles/open-hidden-2',
+        articles: [
+          {
+            id: 'open-hidden-2',
+            title: 'Explicitly Hidden From Open Hide',
+            read: true,
+            saved: false,
+            hidden: true,
+            hide_reason: 'hide_on_open',
+          },
+        ],
+      });
+
+      const hideBtn = explicitHideEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(hideBtn.textContent).toBe('Hide');
+      hideBtn.focus();
+      hideBtn.click();
+      await explicitHideEnv.flush();
+
+      const restoreBtn = explicitHideEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(restoreBtn.textContent).toBe('Restore');
+      expect(explicitHideEnv.document.activeElement).toBe(restoreBtn);
+      expect(
+        Array.from(explicitHideEnv.outboxStore.values()).map(
+          (item) => item.type,
+        ),
+      ).toEqual(['hide']);
+      expect(
+        Array.from(explicitHideEnv.articleStore.values()).find(
+          (item) => item.id === 'open-hidden-2',
+        )?.hide_reason,
+      ).toBe('manual_hide');
     });
 
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
@@ -1905,6 +2054,116 @@ describe('offline PWA contract', () => {
         ).toEqual(['read', 'save']);
       },
     );
+
+    it('renders crawled IndexedDB bodies in static/offline.js with the same normalization and external_url base resolution as online renderContent (#160)', async () => {
+      const { renderContent } = await import('#lib/utils/format.ts');
+      const { resolveArticlePrimaryExternalUrl } =
+        await import('#lib/utils/article-links.ts');
+
+      const crawledHtml = [
+        '<section><h2 id="intro">Deep Dive</h2>',
+        '<p>Compare <code>Vec&lt;T&gt;</code> and <a href="./appendix">Appendix</a> plus <a href="https://www.publisher.example/posts/rust-generics/?utm_source=hn#fn1">[1]</a> and <a href="mailto:author@publisher.example">Email</a>.</p>',
+        '<p><a href="./chart-full.png"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="./chart.png" srcset="./chart-1x.png 1x, ./chart-2x.png 2x" alt="Throughput chart" /></a></p>',
+        '<dialog open><p>Callout note</p></dialog>',
+        '<svg><text>Ignored vector text</text></svg><button>Subscribe</button>',
+        '<table><tr><th id="col-metric">Metric</th></tr><tr><td headers="col-metric">p99</td></tr></table>',
+        '<ol><li id="fn1">Footnote one</li></ol></section>',
+      ].join('');
+
+      const articleRecord = {
+        id: 'art-crawled-parity',
+        url: 'https://news.ycombinator.com/item?id=777',
+        external_url: 'https://publisher.example/posts/rust-generics/',
+        title: 'Rust Generics Deep Dive',
+        body_origin: 'crawled',
+        content: crawledHtml,
+        read: true,
+        saved: true,
+      };
+
+      const onlineRendered = renderContent(
+        articleRecord.content,
+        resolveArticlePrimaryExternalUrl(articleRecord) || articleRecord.url,
+      );
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/art-crawled-parity',
+        hash: '#fn1',
+        articles: [articleRecord],
+      });
+
+      const offlineBody = env.results.querySelector('.article-body')!;
+      expect(offlineBody).toBeTruthy();
+
+      // <section> and <dialog open> unwrap, <svg> and <button> are dropped cleanly
+      expect(offlineBody.querySelector('section')).toBeNull();
+      expect(offlineBody.querySelector('dialog')).toBeNull();
+      expect(offlineBody.querySelector('svg')).toBeNull();
+      expect(offlineBody.querySelector('button')).toBeNull();
+      expect(offlineBody.textContent).toContain('Callout note');
+      expect(offlineBody.textContent).not.toContain('Ignored vector text');
+      expect(offlineBody.textContent).not.toContain('Subscribe');
+
+      // Code generics, external_url relative links, same-doc #fragment rewrite, mailto, lazy image + srcset, image-link aria-label, and table headers match online renderContent
+      expect(offlineBody.querySelector('code')?.textContent).toBe('Vec<T>');
+      expect(onlineRendered).toContain('<code>Vec&lt;T&gt;</code>');
+
+      const links = Array.from(offlineBody.querySelectorAll('a'));
+      expect(links.map((a) => a.getAttribute('href'))).toEqual([
+        'https://publisher.example/posts/rust-generics/appendix',
+        '#user-content-fn1',
+        'mailto:author@publisher.example',
+        'https://publisher.example/posts/rust-generics/chart-full.png',
+      ]);
+      for (const expectedHref of [
+        'href="https://publisher.example/posts/rust-generics/appendix"',
+        'href="#user-content-fn1"',
+        'href="mailto:author@publisher.example"',
+        'href="https://publisher.example/posts/rust-generics/chart-full.png"',
+      ]) {
+        expect(onlineRendered).toContain(expectedHref);
+      }
+
+      const imageLink = links[3]!;
+      expect(imageLink.getAttribute('aria-label')).toBe('Throughput chart');
+      expect(imageLink.getAttribute('data-image-link')).toBe('true');
+
+      const img = offlineBody.querySelector('img')!;
+      expect(img.getAttribute('src')).toBe(
+        'https://publisher.example/posts/rust-generics/chart.png',
+      );
+      expect(img.getAttribute('srcset')).toBe(
+        'https://publisher.example/posts/rust-generics/chart-1x.png 1x, https://publisher.example/posts/rust-generics/chart-2x.png 2x',
+      );
+      expect(offlineBody.querySelector('td')?.getAttribute('headers')).toBe(
+        'user-content-col-metric',
+      );
+      expect(env.scrolledIds).toContain('user-content-fn1');
+
+      // Plain-text / inline-code payload with angle-bracket generics preserves <T> instead of treating it as HTML
+      const codeLiteralEnv = await bootOfflinePage({
+        pathname: '/articles/art-code-literal',
+        articles: [
+          {
+            id: 'art-code-literal',
+            title: 'Plain Text Generics',
+            content: 'Use `Vec<T>` and `Option<String>` safely.',
+            summary: '',
+            read: true,
+          },
+        ],
+      });
+      const literalBody =
+        codeLiteralEnv.results.querySelector('.article-body')!;
+      expect(literalBody.textContent).toBe(
+        'Use Vec<T> and Option<String> safely.',
+      );
+      expect(
+        Array.from(literalBody.querySelectorAll('code')).map(
+          (el) => el.textContent,
+        ),
+      ).toEqual(['Vec<T>', 'Option<String>']);
+    });
 
     it('preserves keyboard focus across connection transitions while draining queued actions in FIFO order', async () => {
       const replayedOrder: string[] = [];

@@ -4,6 +4,7 @@ import {
   isWebhookEventList,
   updateWebhook,
   WebhookNotFoundError,
+  WebhookValidationError,
 } from '#lib/server/webhooks.ts';
 
 export function invalidWebhookBodyResponse(): Response {
@@ -47,6 +48,16 @@ export function webhookSafeFetchResponse(err: unknown): Response | null {
   return null;
 }
 
+export function webhookValidationResponse(err: unknown): Response | null {
+  if (err instanceof WebhookValidationError) {
+    return Response.json(
+      { error: err.message, field: err.field },
+      { status: 400 },
+    );
+  }
+  return null;
+}
+
 function resolveServerErrorMessage(
   err: unknown,
   fallbackMessage?: string,
@@ -64,6 +75,8 @@ export function webhookErrorResponse(
     const notFound = webhookNotFoundResponse(err);
     if (notFound) return notFound;
   }
+  const validation = webhookValidationResponse(err);
+  if (validation) return validation;
   const safeFetch = webhookSafeFetchResponse(err);
   if (safeFetch) return safeFetch;
 
@@ -112,6 +125,12 @@ export async function handleWebhookPatch(
       { status: 400 },
     );
   }
+  if (updates.preset !== undefined && typeof updates.preset !== 'string') {
+    return Response.json(
+      { error: 'Preset must be text', field: 'preset' },
+      { status: 400 },
+    );
+  }
   if (updates.enabled !== undefined && typeof updates.enabled !== 'boolean') {
     return Response.json(
       { error: 'enabled must be a boolean', field: 'enabled' },
@@ -130,6 +149,10 @@ export async function handleWebhookPatch(
         : {}),
       ...(updates.secret === null || typeof updates.secret === 'string'
         ? { secret: updates.secret }
+        : {}),
+      ...(typeof updates.preset === 'string' ? { preset: updates.preset } : {}),
+      ...(updates.headers !== undefined
+        ? { headers: updates.headers as Record<string, unknown> | null }
         : {}),
       ...(typeof updates.enabled === 'boolean'
         ? { enabled: updates.enabled }

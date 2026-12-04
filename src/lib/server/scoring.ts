@@ -102,3 +102,38 @@ export function refreshCombinedScore(
   );
   return combined;
 }
+
+/**
+ * Clear all cached provider scores and recompute fallback combined scores in
+ * a single set-based pass matching `calculateCombinedScore`.
+ */
+export function clearProviderScoresAndRefreshCombinedScores(): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE articles
+     SET jev_score = NULL,
+         jev_processed_at = NULL,
+         jev_error = '',
+         combined_score = computed.next_combined_score
+     FROM (
+       SELECT
+         a.rowid AS target_rowid,
+         CASE
+           WHEN am.analysis_status = 'ready' THEN ROUND(
+             MAX(0.0, MIN(100.0,
+               MAX(0.0, MIN(100.0, COALESCE(a.heuristic_score, 50.0))) * 0.6 +
+               MAX(0.0, MIN(1.0,
+                 COALESCE(am.ai_relevance_score, 0.0) * 0.7 +
+                 COALESCE(am.quality_score, 0.0) * 0.2 +
+                 COALESCE(am.novelty_score, 0.0) * 0.1
+               )) * 100.0 * 0.4
+             ))
+           )
+           ELSE NULL
+         END AS next_combined_score
+       FROM articles a
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+     ) AS computed
+     WHERE articles.rowid = computed.target_rowid`,
+  ).run();
+}
