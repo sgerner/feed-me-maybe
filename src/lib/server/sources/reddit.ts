@@ -1,4 +1,5 @@
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
   areEquivalentRedditTargetUrls,
@@ -17,12 +18,12 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { stripHtml, truncateSummary } from '#lib/server/normalization.ts';
 import {
   decodeHtmlEntities,
-  formatContent,
-  sanitizeHtml,
-} from '#lib/utils/format.ts';
+  stripHtml,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
+import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
 
 export { isRedditUrl };
 
@@ -483,24 +484,16 @@ function renderRedditMarkdown(markdown: string, baseUrl: string): string {
   return formatContent(prepared, baseUrl).trim();
 }
 
-function stripHtmlOrDecode(html: string | null | undefined): string | null {
-  if (!html) return null;
-  const trimmed = html.trim();
-  if (!trimmed) return null;
-  // Reddit JSON feeds entity-encode selftext_html and body_html once unless raw_json=1 is used.
-  const decoded = /<(?:!--|\/?[a-zA-Z!])/.test(trimmed)
-    ? trimmed
-    : decodeHtmlEntities(trimmed).trim();
-  return decoded || null;
-}
-
 function renderRedditBody(post: any, baseUrl: string): string | undefined {
   const rawHtmlCandidate =
-    stripHtmlOrDecode(post?.selftext_html) ||
-    stripHtmlOrDecode(post?.body_html) ||
+    (typeof post?.selftext_html === 'string' && post.selftext_html.trim()) ||
+    (typeof post?.body_html === 'string' && post.body_html.trim()) ||
     '';
   if (rawHtmlCandidate) {
-    const cleaned = sanitizeHtml(rawHtmlCandidate, baseUrl).trim();
+    const unescapedHtml = /<(?:!--|[/?]?[a-zA-Z])/.test(rawHtmlCandidate)
+      ? rawHtmlCandidate
+      : decodeHtmlEntities(rawHtmlCandidate);
+    const cleaned = sanitizeHtml(unescapedHtml, baseUrl).trim();
     if (cleaned) return cleaned;
   }
 
@@ -581,8 +574,8 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
 
   const baseUrl = permalink || 'https://www.reddit.com';
   const rawHtmlCandidate =
-    stripHtmlOrDecode(post?.selftext_html) ||
-    stripHtmlOrDecode(post?.body_html) ||
+    (typeof post?.selftext_html === 'string' && post.selftext_html.trim()) ||
+    (typeof post?.body_html === 'string' && post.body_html.trim()) ||
     '';
   const rawMarkdown =
     (typeof post?.selftext === 'string' && post.selftext.trim()
@@ -674,18 +667,28 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       ? permalink
       : undefined;
 
+  const externalUrl =
+    candidateExternalUrl &&
+    !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
+      ? candidateExternalUrl
+      : undefined;
+
+  const bodyOrigin: ArticleBodyOrigin =
+    hasUsableBody && !externalUrl
+      ? 'full'
+      : hasUsableBody || Boolean(title)
+        ? 'summary'
+        : 'empty';
+
   return attachRedditLazyBodies(
     {
       guid: resolveRedditFullname(post, normalizedKind, isComment),
       url: permalink,
       title,
       author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
+      bodyOrigin,
       imageUrl: extractBestRedditImage(post),
-      externalUrl:
-        candidateExternalUrl &&
-        !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
-          ? candidateExternalUrl
-          : undefined,
+      externalUrl,
       commentsUrl,
       categories,
       publishedAt: post.created_utc
@@ -715,10 +718,7 @@ function extractCommentsPreview(commentsListing: any): any[] | undefined {
       return {
         id: c.id,
         author: c.author,
-        body:
-          (typeof c.body === 'string' && c.body) ||
-          escapeTextForHtml(stripHtml(stripHtmlOrDecode(c.body_html) || '')) ||
-          '',
+        body: c.body,
         score: c.score,
         createdAt: c.created_utc
           ? new Date(c.created_utc * 1000).toISOString()
