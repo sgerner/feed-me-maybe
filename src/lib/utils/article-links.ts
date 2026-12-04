@@ -18,6 +18,10 @@ function safeHttpHref(value: string | null | undefined): string {
   }
 }
 
+export function safeFeedSiteUrl(value: unknown): string {
+  return typeof value === 'string' ? safeHttpHref(value) : '';
+}
+
 function normalizeComparableUrl(value: string): string {
   const safe = safeHttpHref(value);
   if (!safe) return '';

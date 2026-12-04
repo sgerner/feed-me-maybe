@@ -11,11 +11,13 @@ export const load: PageServerLoad = async ({ locals }) => {
     .prepare(
       `
       SELECT f.id, f.url, f.title, f.category, f.icon_url,
-             f.enabled, f.error_count, f.last_fetch_status, f.last_fetch_at,
+             f.enabled, f.error_count, f.poll_suspended_reason, f.last_http_status,
+             f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
              f.last_error,
              COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
              COUNT(CASE WHEN COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
-             COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count
+             COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
+             MAX(a.published_at) AS last_published_at
       FROM feeds f
       LEFT JOIN articles a ON a.feed_id = f.id
       GROUP BY f.id
@@ -31,12 +33,16 @@ export const load: PageServerLoad = async ({ locals }) => {
     icon_url: string | null;
     enabled: number;
     error_count: number;
+    poll_suspended_reason: string | null;
+    last_http_status: number | null;
+    redirected_from_url: string | null;
     last_fetch_status: string | null;
     last_fetch_at: number | null;
     last_error: string | null;
     unread_count: number;
     saved_count: number;
     visible_count: number;
+    last_published_at: number | null;
   }>;
 
   const healthByFeed = new Map(

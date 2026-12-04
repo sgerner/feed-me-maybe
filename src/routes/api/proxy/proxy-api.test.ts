@@ -41,12 +41,14 @@ function mockUpstreamHtml(
     status?: number;
     headers?: Record<string, string>;
     finalUrl?: string;
+    permanentRedirect?: boolean;
   } = {},
 ) {
   const {
     status = 200,
     headers = {},
     finalUrl = 'https://example.com/article',
+    permanentRedirect = false,
   } = options;
   vi.mocked(fetchSafe).mockResolvedValueOnce({
     response: new Response(body, {
@@ -57,6 +59,7 @@ function mockUpstreamHtml(
       },
     }),
     finalUrl,
+    permanentRedirect,
   });
 }
 

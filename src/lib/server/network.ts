@@ -16,6 +16,7 @@ export const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const PERMANENT_REDIRECT_STATUSES = new Set([301, 308]);
 const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.test'];
 
 type SafeFetchErrorCode =
@@ -516,28 +517,57 @@ export type SafeFetchOptions = {
   allowLoopback?: boolean;
 };
 
+function stripSensitiveAuthHeaders(init: RequestInit): RequestInit {
+  if (!init.headers) return init;
+  const headers = new Headers(init.headers);
+  if (
+    !headers.has('authorization') &&
+    !headers.has('cookie') &&
+    !headers.has('proxy-authorization')
+  ) {
+    return init;
+  }
+  headers.delete('authorization');
+  headers.delete('cookie');
+  headers.delete('proxy-authorization');
+  return { ...init, headers };
+}
+
 export async function fetchSafe(
   targetUrl: string,
   init: RequestInit = {},
   options: SafeFetchOptions = {},
-): Promise<{ response: Response; finalUrl: string }> {
+): Promise<{
+  response: Response;
+  finalUrl: string;
+  permanentRedirect: boolean;
+}> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const allowLoopback = options.allowLoopback === true && !options.proxyBaseUrl;
   let target = await resolvePublicNetworkUrl(targetUrl, { allowLoopback });
-  const proxy = options.proxyBaseUrl
-    ? validatePublicUrl(options.proxyBaseUrl).href
+  const proxyUrl = options.proxyBaseUrl
+    ? validatePublicUrl(options.proxyBaseUrl)
     : undefined;
-  let requestInit = init;
+  let requestInit =
+    proxyUrl && proxyUrl.origin !== target.url.origin
+      ? stripSensitiveAuthHeaders(init)
+      : init;
+  let allPermanentRedirects = true;
+  const visitedUrls = new Set<string>([target.url.href]);
 
   for (let redirectCount = 0; ; redirectCount += 1) {
-    const request = proxy
+    const request = proxyUrl
       ? await resolvePublicNetworkUrl(
-          buildProxyRequestUrl(proxy, target.url.href),
+          buildProxyRequestUrl(proxyUrl.href, target.url.href),
         )
       : target;
+    const effectiveInit =
+      request.url.origin !== target.url.origin
+        ? stripSensitiveAuthHeaders(requestInit)
+        : requestInit;
     const response = await fetchPinned(
       request.url,
-      requestInit,
+      effectiveInit,
       request.addresses,
     );
 
@@ -545,6 +575,9 @@ export async function fetchSafe(
       await response.body?.cancel();
       if (redirectCount >= maxRedirects) {
         throw new SafeFetchError('Too many redirects', 'too_many_redirects');
+      }
+      if (!PERMANENT_REDIRECT_STATUSES.has(response.status)) {
+        allPermanentRedirects = false;
       }
       const location = response.headers.get('location');
       if (!location) {
@@ -557,12 +590,15 @@ export async function fetchSafe(
         new URL(location, target.url),
         { allowLoopback: allowLoopback && isLoopbackUrl(target.url) },
       );
+      if (visitedUrls.has(nextTarget.url.href)) {
+        throw new SafeFetchError(
+          'Redirect loop detected',
+          'too_many_redirects',
+        );
+      }
+      visitedUrls.add(nextTarget.url.href);
       if (target.url.origin !== nextTarget.url.origin) {
-        const headers = new Headers(requestInit.headers);
-        headers.delete('authorization');
-        headers.delete('cookie');
-        headers.delete('proxy-authorization');
-        requestInit = { ...requestInit, headers };
+        requestInit = stripSensitiveAuthHeaders(requestInit);
       }
       target = nextTarget;
       continue;
@@ -591,6 +627,10 @@ export async function fetchSafe(
         'response_too_large',
       );
     }
-    return { response, finalUrl: target.url.href };
+    return {
+      response,
+      finalUrl: target.url.href,
+      permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+    };
   }
 }

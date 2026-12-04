@@ -27,6 +27,7 @@ import {
   openOpmlImportPicker,
   reconcileOpmlOfflineCache,
   resolveFeedDisplayStatus,
+  retryFailedCrawls,
   syncFeed,
   syncFeeds,
 } from './feeds';
@@ -744,6 +745,34 @@ describe('feed sync 401 redirect handling', () => {
     expect(mocks.addToast).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
   });
+
+  it('toasts once and navigates to /login?returnTo=... on 401 from retryFailedCrawls without generic error toast', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    const globalResult = await retryFailedCrawls();
+    expect(globalResult).toBe(false);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Finbox%3Fcategory%3DTech',
+      { replace: true },
+    );
+
+    mocks.addToast.mockClear();
+    mocks.goto.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    const scopedResult = await retryFailedCrawls('feed-1');
+    expect(scopedResult).toBe(false);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Finbox%3Fcategory%3DTech',
+      { replace: true },
+    );
+  });
 });
 
 describe('unified feed sync, URL, dialog, and health helpers', () => {
@@ -1120,5 +1149,32 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     // In-flight syncFeed was NOT canceled by the rolled-back OPML import
     await vi.advanceTimersByTimeAsync(800);
     await expect(inFlightSync).resolves.toBe('completed');
+  });
+
+  it('excludes suspended feeds from isErroredFeed so Suspended and Errored triage tabs stay disjoint', () => {
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        error_count: 1,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        health_status: 'suspended',
+        error_count: 10,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        poll_suspended_reason: null,
+        error_count: 2,
+        last_fetch_status: 'error',
+      }),
+    ).toBe(true);
   });
 });

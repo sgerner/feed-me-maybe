@@ -10,7 +10,6 @@ import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   discoverAndValidateFeedSource,
-  findExistingRedditFeedId,
   getAllFeedHealth,
   isGenericFeedFormatLabel,
   normalizeFeedInputUrl,
@@ -19,8 +18,8 @@ import {
 import {
   cacheDiscoveredFeedPreview,
   deleteCachedFeedPreview,
+  findExistingSubscribedFeedId,
   getCachedFeedPreview,
-  isFeedUrlAlreadySubscribed,
   type CachedPreviewStream,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
@@ -34,6 +33,7 @@ type ResolvedStreamToPersist = {
   requestedUrl: string;
   sourceType: 'reddit' | 'rss';
   normalizedUrl: string;
+  redirectedFromUrl: string | null;
   sourceMetadata: string;
   useProxy: boolean;
   hasStreamTitle?: boolean;
@@ -45,10 +45,17 @@ function toPersistableStream(
   requestedUrl: string,
   cached: CachedPreviewStream,
 ): ResolvedStreamToPersist {
+  const redirectedFromUrl =
+    cached.redirectedFromUrl !== undefined
+      ? cached.redirectedFromUrl
+      : cached.sourceType === 'rss' && cached.normalizedUrl !== requestedUrl
+        ? requestedUrl
+        : null;
   return {
     requestedUrl,
     sourceType: cached.sourceType,
     normalizedUrl: cached.normalizedUrl,
+    redirectedFromUrl,
     sourceMetadata: cached.sourceMetadata,
     useProxy: cached.useProxy,
     hasStreamTitle: Boolean(cached.hasStreamTitle),
@@ -121,9 +128,10 @@ function persistFeedStream(input: {
         id, url, title, custom_title, description, site_url, icon_url,
         category, source_type, source_metadata, use_proxy,
         fetch_full_text, css_selector,
+        redirected_from_url, last_http_status,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -138,6 +146,8 @@ function persistFeedStream(input: {
       stream.useProxy ? 1 : 0,
       fetchFullText ? 1 : 0,
       cssSelector,
+      stream.redirectedFromUrl,
+      stream.fetchResult.httpStatus ?? null,
       stream.fetchResult.etag || null,
       stream.fetchResult.lastModified || null,
       nowMs,
@@ -165,12 +175,14 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
               f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector,
-              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
+              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
+              f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
               COUNT(CASE WHEN COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
               COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
-              COUNT(a.id) AS article_count
+              COUNT(a.id) AS article_count,
+              MAX(a.published_at) AS last_published_at
        FROM feeds f
        LEFT JOIN articles a ON a.feed_id = f.id
        GROUP BY f.id
@@ -330,7 +342,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     for (const candidateUrl of dedupedUrls) {
-      if (isFeedUrlAlreadySubscribed(candidateUrl, db)) {
+      if (findExistingSubscribedFeedId(candidateUrl, db)) {
         return Response.json(
           { error: 'Feed URL already exists', field: 'url' },
           { status: 409 },
@@ -402,6 +414,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           requestedUrl: candidateUrl,
           sourceType: discovered.sourceType,
           normalizedUrl: discovered.normalizedUrl,
+          redirectedFromUrl:
+            discovered.sourceType === 'rss'
+              ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
+              : null,
           sourceMetadata: discovered.sourceMetadata,
           useProxy: discovered.useProxy,
           hasStreamTitle: fallbackTitle.hasStreamTitle,
@@ -410,9 +426,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         };
       }
 
-      if (isFeedUrlAlreadySubscribed(resolved.normalizedUrl, db)) {
+      const existingResolvedId = findExistingSubscribedFeedId(
+        resolved.normalizedUrl,
+        db,
+      );
+      if (existingResolvedId) {
         return Response.json(
-          { error: 'Feed URL already exists', field: 'url' },
+          {
+            error: 'Feed URL already exists',
+            field: 'url',
+            feedId: existingResolvedId,
+          },
           { status: 409 },
         );
       }
@@ -488,10 +512,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   const id = crypto.randomUUID();
 
-  const existing = isRedditUrl(url)
-    ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
-    : db.prepare('SELECT id FROM feeds WHERE url = ?').get(url);
-  if (existing) {
+  if (findExistingSubscribedFeedId(url, db)) {
     return Response.json(
       { error: 'Feed URL already exists', field: 'url' },
       { status: 409 },
@@ -503,9 +524,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const canReuseCached =
     cached !== null && (!cached.useProxy || cached.autoEnabledProxy);
   if (canReuseCached && cached) {
-    if (isFeedUrlAlreadySubscribed(cached.normalizedUrl, db)) {
+    const existingCachedId = findExistingSubscribedFeedId(
+      cached.normalizedUrl,
+      db,
+    );
+    if (existingCachedId) {
       return Response.json(
-        { error: 'Feed URL already exists', field: 'url' },
+        {
+          error: 'Feed URL already exists',
+          field: 'url',
+          feedId: existingCachedId,
+        },
         { status: 409 },
       );
     }
@@ -564,6 +593,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         {
           candidates: discovered.candidates.map((candidate) => ({
             url: candidate.url,
+            ...(candidate.redirectedFromUrl
+              ? { redirectedFromUrl: candidate.redirectedFromUrl }
+              : {}),
             title: candidate.title,
             type: candidate.type,
             format: candidate.format,
@@ -579,12 +611,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    if (
-      discovered.normalizedUrl !== url &&
-      isFeedUrlAlreadySubscribed(discovered.normalizedUrl, db)
-    ) {
+    const existingAfterDiscovery = findExistingSubscribedFeedId(
+      discovered.normalizedUrl,
+      db,
+    );
+    if (existingAfterDiscovery) {
       return Response.json(
-        { error: 'Feed URL already exists', field: 'url' },
+        {
+          error: 'Feed URL already exists',
+          field: 'url',
+          feedId: existingAfterDiscovery,
+        },
         { status: 409 },
       );
     }
@@ -598,11 +635,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         discovered.candidates[0]?.hasStreamTitle,
       ),
     });
-
     resolvedStream = {
       requestedUrl: url,
       sourceType: discovered.sourceType,
       normalizedUrl: discovered.normalizedUrl,
+      redirectedFromUrl:
+        discovered.sourceType === 'rss'
+          ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
+          : null,
       sourceMetadata: discovered.sourceMetadata,
       useProxy: discovered.useProxy,
       hasStreamTitle: fallbackTitle.hasStreamTitle,
