@@ -83,11 +83,7 @@ export type ArticleCrawlOutcome =
     };
 
 export type ArticleContentUpgradeSource =
-  | 'background_crawl'
-  | 'crawl'
-  | 'app_open'
-  | 'manual'
-  | 'archive';
+  'background_crawl' | 'crawl' | 'app_open' | 'manual' | 'archive';
 
 export type ContentUpgradeOutcome =
   | {
@@ -400,7 +396,8 @@ async function fetchArticlePublisherWithDiagnostics(
   try {
     let value: PublisherArticleResult | null = null;
     let capturedFailure: PublisherFetchFailure | null = null;
-    let captureFn: typeof archiveModule.capturePublisherFetchFailure | undefined;
+    let captureFn:
+      typeof archiveModule.capturePublisherFetchFailure | undefined;
     try {
       if (typeof archiveModule.capturePublisherFetchFailure === 'function') {
         captureFn = archiveModule.capturePublisherFetchFailure;
@@ -966,8 +963,7 @@ export function applyArticleContentUpgrade(
             'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
           )
           .get(articleId) as
-          | { hidden: number; rejected: number; thumbs_down: number }
-          | undefined;
+          { hidden: number; rejected: number; thumbs_down: number } | undefined;
         isVisible =
           Boolean(refreshed) &&
           !refreshed?.hidden &&

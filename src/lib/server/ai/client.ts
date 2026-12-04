@@ -613,10 +613,15 @@ export function createAiClient(config: AiClientConfig) {
       if (supportsTemperature) requestBody.temperature = 0.1;
     }
 
-    const timeoutSignal = AbortSignal.timeout(30_000);
+    const timeoutController = new AbortController();
+    const timeoutId = setTimeout(() => {
+      timeoutController.abort(
+        new DOMException('AI request timed out after 30s', 'TimeoutError'),
+      );
+    }, 30_000);
     const signal = options.signal
-      ? AbortSignal.any([timeoutSignal, options.signal])
-      : timeoutSignal;
+      ? AbortSignal.any([timeoutController.signal, options.signal])
+      : timeoutController.signal;
 
     const trimmedApiKey = apiKey.trim();
     const headers: Record<string, string> = {
@@ -625,56 +630,66 @@ export function createAiClient(config: AiClientConfig) {
       ...defaultHeaders,
     };
 
-    const { response: res } = await fetchSafe(
-      endpoint,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-        signal,
-      },
-      {
-        maxRedirects: 0,
-        maxBytes: MAX_JSON_RESPONSE_BYTES,
-        allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
-      },
-    );
+    let res: Response;
+    let rawBody: string;
+    try {
+      ({ response: res } = await fetchSafe(
+        endpoint,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(requestBody),
+          signal,
+        },
+        {
+          maxRedirects: 0,
+          maxBytes: MAX_JSON_RESPONSE_BYTES,
+          allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
+        },
+      ));
 
-    if (!res.ok) {
-      const now = Date.now();
-      const rawError = await readResponseText(res, ERROR_BODY_MAX_BYTES).catch(
-        () => '',
-      );
-      let envelopeError: unknown;
-      try {
-        const parsedError = JSON.parse(rawError) as unknown;
-        if (isObjectRecord(parsedError) && hasInlineError(parsedError.error)) {
-          envelopeError = parsedError.error;
+      if (!res.ok) {
+        const now = Date.now();
+        const rawError = await readResponseText(
+          res,
+          ERROR_BODY_MAX_BYTES,
+        ).catch(() => '');
+        let envelopeError: unknown;
+        try {
+          const parsedError = JSON.parse(rawError) as unknown;
+          if (
+            isObjectRecord(parsedError) &&
+            hasInlineError(parsedError.error)
+          ) {
+            envelopeError = parsedError.error;
+          }
+        } catch {
+          // Non-JSON upstream error body.
         }
-      } catch {
-        // Non-JSON upstream error body.
-      }
-      const retryAt =
-        retryAtFromHeader(
-          res.headers.get('retry-after'),
-          now,
-          DEFAULT_MAX_RETRY_DELAY_MS,
-        ) ??
-        resolveInlineErrorRetryAt(
-          envelopeError,
-          res.headers,
-          now,
-          DEFAULT_MAX_RETRY_DELAY_MS,
+        const retryAt =
+          retryAtFromHeader(
+            res.headers.get('retry-after'),
+            now,
+            DEFAULT_MAX_RETRY_DELAY_MS,
+          ) ??
+          resolveInlineErrorRetryAt(
+            envelopeError,
+            res.headers,
+            now,
+            DEFAULT_MAX_RETRY_DELAY_MS,
+          );
+        const detail = redactSecrets(
+          rawError.slice(0, 300).replace(/\s+/g, ' '),
+          [apiKey],
         );
-      const detail = redactSecrets(
-        rawError.slice(0, 300).replace(/\s+/g, ' '),
-        [apiKey],
-      );
-      const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-      throw new ProviderHttpError(message, res.status, retryAt);
-    }
+        const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
+        throw new ProviderHttpError(message, res.status, retryAt);
+      }
 
-    const rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+      rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+    } finally {
+      clearTimeout(timeoutId);
+    }
     let parsedBody: unknown;
     try {
       parsedBody = JSON.parse(rawBody);

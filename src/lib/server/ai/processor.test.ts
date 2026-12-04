@@ -42,14 +42,24 @@ describe('article enrichment', () => {
     testDb.db
       .prepare("DELETE FROM app_settings WHERE key = 'ai_config_revision'")
       .run();
-    const { getConfiguredAiModelScope, isAiProcessingConfigured } =
-      await import('./runtime');
-    vi.mocked(isAiProcessingConfigured).mockReturnValue(true);
-    vi.mocked(getConfiguredAiModelScope).mockReturnValue({
+    const { resetInMemoryPromptSnapshots } = await import('./prompt-snapshots');
+    resetInMemoryPromptSnapshots();
+    const runtime = await import('./runtime');
+    vi.mocked(runtime.isAiProcessingConfigured).mockReturnValue(true);
+    vi.mocked(runtime.getConfiguredAiModelScope).mockReturnValue({
       providerId: '',
       modelId: '',
       customBaseUrl: '',
     });
+    vi.mocked(runtime.getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticle: async () => ({
+            summary: 'Enriched summary',
+            relevanceScore: 0.8,
+          }),
+        }) as never,
+    );
   });
 
   afterAll(() => {
@@ -186,6 +196,282 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
     vi.mocked(isAiProcessingConfigured).mockReturnValue(true);
+  });
+
+  it('reuses normalized title + long content matches, respects recency tie-breaking, and uses index searches in EXPLAIN QUERY PLAN', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { buildReusableAnalysisQuery, processArticle } =
+      await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+    const longBody = `${'Detailed investigative report body. '.repeat(4)}end`;
+    const shortBody = 'Short blurb under 100 characters.';
+
+    insertTestFeed(db, { id: 'feed-1', url: 'https://example.com/1', now });
+    insertTestFeed(db, { id: 'feed-2', url: 'https://example.com/2', now });
+    insertTestFeed(db, { id: 'feed-3', url: 'https://example.com/3', now });
+    insertTestFeed(db, { id: 'feed-4', url: 'https://example.com/4', now });
+    insertTestFeed(db, { id: 'feed-5', url: 'https://example.com/5', now });
+
+    // Older URL match vs newer normalized-title + content match vs tied created_at URL-branch winner (and a newer failed row to ignore)
+    insertTestArticle(db, {
+      id: 'older-url-hit',
+      feedId: 'feed-1',
+      url: 'https://syndicated.example/item',
+      title: 'Breaking: Édition Report',
+      content: longBody,
+      now: now - 5_000,
+    });
+    insertTestArticle(db, {
+      id: 'newer-title-content-hit',
+      feedId: 'feed-2',
+      url: 'https://mirror.example/item-v2',
+      title: '  <h1>breaking: édition report</h1>  ',
+      content: `<article>${longBody}</article>`,
+      now: now - 2_000,
+    });
+    insertTestArticle(db, {
+      id: 'tie-created-winner',
+      feedId: 'feed-4',
+      guid: 'guid-tie-winner',
+      url: 'https://syndicated.example/item',
+      title: '<h2>Breaking: Édition Report</h2>',
+      content: `<div>${longBody}</div>`,
+      now: now - 1_000,
+    });
+    insertTestArticle(db, {
+      id: 'failed-newest',
+      feedId: 'feed-5',
+      guid: 'guid-failed-newest',
+      url: 'https://syndicated.example/item',
+      title: 'breaking: édition report',
+      content: longBody,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'candidate-union',
+      feedId: 'feed-3',
+      guid: 'guid-candidate-union',
+      url: 'https://syndicated.example/item',
+      title: 'breaking: édition report',
+      content: longBody,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'title-only-candidate',
+      feedId: 'feed-1',
+      url: 'https://unique-url.example/story',
+      title: 'breaking: édition report',
+      content: longBody,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'short-source',
+      feedId: 'feed-1',
+      url: 'https://short-a.example/item',
+      title: 'Short Shared Title',
+      content: shortBody,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'short-candidate',
+      feedId: 'feed-2',
+      url: 'https://short-b.example/item',
+      title: '  short shared title ',
+      content: shortBody,
+      now,
+    });
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, processed_at, created_at)
+       VALUES (?, ?, ?, '["tech"]', '[]', 'analysis', 0.85, 0.7, 0.9, '["depth"]', ?, ?, ?)`,
+    );
+    insertMeta.run(
+      'meta-older-url',
+      'older-url-hit',
+      'Older URL summary',
+      'ready',
+      now - 5_000,
+      now - 5_000,
+    );
+    insertMeta.run(
+      'meta-newer-title',
+      'newer-title-content-hit',
+      'Newer title+content summary',
+      'ready',
+      now - 2_000,
+      now - 2_000,
+    );
+    // Same processed_at as newer-title-content-hit, but newer created_at -> wins tie-break
+    insertMeta.run(
+      'meta-tie-created',
+      'tie-created-winner',
+      'Tie-break created_at summary',
+      'ready',
+      now - 2_000,
+      now - 1_000,
+    );
+    insertMeta.run(
+      'meta-failed-newest',
+      'failed-newest',
+      'Failed summary should not be reused',
+      'failed',
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-short-source',
+      'short-source',
+      'Short content summary',
+      'ready',
+      now,
+      now,
+    );
+    // Pre-existing self row on short-candidate must be excluded via a.id != ?
+    insertMeta.run(
+      'meta-short-self',
+      'short-candidate',
+      'Self summary should not match itself',
+      'ready',
+      now,
+      now,
+    );
+
+    const analyzeMock = vi.fn(async () => ({
+      summary: 'Fresh LLM summary',
+      relevanceScore: 0.6,
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    // 1. Title + long content hit across distinct URLs
+    const titleHit = await processArticle('title-only-candidate');
+    expect(titleHit).toEqual({ cached: true });
+    expect(
+      db
+        .prepare(
+          "SELECT summary FROM article_ai_metadata WHERE article_id = 'title-only-candidate'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('Newer title+content summary');
+    expect(analyzeMock).not.toHaveBeenCalled();
+
+    // Update title-only-candidate processed_at back so tie-created-winner remains the newest ready match for candidate-union
+    db.prepare(
+      "UPDATE article_ai_metadata SET processed_at = ?, created_at = ? WHERE article_id = 'title-only-candidate'",
+    ).run(now - 3_000, now - 3_000);
+
+    // 2. Recency tie-breaking across URL and title+content UNION ALL branches
+    const unionHit = await processArticle('candidate-union');
+    expect(unionHit).toEqual({ cached: true });
+    expect(
+      db
+        .prepare(
+          "SELECT summary FROM article_ai_metadata WHERE article_id = 'candidate-union'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('Tie-break created_at summary');
+    expect(analyzeMock).not.toHaveBeenCalled();
+
+    // 3. Short content (<= 100 trimmed chars) skips title+content branch and excludes self-matches
+    const shortResult = await processArticle('short-candidate');
+    expect(shortResult).toBeUndefined();
+    expect(analyzeMock).toHaveBeenCalledOnce();
+    expect(
+      db
+        .prepare(
+          "SELECT summary FROM article_ai_metadata WHERE article_id = 'short-candidate'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('Fresh LLM summary');
+
+    // 4. Verify EXPLAIN QUERY PLAN uses indexed B-tree SEARCH and zero full-table SCANs
+    const urlOnlyQuery = buildReusableAnalysisQuery('short-candidate', {
+      url: 'https://short-b.example/item',
+      title: 'Short Shared Title',
+      content: shortBody,
+    });
+    const urlOnlyPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${urlOnlyQuery.sql}`)
+        .all(...urlOnlyQuery.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      urlOnlyPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_url'),
+      ),
+    ).toBe(true);
+    expect(urlOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const emptyUrlShortQuery = buildReusableAnalysisQuery('short-candidate', {
+      url: '',
+      title: 'Short Shared Title',
+      content: shortBody,
+    });
+    expect(emptyUrlShortQuery).toEqual({ sql: '', params: [] });
+
+    const titleOnlyQuery = buildReusableAnalysisQuery('title-only-candidate', {
+      url: '',
+      title: 'breaking: édition report',
+      content: longBody,
+    });
+    const titleOnlyPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${titleOnlyQuery.sql}`)
+        .all(...titleOnlyQuery.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      titleOnlyPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(titleOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const unionQuery = buildReusableAnalysisQuery('candidate-union', {
+      url: 'https://syndicated.example/item',
+      title: 'breaking: édition report',
+      content: longBody,
+    });
+    const unionPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${unionQuery.sql}`)
+        .all(...unionQuery.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_url'),
+      ),
+    ).toBe(true);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(unionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const failuresPlan = (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT am.article_id
+           FROM article_ai_metadata am
+           WHERE am.analysis_status IN ('failed', 'skipped')
+           ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+           LIMIT 12`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      failuresPlan.some((d) =>
+        d.includes('idx_article_ai_metadata_status_recency'),
+      ),
+    ).toBe(true);
+    expect(failuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
   });
 
   it('does not re-auto-hide restored, thumbs-upped, or saved articles and bumps state_version on auto-hide', async () => {
@@ -1518,7 +1804,10 @@ describe('article enrichment', () => {
     });
     expect(contentOnlyQuery.sql).not.toContain('WHERE a.url = ?');
     expect(contentOnlyQuery.sql).not.toContain('UNION ALL');
-    expect(contentOnlyQuery.sql).toContain('strip_html(a.title)');
+    expect(contentOnlyQuery.sql).toContain(
+      'a.normalized_title = LOWER(SUBSTR(?, 1, 239))',
+    );
+    expect(contentOnlyQuery.sql).not.toContain('strip_html');
     expect(contentOnlyQuery.params).toEqual(['Long Item', 'content-only-art']);
 
     const unionQuery = buildReusableAnalysisQuery('both-art', {
@@ -1605,6 +1894,17 @@ describe('article enrichment', () => {
     });
     await processArticle('scoped-art-1');
     expect(calls).toEqual(['openai:gpt-4o-mini:']);
+    expect(
+      db
+        .prepare(
+          "SELECT provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE article_id = 'scoped-art-1'",
+        )
+        .get(),
+    ).toEqual({
+      provider_id: 'openai',
+      model_id: 'gpt-4o-mini',
+      custom_base_url: '',
+    });
 
     // Credential rotation on the SAME (providerId, modelId, customBaseUrl) reuses ready analysis across revision bump
     advanceAiConfigRevision(now + 10, db);
@@ -1656,17 +1956,7 @@ describe('article enrichment', () => {
     await processArticle('scoped-art-same-model');
     expect(calls).toHaveLength(3);
 
-    // When #92's v22 indexes & scope columns are present, buildReusableAnalysisQuery switches to indexed CROSS JOIN with zero table SCANs
-    db.exec(`
-      CREATE INDEX idx_articles_url ON articles(url);
-      ALTER TABLE articles ADD COLUMN normalized_title TEXT GENERATED ALWAYS AS (LOWER(SUBSTR(strip_html(title), 1, 239))) VIRTUAL;
-      CREATE INDEX idx_articles_normalized_title ON articles(normalized_title);
-      ALTER TABLE article_ai_metadata ADD COLUMN provider_id TEXT NOT NULL DEFAULT '';
-      ALTER TABLE article_ai_metadata ADD COLUMN model_id TEXT NOT NULL DEFAULT '';
-      ALTER TABLE article_ai_metadata ADD COLUMN custom_base_url TEXT NOT NULL DEFAULT '';
-    `);
-
-    const v22UnionQuery = buildReusableAnalysisQuery(
+    const v23UnionQuery = buildReusableAnalysisQuery(
       'probe-id',
       {
         url: 'https://shared.example/scoped-story',
@@ -1679,7 +1969,7 @@ describe('article enrichment', () => {
         customBaseUrl: 'http://127.0.0.1:11434/v1///',
       },
     );
-    expect(v22UnionQuery.params).toEqual([
+    expect(v23UnionQuery.params).toEqual([
       'https://shared.example/scoped-story',
       'probe-id',
       'openai',
@@ -1691,20 +1981,584 @@ describe('article enrichment', () => {
       'gpt-4.1',
       'http://127.0.0.1:11434/v1',
     ]);
-    const v22Plan = (
+    const v23Plan = (
       db
-        .prepare(`EXPLAIN QUERY PLAN ${v22UnionQuery.sql}`)
-        .all(...v22UnionQuery.params) as Array<{ detail: string }>
+        .prepare(`EXPLAIN QUERY PLAN ${v23UnionQuery.sql}`)
+        .all(...v23UnionQuery.params) as Array<{ detail: string }>
     ).map((row) => row.detail);
     expect(
-      v22Plan.some((d) => d.includes('SEARCH a USING INDEX idx_articles_url')),
+      v23Plan.some((d) => d.includes('SEARCH a USING INDEX idx_articles_url')),
     ).toBe(true);
     expect(
-      v22Plan.some((d) =>
+      v23Plan.some((d) =>
         d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
       ),
     ).toBe(true);
-    expect(v22Plan.some((d) => d.startsWith('SCAN '))).toBe(false);
+    expect(v23Plan.some((d) => d.startsWith('SCAN '))).toBe(false);
+  });
+
+  it('isolates reusable analysis cache across provider, model, custom base URL, and unattributed legacy rows while preserving hits across credential rotations', async () => {
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { getConfiguredAiClient, getConfiguredAiModelScope } =
+      await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+    const longBody =
+      'Comprehensive compiler optimization writeup with register allocation benchmarks and loop vectorization numbers. '.repeat(
+        4,
+      );
+
+    insertTestFeed(db, {
+      id: 'feed-iso-legacy',
+      url: 'https://example.com/iso-legacy.xml',
+      now,
+    });
+    insertTestFeed(db, {
+      id: 'feed-iso-a',
+      url: 'https://example.com/iso-a.xml',
+      now,
+    });
+    insertTestFeed(db, {
+      id: 'feed-iso-b',
+      url: 'https://example.com/iso-b.xml',
+      now,
+    });
+
+    let currentConfig = {
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      rawCustomBaseUrl: 'https://gateway-a.example/v1/',
+    };
+
+    const setActiveScope = (opts: {
+      providerId: string;
+      modelId: string;
+      customBaseUrl?: string | null;
+    }) => {
+      currentConfig = {
+        providerId: opts.providerId,
+        modelId: opts.modelId,
+        rawCustomBaseUrl: opts.customBaseUrl ?? '',
+      };
+      vi.mocked(getConfiguredAiModelScope).mockReturnValue({
+        providerId: opts.providerId.trim(),
+        modelId: opts.modelId.trim(),
+        customBaseUrl: (opts.customBaseUrl ?? '').trim().replace(/\/+$/, ''),
+      });
+    };
+
+    // 0. Pre-upgrade legacy ready row with unattributed ('', '', '') scope must not be reused once a concrete model is active
+    insertTestArticle(db, {
+      id: 'iso-legacy-unattributed',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-0',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now - 100,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-legacy-0', 'iso-legacy-unattributed', 'Unattributed legacy summary', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 100, now - 100);
+
+    // 0b. Pre-v23 #266-evidenced ready row (provider_id/model_id/custom_base_url = '', but valid persisted prompt snapshot)
+    //     is reused when active modelScope matches its snapshot, and isolated when modelScope differs
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('./prompts');
+    const { recordPromptSnapshot, resetInMemoryPromptSnapshots } =
+      await import('./prompt-snapshots');
+    insertTestArticle(db, {
+      id: 'iso-pre-v23-snapshot',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-0b',
+      url: 'https://shared.example/pre-v23-post',
+      title: 'Pre-v23 Snapshot Story',
+      content: longBody,
+      now: now - 50,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-pre-v23', 'iso-pre-v23-snapshot', 'Summary from pre-v23 #266 snapshot', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 50, now - 50);
+    recordPromptSnapshot(
+      db,
+      'iso-pre-v23-snapshot',
+      {
+        metadataId: 'meta-pre-v23',
+        createdAt: now - 50,
+        revision: 0,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Pre-v23 Snapshot Story',
+          author: '',
+          categories: [],
+          summary: '',
+          content: longBody,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Pre-v23 Snapshot Story',
+          author: '',
+          categories: [],
+          summary: '',
+          aiSummary: 'Summary from pre-v23 #266 snapshot',
+          content: longBody,
+        }),
+        modelScope: {
+          providerId: 'openrouter',
+          modelId: 'deepseek/deepseek-chat',
+          customBaseUrl: 'https://gateway-a.example/v1/',
+        },
+      },
+      now - 50,
+    );
+    resetInMemoryPromptSnapshots();
+
+    // 1. Analyze original article under openrouter / deepseek-chat / gateway-a
+    setActiveScope({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1/',
+    });
+
+    insertTestArticle(db, {
+      id: 'iso-orig',
+      feedId: 'feed-iso-a',
+      guid: 'g-iso-1',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now,
+    });
+
+    let llmCallCount = 0;
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async () => {
+            llmCallCount += 1;
+            return {
+              analysis: {
+                summary: `Summary from ${currentConfig.providerId}:${currentConfig.modelId}@${currentConfig.rawCustomBaseUrl || 'default'}`,
+                topics: ['compilers'],
+                relevanceScore: 0.88,
+                noveltyScore: 0.77,
+                qualityScore: 0.91,
+                signals: ['technical_depth'],
+              },
+              model: `${currentConfig.modelId}-20261101`,
+              usage: { total_tokens: 150 },
+            };
+          },
+        }) as never,
+    );
+
+    const firstTelemetry = await processArticle('iso-orig');
+    expect(firstTelemetry?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT provider_id, model_id, custom_base_url, summary FROM article_ai_metadata WHERE article_id = 'iso-orig'",
+        )
+        .get(),
+    ).toEqual({
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+      custom_base_url: 'https://gateway-a.example/v1',
+      summary:
+        'Summary from openrouter:deepseek/deepseek-chat@https://gateway-a.example/v1/',
+    });
+
+    // 2. Credential rotation (advancing ai_config_revision) on the SAME provider/model/base URL still reuses cache
+    advanceAiConfigRevision(now + 5, db);
+    setActiveScope({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1',
+    });
+    insertTestArticle(db, {
+      id: 'iso-same-scope-hit',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-2',
+      url: 'https://mirror.example/compiler-post',
+      title: '  <h1>compiler vectorization deep dive</h1> ',
+      content: `<article>${longBody}</article>`,
+      now: now + 10,
+    });
+    const rotatedKeyHit = await processArticle('iso-same-scope-hit');
+    expect(rotatedKeyHit).toEqual({ cached: true });
+    expect(llmCallCount).toBe(1);
+
+    // 3. Switching model_id within same provider isolates cache -> calls new model
+    advanceAiConfigRevision(now + 15, db);
+    setActiveScope({
+      providerId: 'openrouter',
+      modelId: 'anthropic/claude-3.5-sonnet',
+      customBaseUrl: 'https://gateway-a.example/v1',
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-model',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-3',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 20,
+    });
+    const diffModelRes = await processArticle('iso-diff-model');
+    expect(diffModelRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(2);
+
+    // 4. Switching provider_id isolates cache -> calls new provider
+    advanceAiConfigRevision(now + 25, db);
+    setActiveScope({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: null,
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-provider',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-4',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 30,
+    });
+    const diffProviderRes = await processArticle('iso-diff-provider');
+    expect(diffProviderRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(3);
+
+    // 5. Switching custom_base_url on same provider+model isolates cache
+    advanceAiConfigRevision(now + 35, db);
+    setActiveScope({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://custom-proxy.example/v1',
+    });
+    insertTestArticle(db, {
+      id: 'iso-diff-baseurl',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-5',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 40,
+    });
+    const diffBaseRes = await processArticle('iso-diff-baseurl');
+    expect(diffBaseRes?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(4);
+
+    // 6. Switching back to original openrouter/deepseek-chat/gateway-a skips newer entries from other models and reuses matching entry
+    advanceAiConfigRevision(now + 45, db);
+    setActiveScope({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway-a.example/v1',
+    });
+    insertTestArticle(db, {
+      id: 'iso-return-original',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-6',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now + 50,
+    });
+    const returnRes = await processArticle('iso-return-original');
+    expect(returnRes).toEqual({ cached: true });
+    expect(llmCallCount).toBe(4);
+    expect(
+      db
+        .prepare(
+          "SELECT summary, provider_id, model_id FROM article_ai_metadata WHERE article_id = 'iso-return-original'",
+        )
+        .get(),
+    ).toEqual({
+      summary:
+        'Summary from openrouter:deepseek/deepseek-chat@https://gateway-a.example/v1/',
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+    });
+
+    // 7. Pre-v23 #266 snapshot-evidenced row (provider_id/model_id/custom_base_url = '') reuses on matching scope
+    //    even after revision bumps, and does NOT reuse when switched to a different model scope
+    insertTestArticle(db, {
+      id: 'iso-pre-v23-hit',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-7',
+      url: 'https://shared.example/pre-v23-post',
+      title: 'Pre-v23 Snapshot Story',
+      content: longBody,
+      now: now + 60,
+    });
+    const preV23Hit = await processArticle('iso-pre-v23-hit');
+    expect(preV23Hit).toEqual({ cached: true });
+    expect(llmCallCount).toBe(4);
+    expect(
+      db
+        .prepare(
+          "SELECT summary, provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE article_id = 'iso-pre-v23-hit'",
+        )
+        .get(),
+    ).toEqual({
+      summary: 'Summary from pre-v23 #266 snapshot',
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+      custom_base_url: 'https://gateway-a.example/v1',
+    });
+
+    // Switching to openai/gpt-4o-mini must NOT reuse a pre-v23 row whose #266 snapshot belonged to another model
+    insertTestArticle(db, {
+      id: 'iso-pre-v23-other-model-source',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-8-src',
+      url: 'https://shared.example/pre-v23-mismatch',
+      title: 'Pre-v23 Mismatched Scope Story',
+      content: longBody,
+      now: now - 40,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-pre-v23-mismatch', 'iso-pre-v23-other-model-source', 'Anthropic pre-v23 summary', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 40, now - 40);
+    recordPromptSnapshot(
+      db,
+      'iso-pre-v23-other-model-source',
+      {
+        metadataId: 'meta-pre-v23-mismatch',
+        createdAt: now - 40,
+        revision: 0,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Pre-v23 Mismatched Scope Story',
+          author: '',
+          categories: [],
+          summary: '',
+          content: longBody,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Pre-v23 Mismatched Scope Story',
+          author: '',
+          categories: [],
+          summary: '',
+          aiSummary: 'Anthropic pre-v23 summary',
+          content: longBody,
+        }),
+        modelScope: {
+          providerId: 'anthropic',
+          modelId: 'claude-3-5-sonnet',
+          customBaseUrl: '',
+        },
+      },
+      now - 40,
+    );
+    resetInMemoryPromptSnapshots();
+    setActiveScope({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: null,
+    });
+    insertTestArticle(db, {
+      id: 'iso-pre-v23-other-model-target',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-8-dst',
+      url: 'https://shared.example/pre-v23-mismatch',
+      title: 'Pre-v23 Mismatched Scope Story',
+      content: longBody,
+      now: now + 70,
+    });
+    const preV23Mismatch = await processArticle(
+      'iso-pre-v23-other-model-target',
+    );
+    expect(preV23Mismatch?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(5);
+  });
+
+  it('maintains indexed B-tree SEARCH plans with zero table SCANs on a populated ANALYZEd database', async () => {
+    const { buildReusableAnalysisQuery } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+    const longBody = `${'Populated benchmark article body text for SQLite planner verification. '.repeat(3)}end`;
+
+    db.transaction(() => {
+      for (let f = 1; f <= 5; f += 1) {
+        insertTestFeed(db, {
+          id: `pop-feed-${f}`,
+          url: `https://example.com/pop-${f}.xml`,
+          title: `Populated Feed ${f}`,
+          now,
+        });
+      }
+
+      const insertArt = db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertMeta = db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+      );
+
+      // 1,500 articles where ~96% share the active ('openai', 'gpt-4o-mini') 'ready' scope
+      for (let i = 0; i < 1500; i += 1) {
+        const id = `pop-art-${i}`;
+        const feedId = `pop-feed-${(i % 5) + 1}`;
+        const isFailure = i % 25 === 0;
+        const status = isFailure
+          ? i % 50 === 0
+            ? 'failed'
+            : 'skipped'
+          : 'ready';
+        const ts = now - i * 1000;
+        insertArt.run(
+          id,
+          feedId,
+          `guid-${i}`,
+          `https://articles.example/story-${i}`,
+          `Article Headline Number ${i} — Systems Report`,
+          'Summary snippet',
+          longBody,
+          ts,
+          ts,
+          ts,
+        );
+        insertMeta.run(
+          `pop-meta-${i}`,
+          id,
+          isFailure ? '' : `Summary ${i}`,
+          'openai',
+          'gpt-4o-mini',
+          status,
+          isFailure ? 'Upstream timeout' : '',
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    // Populate sqlite_stat1 so SQLite knows 96% of article_ai_metadata rows match ('ready', 'openai', 'gpt-4o-mini')
+    db.exec('ANALYZE');
+
+    const activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: '',
+    };
+
+    const urlOnly = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: 'https://articles.example/story-42',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: 'Short body',
+      },
+      activeScope,
+    );
+    const urlPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${urlOnly.sql}`)
+        .all(...urlOnly.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      urlPlan.some((d) => d.includes('SEARCH a USING INDEX idx_articles_url')),
+    ).toBe(true);
+    expect(urlPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const titleOnly = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: '',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: longBody,
+      },
+      activeScope,
+    );
+    const titlePlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${titleOnly.sql}`)
+        .all(...titleOnly.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      titlePlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(titlePlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    const unionBoth = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: 'https://articles.example/story-42',
+        title: 'Article Headline Number 42 — Systems Report',
+        content: longBody,
+      },
+      activeScope,
+    );
+    const unionPlan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${unionBoth.sql}`)
+        .all(...unionBoth.params) as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_url'),
+      ),
+    ).toBe(true);
+    expect(
+      unionPlan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(unionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+    // Status count query from GET /api/ai/config uses covering index
+    const statusGroupPlan = (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT analysis_status, COUNT(*) AS count
+           FROM article_ai_metadata
+           GROUP BY analysis_status`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      statusGroupPlan.some((d) =>
+        d.includes(
+          'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+        ),
+      ),
+    ).toBe(true);
+
+    // Recent failures 3-table join query from GET /api/ai/config uses status+recency index with zero table SCANs
+    const recentFailuresPlan = (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT am.article_id, a.title, f.title AS feed_title,
+                  am.analysis_status, am.analysis_error, am.processed_at
+           FROM article_ai_metadata am
+           JOIN articles a ON a.id = am.article_id
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE am.analysis_status IN ('failed', 'skipped')
+             AND COALESCE(am.analysis_error, '') != ''
+           ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+           LIMIT 12`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(
+      recentFailuresPlan.some((d) =>
+        d.includes('idx_article_ai_metadata_status_recency'),
+      ),
+    ).toBe(true);
+    expect(recentFailuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
   });
 
   it('reconciles GUID re-poll tail expansions past 2,200 chars between already-ready and unanalyzed feed articles', async () => {

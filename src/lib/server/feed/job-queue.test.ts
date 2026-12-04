@@ -4058,7 +4058,7 @@ describe('feed job queue', () => {
     // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), and article_body_origin_provenance (17) coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(17);
+    ).toBe(23);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

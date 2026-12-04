@@ -4939,8 +4939,7 @@ async function executeJob(
       const article = db
         .prepare('SELECT feed_id, jev_score FROM articles WHERE id = ?')
         .get(articleId) as
-        | { feed_id: string; jev_score: number | null }
-        | undefined;
+        { feed_id: string; jev_score: number | null } | undefined;
       if (article && article.jev_score == null) {
         const pendingRefresh = db
           .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')

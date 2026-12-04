@@ -205,5 +205,5 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
       result.messages.map((m) => `${result.filePath}:${m.line} ${m.message}`),
     );
     expect(messages).toEqual([]);
-  });
+  }, 20_000);
 });

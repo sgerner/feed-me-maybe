@@ -187,9 +187,9 @@ async function resolveAppModeCrawl(
   );
   const crawledNeedsSelectorUpgrade = Boolean(
     latestSettled &&
-      !doesCrawlPayloadMatchSettings(latestSettled.payload, settings) &&
-      origin === 'crawled' &&
-      settings.cssSelector,
+    !doesCrawlPayloadMatchSettings(latestSettled.payload, settings) &&
+    origin === 'crawled' &&
+    settings.cssSelector,
   );
   const eligibleBody =
     garbageContent ||
@@ -321,6 +321,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+           f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
@@ -357,10 +358,13 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('from'),
   );
 
+  let markedReadOnOpen = false;
   const wasOpenable =
     !article.hidden && !article.rejected && !article.thumbs_down;
   if (wasOpenable) {
+    const wasUnread = !article.read;
     recordInteraction(params.id, 'open');
+    markedReadOnOpen = wasUnread;
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
@@ -543,6 +547,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     neighbors,
     returnPath,
     archiveFailed,
+    markedReadOnOpen,
     crawlStatus,
   };
 };

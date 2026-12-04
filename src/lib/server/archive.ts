@@ -1433,23 +1433,6 @@ function extractFromDocumentWithReadability(
   }
 }
 
-function extractWithReadability(
-  html: string,
-  pageUrl: string,
-  originalUrl?: string,
-  removeSelector?: string | null,
-): { title: string; content: string } | null {
-  try {
-    const domHtml = stripDoctypeDeclarations(html);
-    if (!domHtml.trim()) return null;
-    const { document } = parseHTML(domHtml);
-    stripRemovedElements(document, removeSelector);
-    return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
-  } catch {
-    return null;
-  }
-}
-
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
