@@ -1075,6 +1075,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const feedsHeading = document.getElementById('feeds-heading');
     expect(feedsHeading).not.toBeNull();
     expect(document.activeElement).toBe(feedsHeading);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'admin',
+      ['feed-1'],
+      { type: 'delete' },
+      { resumed: false },
+    );
   });
 
   it('restores focus to Delete when a batch delete request fails and keeps selection intact', async () => {

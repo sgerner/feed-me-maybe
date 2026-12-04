@@ -50,6 +50,7 @@ export {
   type SearchCachedArticlesOptions,
 } from '../search-query';
 export type {
+  CachedDigest,
   GetCachedArticlesOptions,
   OfflineArticle,
   OfflineArticleSort,
