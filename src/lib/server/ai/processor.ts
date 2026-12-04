@@ -80,6 +80,8 @@ type CachedAiMetadataRow = {
   likely_user_interest: string | null;
   signals: string | null;
   explanation: string | null;
+  cached_processed_at?: number | null;
+  cached_created_at?: number | null;
 };
 
 export type AiCacheModelScope = {
@@ -135,9 +137,13 @@ function markAnalysisFailed(
   articleId: string,
   status: 'failed' | 'skipped',
   message: string,
+  scope?: AiCacheModelScope,
 ): void {
   const db = getDb();
   const now = Date.now();
+  const { hasMetadataScopeColumns } = getReusableCacheSchemaCapabilities();
+  const { providerId, modelId, customBaseUrl } =
+    normalizeCacheModelScope(scope);
   const existing = db
     .prepare(
       'SELECT id, analysis_status FROM article_ai_metadata WHERE article_id = ?',
@@ -147,9 +153,43 @@ function markAnalysisFailed(
 
   if (existing) {
     if (existing.analysis_status === 'ready') return;
+    if (hasMetadataScopeColumns) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = ?, analysis_error = ?,
+             provider_id = ?, model_id = ?, custom_base_url = ?,
+             processed_at = ?
+         WHERE article_id = ?`,
+      ).run(
+        status,
+        message,
+        providerId,
+        modelId,
+        customBaseUrl,
+        now,
+        articleId,
+      );
+    } else {
+      db.prepare(
+        'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
+      ).run(status, message, now, articleId);
+    }
+  } else if (hasMetadataScopeColumns) {
     db.prepare(
-      'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
-    ).run(status, message, now, articleId);
+      `INSERT INTO article_ai_metadata
+       (id, article_id, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      crypto.randomUUID(),
+      articleId,
+      providerId,
+      modelId,
+      customBaseUrl,
+      status,
+      message,
+      now,
+      now,
+    );
   } else {
     db.prepare(
       `INSERT INTO article_ai_metadata
@@ -347,6 +387,11 @@ export function buildReusableAnalysisQuery(
 
   const caps = getReusableCacheSchemaCapabilities();
   const normalizedScope = normalizeCacheModelScope(scope);
+  const hasConcreteScope = Boolean(
+    normalizedScope.providerId ||
+    normalizedScope.modelId ||
+    normalizedScope.customBaseUrl,
+  );
   const includeScopeColumns = caps.hasMetadataScopeColumns && scope != null;
   const scopeParams = includeScopeColumns
     ? [
@@ -356,7 +401,21 @@ export function buildReusableAnalysisQuery(
       ]
     : [];
   const scopeClause = includeScopeColumns
-    ? `
+    ? hasConcreteScope
+      ? `
+          AND (
+            (
+              am.provider_id = ?
+              AND am.model_id = ?
+              AND am.custom_base_url = ?
+            )
+            OR (
+              am.provider_id = ''
+              AND am.model_id = ''
+              AND am.custom_base_url = ''
+            )
+          )`
+      : `
           AND am.provider_id = ?
           AND am.model_id = ?
           AND am.custom_base_url = ?`
@@ -442,14 +501,19 @@ function findReusableAnalysis(
   modelScope: AiCacheModelScope,
 ): ReusableAnalysisMatch | null {
   const db = getDb();
+  const caps = getReusableCacheSchemaCapabilities();
+  const normalizedScope = normalizeCacheModelScope(modelScope);
   const currentScopeKey = serializePromptSnapshotModelScope(modelScope);
+  const selfScopeColumns = caps.hasMetadataScopeColumns
+    ? ', am.provider_id, am.model_id, am.custom_base_url'
+    : '';
 
   const selfCached = db
     .prepare(
       `
         SELECT am.id, am.created_at, am.analysis_status, am.summary, am.topics,
                am.entities, am.content_type, am.ai_relevance_score, am.novelty_score,
-               am.quality_score, am.likely_user_interest, am.signals, am.explanation
+               am.quality_score, am.likely_user_interest, am.signals, am.explanation${selfScopeColumns}
         FROM article_ai_metadata am
         WHERE am.article_id = ?
       `,
@@ -471,11 +535,32 @@ function findReusableAnalysis(
         id: string;
         created_at: number;
         analysis_status: string | null;
+        provider_id?: string | null;
+        model_id?: string | null;
+        custom_base_url?: string | null;
       })
     | undefined;
 
+  const selfRowScope = selfCached
+    ? normalizeCacheModelScope({
+        providerId: selfCached.provider_id,
+        modelId: selfCached.model_id,
+        customBaseUrl: selfCached.custom_base_url,
+      })
+    : null;
+  const selfRowHasScopeMismatch = Boolean(
+    selfRowScope &&
+    (selfRowScope.providerId ||
+      selfRowScope.modelId ||
+      selfRowScope.customBaseUrl) &&
+    (selfRowScope.providerId !== normalizedScope.providerId ||
+      selfRowScope.modelId !== normalizedScope.modelId ||
+      selfRowScope.customBaseUrl !== normalizedScope.customBaseUrl),
+  );
+
   if (
     selfCached &&
+    !selfRowHasScopeMismatch &&
     (selfCached.analysis_status === 'ready' ||
       selfCached.analysis_status === 'pending')
   ) {
@@ -569,7 +654,11 @@ export async function processArticle(
 
   if (!isAiProcessingConfigured()) return;
   const startedRevision = getAiConfigRevision(db);
-  const startedModelScope = getConfiguredAiModelScope(db);
+  const startedModelScope = normalizeCacheModelScope(
+    typeof getConfiguredAiModelScope === 'function'
+      ? getConfiguredAiModelScope(db)
+      : undefined,
+  );
 
   const selectArticle = db.prepare(
     `
@@ -600,6 +689,7 @@ export async function processArticle(
       articleId,
       'skipped',
       'Article does not contain readable text',
+      startedModelScope,
     );
     return;
   }
@@ -650,6 +740,7 @@ export async function processArticle(
           articleId,
           'skipped',
           'AI provider configuration is incomplete',
+          startedModelScope,
         );
         return;
       }
@@ -683,7 +774,7 @@ export async function processArticle(
         return;
       }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message);
+      markAnalysisFailed(articleId, 'failed', message, startedModelScope);
       throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
         cause: error,
       });
@@ -698,7 +789,7 @@ export async function processArticle(
       return;
     }
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message);
+    markAnalysisFailed(articleId, 'failed', message, startedModelScope);
     throw new Error(`AI analysis failed for ${articleId}: ${message}`);
   }
 
@@ -752,6 +843,7 @@ export async function processArticle(
           'Article content changed while AI analysis was running',
         );
       }
+      const { hasMetadataScopeColumns } = getReusableCacheSchemaCapabilities();
       const existing = db
         .prepare(
           'SELECT id, created_at FROM article_ai_metadata WHERE article_id = ?',
@@ -763,13 +855,69 @@ export async function processArticle(
         metadataId = existing.id;
         metadataCreatedAt = existing.created_at;
         if (selfReused && prevSelfStatus === 'ready') {
+          if (hasMetadataScopeColumns) {
+            db.prepare(
+              `
+              UPDATE article_ai_metadata
+              SET summary = ?, topics = ?, entities = ?, content_type = ?,
+                  ai_relevance_score = ?, novelty_score = ?, quality_score = ?, likely_user_interest = ?,
+                  signals = ?, explanation = ?,
+                  provider_id = ?, model_id = ?, custom_base_url = ?,
+                  analysis_status = 'ready', analysis_error = '',
+                  processed_at = COALESCE(processed_at, ?)
+              WHERE article_id = ?
+            `,
+            ).run(
+              aiSummary,
+              topicsJson,
+              entitiesJson,
+              contentType,
+              aiRelevanceScore,
+              noveltyScore,
+              qualityScore,
+              likelyInterest,
+              signalsJson,
+              explanation,
+              startedModelScope.providerId,
+              startedModelScope.modelId,
+              startedModelScope.customBaseUrl,
+              now,
+              articleId,
+            );
+          } else {
+            db.prepare(
+              `
+              UPDATE article_ai_metadata
+              SET summary = ?, topics = ?, entities = ?, content_type = ?,
+                  ai_relevance_score = ?, novelty_score = ?, quality_score = ?, likely_user_interest = ?,
+                  signals = ?, explanation = ?, analysis_status = 'ready', analysis_error = '',
+                  processed_at = COALESCE(processed_at, ?)
+              WHERE article_id = ?
+            `,
+            ).run(
+              aiSummary,
+              topicsJson,
+              entitiesJson,
+              contentType,
+              aiRelevanceScore,
+              noveltyScore,
+              qualityScore,
+              likelyInterest,
+              signalsJson,
+              explanation,
+              now,
+              articleId,
+            );
+          }
+        } else if (hasMetadataScopeColumns) {
           db.prepare(
             `
             UPDATE article_ai_metadata
             SET summary = ?, topics = ?, entities = ?, content_type = ?,
                 ai_relevance_score = ?, novelty_score = ?, quality_score = ?, likely_user_interest = ?,
-                signals = ?, explanation = ?, analysis_status = 'ready', analysis_error = '',
-                processed_at = COALESCE(processed_at, ?)
+                signals = ?, explanation = ?,
+                provider_id = ?, model_id = ?, custom_base_url = ?,
+                analysis_status = 'ready', analysis_error = '', processed_at = ?
             WHERE article_id = ?
           `,
           ).run(
@@ -783,6 +931,9 @@ export async function processArticle(
             likelyInterest,
             signalsJson,
             explanation,
+            startedModelScope.providerId,
+            startedModelScope.modelId,
+            startedModelScope.customBaseUrl,
             now,
             articleId,
           );
@@ -813,31 +964,61 @@ export async function processArticle(
       } else {
         metadataId = crypto.randomUUID();
         metadataCreatedAt = now;
-        db.prepare(
-          `
-          INSERT INTO article_ai_metadata (
-            id, article_id, summary, topics, entities, content_type,
-            ai_relevance_score, novelty_score, quality_score, likely_user_interest,
-            signals, explanation, processed_at, created_at
-            , analysis_status, analysis_error
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
-        `,
-        ).run(
-          metadataId,
-          articleId,
-          aiSummary,
-          topicsJson,
-          entitiesJson,
-          contentType,
-          aiRelevanceScore,
-          noveltyScore,
-          qualityScore,
-          likelyInterest,
-          signalsJson,
-          explanation,
-          now,
-          metadataCreatedAt,
-        );
+        if (hasMetadataScopeColumns) {
+          db.prepare(
+            `
+            INSERT INTO article_ai_metadata (
+              id, article_id, summary, topics, entities, content_type,
+              ai_relevance_score, novelty_score, quality_score, likely_user_interest,
+              signals, explanation, provider_id, model_id, custom_base_url,
+              processed_at, created_at, analysis_status, analysis_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
+          `,
+          ).run(
+            metadataId,
+            articleId,
+            aiSummary,
+            topicsJson,
+            entitiesJson,
+            contentType,
+            aiRelevanceScore,
+            noveltyScore,
+            qualityScore,
+            likelyInterest,
+            signalsJson,
+            explanation,
+            startedModelScope.providerId,
+            startedModelScope.modelId,
+            startedModelScope.customBaseUrl,
+            now,
+            metadataCreatedAt,
+          );
+        } else {
+          db.prepare(
+            `
+            INSERT INTO article_ai_metadata (
+              id, article_id, summary, topics, entities, content_type,
+              ai_relevance_score, novelty_score, quality_score, likely_user_interest,
+              signals, explanation, processed_at, created_at, analysis_status, analysis_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
+          `,
+          ).run(
+            metadataId,
+            articleId,
+            aiSummary,
+            topicsJson,
+            entitiesJson,
+            contentType,
+            aiRelevanceScore,
+            noveltyScore,
+            qualityScore,
+            likelyInterest,
+            signalsJson,
+            explanation,
+            now,
+            metadataCreatedAt,
+          );
+        }
       }
 
       const rankingUnchangedOnSelfReuse = Boolean(

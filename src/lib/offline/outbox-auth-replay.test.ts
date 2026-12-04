@@ -159,4 +159,61 @@ describe('offline outbox 401 re-authentication replay', () => {
     );
     stop();
   });
+
+  it('defers snapshot refresh until retrying mutations drain and resets backoff on online event', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-retry-save',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+
+    let interactionAttempts = 0;
+    let snapshotCalls = 0;
+    const windowListeners = new Map<string, () => void>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('/api/offline/articles')) {
+        snapshotCalls += 1;
+        return Response.json({ articles: [], savedArticles: [] });
+      }
+      interactionAttempts += 1;
+      if (interactionAttempts === 1) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      return Response.json({ success: true });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        windowListeners.set(type, cb);
+      }),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const onReplay = vi.fn();
+    const stop = installOfflineSync('admin', { onReplay });
+
+    await vi.waitFor(() =>
+      expect(onReplay).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'retrying', retried: 1 }),
+      ),
+    );
+    expect(snapshotCalls).toBe(0);
+
+    // Explicit online event resets backoff and replays immediately, then refreshes snapshot once drained
+    windowListeners.get('online')?.();
+
+    await vi.waitFor(() =>
+      expect(onReplay).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'idle', synced: 1, remaining: 0 }),
+      ),
+    );
+    await vi.waitFor(() => expect(snapshotCalls).toBe(1));
+    stop();
+  });
 });

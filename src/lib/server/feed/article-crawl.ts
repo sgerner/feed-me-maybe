@@ -1,4 +1,4 @@
-import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
@@ -471,10 +471,11 @@ async function fetchArticlePublisherWithDiagnostics(
         ? (err as { retryAt: number }).retryAt
         : undefined;
     const ssrfBlocked =
-      err instanceof SafeFetchError &&
-      (err.code === 'private_network' ||
-        err.code === 'invalid_url' ||
-        err.code === 'unsafe_redirect');
+      Boolean((err as { ssrfBlocked?: unknown })?.ssrfBlocked) ||
+      (err instanceof SafeFetchError &&
+        (err.code === 'private_network' ||
+          err.code === 'invalid_url' ||
+          err.code === 'unsafe_redirect'));
     return {
       extracted: null,
       failure: {
@@ -760,7 +761,7 @@ export function applyArticleContentUpgrade(
         Boolean(options.force) &&
         extractedPlainLength > freshSummaryPlainLength &&
         (options.source === 'manual'
-          ? extractedPlainLength >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH &&
+          ? extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
             plainTextChanged
           : htmlChanged);
       const textUpgraded =

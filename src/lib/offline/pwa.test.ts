@@ -1,12 +1,27 @@
+import { stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  collectCurrentDocumentImmutablePaths,
+  isServiceWorkerRegistrationAllowed,
+  registerAuthenticatedServiceWorker,
+} from '../client/pwa.ts';
+import {
+  IMMUTABLE_CHUNKS_CACHE_NAME,
+  pruneImmutableChunkCache,
+  shouldSkipWaitingForUpgradedClients,
+} from './store.ts';
 
 const root = process.cwd();
 
 describe('offline PWA contract', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
   it('publishes safe icons and authenticated entry-point shortcuts', () => {
     const manifest = JSON.parse(
       readFileSync(resolve(root, 'static/manifest.json'), 'utf8'),
@@ -44,21 +59,58 @@ describe('offline PWA contract', () => {
   it('keeps the custom worker authenticated-navigation safe', () => {
     const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
     const serviceWorker = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+    const clientPwa = readFileSync(
+      resolve(root, 'src/lib/client/pwa.ts'),
+      'utf8',
+    );
+    const layoutSvelte = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+    const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
     expect(viteConfig).toContain("strategies: 'buildSW'");
     expect(viteConfig).toContain("swSrc: 'src/sw.ts'");
     expect(viteConfig).toContain("filename: 'service-worker.js'");
     expect(viteConfig).toContain("base: '/'");
     expect(viteConfig).toContain("scope: '/'");
+    expect(viteConfig).toContain('injectRegister: null');
+    expect(viteConfig).toContain('manifestTransforms:');
+    expect(viteConfig).toContain('self.__FMM_BUILD_IMMUTABLE_URLS__');
+    expect(appHtml).not.toContain('registerSW.js');
     expect(serviceWorker).toContain('precacheAndRoute(self.__WB_MANIFEST)');
+    expect(serviceWorker).toContain(
+      "url.pathname.startsWith('/_app/immutable/')",
+    );
+    expect(serviceWorker).toContain('!getCacheKeyForURL(url.href)');
+    expect(serviceWorker).toContain(
+      "cacheName: 'feed-me-maybe-immutable-chunks-v1'",
+    );
+    expect(serviceWorker).toContain('pruneImmutableChunkCache');
+    expect(serviceWorker).toContain('shouldSkipWaitingForUpgradedClients');
+    expect(serviceWorker).toContain('FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH');
     expect(serviceWorker).toContain("request.destination === 'image'");
     expect(serviceWorker).toContain('FEED_ME_MAYBE_CLEAR_PRIVATE_DATA');
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
+    expect(serviceWorker).toContain("routePath === '/history'");
+    expect(serviceWorker).toContain("routePath === '/search'");
+    expect(serviceWorker).toContain('savedSearches: 1');
     expect(serviceWorker).toContain('return await fetch(request)');
+    expect(serviceWorker).toContain(
+      "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
+    );
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
+    expect(serviceWorker).toContain("routePath === '/history'");
+
+    expect(layoutSvelte).toContain('registerAuthenticatedServiceWorker({');
+    expect(layoutSvelte).toContain('sessionId: effectiveSessionId');
+    expect(clientPwa).toContain(".register('/service-worker.js'");
+    expect(clientPwa).toContain("scope: '/'");
+    expect(clientPwa).toContain("updateViaCache: 'none'");
+    expect(clientPwa).toContain('requestIdleCallback');
   });
 
   it('isolates browser sync listeners from worker-imported offline modules', () => {
@@ -96,11 +148,12 @@ describe('offline PWA contract', () => {
     ) as { include?: string[] };
     const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
-    expect(appHtml).toContain('%sveltekit.assets%/registerSW.js');
+    expect(appHtml).not.toContain('%sveltekit.assets%/registerSW.js');
     expect(offlinePage).toContain('<script src="/offline.js"></script>');
     expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
+    expect(offlinePage).toContain('<a href="/history">History</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
@@ -111,8 +164,11 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain("'feed-me-maybe-offline'");
     expect(offlineScript).toContain("get('active-scope')");
     expect(offlineScript).toContain('item.scope === scope');
+    expect(offlineScript).toContain("'/history': 'Reading history'");
+    expect(offlineScript).toContain("path === '/history'");
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
@@ -260,6 +316,29 @@ describe('offline PWA contract', () => {
     expect(results.textContent).toContain('Calm AI summary kept offline.');
     expect(results.textContent).toContain('AI Lead Story');
     expect(results.textContent).not.toContain('Fallback Story');
+  });
+
+  it('caches briefings per window/scope slot and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('id: `briefing-${nextDays}`');
+    expect(digestPage).not.toContain(
+      'id: `briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(digestPage).toContain(
+      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    );
+    expect(digestPage).toContain('summary: article.summary ?? null');
+    expect(layoutPage).toContain(
+      'summary: matched.summary || article.summary || null',
+    );
   });
 
   it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
@@ -467,7 +546,10 @@ describe('offline PWA contract', () => {
       origin?: string;
       onLine?: boolean;
       scope?: string | null;
+      cookie?: string;
+      withServiceWorker?: boolean;
       articles?: Array<Record<string, unknown>>;
+      fetchImpl?: typeof fetch;
       digests?: Array<Record<string, unknown>>;
     }
 
@@ -549,6 +631,20 @@ describe('offline PWA contract', () => {
         },
       });
 
+      let cookieJar = options.cookie ?? '';
+      let visibilityState: 'visible' | 'hidden' = 'visible';
+      Object.defineProperty(document, 'cookie', {
+        configurable: true,
+        get: () => cookieJar,
+        set: (value: string) => {
+          cookieJar = value;
+        },
+      });
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => visibilityState,
+      });
+
       const metaStore = new Map<string, Record<string, unknown>>();
       if (options.scope !== null) {
         metaStore.set('active-scope', {
@@ -584,6 +680,7 @@ describe('offline PWA contract', () => {
         const id = String(raw.id ?? 'latest');
         const record = {
           key: `${scope}\u0000${id}`,
+          id,
           scope,
           cacheVersion: 'v1',
           cachedAt: 1000,
@@ -702,7 +799,40 @@ describe('offline PWA contract', () => {
       };
 
       const listeners = new Map<string, Array<() => void>>();
-      const fakeNavigator = { onLine: options.onLine ?? false };
+      const registeredSyncTags: string[] = [];
+      const swPostedMessages: unknown[] = [];
+      const swMessageListeners: Array<(event: { data: unknown }) => void> = [];
+      const fakeWorker = {
+        postMessage: (msg: unknown) => {
+          swPostedMessages.push(msg);
+        },
+      };
+      const fakeRegistration = {
+        active: fakeWorker,
+        sync: {
+          register: async (tag: string) => {
+            registeredSyncTags.push(tag);
+          },
+        },
+      };
+      const fakeNavigator: Record<string, unknown> & { onLine: boolean } = {
+        onLine: options.onLine ?? false,
+        ...(options.withServiceWorker
+          ? {
+              serviceWorker: {
+                controller: fakeWorker,
+                ready: Promise.resolve(fakeRegistration),
+                getRegistration: async () => fakeRegistration,
+                addEventListener: (
+                  type: string,
+                  cb: (event: { data: unknown }) => void,
+                ) => {
+                  if (type === 'message') swMessageListeners.push(cb);
+                },
+              },
+            }
+          : {}),
+      };
       const baseOrigin = options.origin ?? 'http://localhost:4173';
       const fakeLocation = {
         pathname: options.pathname ?? '/',
@@ -744,6 +874,8 @@ describe('offline PWA contract', () => {
         'DOMParser',
         'URL',
         'URLSearchParams',
+        'fetch',
+        'AbortSignal',
         offlineScript,
       );
 
@@ -761,6 +893,9 @@ describe('offline PWA contract', () => {
         DomParserShim,
         SafeURL,
         URLSearchParams,
+        options.fetchImpl ??
+          (async () => new Response(JSON.stringify({ success: true }))),
+        AbortSignal,
       );
 
       const flush = () => new Promise((r) => setTimeout(r, 15));
@@ -771,6 +906,7 @@ describe('offline PWA contract', () => {
         document,
         LinkedomEvent,
         heading: document.getElementById('heading') as HTMLElement,
+        status: document.getElementById('status') as HTMLElement,
         reconnect: document.getElementById('reconnect') as HTMLButtonElement,
         searchLabel: document.getElementById('search-label') as HTMLElement,
         query: document.getElementById('query') as HTMLInputElement,
@@ -778,9 +914,28 @@ describe('offline PWA contract', () => {
         fakeNavigator,
         fakeWindow,
         scrolledIds,
+        metaStore,
         articleStore,
         outboxStore,
         flush,
+        setOnline: (online: boolean) => {
+          fakeNavigator.onLine = online;
+          fakeWindow.dispatch(online ? 'online' : 'offline');
+        },
+        setCookie: (next: string) => {
+          cookieJar = next;
+        },
+        setVisibilityState: (next: 'visible' | 'hidden') => {
+          visibilityState = next;
+          document.dispatchEvent(new LinkedomEvent('visibilitychange'));
+        },
+        registeredSyncTags,
+        swPostedMessages,
+        emitSwMessage: (data: unknown) => {
+          for (const cb of swMessageListeners) {
+            cb({ data });
+          }
+        },
         getLastFocusOptions: () => lastFocusOptions,
       };
     }
@@ -1213,6 +1368,120 @@ describe('offline PWA contract', () => {
       expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
     });
 
+    it('enforces strict is: validation, last-recognized-state-wins, pure hide_on_open read visibility, and read-order sorting on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=is%3Aunread+is%3Aread',
+        articles: [
+          {
+            id: 'unread-1',
+            title: 'Unread Systems Story',
+            read: false,
+            offline_rank_score: 50,
+          },
+          {
+            id: 'read-older',
+            title: 'Older Read Story',
+            read: true,
+            read_at: 1_000,
+            offline_rank_score: 90,
+          },
+          {
+            id: 'read-hide-on-open',
+            title: 'Newer Hide On Open Read Story',
+            read: true,
+            read_at: 5_000,
+            hidden: true,
+            hide_on_open: true,
+            hide_reason: 'hide_on_open',
+            offline_rank_score: 10,
+          },
+          {
+            id: 'saved-paused',
+            title: 'Saved Paused Feed Story',
+            read: false,
+            saved: true,
+            feed_enabled: 0,
+            offline_rank_score: 30,
+          },
+          {
+            id: 'manual-hidden',
+            title: 'Manually Hidden Story',
+            read: true,
+            read_at: 9_000,
+            hidden: true,
+            hide_reason: 'manual_hide',
+            offline_rank_score: 40,
+          },
+          {
+            id: 'rejected-item',
+            title: 'Rejected Story',
+            read: false,
+            rejected: true,
+            offline_rank_score: 20,
+          },
+        ],
+      });
+
+      // Last recognized state wins (`is:unread is:read` -> `read`), includes pure hide_on_open reads,
+      // excludes manual_hide, and orders by read_at DESC rather than offline_rank_score
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-hide-on-open', 'read-older']);
+      expect(env.status.textContent).toBe('2 cached matches');
+
+      // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
+      env.query.value = 'is:unread,saved';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['saved-paused']);
+
+      // `-is:hidden` excludes pure hide_on_open hidden stories as well
+      env.query.value = '-is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-older', 'unread-1']);
+
+      // `is:hidden` and `is:rejected` target recovery scopes explicitly
+      env.query.value = 'is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['manual-hidden', 'read-hide-on-open']);
+
+      env.query.value = 'is:rejected';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['rejected-item']);
+
+      // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
+      for (const [invalidQuery, expectedMessage] of [
+        ['is:starred', 'Unsupported is:starred filter'],
+        ['is:unread,unknown', 'Unsupported is:unknown filter'],
+        ['is:', 'is requires a value'],
+        ['-is:saved', 'Unsupported -is:saved filter'],
+        ['NOT is:saved', 'Unsupported -is:saved filter'],
+      ] as const) {
+        env.query.value = invalidQuery;
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        expect(env.results.querySelectorAll('article').length).toBe(0);
+        expect(env.status.textContent).toBe(expectedMessage);
+      }
+    });
+
     it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
       // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
       const feedEnv = await bootOfflinePage({
@@ -1567,6 +1836,912 @@ describe('offline PWA contract', () => {
           /^offline-idempotency-\d+-[a-z0-9]+$/,
         );
       }
+    });
+
+    it('preserves keyboard focus across connection transitions while draining queued actions in FIFO order', async () => {
+      const replayedOrder: string[] = [];
+      const replayedPayloads: Array<Record<string, unknown>> = [];
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        onLine: false,
+        articles: [
+          { id: 'story-a', title: 'Alpha Systems', offline_rank_score: 20 },
+          { id: 'story-b', title: 'Beta Networks', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+            hideOnOpen?: boolean;
+          };
+          replayedOrder.push(`${body.articleId}:${body.type}`);
+          replayedPayloads.push(body);
+          return Response.json({ success: true });
+        },
+      });
+
+      const firstRead = env.results
+        .querySelectorAll('article')[0]
+        .querySelector('button[data-action="read"]') as HTMLButtonElement;
+      firstRead.focus();
+      firstRead.click();
+      await env.flush();
+
+      const secondSave = env.results
+        .querySelectorAll('article')[1]
+        .querySelector('button[data-action="save"]') as HTMLButtonElement;
+      secondSave.focus();
+      secondSave.click();
+      await env.flush();
+
+      // Seed a queued open mutation with hideOnOpen captured from the online shell
+      env.outboxStore.set('offline-mutation-open-c', {
+        id: 'offline-mutation-open-c',
+        idempotencyKey: 'story-c:shared-open-uuid',
+        scope: 'admin',
+        articleId: 'story-c',
+        type: 'open',
+        hideOnOpen: true,
+        dedupeKey: 'story-c:open',
+        sequence: 3,
+        queuedAt: Date.now(),
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      });
+
+      const activeSaveAfterQueue = env.results
+        .querySelectorAll('article')[1]
+        .querySelector('button[data-action="save"]') as HTMLButtonElement;
+      expect(env.document.activeElement).toBe(activeSaveAfterQueue);
+      expect(env.outboxStore.size).toBe(3);
+
+      // Reconnecting reveals #reconnect and replays the outbox in FIFO order WITHOUT destroying focus
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(env.reconnect.hidden).toBe(false);
+      expect(replayedOrder).toEqual([
+        'story-a:read',
+        'story-b:save',
+        'story-c:open',
+      ]);
+      expect(replayedPayloads[2]).toMatchObject({
+        articleId: 'story-c',
+        type: 'open',
+        hideOnOpen: true,
+      });
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.document.activeElement).toBe(activeSaveAfterQueue);
+      expect(env.document.getElementById('status')?.textContent).toContain(
+        '3 offline actions synced.',
+      );
+
+      // Booting /search while online with an empty outbox keeps the match count status intact
+      const idleSearchEnv = await bootOfflinePage({
+        pathname: '/search',
+        onLine: true,
+        articles: [{ id: 'story-c', title: 'Cached Search Entry' }],
+      });
+      expect(idleSearchEnv.document.getElementById('status')?.textContent).toBe(
+        '1 cached match',
+      );
+    });
+
+    it('attaches CSRF header, retries once on 403 CSRF rotation, halts FIFO on head-of-line 401, and replays after sign-in', async () => {
+      let signedIn = false;
+      const seenCalls: Array<{
+        articleId: string;
+        type: string;
+        csrfHeader: string | null;
+        idempotencyKey: string | null;
+      }> = [];
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        cookie: 'feed-me-maybe-csrf=stale-csrf-token',
+        articles: [
+          { id: 'fifo-1', title: 'First Queued', offline_rank_score: 30 },
+          { id: 'fifo-2', title: 'Second Queued', offline_rank_score: 20 },
+          { id: 'fifo-3', title: 'Third Queued', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (_input, init) => {
+          const headers = new Headers(init?.headers);
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+          };
+          const csrfHeader = headers.get('x-csrf-token');
+          seenCalls.push({
+            articleId: body.articleId,
+            type: body.type,
+            csrfHeader,
+            idempotencyKey: headers.get('X-Offline-Idempotency-Key'),
+          });
+          if (!signedIn) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          if (csrfHeader === 'stale-csrf-token') {
+            env.setCookie('feed-me-maybe-csrf=rotated-csrf-token');
+            return new Response('CSRF token mismatch', { status: 403 });
+          }
+          return Response.json({ success: true });
+        },
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      (
+        cards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      expect(env.outboxStore.size).toBe(2);
+
+      // 1. Reconnect while session is expired: head-of-line 401 halts FIFO immediately without sending fifo-2
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls.map((call) => call.articleId)).toEqual(['fifo-1']);
+      expect(seenCalls[0]?.csrfHeader).toBe('stale-csrf-token');
+      const blockedOutbox = Array.from(env.outboxStore.values()).sort(
+        (a, b) => Number(a.sequence) - Number(b.sequence),
+      );
+      expect(blockedOutbox).toMatchObject([
+        {
+          articleId: 'fifo-1',
+          type: 'read',
+          state: 'blocked',
+          blockedStatus: 401,
+        },
+        {
+          articleId: 'fifo-2',
+          type: 'save',
+          state: 'pending',
+        },
+      ]);
+      expect(env.document.getElementById('status')?.textContent).toBe(
+        'Some offline actions need attention. Reload online to review.',
+      );
+
+      // Queuing a third action while 401-blocked does not bypass head-of-line fifo-1
+      (
+        cards[2].querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      await env.flush();
+      expect(seenCalls.map((call) => call.articleId)).toEqual(['fifo-1']);
+      expect(env.outboxStore.size).toBe(3);
+
+      // 2. User signs in on another tab and returns (visibilitychange -> visible):
+      // fifo-1 encounters 403 CSRF rotation, retries once with rotated token, and fifo-1..fifo-3 drain in strict FIFO order
+      signedIn = true;
+      env.setVisibilityState('hidden');
+      env.setVisibilityState('visible');
+      await env.flush();
+      await env.flush();
+      await env.flush();
+
+      expect(
+        seenCalls.map((call) => `${call.articleId}:${call.csrfHeader}`),
+      ).toEqual([
+        'fifo-1:stale-csrf-token',
+        'fifo-1:stale-csrf-token',
+        'fifo-1:rotated-csrf-token',
+        'fifo-2:rotated-csrf-token',
+        'fifo-3:rotated-csrf-token',
+      ]);
+      expect(seenCalls[1]?.idempotencyKey).toBe(seenCalls[0]?.idempotencyKey);
+      expect(seenCalls[2]?.idempotencyKey).toBe(seenCalls[0]?.idempotencyKey);
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.document.getElementById('status')?.textContent).toContain(
+        '3 offline actions synced.',
+      );
+    });
+
+    it('enforces bounded CSRF retry, transient/auth FIFO barriers, and window-focus sign-in replay across direct and service-worker paths', async () => {
+      let signedIn = false;
+      let rejectRotatedCsrfOnce = true;
+      let failSecondTransientOnce = true;
+      const seenCalls: Array<{
+        articleId: string;
+        type: string;
+        csrfHeader: string | null;
+      }> = [];
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        cookie: 'feed-me-maybe-csrf=expired-csrf',
+        articles: [
+          { id: 'sw-1', title: 'SW Story 1', offline_rank_score: 30 },
+          { id: 'sw-2', title: 'SW Story 2', offline_rank_score: 20 },
+          { id: 'sw-3', title: 'SW Story 3', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (_input, init) => {
+          const headers = new Headers(init?.headers);
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+          };
+          const csrfHeader = headers.get('x-csrf-token');
+          seenCalls.push({
+            articleId: body.articleId,
+            type: body.type,
+            csrfHeader,
+          });
+          if (!signedIn) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          if (csrfHeader === 'expired-csrf') {
+            env.setCookie('feed-me-maybe-csrf=login-csrf-1');
+            return new Response('CSRF mismatch', { status: 403 });
+          }
+          if (csrfHeader === 'login-csrf-1' && rejectRotatedCsrfOnce) {
+            rejectRotatedCsrfOnce = false;
+            env.setCookie('feed-me-maybe-csrf=login-csrf-2');
+            return new Response('Still forbidden', { status: 403 });
+          }
+          if (body.articleId === 'sw-2' && failSecondTransientOnce) {
+            failSecondTransientOnce = false;
+            return new Response('Gateway timeout', { status: 503 });
+          }
+          return Response.json({ success: true });
+        },
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      (
+        cards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+      (
+        cards[2].querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+
+      // 1. Reconnect while session is expired: halts at head-of-line 401
+      env.fakeNavigator.onLine = true;
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+      ]);
+
+      // 2. Sign in via side-by-side desktop window (window focus event without visibilitychange):
+      // sw-1 retries rotated CSRF at most ONCE (2 requests max: expired-csrf -> 403, login-csrf-1 -> 403) and halts FIFO at 403!
+      signedIn = true;
+      env.fakeWindow.dispatch('focus');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'expired-csrf' },
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'login-csrf-1' },
+      ]);
+      expect(
+        env.outboxStore.get(Array.from(env.outboxStore.keys())[0]!),
+      ).toMatchObject({
+        articleId: 'sw-1',
+        state: 'blocked',
+        blockedStatus: 403,
+      });
+
+      // Reset blockedStatus to 401 to verify transient 503 FIFO barrier + final drain on subsequent focus
+      const firstKey = Array.from(env.outboxStore.keys())[0]!;
+      const firstMutation = env.outboxStore.get(firstKey)!;
+      env.outboxStore.set(firstKey, { ...firstMutation, blockedStatus: 401 });
+
+      env.fakeWindow.dispatch('focus');
+      await env.flush();
+      await env.flush();
+
+      // sw-1 succeeds with login-csrf-2; sw-2 hits transient 503 and halts BEFORE sw-3!
+      expect(seenCalls.slice(3)).toEqual([
+        { articleId: 'sw-1', type: 'read', csrfHeader: 'login-csrf-2' },
+        { articleId: 'sw-2', type: 'save', csrfHeader: 'login-csrf-2' },
+      ]);
+      expect(env.outboxStore.size).toBe(2);
+      expect(env.document.getElementById('status')?.textContent).toBe(
+        'Back online — retrying queued actions…',
+      );
+
+      // Re-trigger online reconnect to reset backoff timer and drain sw-2, sw-3 in FIFO order
+      env.fakeWindow.dispatch('online');
+      await env.flush();
+      await env.flush();
+
+      expect(seenCalls.slice(5)).toEqual([
+        { articleId: 'sw-2', type: 'save', csrfHeader: 'login-csrf-2' },
+        { articleId: 'sw-3', type: 'hide', csrfHeader: 'login-csrf-2' },
+      ]);
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.document.getElementById('status')?.textContent).toContain(
+        '2 offline actions synced.',
+      );
+
+      // 3. Also verify service-worker controlled offline.html unblocks 401 in FIFO order and delegates replay on window focus after sign-in
+      const swEnv = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        withServiceWorker: true,
+        articles: [
+          { id: 'ctrl-1', title: 'Controlled 1', offline_rank_score: 20 },
+          { id: 'ctrl-2', title: 'Controlled 2', offline_rank_score: 10 },
+        ],
+      });
+      const swCards = swEnv.results.querySelectorAll('article');
+      (
+        swCards[0].querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await swEnv.flush();
+      (
+        swCards[1].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await swEnv.flush();
+      expect(swEnv.registeredSyncTags).toContain('feed-me-maybe-outbox-v1');
+      expect(swEnv.swPostedMessages).toEqual([]);
+
+      swEnv.fakeNavigator.onLine = true;
+      swEnv.fakeWindow.dispatch('online');
+      await swEnv.flush();
+      expect(swEnv.swPostedMessages).toEqual([
+        { type: 'FEED_ME_MAYBE_REPLAY_OUTBOX', scope: 'admin' },
+      ]);
+
+      // Simulate SW reporting head-of-line 401 auth failure
+      const orderedKeys = Array.from(swEnv.outboxStore.entries())
+        .sort(([, a], [, b]) => Number(a.sequence) - Number(b.sequence))
+        .map(([k]) => k);
+      swEnv.outboxStore.set(orderedKeys[0]!, {
+        ...swEnv.outboxStore.get(orderedKeys[0]!)!,
+        state: 'blocked',
+        blockedStatus: 401,
+      });
+      swEnv.emitSwMessage({
+        type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
+        scope: 'admin',
+        result: {
+          state: 'blocked',
+          synced: 0,
+          retried: 0,
+          blocked: 1,
+          conflicts: 0,
+          remaining: 2,
+          nextAttemptAt: null,
+        },
+      });
+      expect(swEnv.document.getElementById('status')?.textContent).toBe(
+        'Some offline actions need attention. Reload online to review.',
+      );
+
+      // Sign in on desktop window -> focus unblocks 401 item back to pending preserving sequence order and posts replay to SW
+      swEnv.fakeWindow.dispatch('focus');
+      await swEnv.flush();
+      const unblocked = Array.from(swEnv.outboxStore.values()).sort(
+        (a, b) => Number(a.sequence) - Number(b.sequence),
+      );
+      expect(unblocked).toMatchObject([
+        { articleId: 'ctrl-1', sequence: 1, state: 'pending' },
+        { articleId: 'ctrl-2', sequence: 2, state: 'pending' },
+      ]);
+      expect(swEnv.swPostedMessages).toHaveLength(2);
+      expect(swEnv.swPostedMessages[1]).toEqual({
+        type: 'FEED_ME_MAYBE_REPLAY_OUTBOX',
+        scope: 'admin',
+      });
+    });
+
+    it('replays queued actions on reconnect with CSRF retry and refuses stale writes after logout or account switch in static/offline.js', async () => {
+      const currentCookie = 'feed-me-maybe-csrf=stale-csrf';
+      const postedTokens: Array<string | null> = [];
+      let fetchCount = 0;
+      const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+        fetchCount += 1;
+        const headers = new Headers(init?.headers);
+        postedTokens.push(headers.get('x-csrf-token'));
+        if (fetchCount === 1) {
+          env.document.cookie = 'feed-me-maybe-csrf=rotated-csrf';
+          return new Response('CSRF expired', { status: 403 });
+        }
+        return Response.json({ ok: true });
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        scope: 'alice',
+        cookie: currentCookie,
+        withServiceWorker: false,
+        fetchImpl,
+        articles: [{ id: 'alice-off-1', title: 'Alice Offline Story' }],
+      });
+
+      const saveButton = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveButton.click();
+      await env.flush();
+      expect(env.outboxStore.size).toBe(1);
+
+      // Reconnect online without active SW -> direct fallback replay retries 403 once with rotated CSRF cookie and drains outbox
+      env.setOnline(true);
+      await vi.waitFor(() => {
+        expect(env.outboxStore.size).toBe(0);
+      });
+      expect(postedTokens).toEqual(['stale-csrf', 'rotated-csrf']);
+      expect(env.status.textContent).toContain('1 offline action synced.');
+
+      // Simulate another tab logging out (clearing stores and writing active-scope = '')
+      env.setOnline(false);
+      env.articleStore.clear();
+      env.outboxStore.clear();
+      env.metaStore.clear();
+      env.metaStore.set('active-scope', { key: 'active-scope', value: '' });
+
+      // Stale click in the open 'alice' /offline tab must NOT recreate alice's outbox, articles, or meta keys!
+      const readButton = env.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      readButton.click();
+      await env.flush();
+
+      expect(env.outboxStore.size).toBe(0);
+      expect(env.articleStore.size).toBe(0);
+      expect([...env.metaStore.keys()]).toEqual(['active-scope']);
+
+      // Simulate another tab signing in as 'bob' -> reconnecting the stale 'alice' tab must NOT replay or write 'alice' metadata
+      env.metaStore.set('active-scope', { key: 'active-scope', value: 'bob' });
+      fetchImpl.mockClear();
+      env.setOnline(true);
+      await env.flush();
+
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(env.metaStore.has('outbox-last-synced:alice')).toBe(false);
+      expect(env.metaStore.get('active-scope')).toEqual({
+        key: 'active-scope',
+        value: 'bob',
+      });
+    });
+    it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
+      const catInboxEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        search: '?category=Systems&sort=newest',
+        articles: [
+          {
+            id: 'sys-older',
+            title: 'Older High Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 1000,
+            offline_rank_score: 99,
+          },
+          {
+            id: 'sys-newer',
+            title: 'Newer Low Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 5000,
+            offline_rank_score: 5,
+          },
+          {
+            id: 'sys-read',
+            title: 'Already Read',
+            feed_category: 'Systems',
+            read: true,
+            published_at: 9000,
+            offline_rank_score: 100,
+          },
+        ],
+      });
+      expect(catInboxEnv.heading.textContent).toBe('Systems inbox');
+      expect(
+        Array.from(catInboxEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sys-newer', 'sys-older']);
+
+      const feedUnreadEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-1',
+        search: '?unread=1&sort=oldest',
+        articles: [
+          {
+            id: 'f1-unread-new',
+            feed_id: 'feed-1',
+            title: 'Unread Newer',
+            read: false,
+            published_at: 4000,
+          },
+          {
+            id: 'f1-unread-old',
+            feed_id: 'feed-1',
+            title: 'Unread Older',
+            read: false,
+            published_at: 1000,
+          },
+          {
+            id: 'f1-read',
+            feed_id: 'feed-1',
+            title: 'Read Story',
+            read: true,
+            published_at: 500,
+          },
+        ],
+      });
+      expect(
+        Array.from(feedUnreadEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['f1-unread-old', 'f1-unread-new']);
+    });
+    it('prefers live briefings on /digest while serving saved historical snapshots on /digest?signature=... in static/offline.js', async () => {
+      const sharedDigests = [
+        {
+          id: 'briefing-snap-sig-old-ai',
+          updatedAt: 9_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-old-ai',
+            isHistorical: true,
+            aiEnabled: true,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            headline: 'Superseded AI Snapshot',
+            summary: 'Historical snapshot summary.',
+            topStories: [
+              { article: { id: 'snap-1', title: 'Saved Snapshot Lead' } },
+              { article: { id: 'snap-2', title: 'Saved Snapshot Second' } },
+            ],
+          },
+        },
+        {
+          id: 'briefing-7',
+          updatedAt: 5_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-live-heur',
+            isHistorical: false,
+            aiEnabled: false,
+            aiGenerated: false,
+            synthesisStatus: 'heuristic',
+            headline: 'Current Live Heuristic Briefing',
+            summary: 'Current live summary.',
+            topStories: [{ article: { id: 'live-1', title: 'Current Lead' } }],
+          },
+        },
+      ];
+
+      const liveDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '',
+        digests: sharedDigests,
+      });
+      expect(
+        liveDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Current Live Heuristic Briefing');
+      expect(liveDigestEnv.results.textContent).toContain('Current Lead');
+      expect(liveDigestEnv.results.textContent).not.toContain(
+        'Saved Snapshot Lead',
+      );
+
+      const snapshotDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?days=7&signature=sig-old-ai',
+        digests: sharedDigests,
+      });
+      expect(
+        snapshotDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Superseded AI Snapshot');
+      const renderedTitles = Array.from(
+        snapshotDigestEnv.results.querySelectorAll('li a'),
+      ).map((a) => a.textContent);
+      expect(renderedTitles).toEqual([
+        'Saved Snapshot Lead',
+        'Saved Snapshot Second',
+      ]);
+    });
+  });
+
+  describe('post-login service worker registration and immutable chunk pruning', () => {
+    it('suppresses registration on /login, unauthenticated, and synthetic offline sessions', () => {
+      expect(isServiceWorkerRegistrationAllowed(undefined, '/')).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/login')).toBe(
+        false,
+      );
+      expect(isServiceWorkerRegistrationAllowed('offline', '/')).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/')).toBe(true);
+    });
+
+    it('prunes stale build chunks and precached entries from runtime chunk cache and skips waiting only when all clients match', async () => {
+      const buildBUrls = [
+        '/_app/immutable/entry/start.buildB.js',
+        '/_app/immutable/nodes/13.buildB.js',
+      ];
+      const storedEntries = new Map<string, Request>([
+        [
+          'https://reader.example/_app/immutable/entry/start.buildB.js',
+          new Request(
+            'https://reader.example/_app/immutable/entry/start.buildB.js',
+          ),
+        ],
+        [
+          'https://reader.example/_app/immutable/nodes/13.buildA.js',
+          new Request(
+            'https://reader.example/_app/immutable/nodes/13.buildA.js',
+          ),
+        ],
+        [
+          'https://reader.example/_app/immutable/nodes/13.buildB.js',
+          new Request(
+            'https://reader.example/_app/immutable/nodes/13.buildB.js',
+          ),
+        ],
+      ]);
+      const deletedCaches: string[] = [];
+      const fakeCache = {
+        async keys() {
+          return [...storedEntries.values()];
+        },
+        async delete(request: Request) {
+          return storedEntries.delete(request.url);
+        },
+      } as unknown as Cache;
+      const fakeStorage = {
+        async keys() {
+          return storedEntries.size > 0 ? [IMMUTABLE_CHUNKS_CACHE_NAME] : [];
+        },
+        async open() {
+          return fakeCache;
+        },
+        async delete(name: string) {
+          deletedCaches.push(name);
+          storedEntries.clear();
+          return true;
+        },
+      } as unknown as CacheStorage;
+
+      const deletedCount = await pruneImmutableChunkCache({
+        cacheStorage: fakeStorage,
+        isPrecachedUrl: (url) =>
+          url.endsWith('/_app/immutable/entry/start.buildB.js'),
+        currentBuildUrls: buildBUrls,
+      });
+      expect(deletedCount).toBe(2);
+      expect([...storedEntries.keys()]).toEqual([
+        'https://reader.example/_app/immutable/nodes/13.buildB.js',
+      ]);
+      expect(deletedCaches).toEqual([]);
+
+      const verifiedClientIds = new Set<string>();
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-1',
+          reportedAssetPaths: ['/_app/immutable/entry/start.buildB.js'],
+          currentBuildUrls: buildBUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1', 'client-2'],
+        }),
+      ).toBe(false);
+      expect(
+        shouldSkipWaitingForUpgradedClients({
+          sourceClientId: 'client-2',
+          reportedAssetPaths: ['/_app/immutable/nodes/13.buildB.js'],
+          currentBuildUrls: buildBUrls,
+          verifiedClientIds,
+          openWindowClientIds: ['client-1', 'client-2'],
+        }),
+      ).toBe(true);
+
+      expect(
+        collectCurrentDocumentImmutablePaths(
+          {
+            querySelectorAll() {
+              return [
+                {
+                  getAttribute: (attr: string) =>
+                    attr === 'href'
+                      ? '/_app/immutable/assets/0.hash1.css'
+                      : null,
+                },
+              ] as unknown as NodeListOf<Element>;
+            },
+          },
+          'https://reader.example',
+          'https://reader.example/_app/immutable/chunks/pwa.hash1.js',
+        ),
+      ).toEqual([
+        '/_app/immutable/assets/0.hash1.css',
+        '/_app/immutable/chunks/pwa.hash1.js',
+      ]);
+
+      const idleCallbacks = new Map<number, () => void>();
+      let nextIdleId = 1;
+      const registerSpy = vi.fn(async () => ({
+        waiting: null,
+        installing: null,
+        update: vi.fn(async () => undefined),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }));
+      vi.stubGlobal('window', {
+        location: { origin: 'https://reader.example' },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        requestIdleCallback: vi.fn((cb: () => void) => {
+          const id = nextIdleId++;
+          idleCallbacks.set(id, cb);
+          return id;
+        }),
+        cancelIdleCallback: vi.fn((id: number) => idleCallbacks.delete(id)),
+      });
+      vi.stubGlobal('document', {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        querySelectorAll: () => [],
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('navigator', {
+        onLine: true,
+        serviceWorker: {
+          register: registerSpy,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      });
+      const cleanup = registerAuthenticatedServiceWorker({
+        enabled: true,
+        sessionId: 'sess-1',
+        pathname: '/',
+      });
+      expect(registerSpy).not.toHaveBeenCalled();
+      const [, runIdle] = [...idleCallbacks.entries()][0]!;
+      runIdle();
+      await Promise.resolve();
+      expect(registerSpy).toHaveBeenCalledWith('/service-worker.js', {
+        scope: '/',
+        type: 'classic',
+        updateViaCache: 'none',
+      });
+      cleanup();
+    });
+
+    it('returns devalue-compatible offline __data.json envelopes in src/sw.ts for stream, search, feeds, and feed detail routes with activeScope userId', async () => {
+      const { unflatten } = await import('devalue');
+      const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+      const fnStart = swSource.indexOf(
+        'function buildOfflineSvelteKitDataResponse(',
+      );
+      const fnEnd = swSource.indexOf(
+        '// Keep authenticated SSR navigations',
+        fnStart,
+      );
+      expect(fnStart).toBeGreaterThan(-1);
+      expect(fnEnd).toBeGreaterThan(fnStart);
+      const fnJs = stripTypeScriptTypes(swSource.slice(fnStart, fnEnd));
+      const buildResponse = vm.runInNewContext(
+        fnJs + '\nbuildOfflineSvelteKitDataResponse;',
+        { URL, Response },
+      ) as (url: URL, options: { scope: string }) => Response | null;
+      const buildFallback = (url: URL, scope: string) =>
+        buildResponse(url, { scope });
+
+      const inboxRes = buildFallback(
+        new URL(
+          'http://localhost/inbox/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      expect(inboxRes).not.toBeNull();
+      const inboxJson = (await inboxRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(inboxJson.nodes[0]!.data)).toMatchObject({
+        sessionId: 'offline',
+        userId: 'user-42',
+        feeds: [],
+      });
+      expect(unflatten(inboxJson.nodes[1]!.data)).toEqual({
+        category: 'Systems',
+        sort: 'newest',
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        snapshotAt: 0,
+        offlineFallback: true,
+      });
+
+      const searchRes = buildFallback(
+        new URL(
+          'http://localhost/search/__data.json?q=category%3ASystems&x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      const searchJson = (await searchRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
+        userId: 'user-42',
+      });
+      expect(searchJson.nodes[1]).toMatchObject({
+        type: 'data',
+        data: [{ savedSearches: 1 }, []],
+      });
+
+      const feedsRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/__data.json?x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      const feedsJson = (await feedsRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(feedsJson.nodes[0]).toBeNull();
+      expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
+        feeds: [],
+        userId: 'user-42',
+      });
+
+      const detailRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/feed%20alpha/__data.json?unread=1&sort=oldest',
+        ),
+        'user-42',
+      );
+      const detailJson = (await detailRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(detailJson.nodes[1]!.data)).toEqual({
+        feed: {
+          id: 'feed alpha',
+          error_count: 0,
+          enabled: true,
+          saved_count: 0,
+        },
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        hiddenContentLimit: null,
+        showHiddenContent: false,
+        unreadOnly: true,
+        sort: 'oldest',
+        snapshotAt: 0,
+        feedId: 'feed alpha',
+        proxyAvailable: false,
+      });
     });
   });
 });

@@ -2,7 +2,9 @@ import { getDb } from '#lib/server/db/index.ts';
 
 export const AI_CONFIG_REVISION_SETTING = 'ai_config_revision';
 
-function parseRevision(value: string | null | undefined): number {
+export function parseAiConfigRevision(
+  value: string | null | undefined,
+): number {
   const revision = Number(value || 0);
   return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
 }
@@ -11,7 +13,7 @@ export function getAiConfigRevision(db = getDb()): number {
   const row = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(AI_CONFIG_REVISION_SETTING) as { value: string | null } | undefined;
-  return parseRevision(row?.value);
+  return parseAiConfigRevision(row?.value);
 }
 
 /**

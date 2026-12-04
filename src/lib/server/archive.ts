@@ -1310,7 +1310,7 @@ function extractFromDocumentWithCssSelector(
   cssSelector: string,
   resolveTitle: () => string,
   originalUrl?: string,
-): { title: string; content: string } | null {
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1346,6 +1346,7 @@ function extractFromDocumentWithCssSelector(
     return {
       title: resolveTitle(),
       content,
+      selectorMatched: true,
     };
   } catch {
     return null;
@@ -1383,7 +1384,7 @@ export function extractWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   removeSelector?: string | null,
-): { title: string; content: string } | null {
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;

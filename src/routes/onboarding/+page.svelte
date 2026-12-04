@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { tick } from 'svelte';
   import { fly } from 'svelte/transition';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
@@ -276,6 +277,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ key: 'setup_complete', value: 'true' }),
       });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!response.ok) throw new Error('Setup could not be saved');
       navigated = true;
       await goto(destination, { refreshAll: true });

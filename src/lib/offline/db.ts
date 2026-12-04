@@ -82,19 +82,38 @@ function createStores(database: IDBDatabase): void {
 }
 
 export function openOfflineDatabase(): Promise<IDBDatabase | null> {
-  const factory = getIndexedDbFactory();
-  if (!factory) return Promise.resolve(null);
   if (databasePromise) return databasePromise;
 
-  databasePromise = new Promise((resolve, reject) => {
-    const request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+  let factory: IDBFactory | null;
+  try {
+    factory = getIndexedDbFactory();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if (!factory) return Promise.resolve(null);
+
+  databasePromise = new Promise<IDBDatabase | null>((resolve, reject) => {
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+    } catch (error) {
+      databasePromise = null;
+      reject(error);
+      return;
+    }
 
     request.onupgradeneeded = () => {
       createStores(request.result);
     };
     request.onsuccess = () => {
       const database = request.result;
-      database.onversionchange = () => database.close();
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = null;
+      };
+      database.onclose = () => {
+        databasePromise = null;
+      };
       resolve(database);
     };
     request.onerror = () => {
@@ -105,6 +124,9 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
       // A stale tab can hold an older connection open. The existing connection
       // will close on versionchange; keep the request alive until then.
     };
+  }).catch((error) => {
+    databasePromise = null;
+    throw error;
   });
 
   return databasePromise;
@@ -121,6 +143,10 @@ export function normalizeOfflineScope(scope: string): string {
     throw new Error('Offline account scope is too long');
   }
   return normalized;
+}
+
+export function serverStateWatermarkKey(scope: string): string {
+  return `server-state-at:${normalizeOfflineScope(scope)}`;
 }
 
 export async function getMetaValue(
@@ -152,14 +178,32 @@ export async function putMetaValue(
 export async function clearOfflineStores(): Promise<void> {
   const database = await openOfflineDatabase();
   if (!database) return;
-  const transaction = database.transaction(
-    [...OFFLINE_STORE_NAMES],
-    'readwrite',
-  );
-  for (const storeName of OFFLINE_STORE_NAMES) {
-    transaction.objectStore(storeName).clear();
+  try {
+    const transaction = database.transaction(
+      [...OFFLINE_STORE_NAMES],
+      'readwrite',
+    );
+    for (const storeName of OFFLINE_STORE_NAMES) {
+      transaction.objectStore(storeName).clear();
+    }
+    await transactionComplete(transaction);
+  } catch (error) {
+    await Promise.allSettled(
+      OFFLINE_STORE_NAMES.map(async (storeName) => {
+        if (!database.objectStoreNames.contains(storeName)) return;
+        const tx = database.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).clear();
+        await transactionComplete(tx);
+      }),
+    );
+    databasePromise = null;
+    try {
+      database.close();
+    } catch {
+      // Ignore close errors on broken database handles.
+    }
+    throw error;
   }
-  await transactionComplete(transaction);
 }
 
 export async function getAllRecords<T extends OfflineDbRecord>(
@@ -167,12 +211,19 @@ export async function getAllRecords<T extends OfflineDbRecord>(
 ): Promise<T[]> {
   const database = await openOfflineDatabase();
   if (!database) return [];
-  const transaction = database.transaction(storeName, 'readonly');
-  const result = await requestResult<T[]>(
-    transaction.objectStore(storeName).getAll(),
-  );
-  await transactionComplete(transaction);
-  return result;
+  try {
+    const transaction = database.transaction(storeName, 'readonly');
+    const result = await requestResult<T[]>(
+      transaction.objectStore(storeName).getAll(),
+    );
+    await transactionComplete(transaction);
+    return result;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'InvalidStateError') {
+      databasePromise = null;
+    }
+    throw error;
+  }
 }
 
 export async function putRecords(

@@ -591,6 +591,110 @@ describe('interaction side effects', () => {
     }
   });
 
+  it('clears pure hide_on_open state when marked unread while preserving manual, model, rejected, and cleared hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState } = await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-unread-restore',
+      'https://example.com/unread-restore.xml',
+      'Unread Restore Feed',
+      now,
+      now,
+    );
+
+    const insert = db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    insert.run(
+      'art-pure-open',
+      'feed-unread-restore',
+      'https://example.com/pure-open',
+      'Pure Open Story',
+      now,
+      now,
+      now,
+    );
+    recordInteraction('art-pure-open', 'open');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('art-pure-open'),
+    ).toEqual({ read: 1, hidden: 1 });
+
+    recordInteraction('art-pure-open', 'unread');
+    expect(
+      db
+        .prepare(
+          'SELECT read, read_at, hidden, hidden_at FROM articles WHERE id = ?',
+        )
+        .get('art-pure-open'),
+    ).toEqual({ read: 0, read_at: null, hidden: 0, hidden_at: null });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = ? AND interaction_type = 'hide' AND COALESCE(json_extract(metadata, '$.undone_at'), 0) = 0",
+        )
+        .get('art-pure-open'),
+    ).toEqual({ count: 0 });
+
+    // Opened then manually hidden stays hidden = 1 on unread
+    insert.run(
+      'art-open-manual',
+      'feed-unread-restore',
+      'https://example.com/open-manual',
+      'Open Manual Story',
+      now,
+      now,
+      now,
+    );
+    recordInteraction('art-open-manual', 'open');
+    applyArticleState({ articleIds: ['art-open-manual'], action: 'hide' });
+    recordInteraction('art-open-manual', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('art-open-manual'),
+    ).toEqual({ read: 0, hidden: 1 });
+
+    // Preference-model auto-hide stays hidden = 1 on unread
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, read, hidden, hidden_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'art-model-hide',
+      'feed-unread-restore',
+      'https://example.com/model-hide',
+      'Model Hide Story',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-model-unread-check',
+      'art-model-hide',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    recordInteraction('art-model-hide', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('art-model-hide'),
+    ).toEqual({ read: 0, hidden: 1 });
+  });
+
   it('gates app-mode extraction on persisted body_origin, protects saved bodies, and retries when crawl settings changed', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');

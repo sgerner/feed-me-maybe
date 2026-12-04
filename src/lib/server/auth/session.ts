@@ -94,17 +94,24 @@ export interface Session {
   renewed?: boolean;
 }
 
-export function createSession(nowMs = Date.now()): Session {
+export function createSession(nowMs = Date.now(), userId = 'admin'): Session {
   const db = getDb();
   const id = crypto.randomUUID();
   const now = new Date(nowMs);
   const expiresAt = new Date(nowMs + SESSION_MAX_AGE_MS);
+  const effectiveUserId = userId.trim() || 'admin';
 
   db.prepare(
     'INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
-  ).run(id, 'admin', now.getTime(), expiresAt.getTime());
+  ).run(id, effectiveUserId, now.getTime(), expiresAt.getTime());
 
-  return { id, userId: 'admin', createdAt: now, expiresAt, renewed: false };
+  return {
+    id,
+    userId: effectiveUserId,
+    createdAt: now,
+    expiresAt,
+    renewed: false,
+  };
 }
 
 export function validateSession(
