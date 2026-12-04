@@ -66,6 +66,7 @@ const memory = vi.hoisted(() => {
 
 vi.mock('#lib/offline/db.ts', () => memory);
 vi.mock('../../../lib/offline/db', () => memory);
+import { GET } from './+server';
 
 describe('/api/offline/articles', () => {
   let testDb: TestDbHandle;
@@ -86,116 +87,154 @@ describe('/api/offline/articles', () => {
     testDb.cleanup();
   });
 
-  it('returns body_origin on GET and reconciles targeted article bodies + crawl_status on POST (#160)', async () => {
-    const { GET, POST } = await import('./+server');
+  it('includes categories, feed_category, feed_enabled, rejected, and authoritative hide_on_open metadata in offline snapshots', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
     const db = getDb();
     const now = Date.now();
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, site_url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
     ).run(
-      'feed-offline-sync',
-      'https://offline-sync.example/rss',
-      'Offline Sync Feed',
+      'feed-1',
+      'https://example.com/rss.xml',
+      'https://example.com',
+      'Example Engineering',
+      'Systems',
       now,
       now,
     );
 
     db.prepare(
       `INSERT INTO articles (
-         id, feed_id, url, title, summary, content, body_origin, image_url,
-         read, saved, fetched_at, created_at, updated_at
-       ) VALUES
-         ('art-upgraded-while-disconnected', 'feed-offline-sync', 'https://offline-sync.example/1', 'Upgraded Story', 'Teaser', '<p>Full crawled article body completed during SSE drop.</p>', 'crawled', 'https://offline-sync.example/hero.jpg', 0, 0, ?, ?, ?),
-         ('art-still-pending', 'feed-offline-sync', 'https://offline-sync.example/2', 'Pending Story', 'Teaser', '<p>Teaser</p>', 'summary', '', 0, 0, ?, ?, ?),
-         ('art-terminal-failed', 'feed-offline-sync', 'https://offline-sync.example/3', 'Failed Story', 'Teaser', '<p>Teaser</p>', 'summary', '', 1, 1, ?, ?, ?)`,
-    ).run(now, now, now, now - 1, now - 1, now - 1, now - 2, now - 2, now - 2);
+        id, feed_id, guid, url, title, author, summary, content, categories,
+        published_at, fetched_at, created_at, updated_at, read, saved, hidden, rejected, thumbs_down
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'unread-1',
+      'feed-1',
+      'guid-unread-1',
+      'https://example.com/unread-1',
+      'Unread Systems Article',
+      'Ada',
+      'Short summary',
+      '<p>Body</p>',
+      '["distributed","consensus"]',
+      now - 1000,
+      now,
+      now,
+      now,
+      0,
+      0,
+      0,
+      0,
+      0,
+    );
 
     db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
-       VALUES
-         ('j-done', 'article_crawl', 'completed', ?, '{"upgraded":true}', ?, ?),
-         ('j-pending', 'article_crawl', 'processing', ?, '{}', NULL, ?),
-         ('j-failed', 'article_crawl', 'failed', ?, '{"retryable":false}', ?, ?)`,
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, author, summary, content, categories,
+        published_at, fetched_at, created_at, updated_at, read, saved, hidden, rejected, thumbs_down
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
-      JSON.stringify({
-        articleId: 'art-upgraded-while-disconnected',
-        feedId: 'feed-offline-sync',
-      }),
+      'saved-rejected-1',
+      'feed-1',
+      'guid-saved-1',
+      'https://example.com/saved-1',
+      'Saved Bookmark With Metadata',
+      'Grace',
+      'Saved summary',
+      '<p>Saved body</p>',
+      '["compilers"]',
+      now - 2000,
       now,
       now,
-      JSON.stringify({
-        articleId: 'art-still-pending',
-        feedId: 'feed-offline-sync',
-      }),
       now,
-      JSON.stringify({
-        articleId: 'art-terminal-failed',
-        feedId: 'feed-offline-sync',
-      }),
-      now,
-      now,
+      1,
+      1,
+      1,
+      1,
+      0,
     );
 
-    const getRes = await GET({
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, author, summary, content, categories,
+        published_at, fetched_at, created_at, updated_at, read, saved, hidden, rejected, thumbs_down
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'saved-hide-on-open-1',
+      'feed-1',
+      'guid-saved-hoo-1',
+      'https://example.com/saved-hoo-1',
+      'Saved Auto-Hidden Read Story',
+      'Barbara',
+      'Opened while saved',
+      '<p>Saved opened body</p>',
+      '["systems"]',
+      now - 3000,
+      now,
+      now,
+      now,
+      0,
+      0,
+      0,
+      0,
+      0,
+    );
+    recordInteraction('saved-hide-on-open-1', 'open');
+    applyArticleState({
+      articleIds: ['saved-hide-on-open-1'],
+      action: 'save',
+    });
+
+    const response = await GET({
       locals: { sessionId: 'sess-1' },
-    } as Parameters<typeof GET>[0]);
-    expect(getRes.status).toBe(200);
-    const snapshot = (await getRes.json()) as {
-      articles: Array<{ id: string; body_origin: string }>;
-      savedArticles: Array<{ id: string; body_origin: string }>;
+    } as unknown as Parameters<typeof GET>[0]);
+
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as {
+      articles: Array<Record<string, unknown>>;
+      savedArticles: Array<Record<string, unknown>>;
+      historyArticles: Array<Record<string, unknown>>;
     };
+
+    expect(payload.articles).toHaveLength(1);
+    expect(payload.articles[0]).toMatchObject({
+      id: 'unread-1',
+      categories: '["distributed","consensus"]',
+      feed_category: 'Systems',
+      rejected: 0,
+      hide_on_open: 0,
+    });
+
+    expect(payload.savedArticles).toHaveLength(2);
     expect(
-      snapshot.articles.find(
-        (item) => item.id === 'art-upgraded-while-disconnected',
-      )?.body_origin,
-    ).toBe('crawled');
-    expect(snapshot.savedArticles[0]?.body_origin).toBe('summary');
-
-    const postRes = await POST({
-      locals: { sessionId: 'sess-1' },
-      request: new Request('http://localhost/api/offline/articles', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ids: [
-            'art-upgraded-while-disconnected',
-            'art-still-pending',
-            'art-terminal-failed',
-            'art-upgraded-while-disconnected',
-          ],
-        }),
-      }),
-    } as Parameters<typeof POST>[0]);
-    expect(postRes.status).toBe(200);
-    const reconciled = (await postRes.json()) as {
-      articles: Array<{
-        id: string;
-        content: string;
-        body_origin: string;
-        image_url: string;
-        crawl_status: string;
-      }>;
-    };
-    const byId = Object.fromEntries(
-      reconciled.articles.map((row) => [row.id, row]),
-    );
-    expect(Object.keys(byId)).toHaveLength(3);
-    expect(byId['art-upgraded-while-disconnected']).toMatchObject({
-      body_origin: 'crawled',
-      content: '<p>Full crawled article body completed during SSE drop.</p>',
-      image_url: 'https://offline-sync.example/hero.jpg',
-      crawl_status: 'idle',
+      payload.savedArticles.find((item) => item.id === 'saved-rejected-1'),
+    ).toMatchObject({
+      id: 'saved-rejected-1',
+      categories: '["compilers"]',
+      feed_category: 'Systems',
+      rejected: 1,
+      hide_on_open: 0,
     });
-    expect(byId['art-still-pending']).toMatchObject({
-      body_origin: 'summary',
-      crawl_status: 'pending',
+    expect(
+      payload.savedArticles.find((item) => item.id === 'saved-hide-on-open-1'),
+    ).toMatchObject({
+      id: 'saved-hide-on-open-1',
+      read: 1,
+      saved: 1,
+      hidden: 1,
+      hide_on_open: 1,
     });
-    expect(byId['art-terminal-failed']).toMatchObject({
-      body_origin: 'summary',
-      crawl_status: 'failed',
-    });
+    expect(payload.historyArticles.map((item) => item.id)).toEqual([
+      'saved-hide-on-open-1',
+    ]);
   });
 
   it('rejects unauthenticated requests with 401', async () => {
@@ -1464,5 +1503,116 @@ describe('/api/offline/articles', () => {
     expect(body.recoveryArticles[99]?.id).toBe('lg-act-0100');
     // Oversized >30KB body is omitted cleanly while normal bodies are included
     expect(body.articles.find((a) => a.id === 'lg-u-0001')?.content).toBeNull();
+  });
+  it('returns body_origin on GET and reconciles targeted article bodies + crawl_status on POST (#160)', async () => {
+    const { GET, POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-offline-sync',
+      'https://offline-sync.example/rss',
+      'Offline Sync Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, image_url,
+         read, saved, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-upgraded-while-disconnected', 'feed-offline-sync', 'https://offline-sync.example/1', 'Upgraded Story', 'Teaser', '<p>Full crawled article body completed during SSE drop.</p>', 'crawled', 'https://offline-sync.example/hero.jpg', 0, 0, ?, ?, ?),
+         ('art-still-pending', 'feed-offline-sync', 'https://offline-sync.example/2', 'Pending Story', 'Teaser', '<p>Teaser</p>', 'summary', '', 0, 0, ?, ?, ?),
+         ('art-terminal-failed', 'feed-offline-sync', 'https://offline-sync.example/3', 'Failed Story', 'Teaser', '<p>Teaser</p>', 'summary', '', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now - 1, now - 1, now - 2, now - 2, now - 2);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES
+         ('j-done', 'article_crawl', 'completed', ?, '{"upgraded":true}', ?, ?),
+         ('j-pending', 'article_crawl', 'processing', ?, '{}', NULL, ?),
+         ('j-failed', 'article_crawl', 'failed', ?, '{"retryable":false}', ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-upgraded-while-disconnected',
+        feedId: 'feed-offline-sync',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-still-pending',
+        feedId: 'feed-offline-sync',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'art-terminal-failed',
+        feedId: 'feed-offline-sync',
+      }),
+      now,
+      now,
+    );
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof GET>[0]);
+    expect(getRes.status).toBe(200);
+    const snapshot = (await getRes.json()) as {
+      articles: Array<{ id: string; body_origin: string }>;
+      savedArticles: Array<{ id: string; body_origin: string }>;
+    };
+    expect(
+      snapshot.articles.find(
+        (item) => item.id === 'art-upgraded-while-disconnected',
+      )?.body_origin,
+    ).toBe('crawled');
+    expect(snapshot.savedArticles[0]?.body_origin).toBe('summary');
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'art-upgraded-while-disconnected',
+            'art-still-pending',
+            'art-terminal-failed',
+            'art-upgraded-while-disconnected',
+          ],
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(postRes.status).toBe(200);
+    const reconciled = (await postRes.json()) as {
+      articles: Array<{
+        id: string;
+        content: string;
+        body_origin: string;
+        image_url: string;
+        crawl_status: string;
+      }>;
+    };
+    const byId = Object.fromEntries(
+      reconciled.articles.map((row) => [row.id, row]),
+    );
+    expect(Object.keys(byId)).toHaveLength(3);
+    expect(byId['art-upgraded-while-disconnected']).toMatchObject({
+      body_origin: 'crawled',
+      content: '<p>Full crawled article body completed during SSE drop.</p>',
+      image_url: 'https://offline-sync.example/hero.jpg',
+      crawl_status: 'idle',
+    });
+    expect(byId['art-still-pending']).toMatchObject({
+      body_origin: 'summary',
+      crawl_status: 'pending',
+    });
+    expect(byId['art-terminal-failed']).toMatchObject({
+      body_origin: 'summary',
+      crawl_status: 'failed',
+    });
   });
 });

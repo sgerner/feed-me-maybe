@@ -457,6 +457,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const scheduleOfflineArticleBodyRefresh = () => undefined;',
         'export const enqueueOfflineMutation = async () => undefined;',
         'export const getCachedArticles = (...args) => globalThis.__asyncButtonFocusMocks.getCachedArticles(...args);',
+        'export const getCachedHistoryArticles = async () => [];',
         'export const matchesOfflineVisibility = () => true;',
         'export const reconcileCachedFeed = async () => undefined;',
         'export const reconcileCachedFeeds = async () => undefined;',
