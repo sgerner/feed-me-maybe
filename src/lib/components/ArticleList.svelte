@@ -69,6 +69,8 @@
     hasSelectedText,
     isBrokenThumbnailElement,
     resolveCardBodyClickAction,
+    resolveCardLinkClickAction,
+    openUrlInBackgroundTab,
     resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
@@ -469,10 +471,31 @@
 
   async function openArticle(
     article: Article,
-    options: { forceTab?: boolean } = {},
+    options: {
+      forceTab?: boolean;
+      forceReader?: boolean;
+      nativeTab?: boolean;
+      backgroundTab?: boolean;
+    } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
     const canRecordOpen = canRecordArticleOpen(article);
+    const backgroundHref = options.backgroundTab
+      ? resolveArticlePrimaryExternalUrl(article)
+      : null;
+    if (options.backgroundTab && !backgroundHref) return;
+    if (
+      options.nativeTab &&
+      (navigator.onLine === false || article.local_only)
+    ) {
+      if (canRecordOpen && !article.local_only && !article.read) {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: article.id,
+          type: 'read',
+        }).catch(() => undefined);
+      }
+      return;
+    }
     if (navigator.onLine === false || (!forceTab && article.local_only)) {
       if (openCachedArticle) {
         const nextReadArticle =
@@ -521,7 +544,11 @@
     // Determine mode: feed override or global default
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
-    const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
+    const mode = options.forceReader
+      ? 'app'
+      : forceTab
+        ? 'tab'
+        : article.feed_open_mode || globalMode;
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -535,11 +562,15 @@
     };
 
     if (mode === 'tab') {
-      window.open(
-        articleExternalHref(article),
-        '_blank',
-        'noopener,noreferrer',
-      );
+      if (backgroundHref) {
+        openUrlInBackgroundTab(backgroundHref);
+      } else if (!options.nativeTab) {
+        window.open(
+          articleExternalHref(article),
+          '_blank',
+          'noopener,noreferrer',
+        );
+      }
       openingTimeout = setTimeout(() => {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -1423,6 +1454,11 @@
       void openArticle(focusedArticle);
       return true;
     }
+    if (e.key === 'b') {
+      e.preventDefault();
+      void openArticle(focusedArticle, { forceTab: true, backgroundTab: true });
+      return true;
+    }
     if (e.key === 'v') {
       e.preventDefault();
       void openArticle(focusedArticle, { forceTab: true });
@@ -1543,37 +1579,21 @@
   }
 
   function handleArticleLinkClick(event: MouseEvent, article: Article): void {
-    if (
-      event.detail > 0 &&
-      typeof window !== 'undefined' &&
-      hasSelectedText(window.getSelection?.())
-    ) {
+    const result = resolveCardLinkClickAction(event, {
+      selection: window.getSelection?.() ?? null,
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
+    if (result.action === 'prevent-default') event.preventDefault();
+    if (result.action === 'allow-new-tab') {
+      if (result.writeQueue) writeReaderQueue();
+      if (result.recordExternalOpen)
+        void openArticle(article, { forceTab: true, nativeTab: true });
+    }
+    if (result.action === 'open-article') {
       event.preventDefault();
-      return;
+      void openArticle(article);
     }
-
-    // Keep modified clicks and the context menu fully native so users can
-    // still open an article in another tab or copy its link.
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      if (articleMode(article) !== 'tab') {
-        writeReaderQueue();
-      }
-      return;
-    }
-
-    if (Date.now() - lastSwipeTime < 300) {
-      event.preventDefault();
-      return;
-    }
-
-    event.preventDefault();
-    void openArticle(article);
   }
 
   function handleCardBodyActivation(event: MouseEvent, article: Article): void {
@@ -1596,6 +1616,8 @@
         writeReaderQueue();
       }
       window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      if (resolution.recordExternalOpen)
+        void openArticle(article, { forceTab: true, nativeTab: true });
       return;
     }
 
@@ -3021,12 +3043,8 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onauxclick={(e) => {
-                  if (e.button === 1 && articleMode(article) !== 'tab') {
-                    writeReaderQueue();
-                  }
-                }}
                 onclick={(e) => handleArticleLinkClick(e, article)}
+                onauxclick={(e) => handleArticleLinkClick(e, article)}
               >
                 {#if article.title_highlight}
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -3389,6 +3407,33 @@
                       ? `max-height: ${overflowMaxHeight}px; `
                       : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
+                    {#if articleMode(article) === 'tab'}
+                      <a
+                        class="article-menu-item"
+                        href={buildReaderArticleHref(article.id, {
+                          mode: 'app',
+                          from: currentStreamOrigin(),
+                        })}
+                        onclick={(event) => {
+                          if (event.altKey) return;
+                          if (
+                            event.ctrlKey ||
+                            event.metaKey ||
+                            event.shiftKey
+                          ) {
+                            writeReaderQueue();
+                            return;
+                          }
+                          event.preventDefault();
+                          closeDisclosureMenu(event.currentTarget);
+                          void openArticle(article, { forceReader: true });
+                        }}
+                        onauxclick={(event) => {
+                          if (event.button === 1 && !event.altKey)
+                            writeReaderQueue();
+                        }}>Open in reader</a
+                      >
+                    {/if}
                     {#if cardActions.canRestore}
                       <button
                         type="button"
