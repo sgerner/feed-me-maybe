@@ -1754,6 +1754,123 @@ describe(
         status: 'healthy',
         activeJob: null,
       });
+
+      // ---------------------------------------------------------------------------
+      // Phase 5: Terminal article_crawl failure fallback handoff to AI + SystemOne
+      // ranking, plus active crawl-lease pause/deletion guards
+      // ---------------------------------------------------------------------------
+      rankingCalls.length = 0;
+      const fallbackNow = precNow + 50_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('crawl-fallback-active', 'https://crawl-fb.example/rss.xml', 'Crawl Fallback Active', 1, 1, ?, ?),
+                ('crawl-fallback-paused', 'https://crawl-paused.example/rss.xml', 'Crawl Fallback Paused', 1, 1, ?, ?)`,
+      ).run(fallbackNow, fallbackNow, fallbackNow, fallbackNow);
+
+      staticFeeds.set('https://crawl-fb.example/rss.xml', () =>
+        rssXml('Crawl Fallback Active', [
+          {
+            guid: 'fb-art-1',
+            url: 'https://crawl-fb.example/404-story',
+            title: 'Terminal Crawl Fallback Story',
+            desc: 'Substantial RSS summary used when publisher crawl 404s permanently.',
+          },
+        ]),
+      );
+      staticFeeds.set('https://crawl-paused.example/rss.xml', () =>
+        rssXml('Crawl Fallback Paused', [
+          {
+            guid: 'fb-paused-1',
+            url: 'https://crawl-paused.example/404-paused',
+            title: 'Paused Mid-Crawl Story',
+            desc: 'Substantial RSS summary that must not trigger AI or ranking after pause.',
+          },
+        ]),
+      );
+
+      let markPausedCrawlStarted!: () => void;
+      const pausedCrawlStarted = new Promise<void>((resolve) => {
+        markPausedCrawlStarted = resolve;
+      });
+      let releasePausedCrawl!: () => void;
+      const pausedCrawlGate = new Promise<void>((resolve) => {
+        releasePausedCrawl = resolve;
+      });
+
+      vi.spyOn(archiveMod, 'fetchPublisherArticle').mockImplementation(
+        async (url) => {
+          if (url === 'https://crawl-fb.example/404-story') {
+            return null;
+          }
+          if (url === 'https://crawl-paused.example/404-paused') {
+            markPausedCrawlStarted();
+            await pausedCrawlGate;
+            return null;
+          }
+          return {
+            title: 'Extracted Publisher Story',
+            content: `<p>EXTRACTED_FULL_BODY from ${url} with detailed systems engineering benchmarks.</p>`,
+            imageUrl: undefined,
+          };
+        },
+      );
+
+      enqueueFeedFetch('crawl-fallback-active', {
+        force: true,
+        now: fallbackNow,
+      });
+      enqueueFeedFetch('crawl-fallback-paused', {
+        force: true,
+        now: fallbackNow + 1,
+      });
+
+      const fallbackWorker = runDueJobs({ now: fallbackNow + 5, maxJobs: 16 });
+      await pausedCrawlStarted;
+
+      // Pause crawl-fallback-paused while its article_crawl lease is actively 'processing'
+      const pauseCrawlRes = await patchFeed({
+        params: { id: 'crawl-fallback-paused' },
+        request: new Request(
+          'http://localhost/api/feeds/crawl-fallback-paused',
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false }),
+          },
+        ),
+        locals: { sessionId: 'sess-1' },
+      } as Parameters<typeof patchFeed>[0]);
+      expect(pauseCrawlRes.status).toBe(200);
+
+      releasePausedCrawl();
+      await fallbackWorker;
+      for (let step = 0; step < 3; step++) {
+        await runDueJobs({
+          now: fallbackNow + 50 + step * 10,
+          maxJobs: 16,
+        });
+      }
+
+      // Active feed's article failed crawl terminally (null -> permanent), fell back to RSS summary AI + Jev ranking!
+      expect(rankingCalls).toContainEqual(
+        expect.objectContaining({
+          endpoint: 'https://api.typesafe.ai/v1/systemone',
+          title: 'Terminal Crawl Fallback Story',
+          summary: 'AI summary for Terminal Crawl Fallback Story',
+        }),
+      );
+      expect(
+        rankingCalls.some((call) => call.title === 'Paused Mid-Crawl Story'),
+      ).toBe(false);
+      // Paused feed's terminal crawl failure did NOT leak AI or ranking jobs!
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'processing') AND json_extract(payload, '$.feedId') = 'crawl-fallback-paused'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
     });
   },
 );

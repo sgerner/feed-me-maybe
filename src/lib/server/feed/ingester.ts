@@ -568,7 +568,16 @@ export async function ingestFeed(
             'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
           ).run('error', errorMessage, completedAt, logId);
           db.prepare(
-            "UPDATE feeds SET last_fetch_status = 'error', last_fetch_at = ?, last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+            `UPDATE feeds
+             SET last_fetch_status = 'error',
+                 last_fetch_at = ?,
+                 last_error = ?,
+                 error_count = CASE
+                   WHEN ? = 1 THEN COALESCE(error_count, 0) + 1
+                   ELSE MAX(COALESCE(error_count, 0), 1)
+                 END,
+                 updated_at = ?
+             WHERE id = ?`,
           ).run(
             completedAt,
             errorMessage,
@@ -643,7 +652,16 @@ export async function ingestFeed(
           'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
         ).run('error', errorMessage, completedAt, logId);
         db.prepare(
-          "UPDATE feeds SET last_fetch_status = 'error', last_fetch_at = ?, last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+          `UPDATE feeds
+           SET last_fetch_status = 'error',
+               last_fetch_at = ?,
+               last_error = ?,
+               error_count = CASE
+                 WHEN ? = 1 THEN COALESCE(error_count, 0) + 1
+                 ELSE MAX(COALESCE(error_count, 0), 1)
+               END,
+               updated_at = ?
+           WHERE id = ?`,
         ).run(
           completedAt,
           errorMessage,

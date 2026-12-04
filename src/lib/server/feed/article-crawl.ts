@@ -46,6 +46,8 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      retryAt?: number;
     };
 
 export type ArticleCrawlRow = {
