@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { sqlArticleNeedsEligibleCrawl } from '#lib/server/feed/body-origin.ts';
 import {
   getPreferenceFeatureKeysForArticles,
   updateHeuristicScore,
@@ -170,34 +171,7 @@ function getFeedbackTargets(
              AND CASE WHEN json_valid(crawl.payload) = 1
                       THEN json_extract(crawl.payload, '$.articleId') END = +a.id
          )
-         AND NOT (
-           COALESCE(f.fetch_full_text, 0) = 1
-           AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
-           AND (
-             length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
-             OR (
-               length(strip_html(COALESCE(a.summary, ''))) = 0
-               AND length(strip_html(COALESCE(a.content, ''))) < 400
-             )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM jobs crawl_done
-             WHERE crawl_done.type = 'article_crawl'
-               AND CASE WHEN json_valid(crawl_done.payload) = 1
-                        THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
-               AND (
-                 crawl_done.status = 'failed'
-                 OR (
-                   crawl_done.status = 'completed'
-                   AND COALESCE(
-                     CASE WHEN json_valid(crawl_done.result) = 1
-                          THEN json_extract(crawl_done.result, '$.status') END,
-                     ''
-                   ) != 'skipped'
-                 )
-               )
-           )
-         )
+         AND NOT ${sqlArticleNeedsEligibleCrawl('a', 'f')}
          AND (? = 0 OR (
            NOT EXISTS (
              SELECT 1 FROM jobs ai
@@ -241,7 +215,7 @@ function getFeedbackTargets(
                  SELECT 1 FROM article_ai_metadata am_done
                  WHERE am_done.article_id = a.id
                    AND (
-                     (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                     (am_done.analysis_status IN ('ready', 'completed') AND am_done.processed_at IS NOT NULL)
                      OR am_done.analysis_status IN ('failed', 'skipped')
                    )
                )
@@ -797,34 +771,7 @@ export async function flushRankingRefreshQueue(
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
                )
-               AND NOT (
-                 COALESCE(f.fetch_full_text, 0) = 1
-                 AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
-                 AND (
-                   length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
-                   OR (
-                     length(strip_html(COALESCE(a.summary, ''))) = 0
-                     AND length(strip_html(COALESCE(a.content, ''))) < 400
-                   )
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM jobs crawl_done
-                   WHERE crawl_done.type = 'article_crawl'
-                     AND CASE WHEN json_valid(crawl_done.payload) = 1
-                              THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
-                     AND (
-                       crawl_done.status = 'failed'
-                       OR (
-                         crawl_done.status = 'completed'
-                         AND COALESCE(
-                           CASE WHEN json_valid(crawl_done.result) = 1
-                                THEN json_extract(crawl_done.result, '$.status') END,
-                           ''
-                         ) != 'skipped'
-                       )
-                     )
-                 )
-               )
+               AND NOT ${sqlArticleNeedsEligibleCrawl('a', 'f')}
                AND (? = 0 OR (
                  NOT EXISTS (
                    SELECT 1 FROM jobs ai
@@ -843,7 +790,7 @@ export async function flushRankingRefreshQueue(
                      SELECT 1 FROM article_ai_metadata am_done
                      WHERE am_done.article_id = a.id
                        AND (
-                         (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                         (am_done.analysis_status IN ('ready', 'completed') AND am_done.processed_at IS NOT NULL)
                          OR am_done.analysis_status IN ('failed', 'skipped')
                        )
                    )
