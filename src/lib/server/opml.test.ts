@@ -1203,6 +1203,61 @@ describe('parseOpml', () => {
     ).toEqual({ category: '' });
   });
 
+  it('surfaces warnings when active OPML outlines have invalid CSS selectors and backfills unread stubs when OPML enables full text (#166)', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('existing-opml-stub-feed', 'https://opml-backfill.example/rss', 'OPML Backfill', 1, 0, '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('opml-unread-stub', 'existing-opml-stub-feed', 'https://opml-backfill.example/1', 'Unread Stub', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="OPML Backfill" xmlUrl="https://opml-backfill.example/rss" fmmFetchFullText="true" fmmCssSelector="article .entry-content" />
+    <outline text="Broken Selector Feed" xmlUrl="https://broken-selector.example/rss" crawler="true" scraper_rules="div[" />
+  </body>
+</opml>`;
+
+    const result = importOpml(xml);
+    expect(result.imported).toBe(2);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings?.[0]).toContain('Broken Selector Feed');
+
+    // Broken selector outline still imported with fetch_full_text=1 and fallback css_selector=''
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://broken-selector.example/rss'),
+    ).toEqual({ fetch_full_text: 1, css_selector: '' });
+
+    // Existing feed had its unread stub queued for full-text crawl with the imported selector
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.cssSelector') AS css_selector
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'existing-opml-stub-feed'`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'opml-unread-stub',
+        css_selector: 'article .entry-content',
+      },
+    ]);
+  });
+
   it('preserves renamed categories on flat external OPML re-imports while normalizing non-ASCII whitespace and honoring explicit category="" and full FMM ungrouped backups', () => {
     const db = getDb();
     const now = Date.now();

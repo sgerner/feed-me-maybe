@@ -27,9 +27,16 @@ import {
   getGlobalPollIntervalMins,
 } from '#lib/server/feed-management.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
+import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
   getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
 } from '#lib/server/ranking-freshness.ts';
+import { broadcast } from '#lib/server/realtime.ts';
 
 export { hasInteractiveCrawlUpgrade } from '#lib/server/ai/eligibility.ts';
 
@@ -40,10 +47,13 @@ export const JEV_PROCESS_JOB_TYPE = 'jev_process';
 
 export const DEFAULT_FEED_FETCH_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_FEED_FETCHES = 3;
-export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 2;
-const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
-export const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
-export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
+export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 3;
+export const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
+export const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 25;
+export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 25;
+export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
+export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
+export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
@@ -71,9 +81,80 @@ export type FeedFetchJobPayload = {
 export type ArticleCrawlJobPayload = {
   articleId: string;
   feedId?: string;
+  cssSelector?: string;
+  useProxy?: boolean;
   force?: boolean;
   interactive?: boolean;
 };
+
+export function getArticleCrawlBatchDelayMs(batchIndex: number): number {
+  const index = Math.max(0, Math.floor(batchIndex));
+  return (
+    Math.floor(index / MAX_CONCURRENT_ARTICLE_CRAWLS) *
+    ARTICLE_CRAWL_BATCH_STAGGER_MS
+  );
+}
+
+export function getArticleCrawlJobCooldownUntil(
+  resultRaw: string | Record<string, unknown> | null | undefined,
+  completedAt: number | null | undefined,
+): number | null {
+  const parsed =
+    typeof resultRaw === 'string'
+      ? parseJsonObject(resultRaw)
+      : resultRaw && typeof resultRaw === 'object'
+        ? resultRaw
+        : {};
+  const explicitCooldown = parseRetryAt(parsed.cooldownUntil);
+  if (explicitCooldown !== undefined) return explicitCooldown;
+  const retryAt = parseRetryAt(parsed.retryAt);
+  if (retryAt !== undefined) return retryAt;
+  if (
+    parsed.retryable === true &&
+    parsed.permanent !== true &&
+    parsed.ssrfBlocked !== true &&
+    typeof completedAt === 'number' &&
+    Number.isFinite(completedAt)
+  ) {
+    return completedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS;
+  }
+  return null;
+}
+
+export type CrawlExtractionSettings = {
+  cssSelector: string;
+  useProxy: boolean;
+};
+
+export function normalizeCrawlSettings(input: {
+  cssSelector?: string | null;
+  useProxy?: boolean | number | null;
+}): CrawlExtractionSettings {
+  return {
+    cssSelector:
+      typeof input.cssSelector === 'string' ? input.cssSelector.trim() : '',
+    useProxy: Boolean(input.useProxy),
+  };
+}
+
+export function doesCrawlPayloadMatchSettings(
+  payloadRaw: string | Record<string, unknown> | null | undefined,
+  settings: CrawlExtractionSettings,
+): boolean {
+  const payload =
+    typeof payloadRaw === 'string'
+      ? parseJsonObject(payloadRaw)
+      : payloadRaw && typeof payloadRaw === 'object'
+        ? payloadRaw
+        : {};
+  const recordedSelector =
+    typeof payload.cssSelector === 'string' ? payload.cssSelector.trim() : '';
+  const recordedUseProxy = Boolean(payload.useProxy);
+  return (
+    recordedSelector === settings.cssSelector &&
+    recordedUseProxy === settings.useProxy
+  );
+}
 
 export type AiProcessJobPayload = {
   articleId: string;
@@ -816,6 +897,7 @@ function recoverProcessingJobsInternal(
       const supersededFeeds = new Set<string>();
       const abandonedFeedStarts = new Map<string, number>();
       const exhaustedFeeds = new Map<string, number>();
+      const exhaustedCrawlArticleIds: string[] = [];
 
       for (const job of candidates) {
         const startedAt = Number(
@@ -862,6 +944,18 @@ function recoverProcessingJobsInternal(
           if (exhausted) exhaustedFeeds.set(feedId, startedAt);
         }
 
+        const crawlExhaustedFailureResult =
+          exhausted && job.type === ARTICLE_CRAWL_JOB_TYPE
+            ? {
+                ...jobResult,
+                retryable: true,
+                permanent: false,
+                cooldownUntil: Math.max(
+                  now + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+                  jobRetryAt ?? 0,
+                ),
+              }
+            : undefined;
         const disposition = settleProcessingJobOutcome(db, {
           id: job.id,
           type: job.type,
@@ -881,8 +975,16 @@ function recoverProcessingJobsInternal(
             rawJobRetryAt > maxRetryAt
               ? { ...jobResult, retryAt: jobRetryAt }
               : undefined,
+          failureResult: crawlExhaustedFailureResult,
         });
         if (disposition === 'failed') {
+          if (
+            job.type === ARTICLE_CRAWL_JOB_TYPE &&
+            typeof jobPayload.articleId === 'string' &&
+            jobPayload.articleId
+          ) {
+            exhaustedCrawlArticleIds.push(jobPayload.articleId);
+          }
           jobsFailed += 1;
         } else {
           if (disposition === 'superseded' && feedId) {
@@ -1081,11 +1183,27 @@ function recoverProcessingJobsInternal(
         jobsRequeued,
         jobsFailed,
         fetchLogsRecovered: staleFetchLogs.length,
+        exhaustedCrawlArticleIds,
       };
     })
     .immediate();
 
-  return recovered;
+  for (const articleId of recovered.exhaustedCrawlArticleIds) {
+    queueFallbackScoringAfterTerminalCrawl(articleId, { now });
+    broadcast('article_updated', {
+      articleId,
+      status: 'failed',
+      upgraded: false,
+      error: 'Article crawl interrupted before completion',
+      retryable: true,
+    });
+  }
+
+  return {
+    jobsRequeued: recovered.jobsRequeued,
+    jobsFailed: recovered.jobsFailed,
+    fetchLogsRecovered: recovered.fetchLogsRecovered,
+  };
 }
 
 /**
@@ -1358,6 +1476,202 @@ export function enqueueFeedFetch(
   );
 }
 
+export function hasBlockingArticleCrawlJob(
+  articleId: string,
+  settings: CrawlExtractionSettings,
+  db = getDb(),
+  now = Date.now(),
+): boolean {
+  const activeRows = db
+    .prepare(
+      `
+        SELECT status, payload FROM jobs
+        WHERE type = ?
+          AND status IN ('queued', 'processing')
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+      `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    payload: string | null;
+  }>;
+  if (
+    activeRows.some(
+      (row) =>
+        row.status === 'processing' ||
+        doesCrawlPayloadMatchSettings(row.payload, settings),
+    )
+  ) {
+    return true;
+  }
+
+  const latestSettled = db
+    .prepare(
+      `
+        SELECT status, payload, result, completed_at, created_at FROM jobs
+        WHERE type = ?
+          AND status IN ('completed', 'failed')
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE, articleId) as
+    | {
+        status: string;
+        payload: string | null;
+        result: string | null;
+        completed_at: number | null;
+        created_at: number;
+      }
+    | undefined;
+  if (!latestSettled) return false;
+  if (!doesCrawlPayloadMatchSettings(latestSettled.payload, settings)) {
+    return false;
+  }
+  if (latestSettled.status === 'completed') {
+    return true;
+  }
+
+  const parsedResult = parseJsonObject(latestSettled.result);
+  if (
+    parsedResult.retryable === true &&
+    parsedResult.permanent !== true &&
+    parsedResult.ssrfBlocked !== true
+  ) {
+    const cooldownUntil = getArticleCrawlJobCooldownUntil(
+      parsedResult,
+      latestSettled.completed_at ?? latestSettled.created_at,
+    );
+    return cooldownUntil === null || now < cooldownUntil;
+  }
+
+  return true;
+}
+
+export function queueFallbackScoringAfterTerminalCrawl(
+  articleId: string,
+  options: { now?: number } = {},
+): void {
+  const db = getDb();
+  const now = options.now ?? Date.now();
+  const row = db
+    .prepare(
+      `
+        SELECT a.id, a.feed_id, a.summary, a.content, a.jev_score,
+               a.read, a.saved,
+               a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+               f.enabled AS feed_enabled,
+               am.analysis_status, am.processed_at
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as
+    | {
+        id: string;
+        feed_id: string;
+        summary: string | null;
+        content: string | null;
+        jev_score: number | null;
+        read: number | null;
+        saved: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+        analysis_status: string | null;
+        processed_at: number | null;
+      }
+    | undefined;
+
+  if (
+    !row ||
+    !row.feed_enabled ||
+    row.cleared_at != null ||
+    row.hidden ||
+    row.rejected ||
+    row.thumbs_down
+  ) {
+    return;
+  }
+
+  const activeCrawl = db
+    .prepare(
+      `
+        SELECT 1 FROM jobs
+        WHERE type = ?
+          AND status IN ('queued', 'processing')
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        LIMIT 1
+      `,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
+  if (activeCrawl) return;
+
+  const activeAi = readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId);
+  if (activeAi) {
+    return;
+  }
+
+  const aiConfigured = isAiProcessingConfigured();
+  const canAnalyzeWithAi =
+    aiConfigured &&
+    (Number(row.read ?? 0) === 0 || Boolean(row.saved)) &&
+    hasArticleAnalysisText(row.summary, row.content);
+
+  if (canAnalyzeWithAi) {
+    const settledAi = db
+      .prepare(
+        `
+          SELECT 1 FROM jobs
+          WHERE type = ?
+            AND status IN ('completed', 'failed')
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+            AND (
+              status = 'failed'
+              OR COALESCE(
+                CASE WHEN json_valid(result) = 1
+                     THEN json_extract(result, '$.skipped') END,
+                0
+              ) != 1
+            )
+          LIMIT 1
+        `,
+      )
+      .get(AI_PROCESS_JOB_TYPE, articleId);
+    const alreadySettledAi =
+      row.analysis_status === 'failed' ||
+      row.analysis_status === 'skipped' ||
+      row.analysis_status === 'completed' ||
+      (row.analysis_status === 'ready' && row.processed_at != null) ||
+      Boolean(settledAi);
+    if (!alreadySettledAi) {
+      const queued = enqueueAiProcess(articleId, {
+        feedId: row.feed_id,
+        now,
+      });
+      if (queued) return;
+    }
+  }
+
+  if (row.jev_score == null) {
+    const pendingRefresh = db
+      .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
+      .get(articleId);
+    if (!pendingRefresh) {
+      enqueueJevProcess(articleId, { feedId: row.feed_id, now });
+    }
+  }
+}
+
 export function enqueueArticleCrawl(
   articleId: string,
   options: {
@@ -1366,13 +1680,19 @@ export function enqueueArticleCrawl(
     scheduledAt?: number | null;
     force?: boolean;
     interactive?: boolean;
+    allowRetryFailed?: boolean;
   } = {},
 ): JobRecord | null {
   const db = getDb();
+  const now = options.now ?? Date.now();
+  const scheduledAt = options.scheduledAt ?? now;
+  const interactive = Boolean(options.interactive);
+  const force = Boolean(options.force);
   const article = db
     .prepare(
-      `SELECT a.feed_id, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
-              f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text
+      `SELECT a.feed_id, a.read, a.saved, a.content, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+              f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text,
+              f.css_selector AS feed_css_selector, f.use_proxy AS feed_use_proxy
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE a.id = ?`,
@@ -1380,12 +1700,17 @@ export function enqueueArticleCrawl(
     .get(articleId) as
     | {
         feed_id: string;
+        read: number | null;
+        saved: number | null;
+        content: string | null;
         hidden: number | null;
         rejected: number | null;
         thumbs_down: number | null;
         cleared_at: number | null;
         feed_enabled: number | null;
         feed_fetch_full_text: number | null;
+        feed_css_selector: string | null;
+        feed_use_proxy: number | null;
       }
     | undefined;
   if (
@@ -1393,31 +1718,1070 @@ export function enqueueArticleCrawl(
     article.cleared_at != null ||
     article.rejected ||
     article.thumbs_down ||
-    (!options.force &&
-      !options.interactive &&
+    (article.saved && stripHtml(article.content || '').length > 0 && !force) ||
+    (!force &&
+      !interactive &&
       (!article.feed_enabled ||
         !article.feed_fetch_full_text ||
         article.hidden))
   ) {
     return null;
   }
+  if (article.hidden) {
+    if (!interactive || !article.read || hasExplicitHide(articleId)) {
+      return null;
+    }
+  }
 
-  return enqueueJob(
-    ARTICLE_CRAWL_JOB_TYPE,
-    {
-      articleId,
-      feedId: options.feedId ?? article.feed_id,
-      ...(options.force ? { force: true } : {}),
-      ...(options.interactive ? { interactive: true } : {}),
-    },
-    'articleId',
+  const settings = normalizeCrawlSettings({
+    cssSelector: article.feed_css_selector,
+    useProxy: article.feed_use_proxy,
+  });
+  const payload: ArticleCrawlJobPayload = {
     articleId,
-    {
-      now: options.now,
-      scheduledAt: options.scheduledAt,
-      maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-    },
+    feedId: options.feedId ?? article.feed_id,
+    cssSelector: settings.cssSelector,
+    useProxy: settings.useProxy,
+    ...(force ? { force: true } : {}),
+    ...(interactive ? { interactive: true } : {}),
+  };
+
+  return db
+    .transaction(() => {
+      const existingQueued = readActiveJobByStatus(
+        ARTICLE_CRAWL_JOB_TYPE,
+        'articleId',
+        articleId,
+        'queued',
+      );
+      if (existingQueued) {
+        const existingPayload = existingQueued.payload as Record<
+          string,
+          unknown
+        >;
+        const resetRetryState = !doesCrawlPayloadMatchSettings(
+          existingQueued.payload,
+          settings,
+        );
+        const forceAdded = Boolean(force && existingPayload.force !== true);
+        const interactiveAdded = Boolean(
+          interactive && existingPayload.interactive !== true,
+        );
+        const activeRetryBackoffFloor =
+          !resetRetryState &&
+          !options.allowRetryFailed &&
+          existingQueued.attempts > 0 &&
+          existingQueued.scheduledAt != null &&
+          existingQueued.scheduledAt > now
+            ? existingQueued.scheduledAt
+            : 0;
+        const retryFloor = resetRetryState
+          ? 0
+          : Math.max(
+              parseRetryAt(existingQueued.result.retryAt) ?? 0,
+              activeRetryBackoffFloor,
+            );
+        const desiredSchedule =
+          interactive || force
+            ? Math.min(existingQueued.scheduledAt ?? now, now)
+            : Math.min(existingQueued.scheduledAt ?? scheduledAt, scheduledAt);
+        const targetSchedule = Math.max(desiredSchedule, retryFloor);
+        if (
+          resetRetryState ||
+          forceAdded ||
+          interactiveAdded ||
+          targetSchedule !== existingQueued.scheduledAt
+        ) {
+          const mergedPayload: ArticleCrawlJobPayload = {
+            ...payload,
+            ...(existingPayload.force === true || force ? { force: true } : {}),
+            ...(existingPayload.interactive === true || interactive
+              ? { interactive: true }
+              : {}),
+          };
+          db.prepare(
+            `
+              UPDATE jobs
+              SET payload = ?,
+                  attempts = CASE WHEN ? = 1 THEN 0 ELSE attempts END,
+                  scheduled_at = ?,
+                  error_message = CASE WHEN ? = 1 THEN '' ELSE error_message END,
+                  result = CASE WHEN ? = 1 THEN '{}' ELSE result END
+              WHERE id = ? AND status = 'queued'
+            `,
+          ).run(
+            JSON.stringify(mergedPayload),
+            resetRetryState ? 1 : 0,
+            targetSchedule,
+            resetRetryState ? 1 : 0,
+            resetRetryState ? 1 : 0,
+            existingQueued.id,
+          );
+          return readJob(existingQueued.id) || existingQueued;
+        }
+        return existingQueued;
+      }
+
+      const existingProcessing = readActiveJobByStatus(
+        ARTICLE_CRAWL_JOB_TYPE,
+        'articleId',
+        articleId,
+        'processing',
+      );
+      if (
+        existingProcessing &&
+        doesCrawlPayloadMatchSettings(existingProcessing.payload, settings) &&
+        !force
+      ) {
+        return existingProcessing;
+      }
+
+      const settledRows = db
+        .prepare(
+          `
+            SELECT id, status, payload, result FROM jobs
+            WHERE type = ?
+              AND status IN ('completed', 'failed')
+              AND CASE WHEN json_valid(payload) = 1
+                       THEN json_extract(payload, '$.articleId') END = ?
+            ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+          `,
+        )
+        .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+        id: string;
+        status: string;
+        payload: string | null;
+        result: string | null;
+      }>;
+
+      if (settledRows.length > 0 && !existingProcessing) {
+        const [reusable, ...staleDuplicates] = settledRows;
+        if (staleDuplicates.length > 0) {
+          const dupIds = JSON.stringify(staleDuplicates.map((row) => row.id));
+          db.prepare(
+            `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed', 'failed')`,
+          ).run(dupIds);
+        }
+        const reusableResult = parseJsonObject(reusable.result);
+        const preserveRetryFloor =
+          !options.allowRetryFailed &&
+          !force &&
+          doesCrawlPayloadMatchSettings(reusable.payload, settings);
+        const settledRetryFloor = preserveRetryFloor
+          ? (parseRetryAt(reusableResult.retryAt) ?? 0)
+          : 0;
+        const effectiveScheduledAt = Math.max(scheduledAt, settledRetryFloor);
+        const nextResult =
+          settledRetryFloor > now
+            ? JSON.stringify({ retryAt: settledRetryFloor })
+            : '{}';
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'queued',
+                payload = ?,
+                result = ?,
+                error_message = '',
+                attempts = 0,
+                max_attempts = ?,
+                scheduled_at = ?,
+                started_at = NULL,
+                completed_at = NULL,
+                created_at = ?
+            WHERE id = ? AND status IN ('completed', 'failed')
+          `,
+        ).run(
+          JSON.stringify(payload),
+          nextResult,
+          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+          effectiveScheduledAt,
+          now,
+          reusable.id,
+        );
+        const reused = readJob(reusable.id);
+        if (reused) return reused;
+      }
+
+      const id = crypto.randomUUID();
+      db.prepare(
+        `
+          INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, created_at
+          ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+        `,
+      ).run(
+        id,
+        ARTICLE_CRAWL_JOB_TYPE,
+        JSON.stringify(payload),
+        DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+        scheduledAt,
+        now,
+      );
+      return readJob(id) as JobRecord;
+    })
+    .immediate();
+}
+
+export function stampLegacyCrawlJobSettingsForFeed(
+  feedId: string,
+  previousSettings: {
+    cssSelector?: string | null;
+    useProxy?: boolean | number | null;
+  },
+  db = getDb(),
+): number {
+  if (!feedId) return 0;
+  const normalized = normalizeCrawlSettings(previousSettings);
+  const result = db
+    .prepare(
+      `
+        UPDATE jobs
+        SET payload = json_set(
+          payload,
+          '$.cssSelector',
+          CASE
+            WHEN json_type(payload, '$.cssSelector') IS NULL THEN ?
+            ELSE json_extract(payload, '$.cssSelector')
+          END,
+          '$.useProxy',
+          CASE
+            WHEN json_type(payload, '$.useProxy') IS NULL
+            THEN CASE WHEN ? = 1 THEN json('true') ELSE json('false') END
+            ELSE json_extract(payload, '$.useProxy')
+          END
+        )
+        WHERE type = ?
+          AND json_valid(payload) = 1
+          AND (
+            json_type(payload, '$.cssSelector') IS NULL
+            OR json_type(payload, '$.useProxy') IS NULL
+          )
+          AND (
+            json_extract(payload, '$.feedId') = ?
+            OR EXISTS (
+              SELECT 1 FROM articles a
+              WHERE a.id = json_extract(jobs.payload, '$.articleId')
+                AND a.feed_id = ?
+            )
+          )
+      `,
+    )
+    .run(
+      normalized.cssSelector,
+      normalized.useProxy ? 1 : 0,
+      ARTICLE_CRAWL_JOB_TYPE,
+      feedId,
+      feedId,
+    );
+  return result.changes;
+}
+
+export function enqueueUnreadStubCrawlsForFeed(
+  feedId: string,
+  options: {
+    now?: number;
+    limit?: number;
+    force?: boolean;
+    clearTombstones?: boolean;
+    reextractCrawledWithSelector?: boolean;
+  } = {},
+): number {
+  const db = getDb();
+  const now = options.now ?? Date.now();
+  const maxNewCrawls = Math.max(
+    1,
+    Math.floor(options.limit ?? MAX_MANUAL_CRAWL_RETRY_BATCH),
   );
+  const feed = db
+    .prepare(
+      `SELECT id, enabled, fetch_full_text, css_selector, use_proxy
+       FROM feeds
+       WHERE id = ?`,
+    )
+    .get(feedId) as
+    | {
+        id: string;
+        enabled: number | null;
+        fetch_full_text: number | null;
+        css_selector: string | null;
+        use_proxy: number | null;
+      }
+    | undefined;
+  if (!feed || !feed.enabled || !feed.fetch_full_text) {
+    return 0;
+  }
+
+  const settings = normalizeCrawlSettings({
+    cssSelector: feed.css_selector,
+    useProxy: feed.use_proxy,
+  });
+
+  const txResult = db
+    .transaction(() => {
+      let queuedOrUpdated = 0;
+      const cancelledArticleIds: string[] = [];
+
+      if (options.clearTombstones) {
+        db.prepare(
+          `
+            DELETE FROM jobs
+            WHERE type = ?
+              AND status IN ('completed', 'failed')
+              AND json_valid(payload) = 1
+              AND (
+                json_extract(payload, '$.feedId') = ?
+                OR EXISTS (
+                  SELECT 1 FROM articles a
+                  WHERE a.id = json_extract(jobs.payload, '$.articleId')
+                    AND a.feed_id = ?
+                )
+              )
+              AND NOT (
+                ? = 0
+                AND status = 'failed'
+                AND CASE
+                      WHEN json_extract(payload, '$.useProxy') IN (1, true)
+                      THEN 1 ELSE 0
+                    END = ?
+                AND CASE
+                      WHEN json_valid(result) = 1
+                      THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                      ELSE 0
+                    END > ?
+              )
+              AND NOT (
+                ? = 1
+                AND status = 'completed'
+                AND CASE
+                      WHEN json_valid(result) = 1
+                      THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                      ELSE 0
+                    END = 1
+                AND TRIM(COALESCE(json_extract(payload, '$.cssSelector'), '')) != ?
+              )
+          `,
+        ).run(
+          ARTICLE_CRAWL_JOB_TYPE,
+          feedId,
+          feedId,
+          options.force ? 1 : 0,
+          settings.useProxy ? 1 : 0,
+          now,
+          options.reextractCrawledWithSelector ? 1 : 0,
+          settings.cssSelector,
+        );
+      }
+
+      const queuedJobs = db
+        .prepare(
+          `
+            SELECT j.id, j.payload, j.result,
+                   a.id AS article_id, a.read, a.saved, a.summary, a.content,
+                   a.body_origin, a.hidden, a.rejected, a.thumbs_down, a.cleared_at
+            FROM jobs j
+            LEFT JOIN articles a
+              ON a.id = CASE WHEN json_valid(j.payload) = 1
+                             THEN json_extract(j.payload, '$.articleId') END
+            WHERE j.type = ?
+              AND j.status = 'queued'
+              AND json_valid(j.payload) = 1
+              AND (
+                json_extract(j.payload, '$.feedId') = ?
+                OR a.feed_id = ?
+              )
+          `,
+        )
+        .all(ARTICLE_CRAWL_JOB_TYPE, feedId, feedId) as Array<{
+        id: string;
+        payload: string | null;
+        result: string | null;
+        article_id: string | null;
+        read: number | null;
+        saved: number | null;
+        summary: string | null;
+        content: string | null;
+        body_origin: string | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+      }>;
+
+      for (const job of queuedJobs) {
+        if (!job.article_id) {
+          db.prepare("DELETE FROM jobs WHERE id = ? AND status = 'queued'").run(
+            job.id,
+          );
+          continue;
+        }
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: job.body_origin,
+          summary: job.summary,
+          content: job.content,
+        });
+        const forceCandidate = Boolean(
+          options.force || (settings.cssSelector && origin === 'full'),
+        );
+        const reextractSelectorCandidate = Boolean(
+          options.reextractCrawledWithSelector &&
+          settings.cssSelector &&
+          origin === 'crawled',
+        );
+        const stillEligible =
+          job.cleared_at == null &&
+          !job.hidden &&
+          !job.rejected &&
+          !job.thumbs_down &&
+          !(job.saved && stripHtml(job.content || '').length > 0) &&
+          (forceCandidate ||
+            reextractSelectorCandidate ||
+            shouldCrawlArticleBody(origin, settings.cssSelector));
+        if (!stillEligible) {
+          db.prepare("DELETE FROM jobs WHERE id = ? AND status = 'queued'").run(
+            job.id,
+          );
+          cancelledArticleIds.push(job.article_id);
+          continue;
+        }
+        const parsedPayload = parseJsonObject(job.payload);
+        if (
+          !doesCrawlPayloadMatchSettings(job.payload, settings) ||
+          (forceCandidate && parsedPayload.force !== true)
+        ) {
+          const nextPayload: ArticleCrawlJobPayload = {
+            articleId: job.article_id,
+            feedId,
+            cssSelector: settings.cssSelector,
+            useProxy: settings.useProxy,
+            ...(forceCandidate || reextractSelectorCandidate
+              ? { force: true }
+              : {}),
+          };
+          const sameProxy =
+            Boolean(parsedPayload.useProxy) === settings.useProxy;
+          const retryFloor =
+            !options.force && sameProxy
+              ? (parseRetryAt(parseJsonObject(job.result).retryAt) ?? 0)
+              : 0;
+          const scheduledAt = Math.max(
+            now + getArticleCrawlBatchDelayMs(queuedOrUpdated),
+            retryFloor,
+          );
+          const nextResult =
+            retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+          db.prepare(
+            `
+              UPDATE jobs
+              SET payload = ?,
+                  attempts = 0,
+                  scheduled_at = ?,
+                  error_message = '',
+                  result = ?
+              WHERE id = ? AND status = 'queued'
+            `,
+          ).run(JSON.stringify(nextPayload), scheduledAt, nextResult, job.id);
+          queuedOrUpdated += 1;
+        }
+      }
+
+      const candidates = db
+        .prepare(
+          `
+            SELECT a.id, a.summary, a.content, a.body_origin, a.saved
+            FROM articles a
+            WHERE a.feed_id = ?
+              AND COALESCE(a.read, 0) = 0
+              AND a.cleared_at IS NULL
+              AND COALESCE(a.hidden, 0) = 0
+              AND COALESCE(a.rejected, 0) = 0
+              AND COALESCE(a.thumbs_down, 0) = 0
+            ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+          `,
+        )
+        .all(feedId) as Array<{
+        id: string;
+        summary: string | null;
+        content: string | null;
+        body_origin: string | null;
+        saved: number | null;
+      }>;
+
+      const insertStmt = db.prepare(
+        `
+          INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, created_at
+          ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+        `,
+      );
+      const reuseStmt = db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'queued',
+              payload = ?,
+              result = ?,
+              error_message = '',
+              attempts = 0,
+              max_attempts = ?,
+              scheduled_at = ?,
+              started_at = NULL,
+              completed_at = NULL,
+              created_at = ?
+          WHERE id = ? AND status IN ('completed', 'failed')
+        `,
+      );
+
+      let newlyQueued = 0;
+      for (const candidate of candidates) {
+        if (newlyQueued >= maxNewCrawls) break;
+        if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
+          continue;
+        }
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: candidate.body_origin,
+          summary: candidate.summary,
+          content: candidate.content,
+        });
+        const forceCandidate = Boolean(
+          options.force || (settings.cssSelector && origin === 'full'),
+        );
+        const reextractSelectorCandidate = Boolean(
+          options.reextractCrawledWithSelector &&
+          settings.cssSelector &&
+          origin === 'crawled',
+        );
+        if (
+          !forceCandidate &&
+          !reextractSelectorCandidate &&
+          !shouldCrawlArticleBody(origin, settings.cssSelector)
+        ) {
+          continue;
+        }
+        if (
+          !options.force &&
+          hasBlockingArticleCrawlJob(candidate.id, settings, db, now)
+        ) {
+          continue;
+        }
+        if (options.force) {
+          const active = readActiveJob(
+            ARTICLE_CRAWL_JOB_TYPE,
+            'articleId',
+            candidate.id,
+          );
+          if (active) continue;
+        }
+
+        const payload: ArticleCrawlJobPayload = {
+          articleId: candidate.id,
+          feedId,
+          cssSelector: settings.cssSelector,
+          useProxy: settings.useProxy,
+          ...(forceCandidate || reextractSelectorCandidate
+            ? { force: true }
+            : {}),
+        };
+        const scheduledAt = now + getArticleCrawlBatchDelayMs(queuedOrUpdated);
+        const settledRows = db
+          .prepare(
+            `
+              SELECT id, payload, result FROM jobs
+              WHERE type = ?
+                AND status IN ('completed', 'failed')
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END = ?
+              ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+            `,
+          )
+          .all(ARTICLE_CRAWL_JOB_TYPE, candidate.id) as Array<{
+          id: string;
+          payload: string | null;
+          result: string | null;
+        }>;
+        if (settledRows.length > 0) {
+          const [existingSettled, ...extraSettled] = settledRows;
+          if (extraSettled.length > 0) {
+            const dupIds = JSON.stringify(extraSettled.map((row) => row.id));
+            db.prepare(
+              `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed', 'failed')`,
+            ).run(dupIds);
+          }
+          const sameProxy =
+            Boolean(parseJsonObject(existingSettled.payload).useProxy) ===
+            settings.useProxy;
+          const retryFloor =
+            !options.force && sameProxy
+              ? (parseRetryAt(
+                  parseJsonObject(existingSettled.result).retryAt,
+                ) ?? 0)
+              : 0;
+          const effectiveScheduledAt = Math.max(scheduledAt, retryFloor);
+          const nextResult =
+            retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+          reuseStmt.run(
+            JSON.stringify(payload),
+            nextResult,
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            effectiveScheduledAt,
+            now,
+            existingSettled.id,
+          );
+        } else {
+          insertStmt.run(
+            crypto.randomUUID(),
+            ARTICLE_CRAWL_JOB_TYPE,
+            JSON.stringify(payload),
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            scheduledAt,
+            now,
+          );
+        }
+        newlyQueued += 1;
+        queuedOrUpdated += 1;
+      }
+
+      return { queuedOrUpdated, cancelledArticleIds };
+    })
+    .immediate();
+
+  for (const articleId of txResult.cancelledArticleIds) {
+    queueFallbackScoringAfterTerminalCrawl(articleId, { now });
+  }
+
+  return txResult.queuedOrUpdated;
+}
+
+export function enqueueArticleCrawlBackfill(
+  options: { now?: number; limit?: number } = {},
+): number {
+  const db = getDb();
+  const hasFullTextFeed = db
+    .prepare(
+      'SELECT 1 FROM feeds WHERE enabled = 1 AND fetch_full_text = 1 LIMIT 1',
+    )
+    .get();
+  if (!hasFullTextFeed) return 0;
+
+  const requestedLimit = Math.floor(
+    options.limit ?? MAX_MANUAL_CRAWL_RETRY_BATCH,
+  );
+  if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) return 0;
+  const maxQueue = Math.min(50, requestedLimit);
+  const activeRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM jobs
+       WHERE type = ? AND status IN ('queued', 'processing')`,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE) as { count: number } | undefined;
+  const activeCount = Number(activeRow?.count ?? 0);
+  const remaining = maxQueue - activeCount;
+  if (remaining <= 0) return 0;
+
+  const now = options.now ?? Date.now();
+  return db
+    .transaction(() => {
+      const candidates = db
+        .prepare(
+          `
+            SELECT id, feed_id, summary, content, body_origin, saved,
+                   css_selector, use_proxy
+            FROM (
+              SELECT a.id, a.feed_id, a.summary, a.content, a.body_origin, a.saved,
+                     a.published_at, a.fetched_at,
+                     f.css_selector, f.use_proxy,
+                     ROW_NUMBER() OVER (
+                       PARTITION BY a.feed_id
+                       ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+                     ) AS feed_rank
+              FROM articles a
+              JOIN feeds f ON f.id = a.feed_id
+              WHERE f.enabled = 1
+                AND f.fetch_full_text = 1
+                AND COALESCE(a.read, 0) = 0
+                AND a.cleared_at IS NULL
+                AND COALESCE(a.hidden, 0) = 0
+                AND COALESCE(a.rejected, 0) = 0
+                AND COALESCE(a.thumbs_down, 0) = 0
+                AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
+                AND NOT EXISTS (
+                  SELECT 1 FROM jobs active
+                  WHERE active.type = ?
+                    AND active.status IN ('queued', 'processing')
+                    AND CASE WHEN json_valid(active.payload) = 1
+                             THEN json_extract(active.payload, '$.articleId') END = a.id
+                )
+                AND NOT (
+                  COALESCE(a.body_origin, '') = 'crawled'
+                  AND (
+                    TRIM(COALESCE(f.css_selector, '')) = ''
+                    OR NOT EXISTS (
+                      SELECT 1 FROM jobs prev
+                      WHERE prev.type = ?
+                        AND prev.status = 'completed'
+                        AND CASE WHEN json_valid(prev.payload) = 1
+                                 THEN json_extract(prev.payload, '$.articleId') END = a.id
+                        AND TRIM(COALESCE(
+                              CASE WHEN json_valid(prev.payload) = 1
+                                   THEN json_extract(prev.payload, '$.cssSelector') END,
+                              ''
+                            )) != TRIM(COALESCE(f.css_selector, ''))
+                    )
+                  )
+                )
+                AND NOT (
+                  COALESCE(a.body_origin, '') = 'full'
+                  AND TRIM(COALESCE(f.css_selector, '')) = ''
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM jobs latest
+                  WHERE latest.rowid = (
+                    SELECT j2.rowid FROM jobs j2
+                    WHERE j2.type = ?
+                      AND j2.status IN ('completed', 'failed')
+                      AND CASE WHEN json_valid(j2.payload) = 1
+                               THEN json_extract(j2.payload, '$.articleId') END = a.id
+                    ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
+                    LIMIT 1
+                  )
+                    AND TRIM(COALESCE(
+                          CASE WHEN json_valid(latest.payload) = 1
+                               THEN json_extract(latest.payload, '$.cssSelector') END,
+                          ''
+                        )) = TRIM(COALESCE(f.css_selector, ''))
+                    AND CASE
+                          WHEN json_valid(latest.payload) = 1
+                           AND json_extract(latest.payload, '$.useProxy') IN (1, true)
+                          THEN 1 ELSE 0
+                        END = CASE WHEN COALESCE(f.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+                )
+            ) ranked
+            ORDER BY ranked.feed_rank ASC, COALESCE(ranked.published_at, ranked.fetched_at) DESC, ranked.id DESC
+            LIMIT ?
+          `,
+        )
+        .all(
+          ARTICLE_CRAWL_JOB_TYPE,
+          ARTICLE_CRAWL_JOB_TYPE,
+          ARTICLE_CRAWL_JOB_TYPE,
+          remaining * 2,
+        ) as Array<{
+        id: string;
+        feed_id: string;
+        summary: string | null;
+        content: string | null;
+        body_origin: string | null;
+        saved: number | null;
+        css_selector: string | null;
+        use_proxy: number | null;
+      }>;
+
+      if (candidates.length === 0) return 0;
+
+      const insertStmt = db.prepare(
+        `
+          INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, created_at
+          ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+        `,
+      );
+      const reuseStmt = db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'queued',
+              payload = ?,
+              result = ?,
+              error_message = '',
+              attempts = 0,
+              max_attempts = ?,
+              scheduled_at = ?,
+              started_at = NULL,
+              completed_at = NULL,
+              created_at = ?
+          WHERE id = ? AND status IN ('completed', 'failed')
+        `,
+      );
+
+      let queued = 0;
+      for (const candidate of candidates) {
+        if (queued >= remaining) break;
+        if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
+          continue;
+        }
+        const settings = normalizeCrawlSettings({
+          cssSelector: candidate.css_selector,
+          useProxy: candidate.use_proxy,
+        });
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: candidate.body_origin,
+          summary: candidate.summary,
+          content: candidate.content,
+        });
+        const reextractSelectorCandidate = Boolean(
+          settings.cssSelector && origin === 'crawled',
+        );
+        if (
+          !reextractSelectorCandidate &&
+          !shouldCrawlArticleBody(origin, settings.cssSelector)
+        ) {
+          continue;
+        }
+        const payload: ArticleCrawlJobPayload = {
+          articleId: candidate.id,
+          feedId: candidate.feed_id,
+          cssSelector: settings.cssSelector,
+          useProxy: settings.useProxy,
+          ...(reextractSelectorCandidate ||
+          Boolean(settings.cssSelector && origin === 'full')
+            ? { force: true }
+            : {}),
+        };
+        const scheduledAt =
+          now + getArticleCrawlBatchDelayMs(activeCount + queued);
+        const settledRows = db
+          .prepare(
+            `
+              SELECT id, payload, result FROM jobs
+              WHERE type = ?
+                AND status IN ('completed', 'failed')
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END = ?
+              ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+            `,
+          )
+          .all(ARTICLE_CRAWL_JOB_TYPE, candidate.id) as Array<{
+          id: string;
+          payload: string | null;
+          result: string | null;
+        }>;
+        if (settledRows.length > 0) {
+          const [existingSettled, ...extraSettled] = settledRows;
+          if (extraSettled.length > 0) {
+            const dupIds = JSON.stringify(extraSettled.map((row) => row.id));
+            db.prepare(
+              `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed', 'failed')`,
+            ).run(dupIds);
+          }
+          const sameProxy =
+            Boolean(parseJsonObject(existingSettled.payload).useProxy) ===
+            settings.useProxy;
+          const retryFloor = sameProxy
+            ? (parseRetryAt(parseJsonObject(existingSettled.result).retryAt) ??
+              0)
+            : 0;
+          const effectiveScheduledAt = Math.max(scheduledAt, retryFloor);
+          const nextResult =
+            retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+          reuseStmt.run(
+            JSON.stringify(payload),
+            nextResult,
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            effectiveScheduledAt,
+            now,
+            existingSettled.id,
+          );
+        } else {
+          insertStmt.run(
+            crypto.randomUUID(),
+            ARTICLE_CRAWL_JOB_TYPE,
+            JSON.stringify(payload),
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            scheduledAt,
+            now,
+          );
+        }
+        queued += 1;
+      }
+      return queued;
+    })
+    .immediate();
+}
+
+export function retryFailedArticleCrawls(
+  options: {
+    feedId?: string;
+    limit?: number;
+    now?: number;
+    includePermanent?: boolean;
+  } = {},
+): number {
+  const db = getDb();
+  const now = options.now ?? Date.now();
+  const limit = Math.max(
+    1,
+    Math.floor(options.limit ?? MAX_MANUAL_CRAWL_RETRY_BATCH),
+  );
+  const targetFeedId = options.feedId?.trim() || null;
+
+  return db
+    .transaction(() => {
+      const failedRows = db
+        .prepare(
+          `
+            SELECT j.id, j.payload, j.result,
+                   a.id AS article_id, a.feed_id, a.saved, a.summary, a.content,
+                   a.body_origin, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+                   f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text,
+                   f.css_selector AS feed_css_selector, f.use_proxy AS feed_use_proxy
+            FROM jobs j
+            JOIN articles a
+              ON a.id = CASE WHEN json_valid(j.payload) = 1
+                             THEN json_extract(j.payload, '$.articleId') END
+            JOIN feeds f ON f.id = a.feed_id
+            WHERE j.type = ?
+              AND j.status = 'failed'
+              AND f.enabled = 1
+              AND f.fetch_full_text = 1
+              AND a.cleared_at IS NULL
+              AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+              AND COALESCE(a.rejected, 0) = 0
+              AND COALESCE(a.thumbs_down, 0) = 0
+              AND (? IS NULL OR a.feed_id = ?)
+              AND j.rowid = (
+                SELECT j2.rowid FROM jobs j2
+                WHERE j2.type = j.type
+                  AND CASE WHEN json_valid(j2.payload) = 1
+                           THEN json_extract(j2.payload, '$.articleId') END = a.id
+                ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
+                LIMIT 1
+              )
+            ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
+          `,
+        )
+        .all(ARTICLE_CRAWL_JOB_TYPE, targetFeedId, targetFeedId) as Array<{
+        id: string;
+        payload: string | null;
+        result: string | null;
+        article_id: string;
+        feed_id: string;
+        saved: number | null;
+        summary: string | null;
+        content: string | null;
+        body_origin: string | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+        feed_fetch_full_text: number | null;
+        feed_css_selector: string | null;
+        feed_use_proxy: number | null;
+      }>;
+
+      const seenArticleIds = new Set<string>();
+      let retried = 0;
+
+      for (const row of failedRows) {
+        if (retried >= limit) break;
+        if (seenArticleIds.has(row.article_id)) continue;
+        seenArticleIds.add(row.article_id);
+
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: row.body_origin,
+          summary: row.summary,
+          content: row.content,
+        });
+        if (
+          row.saved &&
+          stripHtml(row.content || '').length > 0 &&
+          (origin === 'full' || origin === 'crawled')
+        ) {
+          continue;
+        }
+        const parsedResult = parseJsonObject(row.result);
+        if (parsedResult.ssrfBlocked === true) {
+          continue;
+        }
+        if (
+          !options.includePermanent &&
+          (parsedResult.permanent === true || parsedResult.retryable === false)
+        ) {
+          continue;
+        }
+
+        const active = readActiveJob(
+          ARTICLE_CRAWL_JOB_TYPE,
+          'articleId',
+          row.article_id,
+        );
+        if (active) continue;
+
+        const settings = normalizeCrawlSettings({
+          cssSelector: row.feed_css_selector,
+          useProxy: row.feed_use_proxy,
+        });
+        const existingPayload = parseJsonObject(row.payload);
+        const nextPayload: ArticleCrawlJobPayload = {
+          articleId: row.article_id,
+          feedId: row.feed_id,
+          cssSelector: settings.cssSelector,
+          useProxy: settings.useProxy,
+          ...(existingPayload.force === true ||
+          Boolean(settings.cssSelector && origin === 'full')
+            ? { force: true }
+            : {}),
+          ...(row.saved ? { interactive: true } : {}),
+        };
+        const retryFloor = parseRetryAt(parsedResult.retryAt) ?? 0;
+        const scheduledAt = Math.max(
+          now + getArticleCrawlBatchDelayMs(retried),
+          retryFloor,
+        );
+        const nextResult =
+          retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'queued',
+                payload = ?,
+                result = ?,
+                error_message = '',
+                attempts = 0,
+                max_attempts = ?,
+                scheduled_at = ?,
+                started_at = NULL,
+                completed_at = NULL,
+                created_at = ?
+            WHERE id = ? AND status = 'failed'
+          `,
+        ).run(
+          JSON.stringify(nextPayload),
+          nextResult,
+          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+          scheduledAt,
+          now,
+          row.id,
+        );
+        db.prepare(
+          `
+            DELETE FROM jobs
+            WHERE type = ?
+              AND status IN ('completed', 'failed')
+              AND id != ?
+              AND CASE WHEN json_valid(payload) = 1
+                       THEN json_extract(payload, '$.articleId') END = ?
+          `,
+        ).run(ARTICLE_CRAWL_JOB_TYPE, row.id, row.article_id);
+        retried += 1;
+      }
+
+      return retried;
+    })
+    .immediate();
+}
+
+export function retryFailedArticleCrawlsForFeed(
+  feedId: string,
+  options: { limit?: number; now?: number } = {},
+): number {
+  return retryFailedArticleCrawls({
+    feedId,
+    limit: options.limit,
+    now: options.now,
+    includePermanent: true,
+  });
 }
 
 const BATCH_ARTICLE_SELECT_CHUNK_SIZE = 400;
@@ -1451,6 +2815,7 @@ function insertQueuedJobsBatch(
   payloads: JobPayload[],
   maxAttempts: number,
   now: number,
+  scheduleForIndex?: (index: number) => number,
 ): number {
   if (!payloads.length) return 0;
   for (
@@ -1463,13 +2828,15 @@ function insertQueuedJobsBatch(
       .map(() => "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)")
       .join(', ');
     const params: Array<string | number> = [];
-    for (const payload of chunk) {
+    for (let i = 0; i < chunk.length; i++) {
+      const payload = chunk[i];
+      const scheduledAt = scheduleForIndex ? scheduleForIndex(offset + i) : now;
       params.push(
         crypto.randomUUID(),
         type,
         JSON.stringify(payload),
         maxAttempts,
-        now,
+        scheduledAt,
         now,
       );
     }
@@ -1485,7 +2852,12 @@ function insertQueuedJobsBatch(
 
 export function enqueueArticleCrawlBatch(
   articleIds: string[],
-  options: { feedId?: string; now?: number; db?: Database.Database } = {},
+  options: {
+    feedId?: string;
+    now?: number;
+    db?: Database.Database;
+    queuedIds?: Set<string>;
+  } = {},
 ): number {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return 0;
@@ -1493,7 +2865,14 @@ export function enqueueArticleCrawlBatch(
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const runBatch = (): number => {
-    const eligibleFeedById = new Map<string, string>();
+    const eligibleMetaById = new Map<
+      string,
+      {
+        feedId: string;
+        origin: ReturnType<typeof resolveArticleBodyOrigin>;
+        settings: CrawlExtractionSettings;
+      }
+    >();
     for (
       let offset = 0;
       offset < uniqueIds.length;
@@ -1505,7 +2884,9 @@ export function enqueueArticleCrawlBatch(
       );
       const rows = db
         .prepare(
-          `SELECT a.id, a.feed_id
+          `SELECT a.id, a.feed_id, a.body_origin, a.summary, a.content,
+                  COALESCE(a.saved, 0) AS saved,
+                  f.css_selector, COALESCE(f.use_proxy, 0) AS use_proxy
            FROM articles a
            JOIN feeds f ON f.id = a.feed_id
            WHERE a.id IN (${chunk.map(() => '?').join(', ')})
@@ -1516,27 +2897,121 @@ export function enqueueArticleCrawlBatch(
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0`,
         )
-        .all(...chunk) as Array<{ id: string; feed_id: string }>;
+        .all(...chunk) as Array<{
+        id: string;
+        feed_id: string;
+        body_origin: string | null;
+        summary: string | null;
+        content: string | null;
+        saved: number;
+        css_selector: string | null;
+        use_proxy: number;
+      }>;
       for (const row of rows) {
-        eligibleFeedById.set(row.id, row.feed_id);
+        if (row.saved === 1 && stripHtml(row.content || '').length > 0) {
+          continue;
+        }
+        const settings = normalizeCrawlSettings({
+          cssSelector: row.css_selector,
+          useProxy: row.use_proxy,
+        });
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: row.body_origin,
+          summary: row.summary,
+          content: row.content,
+        });
+        if (!shouldCrawlArticleBody(origin, settings.cssSelector)) {
+          continue;
+        }
+        eligibleMetaById.set(row.id, {
+          feedId: row.feed_id,
+          origin,
+          settings,
+        });
       }
     }
 
-    const eligibleIds = uniqueIds.filter((id) => eligibleFeedById.has(id));
+    const eligibleIds = uniqueIds.filter((id) => eligibleMetaById.has(id));
     if (!eligibleIds.length) return 0;
 
-    const activeIds = readActiveArticleJobIds(
-      db,
-      ARTICLE_CRAWL_JOB_TYPE,
-      eligibleIds,
-    );
+    const existingCrawlRows = db
+      .prepare(
+        `SELECT CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END AS article_id,
+                status, payload, result, completed_at, created_at
+         FROM jobs
+         WHERE type = ?
+           AND status IN ('queued', 'processing', 'completed', 'failed')
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END IN (
+                 SELECT value FROM json_each(?)
+               )
+         ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC`,
+      )
+      .all(ARTICLE_CRAWL_JOB_TYPE, JSON.stringify(eligibleIds)) as Array<{
+      article_id: string;
+      status: string;
+      payload: string | null;
+      result: string | null;
+      completed_at: number | null;
+      created_at: number;
+    }>;
+
+    const blockedIds = new Set<string>();
+    const seenLatestSettled = new Set<string>();
+    for (const row of existingCrawlRows) {
+      const meta = eligibleMetaById.get(row.article_id);
+      if (!meta || blockedIds.has(row.article_id)) continue;
+      if (row.status === 'processing' || row.status === 'queued') {
+        if (
+          row.status === 'processing' ||
+          doesCrawlPayloadMatchSettings(row.payload, meta.settings)
+        ) {
+          blockedIds.add(row.article_id);
+        }
+        continue;
+      }
+      if (seenLatestSettled.has(row.article_id)) continue;
+      seenLatestSettled.add(row.article_id);
+      if (!doesCrawlPayloadMatchSettings(row.payload, meta.settings)) {
+        continue;
+      }
+      if (row.status === 'completed') {
+        blockedIds.add(row.article_id);
+        continue;
+      }
+      const parsedResult = parseJsonObject(row.result);
+      if (
+        parsedResult.retryable === true &&
+        parsedResult.permanent !== true &&
+        parsedResult.ssrfBlocked !== true
+      ) {
+        const cooldownUntil = getArticleCrawlJobCooldownUntil(
+          parsedResult,
+          row.completed_at ?? row.created_at,
+        );
+        if (cooldownUntil === null || now < cooldownUntil) {
+          blockedIds.add(row.article_id);
+        }
+      } else {
+        blockedIds.add(row.article_id);
+      }
+    }
+
     const payloads: ArticleCrawlJobPayload[] = [];
     for (const articleId of eligibleIds) {
-      if (activeIds.has(articleId)) continue;
+      if (blockedIds.has(articleId)) continue;
+      const meta = eligibleMetaById.get(articleId)!;
       payloads.push({
         articleId,
-        feedId: options.feedId ?? eligibleFeedById.get(articleId),
+        feedId: options.feedId ?? meta.feedId,
+        cssSelector: meta.settings.cssSelector,
+        useProxy: meta.settings.useProxy,
+        ...(meta.settings.cssSelector && meta.origin === 'full'
+          ? { force: true }
+          : {}),
       });
+      options.queuedIds?.add(articleId);
     }
 
     return insertQueuedJobsBatch(
@@ -1545,6 +3020,7 @@ export function enqueueArticleCrawlBatch(
       payloads,
       DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
       now,
+      (idx) => now + getArticleCrawlBatchDelayMs(idx),
     );
   };
 
@@ -1569,7 +3045,38 @@ export function settleArticleCrawlJob(
     disposition === 'failed'
       ? options.errorMessage || 'Failed to extract full text from publisher'
       : '';
+  const upgraded = options.result?.upgraded === true;
 
+  const feedMeta = db
+    .prepare(
+      `
+        SELECT a.feed_id, f.css_selector, f.use_proxy
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as
+    | {
+        feed_id: string;
+        css_selector: string | null;
+        use_proxy: number | null;
+      }
+    | undefined;
+  const settings = normalizeCrawlSettings({
+    cssSelector: feedMeta?.css_selector,
+    useProxy: feedMeta?.use_proxy,
+  });
+  const effectiveFeedId = options.feedId ?? feedMeta?.feed_id;
+  const payloadObj: ArticleCrawlJobPayload = {
+    articleId,
+    ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
+    cssSelector: settings.cssSelector,
+    useProxy: settings.useProxy,
+  };
+  const serializedPayload = JSON.stringify(payloadObj);
+
+  let settledQueuedJob = false;
   db.transaction(() => {
     const queued = readActiveJobByStatus(
       ARTICLE_CRAWL_JOB_TYPE,
@@ -1581,48 +3088,105 @@ export function settleArticleCrawlJob(
       db.prepare(
         `
           UPDATE jobs
-          SET status = ?, result = ?, error_message = ?,
+          SET status = ?, payload = ?, result = ?, error_message = ?,
               completed_at = ?, started_at = NULL, scheduled_at = NULL
           WHERE id = ? AND status = 'queued'
         `,
-      ).run(disposition, serializedResult, errorMessage, now, queued.id);
+      ).run(
+        disposition,
+        serializedPayload,
+        serializedResult,
+        errorMessage,
+        now,
+        queued.id,
+      );
+      db.prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = ?
+            AND status IN ('completed', 'failed')
+            AND id != ?
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+        `,
+      ).run(ARTICLE_CRAWL_JOB_TYPE, queued.id, articleId);
+      settledQueuedJob = true;
       return;
     }
 
     if (!options.recordIfMissing) return;
+    if (
+      readActiveJobByStatus(
+        ARTICLE_CRAWL_JOB_TYPE,
+        'articleId',
+        articleId,
+        'processing',
+      )
+    ) {
+      return;
+    }
 
-    const existing = db
+    const settledRows = db
       .prepare(
         `
-          SELECT id, status FROM jobs
+          SELECT id, status, payload, result FROM jobs
           WHERE type = ?
+            AND status IN ('completed', 'failed')
             AND CASE WHEN json_valid(payload) = 1
                      THEN json_extract(payload, '$.articleId') END = ?
-          ORDER BY created_at DESC, id DESC
-          LIMIT 1
+          ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
         `,
       )
-      .get(ARTICLE_CRAWL_JOB_TYPE, articleId) as
-      { id: string; status: string } | undefined;
-    if (existing) {
+      .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+      id: string;
+      status: string;
+      payload: string | null;
+      result: string | null;
+    }>;
+
+    if (settledRows.length > 0) {
+      const [latestSettled, ...extraSettled] = settledRows;
+      if (extraSettled.length > 0) {
+        const dupIds = JSON.stringify(extraSettled.map((row) => row.id));
+        db.prepare(
+          `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed', 'failed')`,
+        ).run(dupIds);
+      }
       if (
-        disposition === 'completed' &&
-        options.result?.upgraded === true &&
-        existing.status !== 'processing'
+        latestSettled.status === disposition &&
+        doesCrawlPayloadMatchSettings(latestSettled.payload, settings) &&
+        !upgraded
       ) {
         db.prepare(
           `
             UPDATE jobs
-            SET status = 'completed',
-                result = ?,
-                error_message = '',
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ? AND status != 'processing'
+            SET payload = ?, result = ?, error_message = ?, completed_at = ?
+            WHERE id = ?
           `,
-        ).run(serializedResult, now, existing.id);
+        ).run(
+          serializedPayload,
+          serializedResult,
+          errorMessage,
+          now,
+          latestSettled.id,
+        );
+        return;
       }
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = ?, payload = ?, result = ?, error_message = ?,
+              attempts = MAX(attempts, 1), completed_at = ?, started_at = NULL, scheduled_at = NULL
+          WHERE id = ?
+        `,
+      ).run(
+        disposition,
+        serializedPayload,
+        serializedResult,
+        errorMessage,
+        now,
+        latestSettled.id,
+      );
       return;
     }
 
@@ -1637,10 +3201,7 @@ export function settleArticleCrawlJob(
       crypto.randomUUID(),
       ARTICLE_CRAWL_JOB_TYPE,
       disposition,
-      JSON.stringify({
-        articleId,
-        ...(options.feedId ? { feedId: options.feedId } : {}),
-      } satisfies ArticleCrawlJobPayload),
+      serializedPayload,
       serializedResult,
       errorMessage,
       DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
@@ -1648,6 +3209,10 @@ export function settleArticleCrawlJob(
       now,
     );
   }).immediate();
+
+  if ((settledQueuedJob || disposition === 'failed') && !upgraded) {
+    queueFallbackScoringAfterTerminalCrawl(articleId, { now });
+  }
 }
 
 export function enqueueAiProcess(
@@ -2045,31 +3610,75 @@ function sqlArticleNeedsEligibleCrawl(
 ): string {
   return `(
     COALESCE(${feedAlias}.fetch_full_text, 0) = 1
+    AND COALESCE(${articleAlias}.read, 0) = 0
+    AND NOT (
+      COALESCE(${articleAlias}.saved, 0) = 1
+      AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
+    )
     AND COALESCE(${articleAlias}.hidden, 0) = 0
     AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
     AND (
-      length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
-      OR (
-        length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
-        AND length(strip_html(COALESCE(${articleAlias}.content, ''))) < 400
-      )
+      CASE
+        WHEN ${articleAlias}.body_origin IN ('empty', 'summary', 'feed_summary', 'feed_excerpt') THEN 1
+        WHEN ${articleAlias}.body_origin IN ('full', 'feed', 'feed_full')
+          THEN CASE WHEN TRIM(COALESCE(${feedAlias}.css_selector, '')) != '' THEN 1 ELSE 0 END
+        WHEN ${articleAlias}.body_origin IN ('crawled', 'extracted')
+          THEN CASE
+            WHEN TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+             AND EXISTS (
+               SELECT 1 FROM jobs prev_crawl
+               WHERE prev_crawl.type = 'article_crawl'
+                 AND prev_crawl.status = 'completed'
+                 AND CASE WHEN json_valid(prev_crawl.payload) = 1
+                          THEN json_extract(prev_crawl.payload, '$.articleId') END = +${articleAlias}.id
+                 AND TRIM(COALESCE(
+                       CASE WHEN json_valid(prev_crawl.payload) = 1
+                            THEN json_extract(prev_crawl.payload, '$.cssSelector') END,
+                       ''
+                     )) != TRIM(COALESCE(${feedAlias}.css_selector, ''))
+             )
+            THEN 1 ELSE 0
+          END
+        ELSE CASE
+          WHEN length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
+            OR (
+              length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
+              AND length(strip_html(COALESCE(${articleAlias}.content, ''))) < 400
+            )
+            OR TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          THEN 1 ELSE 0
+        END
+      END = 1
     )
     AND NOT EXISTS (
-      SELECT 1 FROM jobs crawl_done
-      WHERE crawl_done.type = 'article_crawl'
-        AND CASE WHEN json_valid(crawl_done.payload) = 1
-                 THEN json_extract(crawl_done.payload, '$.articleId') END = +${articleAlias}.id
+      SELECT 1 FROM jobs latest_crawl
+      WHERE latest_crawl.rowid = (
+        SELECT j2.rowid FROM jobs j2
+        WHERE j2.type = 'article_crawl'
+          AND j2.status IN ('completed', 'failed')
+          AND CASE WHEN json_valid(j2.payload) = 1
+                   THEN json_extract(j2.payload, '$.articleId') END = +${articleAlias}.id
+        ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
+        LIMIT 1
+      )
         AND (
-          crawl_done.status = 'failed'
-          OR (
-            crawl_done.status = 'completed'
-            AND COALESCE(
-              CASE WHEN json_valid(crawl_done.result) = 1
-                   THEN json_extract(crawl_done.result, '$.status') END,
-              ''
-            ) != 'skipped'
-          )
+          latest_crawl.status = 'failed'
+          OR COALESCE(
+            CASE WHEN json_valid(latest_crawl.result) = 1
+                 THEN json_extract(latest_crawl.result, '$.status') END,
+            ''
+          ) != 'skipped'
         )
+        AND TRIM(COALESCE(
+              CASE WHEN json_valid(latest_crawl.payload) = 1
+                   THEN json_extract(latest_crawl.payload, '$.cssSelector') END,
+              ''
+            )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
+        AND CASE
+              WHEN json_valid(latest_crawl.payload) = 1
+               AND json_extract(latest_crawl.payload, '$.useProxy') IN (1, true)
+              THEN 1 ELSE 0
+            END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
     )
   )`;
 }
@@ -2256,93 +3865,6 @@ export function canEnqueueRankingRefreshJevJob(
   return (
     getRemainingJevQueueCapacityForArticle(db, articleId, resolvedFeedId) > 0
   );
-}
-
-/**
- * Queue a bounded batch of visible articles in enabled full-text feeds that
- * still need publisher extraction, interleaved across feeds.
- */
-export function enqueueArticleCrawlBackfill(
-  options: { now?: number; limit?: number } = {},
-): number {
-  const requestedLimit = Math.floor(
-    options.limit ?? DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE,
-  );
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.max(0, Math.min(50, requestedLimit))
-    : 0;
-  if (limit === 0) return 0;
-
-  const db = getDb();
-  if (
-    getRemainingQueueCapacity(
-      db,
-      ARTICLE_CRAWL_JOB_TYPE,
-      DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY,
-      limit,
-    ) === 0
-  ) {
-    return 0;
-  }
-
-  const now = options.now ?? Date.now();
-  return db
-    .transaction(() => {
-      const batchSize = getRemainingQueueCapacity(
-        db,
-        ARTICLE_CRAWL_JOB_TYPE,
-        DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY,
-        limit,
-      );
-      if (batchSize === 0) return 0;
-
-      const candidates = db
-        .prepare(
-          `SELECT id, feed_id
-           FROM (
-             SELECT a.id, a.feed_id, a.fetched_at,
-                    CASE WHEN COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1
-                         THEN 0 ELSE 1 END AS archive_tier,
-                    ROW_NUMBER() OVER (
-                      PARTITION BY a.feed_id
-                      ORDER BY CASE WHEN COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1
-                                    THEN 0 ELSE 1 END ASC,
-                               a.fetched_at DESC, a.id DESC
-                    ) AS feed_rank
-             FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             WHERE f.enabled = 1
-               AND a.cleared_at IS NULL
-               AND COALESCE(a.hidden, 0) = 0
-               AND COALESCE(a.rejected, 0) = 0
-               AND COALESCE(a.thumbs_down, 0) = 0
-               AND NOT EXISTS (
-                 SELECT 1 FROM jobs crawl_active
-                 WHERE crawl_active.type = 'article_crawl'
-                   AND crawl_active.status IN ('queued', 'processing')
-                   AND CASE WHEN json_valid(crawl_active.payload) = 1
-                            THEN json_extract(crawl_active.payload, '$.articleId') END = +a.id
-               )
-               AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}
-           ) ranked
-           ORDER BY ranked.archive_tier ASC, ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
-           LIMIT ?`,
-        )
-        .all(batchSize) as Array<{ id: string; feed_id: string }>;
-
-      const payloads: ArticleCrawlJobPayload[] = candidates.map((article) => ({
-        articleId: article.id,
-        feedId: article.feed_id,
-      }));
-      return insertQueuedJobsBatch(
-        db,
-        ARTICLE_CRAWL_JOB_TYPE,
-        payloads,
-        DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-        now,
-      );
-    })
-    .immediate();
 }
 
 /**
@@ -2853,10 +4375,44 @@ export function cancelQueuedCrawlWorkForFeeds(
   feedIds: string[],
   db = getDb(),
 ): number {
-  return deleteFeedMatchingJobs(db, feedIds, {
+  if (feedIds.length === 0) return 0;
+  const serializedFeedIds = JSON.stringify(feedIds);
+  const affectedRows = db
+    .prepare(
+      `
+        SELECT DISTINCT CASE WHEN json_valid(payload) = 1
+                             THEN json_extract(payload, '$.articleId') END AS article_id
+        FROM jobs
+        WHERE status = 'queued'
+          AND type = ?
+          AND ${buildFeedJobPayloadClause('payload')}
+      `,
+    )
+    .all(
+      ARTICLE_CRAWL_JOB_TYPE,
+      serializedFeedIds,
+      serializedFeedIds,
+    ) as Array<{ article_id: string | null }>;
+  const deleted = deleteFeedMatchingJobs(db, feedIds, {
     status: 'queued',
     types: [ARTICLE_CRAWL_JOB_TYPE],
+    serializedFeedIds,
   });
+  if (db === getDb() && affectedRows.length > 0) {
+    const hasDisabledFullTextCheck = db.prepare(
+      `SELECT 1 FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE a.id = ?
+         AND f.enabled = 1
+         AND COALESCE(f.fetch_full_text, 0) = 0`,
+    );
+    for (const row of affectedRows) {
+      if (row.article_id && hasDisabledFullTextCheck.get(row.article_id)) {
+        queueFallbackScoringAfterTerminalCrawl(row.article_id);
+      }
+    }
+  }
+  return deleted;
 }
 
 export function cancelQueuedArticleWorkForFeeds(
@@ -3187,6 +4743,21 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                 )
               )
             )
+            AND (
+              type != ?
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs ai
+                WHERE ai.type = ?
+                  AND (
+                    ai.status = 'processing'
+                    OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+                  )
+                  AND CASE WHEN json_valid(ai.payload) = 1
+                           THEN json_extract(ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
           UNION ALL
           SELECT MIN(CASE WHEN ? = 1 THEN MAX(not_before, ?) ELSE ? END) AS scheduled_at
           FROM ranking_refresh_queue
@@ -3229,6 +4800,16 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                   )
               )
             )
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs ai
+              WHERE ai.type = ?
+                AND (
+                  ai.status = 'processing'
+                  OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+                )
+                AND CASE WHEN json_valid(ai.payload) = 1
+                         THEN json_extract(ai.payload, '$.articleId') END = ranking_refresh_queue.article_id
+            )
           UNION ALL
           SELECT MIN(
             COALESCE(started_at, created_at) + CASE type
@@ -3262,6 +4843,9 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       JEV_PROCESS_JOB_TYPE,
       aiConfigured ? 1 : 0,
       AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      aiConfigured ? 1 : 0,
       rankingProviderConfigured ? 1 : 0,
       jevCooldown,
       now,
@@ -3271,6 +4855,8 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       DEFAULT_JEV_QUEUE_CAPACITY,
       ARTICLE_CRAWL_JOB_TYPE,
       rankingProviderConfigured ? 1 : 0,
+      aiConfigured ? 1 : 0,
+      AI_PROCESS_JOB_TYPE,
       aiConfigured ? 1 : 0,
       ARTICLE_CRAWL_LEASE_MS,
       AI_PROCESS_LEASE_MS,
@@ -3559,11 +5145,24 @@ export function claimNextJob(
                 AND +j.status = 'queued'
                 AND (j.scheduled_at IS NULL OR j.scheduled_at <= ?)
                 AND j.attempts < j.max_attempts
+                AND NOT EXISTS (
+                  SELECT 1 FROM jobs active_crawl_run
+                  WHERE active_crawl_run.type = ?
+                    AND active_crawl_run.status = 'processing'
+                    AND CASE WHEN json_valid(active_crawl_run.payload) = 1
+                             THEN json_extract(active_crawl_run.payload, '$.articleId') END =
+                        CASE WHEN json_valid(j.payload) = 1
+                             THEN json_extract(j.payload, '$.articleId') END
+                )
             ) candidate
             WHERE candidate.feed_queue_rank = 1
           `,
         )
-        .all(ARTICLE_CRAWL_JOB_TYPE, now) as CrawlCandidateRow[];
+        .all(
+          ARTICLE_CRAWL_JOB_TYPE,
+          now,
+          ARTICLE_CRAWL_JOB_TYPE,
+        ) as CrawlCandidateRow[];
 
       if (crawlCandidates.length > 0) {
         const dueFeedIds = new Set<string>();
@@ -3862,11 +5461,20 @@ function completeJob(
 class FeedJobError extends Error {
   readonly permanent: boolean;
   readonly retryAt?: number;
+  readonly httpStatus?: number;
+  readonly ssrfBlocked?: boolean;
 
-  constructor(message: string, permanent = false, retryAt?: number) {
+  constructor(
+    message: string,
+    permanent = false,
+    retryAt?: number,
+    meta: { httpStatus?: number; ssrfBlocked?: boolean } = {},
+  ) {
     super(message);
     this.permanent = permanent;
     this.retryAt = retryAt;
+    this.httpStatus = meta.httpStatus;
+    this.ssrfBlocked = meta.ssrfBlocked;
   }
 }
 
@@ -3966,11 +5574,24 @@ function failOrRetryJob(
       item instanceof AiTruncationError ||
       (item instanceof Error && item.name === 'AiTruncationError'),
   );
-  const exhausted =
-    job.attempts >= job.maxAttempts ||
+  const permanentCause =
     permanentFlag ||
     Boolean(providerRejection?.permanent) ||
     isPermanentSafeFetchError(networkError);
+  const feedJobErr = chain.find(
+    (item): item is FeedJobError => item instanceof FeedJobError,
+  );
+  const ssrfBlocked =
+    Boolean(feedJobErr?.ssrfBlocked) ||
+    (networkError instanceof SafeFetchError &&
+      (networkError.code === 'private_network' ||
+        networkError.code === 'invalid_url' ||
+        networkError.code === 'unsafe_redirect'));
+  const httpStatus =
+    typeof feedJobErr?.httpStatus === 'number'
+      ? feedJobErr.httpStatus
+      : providerRejection?.status;
+  const exhausted = job.attempts >= job.maxAttempts || permanentCause;
   const retryAt = providerRejection?.retryAt;
   const feedJobError = chain.find(
     (item): item is FeedJobError => item instanceof FeedJobError,
@@ -3996,13 +5617,45 @@ function failOrRetryJob(
   const scheduledAt = capRetryAt
     ? Math.min(uncappedScheduledAt, maxRetryAt)
     : uncappedScheduledAt;
+  const crawlFailureResult =
+    job.type === ARTICLE_CRAWL_JOB_TYPE
+      ? {
+          retryable: !permanentCause && !ssrfBlocked,
+          permanent: permanentCause || ssrfBlocked,
+          ...(!permanentCause && !ssrfBlocked
+            ? {
+                cooldownUntil: Math.max(
+                  failedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+                  effectiveRetryAt ?? 0,
+                ),
+              }
+            : {}),
+          ...(effectiveRetryAt !== undefined
+            ? { retryAt: effectiveRetryAt }
+            : {}),
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+        }
+      : null;
   const failureResult =
-    permanentFlag || truncationFlag
+    crawlFailureResult ??
+    (permanentFlag || truncationFlag
       ? {
           ...(permanentFlag ? { permanent: true } : {}),
           ...(truncationFlag ? { truncation: true } : {}),
         }
-      : undefined;
+      : undefined);
+  const requeueResult =
+    job.type === ARTICLE_CRAWL_JOB_TYPE
+      ? {
+          ...job.result,
+          retryable: true,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(effectiveRetryAt !== undefined
+            ? { retryAt: effectiveRetryAt }
+            : {}),
+        }
+      : { retryAt: effectiveRetryAt };
 
   const outcomeTx = db.transaction((): 'retried' | 'failed' =>
     settleProcessingJobOutcome(db, {
@@ -4016,14 +5669,33 @@ function failOrRetryJob(
       now: failedAt,
       scheduleFloor: scheduledAt,
       retryAt: effectiveRetryAt,
-      requeueResult: { retryAt: effectiveRetryAt },
+      requeueResult,
       failureResult,
     }) === 'failed'
       ? 'failed'
       : 'retried',
   );
 
-  return outcomeTx.immediate();
+  const outcome = outcomeTx.immediate();
+  const payloadRecord = job.payload as Record<string, unknown>;
+  if (
+    outcome === 'failed' &&
+    job.type === ARTICLE_CRAWL_JOB_TYPE &&
+    typeof payloadRecord.articleId === 'string' &&
+    payloadRecord.articleId
+  ) {
+    broadcast('article_updated', {
+      articleId: payloadRecord.articleId,
+      ...(typeof payloadRecord.feedId === 'string' && payloadRecord.feedId
+        ? { feedId: payloadRecord.feedId }
+        : {}),
+      status: 'failed',
+      upgraded: false,
+      error: message,
+      retryable: Boolean(crawlFailureResult?.retryable),
+    });
+  }
+  return outcome;
 }
 
 async function executeJob(
@@ -4069,10 +5741,11 @@ async function executeJob(
     const { crawlAndSaveArticleFullText } =
       await import('#lib/server/feed/article-crawl.ts');
     const outcome = await crawlAndSaveArticleFullText(articleId, {
+      now: getJobNow,
       ...(payload.interactive === true || payload.interactive === 1
         ? { interactive: true }
         : {}),
-      now: getJobNow,
+      ...(payload.force === true || payload.force === 1 ? { force: true } : {}),
     });
     if (outcome.status === 'failed') {
       const retryable =
@@ -4086,6 +5759,10 @@ async function executeJob(
         outcome.error || 'Failed to extract full text from publisher',
         !retryable,
         outcomeRetryAt !== undefined ? Math.round(outcomeRetryAt) : undefined,
+        {
+          httpStatus: outcome.httpStatus,
+          ssrfBlocked: outcome.ssrfBlocked,
+        },
       );
     }
     return {
@@ -4112,6 +5789,52 @@ async function executeJob(
     const telemetry = interactive
       ? await processArticle(articleId, { interactive: true })
       : await processArticle(articleId);
+    const settledAiNow = getJobNow();
+    db.prepare(
+      `UPDATE ranking_refresh_queue
+       SET not_before = CASE
+         WHEN EXISTS (
+           SELECT 1 FROM articles a
+           WHERE a.id = ? AND a.ranking_refreshed_at IS NULL
+         ) THEN MIN(not_before, ?)
+         ELSE MIN(
+           not_before,
+           MAX(
+             ?,
+             COALESCE(
+               (SELECT ranking_refreshed_at FROM articles a WHERE a.id = ?),
+               0
+             ) + 10000
+           )
+         )
+       END
+       WHERE article_id = ?`,
+    ).run(articleId, settledAiNow, settledAiNow, articleId, articleId);
+    const metaRow = db
+      .prepare(
+        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(articleId) as { analysis_status: string | null } | undefined;
+    if (metaRow?.analysis_status === 'skipped') {
+      const article = db
+        .prepare('SELECT feed_id, jev_score FROM articles WHERE id = ?')
+        .get(articleId) as
+        { feed_id: string; jev_score: number | null } | undefined;
+      if (article && article.jev_score == null) {
+        const pendingRefresh = db
+          .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
+          .get(articleId);
+        if (!pendingRefresh) {
+          enqueueJevProcess(articleId, {
+            feedId:
+              typeof payload.feedId === 'string' && payload.feedId
+                ? payload.feedId
+                : article.feed_id,
+            now: settledAiNow,
+          });
+        }
+      }
+    }
     return {
       articleId,
       processed: true,
@@ -4278,6 +6001,7 @@ async function runDueJobsInternal(
   // Preference refreshes use their own durable lane and claim Jev capacity
   // before ordinary unscored-article backfill.
   await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
+  enqueueArticleCrawlBackfill({ now: initialNow });
   enqueueJevBackfill({ now: initialNow });
   control.dirtyBackfill = false;
 
@@ -4291,30 +6015,50 @@ async function runDueJobsInternal(
   let jevExecutions = 0;
 
   async function processJob(job: JobRecord) {
+    const payloadObj = job.payload as Record<string, unknown>;
+    const payloadFeedId =
+      typeof payloadObj.feedId === 'string' && payloadObj.feedId
+        ? payloadObj.feedId
+        : undefined;
+    const payloadArticleId =
+      typeof payloadObj.articleId === 'string' && payloadObj.articleId
+        ? payloadObj.articleId
+        : undefined;
+    const crawlArticleId =
+      job.type === ARTICLE_CRAWL_JOB_TYPE && payloadArticleId
+        ? payloadArticleId
+        : '';
     const startedAiRevision =
       job.type === AI_PROCESS_JOB_TYPE ? getAiConfigRevision() : null;
     try {
       const output = await executeJob(job, getNow);
+      const finishNow = getNow();
       if (
         startedAiRevision !== null &&
         getAiConfigRevision() !== startedAiRevision
       ) {
         if (output.skipped === true) {
-          completeJob(job, output, getNow());
+          completeJob(job, output, finishNow);
           result.completed += 1;
         } else {
-          requeueStaleAiJob(job, getNow());
+          requeueStaleAiJob(job, finishNow);
           result.retried += 1;
         }
         return;
       }
-      completeJob(job, output, getNow());
+      completeJob(job, output, finishNow);
       result.completed += 1;
+      if (crawlArticleId && output.upgraded !== true) {
+        queueFallbackScoringAfterTerminalCrawl(crawlArticleId, {
+          now: finishNow,
+        });
+      }
     } catch (error) {
+      const failNow = getNow();
       const disposition = failOrRetryJob(
         job,
         error,
-        getNow(),
+        failNow,
         startedAiRevision,
       );
       result[disposition] += 1;
@@ -4324,17 +6068,52 @@ async function runDueJobsInternal(
       ) {
         return;
       }
-      recordAppError({
-        source: 'jobs.worker',
-        error,
-        details: {
-          jobId: job.id,
-          jobType: job.type,
-          attempts: job.attempts,
-          disposition,
-        },
-      });
+      if (crawlArticleId && disposition === 'failed') {
+        crawlBackfillDirty = true;
+        queueFallbackScoringAfterTerminalCrawl(crawlArticleId, {
+          now: failNow,
+        });
+      } else if (
+        job.type === AI_PROCESS_JOB_TYPE &&
+        payloadArticleId &&
+        disposition === 'failed'
+      ) {
+        const db = getDb();
+        const pendingRefresh = db
+          .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
+          .get(payloadArticleId);
+        if (!pendingRefresh) {
+          enqueueJevProcess(payloadArticleId, {
+            feedId: payloadFeedId,
+            now: failNow,
+          });
+        }
+      }
+      if (disposition === 'failed') {
+        const httpStatus =
+          error instanceof FeedJobError && typeof error.httpStatus === 'number'
+            ? error.httpStatus
+            : error instanceof ProviderHttpError
+              ? error.status
+              : undefined;
+        recordAppError({
+          source: 'jobs.worker',
+          error,
+          details: {
+            jobId: job.id,
+            jobType: job.type,
+            attempts: job.attempts,
+            disposition,
+            ...(payloadFeedId ? { feedId: payloadFeedId } : {}),
+            ...(payloadArticleId ? { articleId: payloadArticleId } : {}),
+            ...(httpStatus !== undefined ? { httpStatus } : {}),
+          },
+        });
+      }
     } finally {
+      if (job.type === ARTICLE_CRAWL_JOB_TYPE) {
+        crawlBackfillDirty = true;
+      }
       if (job.type === FEED_FETCH_JOB_TYPE) {
         const feedId =
           typeof (job.payload as FeedFetchJobPayload).feedId === 'string'
