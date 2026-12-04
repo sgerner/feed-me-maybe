@@ -25,7 +25,9 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  applyTriageActionToArticle,
   deriveInitialReaderHideReason,
+  getCardTriageActions,
   isOpenHiddenReaderState,
   canRestoreReaderArticle,
   resolveReaderInteraction,
@@ -297,6 +299,35 @@ describe('shared client triage helper', () => {
         hidden: false,
         hideReason: null,
       },
+    });
+
+    // On /history (historyOnly), pure hide_on_open cards offer Hide (not Restore),
+    // while explicit is:hidden search cards continue offering Restore.
+    const openHiddenCard = {
+      read: true,
+      read_at: 12345,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+    expect(
+      getCardTriageActions(openHiddenCard, { historyOnly: true }),
+    ).toMatchObject({
+      canHide: true,
+      canRestore: false,
+      canDislike: true,
+    });
+    expect(getCardTriageActions(openHiddenCard)).toMatchObject({
+      canHide: false,
+      canRestore: true,
+      canDislike: true,
+    });
+    expect(applyTriageActionToArticle(openHiddenCard, 'unread')).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: false,
+      hide_on_open: false,
     });
   });
 });

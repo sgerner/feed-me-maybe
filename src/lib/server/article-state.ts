@@ -5,10 +5,6 @@ import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
-  getPureHideOnOpenArticleIds,
-  markHideOnOpenInteractionsUndoneBatch,
-} from '#lib/server/history.ts';
-import {
   refreshRankingAfterFeedback,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';

@@ -458,7 +458,9 @@
         hidden: next.hidden,
       });
     }
-    if (savedOnly || isBoostReview) return false;
+    if (savedOnly || isHistoryView || keepHiddenCards || isBoostReview) {
+      return false;
+    }
     if (isUnreadOnlyView && next.read && !target.read) return true;
     if (next.hidden && !target.hidden) return true;
     return false;
@@ -590,12 +592,17 @@
           }
           countedRemoval = true;
         } else {
+          const openedNow = Date.now();
           articles = articles.map((a: Article) =>
             a.id === article.id
               ? {
                   ...a,
                   read: optimisticState.read,
+                  ...(a.read ? {} : { read_at: openedNow }),
                   hidden: optimisticState.hidden,
+                  ...(optimisticState.hidden && !a.hidden
+                    ? { hide_on_open: true }
+                    : {}),
                 }
               : a,
           );
@@ -1057,7 +1064,11 @@
   });
 
   function cardTriageActions(article: Article) {
-    return getCardTriageActions(article, { savedOnly, feedbackMode });
+    return getCardTriageActions(article, {
+      savedOnly,
+      historyOnly: isHistoryView,
+      feedbackMode,
+    });
   }
 
   async function interact(articleId: string, requestedType: InteractionType) {
@@ -1065,14 +1076,6 @@
     const articleIndex = articles.findIndex((a: Article) => a.id === articleId);
     const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
     const effectiveRemoveOnUnsave = Boolean(savedOnly || removeOnUnsave);
-    const isCardHidden = Boolean(
-      previousArticle?.hidden ||
-      previousArticle?.rejected ||
-      previousArticle?.thumbs_down,
-    );
-    const isCardRejected = Boolean(
-      previousArticle?.rejected || previousArticle?.thumbs_down,
-    );
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
@@ -1084,7 +1087,7 @@
       const available = cardTriageActions(previousArticle);
       if (
         (type === 'hide' && !available.canHide) ||
-        (type === 'restore' && !available.canRestore) ||
+        ((type === 'restore' || type === 'unhide') && !available.canRestore) ||
         (type === 'thumbs_down' && !available.canDislike) ||
         (type === 'boost' && !available.canBoost)
       ) {
@@ -1100,7 +1103,11 @@
       type === 'thumbs_down' ||
       type === 'boost';
     const needsVisibilityContext =
-      isReaction || type === 'save' || type === 'hide' || type === 'restore';
+      isReaction ||
+      type === 'save' ||
+      type === 'hide' ||
+      type === 'unhide' ||
+      type === 'restore';
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
@@ -1113,8 +1120,15 @@
         : shouldRemoveArticleFromStream(type, {
             unreadOnly: isUnreadOnlyView,
             savedOnly,
+            historyOnly: isHistoryView,
+            removeOnUnsave: effectiveRemoveOnUnsave,
+            removeOnRestore,
+            keepHiddenCards,
           }) ||
-          (!savedOnly && type === 'restore');
+          (!savedOnly &&
+            !isHistoryView &&
+            !keepHiddenCards &&
+            (type === 'restore' || type === 'unhide'));
 
     let removedOptimistically = false;
     if (shouldRemove && previousArticle) {
@@ -1152,7 +1166,8 @@
         (type === 'save' ||
           type === 'thumbs_up' ||
           type === 'boost' ||
-          type === 'restore')
+          type === 'restore' ||
+          type === 'unhide')
           ? nextArticle
           : undefined;
       const result = await executeArticleTriage({
@@ -2232,11 +2247,18 @@
       if (!updated?.id) return;
       const existing = articles.find((item: Article) => item.id === updated.id);
       if (!existing) return;
+      const wasHiddenOrRejected = Boolean(
+        existing.hidden || existing.rejected || existing.thumbs_down,
+      );
       const merged: Article = {
         ...existing,
         read: updated.read,
+        ...(updated.read_at !== undefined ? { read_at: updated.read_at } : {}),
         saved: updated.saved,
         hidden: updated.hidden,
+        ...(updated.hide_on_open !== undefined
+          ? { hide_on_open: updated.hide_on_open }
+          : {}),
         thumbs_up: updated.thumbs_up,
         thumbs_down: updated.thumbs_down,
         ...(updated.rejected !== undefined
@@ -2253,12 +2275,17 @@
         : shouldRemoveOfflineUpdatedArticle(updated, {
             unreadOnly: isUnreadOnlyView,
             savedOnly,
+            historyOnly: isHistoryView,
+            removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+            removeOnRestore,
+            keepHiddenCards,
+            wasHiddenOrRejected,
           });
       if (shouldRemoveUpdated) {
         articles = articles.filter((item: Article) => item.id !== updated.id);
         if (liveOnlyArticleIds.has(updated.id)) {
           onLiveArticleVisibilityChanged?.(updated.id, false);
-        } else {
+        } else if (!existing.local_only) {
           onSnapshotCountDelta?.(-1);
         }
       } else {
@@ -2657,20 +2684,15 @@
     touchStartY = 0;
     activeSwipeId = null;
 
-    const swipedArticle = articles.find((a: Article) => a.id === articleId);
-    const isHiddenCard = Boolean(
-      swipedArticle?.hidden ||
-      swipedArticle?.rejected ||
-      swipedArticle?.thumbs_down,
-    );
-    const isRejectedCard = Boolean(
-      swipedArticle?.rejected || swipedArticle?.thumbs_down,
-    );
-    let triggeredAction = false;
     const swipeArticle = articles.find(
       (item: Article) => item.id === articleId,
     );
     const swipeActions = swipeArticle ? cardTriageActions(swipeArticle) : null;
+    const isHiddenCard = Boolean(swipeActions?.canRestore);
+    const isRejectedCard = Boolean(
+      swipeArticle?.rejected || swipeArticle?.thumbs_down,
+    );
+    let triggeredAction = false;
     const action = swipeActions
       ? resolveCardSwipeAction({
           dx,
@@ -2793,9 +2815,7 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const cardActions = cardTriageActions(article)}
       {@const isSaved = Boolean(savedOnly || article.saved)}
-      {@const isHiddenCard = Boolean(
-        article.hidden || article.rejected || article.thumbs_down,
-      )}
+      {@const isHiddenCard = cardActions.canRestore}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
       {@const swipeIndicator = getCardSwipeIndicator({

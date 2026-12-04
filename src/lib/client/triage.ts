@@ -198,8 +198,11 @@ export function resolveReaderToggleRead(prev: ReaderReactionState): {
 
 export type TriageArticleFlags = {
   read?: boolean | number | null;
+  read_at?: number | null;
   saved?: boolean | number | null;
   hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
+  hide_reason?: ReaderHideReason | null;
   thumbs_up?: boolean | number | null;
   boosted?: boolean | number | null;
   thumbs_down?: boolean | number | null;
@@ -208,6 +211,7 @@ export type TriageArticleFlags = {
 
 export type CardTriageContext = {
   savedOnly?: boolean;
+  historyOnly?: boolean;
   feedbackMode?: 'standard' | 'boost';
 };
 
@@ -229,7 +233,10 @@ export type SearchStateFilters = {
 };
 
 export function getCardTriageActions(
-  article: Pick<TriageArticleFlags, 'hidden' | 'thumbs_down' | 'rejected'>,
+  article: Pick<
+    TriageArticleFlags,
+    'hidden' | 'hide_on_open' | 'hide_reason' | 'thumbs_down' | 'rejected'
+  >,
   context: CardTriageContext = {},
 ): CardTriageActions {
   const isBoostReview = context.feedbackMode === 'boost';
@@ -257,7 +264,12 @@ export function getCardTriageActions(
   }
 
   const isRejected = Boolean(article.thumbs_down || article.rejected);
-  const isHiddenOrRejected = Boolean(article.hidden) || isRejected;
+  const isPureHistoryOpenHide =
+    Boolean(context.historyOnly) &&
+    !isRejected &&
+    Boolean(article.hide_on_open || article.hide_reason === 'hide_on_open');
+  const isHiddenOrRejected =
+    (Boolean(article.hidden) && !isPureHistoryOpenHide) || isRejected;
   return {
     canHide: !isHiddenOrRejected,
     canRestore: isHiddenOrRejected,
@@ -274,23 +286,49 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
 ): T {
   const hasRejectedField = 'rejected' in article;
   const hasBoostedField = 'boosted' in article;
+  const hasReadAtField = 'read_at' in article;
+  const hasHideOnOpenField = 'hide_on_open' in article;
+  const hasHideReasonField = 'hide_reason' in article;
+  const clearOpenHideOnUnread = Boolean(
+    article.hide_on_open || article.hide_reason === 'hide_on_open',
+  );
   switch (action) {
     case 'read':
-      return { ...article, read: true };
+      return {
+        ...article,
+        read: true,
+        ...(hasReadAtField ? { read_at: Date.now() } : {}),
+      };
     case 'unread':
-      return { ...article, read: false };
+      return {
+        ...article,
+        read: false,
+        ...(hasReadAtField ? { read_at: null } : {}),
+        ...(clearOpenHideOnUnread
+          ? {
+              hidden: false,
+              ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+              ...(hasHideReasonField ? { hide_reason: null } : {}),
+            }
+          : {}),
+      };
     case 'save':
       return { ...article, saved: true };
     case 'unsave':
       return { ...article, saved: false };
     case 'hide':
-      return { ...article, hidden: true };
+      return {
+        ...article,
+        hidden: true,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+      };
     case 'unhide':
     case 'restore':
       return {
         ...article,
         hidden: false,
         thumbs_down: false,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: false } : {}),
       };
     case 'thumbs_up':
@@ -318,6 +356,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasBoostedField ? { boosted: false } : {}),
         thumbs_down: true,
         hidden: true,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: true } : {}),
       };
     case 'boost':
@@ -327,6 +366,7 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasBoostedField ? { boosted: true } : {}),
         thumbs_down: false,
         hidden: false,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: false } : {}),
       };
   }
