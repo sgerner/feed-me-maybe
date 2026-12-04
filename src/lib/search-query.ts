@@ -2763,6 +2763,9 @@ function matchesFeedPredicate(
   const needle = needleRaw.trim().toLowerCase();
   if (!needle) return false;
   const feedId = (article.feed_id ?? '').trim().toLowerCase();
+  const trimUrlSlash = (value: string) =>
+    value.length > 1 ? value.replace(/\/+$/, '') : value;
+  const normalizedNeedleUrl = trimUrlSlash(needle);
   const feedTitle = (article.feed_title ?? fallbackFeed?.title ?? '')
     .trim()
     .toLowerCase();
@@ -2776,7 +2779,10 @@ function matchesFeedPredicate(
     feedId === needle ||
     feedTitle === needle ||
     feedUrl === needle ||
+    (Boolean(feedUrl) && trimUrlSlash(feedUrl) === normalizedNeedleUrl) ||
     feedSiteUrl === needle ||
+    (Boolean(feedSiteUrl) &&
+      trimUrlSlash(feedSiteUrl) === normalizedNeedleUrl) ||
     feedTitle.includes(needle)
   );
 }
