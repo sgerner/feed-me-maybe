@@ -1103,7 +1103,7 @@ describe(
           'https://resume-guard.example/saved-102',
           'Guard Saved Read Bookmark 102',
           'Short teaser for saved read bookmark 102.',
-          '<p>Short teaser for saved read bookmark 102.</p>',
+          '',
           '["databases"]',
           1,
           1,
@@ -1251,6 +1251,15 @@ describe(
         ) {
           continue;
         }
+        if (call.title === 'Crypto NFT Token Mania Saved Bookmark 103') {
+          expect(call.contentExcerpt).toContain(
+            'Another speculative token launch teaser',
+          );
+          expect(call.summary).toContain('AI enriched summary for');
+          expect(call.summary).not.toContain('[from-full-text]');
+          expect(call.topics).toContain('distributed_systems');
+          continue;
+        }
         expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
         expect(call.summary).toContain('[from-full-text]');
         expect(call.topics).toContain('distributed_systems');
@@ -1296,6 +1305,13 @@ describe(
           call.title === 'Guard Permanently Truncated Story'
         ) {
           expect(call.topics).toEqual([]);
+        } else if (call.title === 'Crypto NFT Token Mania Saved Bookmark 103') {
+          expect(call.contentExcerpt).toContain(
+            'Another speculative token launch teaser',
+          );
+          expect(call.summary).toContain('AI enriched summary for');
+          expect(call.summary).not.toContain('[from-full-text]');
+          expect(call.topics).toContain('distributed_systems');
         } else {
           expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
           expect(call.summary).toContain('[from-full-text]');

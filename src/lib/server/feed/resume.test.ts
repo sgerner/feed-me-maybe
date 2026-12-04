@@ -1512,7 +1512,7 @@ describe('synchronous feed resume reconciliation', () => {
               ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
     ).run(
       prose,
-      `<p>${prose}</p>`,
+      '',
       now - 10_000,
       now - 10_000,
       now - 1_000,

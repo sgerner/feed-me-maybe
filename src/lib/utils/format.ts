@@ -66,17 +66,21 @@ const ALLOWED_TAGS = new Set<string>([
 const VOID_TAGS = new Set<string>(['br', 'col', 'hr', 'img', 'source']);
 
 const NON_TEXT_TAGS = new Set<string>([
-  'script',
-  'style',
-  'textarea',
-  'option',
-  'noscript',
-  'template',
-  'iframe',
-  'object',
+  'button',
   'embed',
-  'svg',
+  'form',
+  'iframe',
+  'label',
   'math',
+  'noscript',
+  'object',
+  'option',
+  'script',
+  'select',
+  'style',
+  'svg',
+  'template',
+  'textarea',
 ]);
 
 const GLOBAL_ATTRIBUTES = new Set<string>(['dir', 'id', 'lang', 'title']);

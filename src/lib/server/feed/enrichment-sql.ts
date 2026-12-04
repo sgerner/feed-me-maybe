@@ -12,30 +12,79 @@ export function sqlArticleNeedsEligibleCrawl(
 ): string {
   return `(
     COALESCE(${feedAlias}.fetch_full_text, 0) = 1
+    AND (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
+    AND NOT (
+      COALESCE(${articleAlias}.saved, 0) = 1
+      AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
+    )
     AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
     AND (
-      length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
-      OR (
-        length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
-        AND length(strip_html(COALESCE(${articleAlias}.content, ''))) < 400
-      )
-    )
+      CASE
+        WHEN COALESCE(${articleAlias}.body_origin, '') IN ('empty', 'summary') THEN 1
+        WHEN COALESCE(${articleAlias}.body_origin, '') = 'full' THEN
+          CASE WHEN TRIM(COALESCE(${feedAlias}.css_selector, '')) != '' THEN 1 ELSE 0 END
+        WHEN COALESCE(${articleAlias}.body_origin, '') = 'crawled' THEN
+          CASE
+            WHEN TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+              AND EXISTS (
+                SELECT 1 FROM jobs crawl_prev
+                WHERE crawl_prev.type = 'article_crawl'
+                  AND crawl_prev.status = 'completed'
+                  AND CASE WHEN json_valid(crawl_prev.payload) = 1
+                           THEN json_extract(crawl_prev.payload, '$.articleId') END = +${articleAlias}.id
+                  AND TRIM(COALESCE(
+                        CASE WHEN json_valid(crawl_prev.payload) = 1
+                             THEN json_extract(crawl_prev.payload, '$.cssSelector') END,
+                        ''
+                      )) != TRIM(COALESCE(${feedAlias}.css_selector, ''))
+              )
+            THEN 1
+            ELSE 0
+          END
+        ELSE
+          CASE
+            WHEN TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+              OR length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
+              OR (
+                length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
+                AND length(strip_html(COALESCE(${articleAlias}.content, ''))) < 400
+              )
+            THEN 1
+            ELSE 0
+          END
+      END
+    ) = 1
     AND NOT EXISTS (
       SELECT 1 FROM jobs crawl_done
-      WHERE crawl_done.type = 'article_crawl'
-        AND CASE WHEN json_valid(crawl_done.payload) = 1
-                 THEN json_extract(crawl_done.payload, '$.articleId') END = +${articleAlias}.id
-        AND (
-          crawl_done.status = 'failed'
-          OR (
-            crawl_done.status = 'completed'
-            AND COALESCE(
-              CASE WHEN json_valid(crawl_done.result) = 1
-                   THEN json_extract(crawl_done.result, '$.status') END,
-              ''
-            ) != 'skipped'
+      WHERE crawl_done.rowid = (
+        SELECT j2.rowid FROM jobs j2
+        WHERE j2.type = 'article_crawl'
+          AND CASE WHEN json_valid(j2.payload) = 1
+                   THEN json_extract(j2.payload, '$.articleId') END = +${articleAlias}.id
+          AND (
+            j2.status = 'failed'
+            OR (
+              j2.status = 'completed'
+              AND COALESCE(
+                CASE WHEN json_valid(j2.result) = 1
+                     THEN json_extract(j2.result, '$.status') END,
+                ''
+              ) != 'skipped'
+            )
           )
-        )
+        ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
+        LIMIT 1
+      )
+        AND TRIM(COALESCE(
+              CASE WHEN json_valid(crawl_done.payload) = 1
+                   THEN json_extract(crawl_done.payload, '$.cssSelector') END,
+              ''
+            )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
+        AND CASE
+              WHEN json_valid(crawl_done.payload) = 1
+               AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
+              THEN 1 ELSE 0
+            END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
     )
   )`;
 }
