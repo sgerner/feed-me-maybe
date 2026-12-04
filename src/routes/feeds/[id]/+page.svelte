@@ -15,6 +15,7 @@
     formatClearFeedResultToast,
     formatSavedBookmarkDeleteWarning,
     getFeedSyncAnnouncement,
+    retryFailedCrawls,
     syncFeed,
   } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
@@ -82,6 +83,11 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      feedHealth?: {
+        crawlFailureCount?: number;
+        crawlPendingCount?: number;
+        lastCrawlError?: string;
+      } | null;
       feedId: string;
       page: number;
       totalPages: number;
@@ -176,10 +182,34 @@
   }
 
   let syncing = $state(false);
+  let retryingCrawls = $state(false);
+  let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
   let syncStatusAnnouncement = $state('');
   let activeSyncRunId = 0;
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
+
+  async function handleRetryCrawls() {
+    if (retryingCrawls) return;
+    const focusGuard = createFocusGuard(retryCrawlsButtonEl);
+    retryingCrawls = true;
+    try {
+      const queued = await retryFailedCrawls({ feedId: pageData.feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawls = false;
+      if (focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.restore([() => retryCrawlsButtonEl, () => refreshButtonEl]);
+      }
+    }
+  }
 
   const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
     ' ',
@@ -930,9 +960,44 @@
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
       {/if}
+
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+        <p class="mt-3 break-words text-xs text-warning-300">
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+            {pageData.feedHealth?.crawlFailureCount} failed full-text {pageData
+              .feedHealth?.crawlFailureCount === 1
+              ? 'crawl'
+              : 'crawls'}
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 && Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            <span aria-hidden="true"> · </span>
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            {pageData.feedHealth?.crawlPendingCount} full-text {pageData
+              .feedHealth?.crawlPendingCount === 1
+              ? 'crawl'
+              : 'crawls'} pending
+          {/if}
+          {#if pageData.feedHealth?.lastCrawlError}
+            <span class="block text-surface-300"
+              >{pageData.feedHealth.lastCrawlError}</span
+            >
+          {/if}
+        </p>
+      {/if}
     {/snippet}
 
     {#snippet actions()}
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+        <SpinnerButton
+          bind:buttonEl={retryCrawlsButtonEl}
+          baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
+          busy={retryingCrawls}
+          label="Retry failed crawls"
+          busyLabel="Retrying crawls…"
+          onclick={handleRetryCrawls}
+        />
+      {/if}
       <SpinnerButton
         bind:buttonEl={refreshButtonEl}
         baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"

@@ -75,12 +75,15 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import type { LayoutProps } from './$types';
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cancelScheduledOfflineArticleBodyRefresh,
     clearOfflinePrivateData,
     dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
@@ -92,6 +95,7 @@
     installOfflineSync,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     retryBlockedOfflineMutations,
+    scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
 
   let sidebarOpen = $state(false);
@@ -1217,16 +1221,71 @@
       scheduleReconnect();
     }
 
+    let hasConnectedOnce = false;
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         reconnectAttempt = 0;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
           void refreshOfflineStatus(userId);
+        }
+        if (isReconnect) {
+          scheduleOfflineArticleBodyRefresh(userId);
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:sse-reconnected'),
+          );
+          if (cachedReader?.open && cachedArticle?.id) {
+            const targetId = cachedArticle.id;
+            void fetchWithCsrf('/api/offline/articles', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: [targetId] }),
+            })
+              .then((res) =>
+                res.ok
+                  ? (res.json() as Promise<{
+                      articles?: Array<{
+                        id?: string;
+                        content?: string | null;
+                        body_origin?: string | null;
+                        image_url?: string | null;
+                      }>;
+                    }>)
+                  : null,
+              )
+              .then((payload) => {
+                const found = Array.isArray(payload?.articles)
+                  ? payload.articles.find((entry) => entry?.id === targetId)
+                  : null;
+                if (
+                  found &&
+                  cachedReader?.open &&
+                  cachedArticle?.id === targetId &&
+                  typeof found.content === 'string' &&
+                  found.content
+                ) {
+                  cachedArticle = {
+                    ...cachedArticle,
+                    content: found.content,
+                    body_origin:
+                      typeof found.body_origin === 'string'
+                        ? found.body_origin
+                        : cachedArticle.body_origin,
+                    ...(found.image_url && !cachedArticle.image_url
+                      ? { image_url: found.image_url }
+                      : {}),
+                  };
+                }
+              })
+              .catch(() => {});
+          }
         }
       };
 
@@ -1259,6 +1318,39 @@
         }
       });
 
+      eventSource.addEventListener('article_updated', (event) => {
+        try {
+          const detail = parseArticleUpdatedPayload(JSON.parse(event.data));
+          if (!detail) return;
+
+          if (
+            cachedReader?.open &&
+            cachedArticle?.id === detail.articleId &&
+            detail.upgraded &&
+            detail.content
+          ) {
+            cachedArticle = {
+              ...cachedArticle,
+              content: detail.content,
+              body_origin: detail.bodyOrigin ?? 'crawled',
+              ...(detail.imageUrl && !cachedArticle.image_url
+                ? { image_url: detail.imageUrl }
+                : {}),
+            };
+          }
+
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:article-updated', { detail }),
+          );
+
+          if (detail.upgraded) {
+            scheduleOfflineArticleBodyRefresh(userId);
+          }
+        } catch (err) {
+          console.error('[sse] Error handling article_updated event:', err);
+        }
+      });
+
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
@@ -1275,7 +1367,10 @@
       }
     };
     const handleOnline = () => connect();
-    const handleOffline = closeConnection;
+    const handleOffline = () => {
+      cancelScheduledOfflineArticleBodyRefresh();
+      closeConnection();
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
@@ -1284,6 +1379,7 @@
 
     return () => {
       disposed = true;
+      cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

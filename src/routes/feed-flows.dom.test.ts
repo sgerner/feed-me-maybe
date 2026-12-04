@@ -52,7 +52,12 @@ const offlineMocks = vi.hoisted(() => ({
   })),
   reconcileCachedFeed: vi.fn(async () => undefined),
   reconcileCachedFeeds: vi.fn(async () => undefined),
+  reconcileCachedFeedUpdates: vi.fn(async () => undefined),
   syncOfflineFeedAction: vi.fn(async () => undefined),
+  syncOfflineFeedUpdates: vi.fn(async () => undefined),
+  refreshOfflineArticleBodies: vi.fn(async () => 0),
+  scheduleOfflineArticleBodyRefresh: vi.fn(),
+  cancelScheduledOfflineArticleBodyRefresh: vi.fn(),
 }));
 
 const pageState = vi.hoisted(() => ({
@@ -85,6 +90,7 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
     openOpmlImportPicker: vi.fn(),
     syncFeeds: vi.fn(async () => undefined),
     syncFeed: vi.fn(async () => 'completed'),
+    retryFailedCrawls: vi.fn(async () => ({ queuedCount: 0 })),
   };
 });
 vi.mock('#lib/offline/index.ts', () => offlineMocks);
