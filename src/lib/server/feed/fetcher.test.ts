@@ -2396,4 +2396,164 @@ describe('Feed Fetcher', () => {
     });
     expect(rssResult.items[1]?.commentsUrl).toBeUndefined();
   });
+  it('sets subscriptionUrl to finalUrl only on pure 301 or 308 chains and keeps original URL on temporary or mixed chains', async () => {
+    const rssXml =
+      '<rss version="2.0"><channel><title>Migrated Feed</title><item><guid>g1</guid><title>Post</title><link>https://canonical.example/post</link></item></channel></rss>';
+
+    // Pure 301 -> 308 -> 200 updates subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://mid.example/rss' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 308,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssXml, {
+            status: 200,
+            headers: {
+              'content-type': 'application/rss+xml',
+              etag: '"canon-etag"',
+            },
+          }),
+        ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const permanent = await fetchFeed('https://old.example/rss');
+    expect(permanent).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://canonical.example/feed.xml',
+      permanentRedirect: true,
+      httpStatus: 200,
+      etag: '"canon-etag"',
+    });
+
+    // Pure 301 -> 304 Not Modified still exposes migrated subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 304,
+            headers: { etag: '"canon-304"' },
+          }),
+        ),
+    );
+    const permNotModified = await fetchFeed('https://old.example/rss', {
+      etag: '"old"',
+    });
+    expect(permNotModified).toMatchObject({
+      success: true,
+      notModified: true,
+      subscriptionUrl: 'https://canonical.example/feed.xml',
+      permanentRedirect: true,
+      httpStatus: 304,
+      etag: '"canon-304"',
+    });
+
+    // Mixed 301 -> 302 -> 200 keeps original subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn-edge.example/temp-feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssXml, {
+            status: 200,
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+    const mixed = await fetchFeed('https://old.example/rss');
+    expect(mixed).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://old.example/rss',
+      permanentRedirect: false,
+      httpStatus: 200,
+    });
+
+    // HTML discovery where alternate candidate 301s to canonical feed vs 301->307 to CDN
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://site.example/') {
+          return new Response(
+            '<!doctype html><html><head>' +
+              '<link rel="alternate" type="application/rss+xml" title="Perm" href="/rss-alias">' +
+              '<link rel="alternate" type="application/rss+xml" title="Mixed" href="/rss-cdn">' +
+              '</head></html>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (target === 'https://site.example/rss-alias') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://site.example/canonical.xml' },
+          });
+        }
+        if (target === 'https://site.example/canonical.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://site.example/rss-cdn') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://site.example/rss-mid' },
+          });
+        }
+        if (target === 'https://site.example/rss-mid') {
+          return new Response(null, {
+            status: 307,
+            headers: { location: 'https://cdn.example/edge.xml' },
+          });
+        }
+        if (target === 'https://cdn.example/edge.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+    const discovered = await fetchFeed('https://site.example/', {
+      discover: true,
+    });
+    expect(discovered.success).toBe(true);
+    expect(discovered.subscriptionUrl).toBe(
+      'https://site.example/canonical.xml',
+    );
+    expect(discovered.discoveredFeeds?.map((c) => c.url)).toEqual([
+      'https://site.example/canonical.xml',
+      'https://site.example/rss-cdn',
+    ]);
+  });
 });

@@ -31,6 +31,13 @@ export function installOfflineSync(
     }
     return fetchWithCsrf(input, { ...init, timeoutMs: null }, baseFetch);
   };
+  const snapshotFetch: typeof fetch = (input, init) => {
+    const method = init?.method?.toUpperCase() ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      return baseFetch(input, init);
+    }
+    return fetchWithCsrf(input, { ...init, timeoutMs: 15_000 }, baseFetch);
+  };
   let replaying = false;
   let queuedReplay:
     | {
@@ -48,7 +55,7 @@ export function installOfflineSync(
     }
     return refreshCachedSnapshot(normalizedScope, {
       force,
-      fetchImpl: options.fetchImpl,
+      fetchImpl: snapshotFetch,
     });
   };
 
@@ -127,7 +134,7 @@ export function installOfflineSync(
           !(result.needsSignIn ?? statusAfterReplay?.needsSignIn ?? false);
         if (result.rollbackDetected && !result.needsSignIn) {
           pendingSnapshotForce = false;
-          await refreshSnapshot(true);
+          if (!(await refreshSnapshot(true))) pendingSnapshotForce = true;
         } else if (isOfflineQueueDrained(result) || hasNonAuthBlocked) {
           const forceRefresh =
             pendingSnapshotForce ||
@@ -135,7 +142,11 @@ export function installOfflineSync(
             result.conflicts > 0 ||
             hasNonAuthBlocked;
           pendingSnapshotForce = false;
-          void refreshSnapshot(forceRefresh);
+          if (forceRefresh) {
+            if (!(await refreshSnapshot(true))) pendingSnapshotForce = true;
+          } else {
+            void refreshSnapshot(false);
+          }
         }
       } finally {
         replaying = false;
@@ -152,9 +163,7 @@ export function installOfflineSync(
           queuedReplay = undefined;
         }
       }
-    })().catch(() => {
-      replaying = false;
-    });
+    })();
   };
   const handleOnline = () => {
     clearRetryTimer();
@@ -169,6 +178,10 @@ export function installOfflineSync(
   };
   const handleReplayWake = () => {
     replay({ resumeAuth: false });
+  };
+  const handleOffline = () => {
+    pendingSnapshotForce = true;
+    clearRetryTimer();
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -222,6 +235,7 @@ export function installOfflineSync(
   window.addEventListener('focus', handleFocus);
   window.addEventListener('feed-me-maybe:new-articles', handleReplayWake);
   window.addEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
+  window.addEventListener('offline', handleOffline);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay({ forceSnapshot: true, resumeAuth: true });
@@ -234,6 +248,7 @@ export function installOfflineSync(
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('feed-me-maybe:new-articles', handleReplayWake);
     window.removeEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
+    window.removeEventListener('offline', handleOffline);
     unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
