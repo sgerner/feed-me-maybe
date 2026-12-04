@@ -145,6 +145,10 @@ export function normalizeOfflineScope(scope: string): string {
   return normalized;
 }
 
+export function serverStateWatermarkKey(scope: string): string {
+  return `server-state-at:${normalizeOfflineScope(scope)}`;
+}
+
 export async function getMetaValue(
   key: string,
 ): Promise<string | number | undefined> {

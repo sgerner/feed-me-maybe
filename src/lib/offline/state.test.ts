@@ -50,7 +50,11 @@ describe('offline article visibility', () => {
         recoveredCount: 3,
       }),
     ).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(true, true)).toBe(true);
+    expect(shouldIgnoreStaleOfflineFallback(true, false)).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(false, true)).toBe(false);
   });
+
   it('supersedes conflicting cross-group reaction and visibility mutations', () => {
     expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
     expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
@@ -61,6 +65,7 @@ describe('offline article visibility', () => {
     expect(supersedesMutationType('save', 'hide')).toBe(false);
     expect(supersedesMutationType('read', 'thumbs_up')).toBe(false);
   });
+
   it('distinguishes synthetic fallback payloads from real server responses', () => {
     expect(hasSyntheticOfflineFallback({ offlineFallback: true })).toBe(true);
     expect(hasSyntheticOfflineFallback({ sessionId: 'offline' })).toBe(true);
@@ -78,6 +83,7 @@ describe('offline article visibility', () => {
     ).toBe(false);
     expect(hasSyntheticOfflineFallback(null, undefined)).toBe(false);
   });
+
   it('hides rejected and hidden articles from ordinary views', () => {
     expect(
       matchesOfflineVisibility({ hidden: false, thumbs_down: false }),
@@ -96,6 +102,61 @@ describe('offline article visibility', () => {
     ).toBe(true);
     expect(
       matchesOfflineVisibility({ hidden: true, thumbs_down: true }, 'rejected'),
+    ).toBe(true);
+  });
+
+  it('filters cached articles by category option case-insensitively while excluding paused and cleared unsaved items', () => {
+    const engineeringArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      saved: false,
+    };
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Tech' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false, feed_category: null },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, feed_enabled: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: true },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, hidden: true },
+        { filter: 'hidden', category: 'Engineering' },
+      ),
     ).toBe(true);
   });
 
@@ -155,6 +216,46 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-1', 'read')).toBe(
       mutationDedupeKey('article-1', 'unread'),
     );
+  });
+
+  it('filters cached articles by feed_category when category options are provided', () => {
+    const techArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'Tech',
+    };
+    const newsArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'News',
+    };
+    const uncategorized = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: null,
+    };
+
+    expect(matchesOfflineVisibility(techArticle, { category: 'Tech' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(techArticle, { category: '\u3000tech\u00A0' }),
+    ).toBe(true);
+    expect(matchesOfflineVisibility(newsArticle, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: '' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, feed_category: 'Tech' },
+        { filter: 'hidden', category: 'Tech' },
+      ),
+    ).toBe(true);
   });
 
   it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {

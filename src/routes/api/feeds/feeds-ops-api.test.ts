@@ -387,17 +387,481 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare('SELECT enabled FROM feeds WHERE id = ?').get('b1'),
     ).toEqual({ enabled: 0 });
 
-    // Delete b2 and clean up orphaned job
+    // Delete b2 and clean up orphaned job + return deletedArticleIds
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('art-b2-del', 'b2', 'https://b2.example/1', 'B2 Art', now, now, now);
     const delRes = await POST(
       requestEvent('POST', { feedIds: ['b2'], action: 'delete' }),
     );
     expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toMatchObject({
+      success: true,
+      action: 'delete',
+      updated: 1,
+      deletedArticleIds: ['art-b2-del'],
+    });
     expect(
       db.prepare("SELECT id FROM jobs WHERE id = 'batch-job-b2'").get(),
     ).toBeUndefined();
     expect(
       db.prepare('SELECT id FROM feeds WHERE id = ?').get('b2'),
     ).toBeUndefined();
+  });
+
+  it('atomically renames and ungroups categories across active and paused feeds and preserves saved-search category references', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { createSavedSearch, listSavedSearches } =
+      await import('#lib/server/saved-searches.ts');
+    const { POST } = await import('./batch/+server');
+    const { load: layoutLoad } = await import('../../+layout.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, category, created_at, updated_at)
+       VALUES ('tech-active', 'https://active.example/rss', 'Active Tech', 1, 'Tech', ?, ?),
+              ('tech-paused', 'https://paused.example/rss', 'Paused Tech', 0, ' Tech ', ?, ?),
+              ('ai-active', 'https://ai.example/rss', 'AI Weekly', 1, 'AI', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, hidden, rejected, fetched_at, created_at, updated_at)
+       VALUES ('art-tech-active', 'tech-active', 'https://active.example/1', 'Rust Kernel Update', 0, 0, 0, ?, ?, ?),
+              ('art-tech-paused', 'tech-paused', 'https://paused.example/1', 'Paused Story', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const pinnedCategorySearch = createSavedSearch({
+      name: 'Tech Queue',
+      query: 'category:Tech is:unread',
+      pinned: true,
+    });
+    const topicCategorySearch = createSavedSearch({
+      name: 'Rust in Tech',
+      query: 'rust category:tech -hype',
+      sort: 'relevance',
+      pinned: false,
+    });
+    const unrelatedSearch = createSavedSearch({
+      name: 'AI Queue',
+      query: 'category:AI is:unread',
+      pinned: true,
+    });
+    const quotedPhraseSearch = createSavedSearch({
+      name: 'Literal Phrase',
+      query: '"category:Tech"',
+      pinned: false,
+    });
+
+    // Rejects missing/blank source or target category names
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: '',
+            nextCategory: 'Engineering',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: 'Tech',
+            nextCategory: '   ',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'clear_category',
+            category: '   ',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+
+    // Rename Tech -> Engineering & Infra updates active/paused feeds AND saved_searches category tokens atomically
+    const renameRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Tech',
+        nextCategory: 'Engineering & Infra',
+      }),
+    );
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 2,
+      category: 'Engineering & Infra',
+      feedIds: ['tech-active', 'tech-paused'],
+      updatedSavedSearches: 2,
+    });
+
+    const renamedRows = db
+      .prepare('SELECT id, category FROM feeds ORDER BY id ASC')
+      .all();
+    expect(renamedRows).toEqual([
+      { id: 'ai-active', category: 'AI' },
+      { id: 'tech-active', category: 'Engineering & Infra' },
+      { id: 'tech-paused', category: 'Engineering & Infra' },
+    ]);
+
+    // Verify FTS5 article_search trigger updated category for paused feed's article
+    const ftsRow = db
+      .prepare('SELECT category FROM article_search WHERE article_id = ?')
+      .get('art-tech-paused') as { category: string };
+    expect(ftsRow.category).toBe('Engineering & Infra');
+
+    // Verify saved searches referencing category:Tech / category:tech now reference category:"Engineering & Infra"
+    // with accurate unread counts, while unrelated and literal-phrase saved searches stay untouched.
+    const searchesById = new Map(
+      listSavedSearches().map((entry) => [entry.id, entry]),
+    );
+    expect(searchesById.get(pinnedCategorySearch.id)).toMatchObject({
+      query: 'category:"Engineering & Infra" is:unread',
+      sort: 'recent',
+      pinned: true,
+      unreadCount: 1,
+    });
+    expect(searchesById.get(topicCategorySearch.id)).toMatchObject({
+      query: 'rust category:"Engineering & Infra" -hype',
+      sort: 'relevance',
+      pinned: false,
+      unreadCount: 1,
+    });
+    expect(searchesById.get(unrelatedSearch.id)?.query).toBe(
+      'category:AI is:unread',
+    );
+    expect(searchesById.get(quotedPhraseSearch.id)?.query).toBe(
+      '"category:Tech"',
+    );
+
+    // Verify +layout.server.ts feedCategories and pinnedSearches reflect the renamed category
+    const layoutAfterRename = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; query: string; unreadCount: number }>;
+    };
+    expect(layoutAfterRename.feedCategories).toEqual([
+      'AI',
+      'Engineering & Infra',
+    ]);
+    expect(
+      layoutAfterRename.pinnedSearches.find(
+        (item) => item.id === pinnedCategorySearch.id,
+      ),
+    ).toMatchObject({
+      query: 'category:"Engineering & Infra" is:unread',
+      unreadCount: 1,
+    });
+
+    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while keeping saved_searches valid
+    const clearRes = await POST(
+      requestEvent('POST', {
+        action: 'clear_category',
+        category: 'Engineering & Infra',
+      }),
+    );
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toEqual({
+      success: true,
+      action: 'clear_category',
+      updated: 2,
+      category: '',
+      feedIds: ['tech-active', 'tech-paused'],
+    });
+
+    const layoutAfterClear = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as { feedCategories: string[] };
+    expect(layoutAfterClear.feedCategories).toEqual(['AI']);
+  });
+
+  it('normalizes legacy categories with non-ASCII whitespace identically across atomic rename, stream queries, and #263 OPML imports', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { exportOpml, importOpml } = await import('#lib/server/opml.ts');
+    const { createSavedSearch, listSavedSearches } =
+      await import('#lib/server/saved-searches.ts');
+    const { POST } = await import('./batch/+server');
+    const { load: layoutLoad } = await import('../../+layout.server');
+    const { load: homeLoad } = await import('../../+page.server');
+    const { load: inboxLoad } = await import('../../inbox/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    // Seed legacy feeds whose stored category has non-ASCII surrounding whitespace
+    // (U+00A0 NBSP, U+2003 EM SPACE, U+202F NARROW NBSP, U+3000 IDEOGRAPHIC SPACE)
+    // plus an internal NBSP that JavaScript .trim() preserves.
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, custom_title, enabled, category, created_at, updated_at)
+       VALUES ('legacy-active', 'https://legacy-active.example/rss.xml', 'Legacy Active', 1, 1, ?, ?, ?),
+              ('legacy-paused', 'https://legacy-paused.example/rss.xml', 'Legacy Paused', 1, 0, ?, ?, ?)`,
+    ).run(
+      '\u00a0Legacy\u00a0Ops\u3000',
+      now,
+      now,
+      '\u2003Legacy\u00a0Ops\u202f',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, hidden, rejected, fetched_at, created_at, updated_at)
+       VALUES ('art-legacy-active', 'legacy-active', 'https://legacy-active.example/1', 'Legacy Active Post', 0, 0, 0, ?, ?, ?),
+              ('art-legacy-paused', 'legacy-paused', 'https://legacy-paused.example/1', 'Legacy Paused Post', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const legacySearch = createSavedSearch({
+      name: 'Legacy Ops Queue',
+      query: 'category:"Legacy\u00a0Ops" is:unread',
+      pinned: true,
+    });
+
+    // Before rename: +layout.server.ts, /?category=..., /inbox?category=..., and saved search unreadCount
+    // all normalize non-ASCII surrounding whitespace identically to JavaScript .trim().
+    const initialLayout = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; unreadCount: number }>;
+    };
+    expect(initialLayout.feedCategories).toEqual(['Legacy\u00a0Ops']);
+    expect(
+      initialLayout.pinnedSearches.find((item) => item.id === legacySearch.id)
+        ?.unreadCount,
+    ).toBe(1);
+
+    const encodedLegacyCategory = encodeURIComponent('Legacy\u00a0Ops');
+    const homeBeforeRename = (await homeLoad({
+      locals: { sessionId: 'session-1' },
+      url: new URL(`http://localhost/?category=${encodedLegacyCategory}`),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(homeBeforeRename.articles.map((row) => row.id)).toEqual([
+      'art-legacy-active',
+    ]);
+
+    const inboxBeforeRename = (await inboxLoad({
+      locals: { sessionId: 'session-1' },
+      url: new URL(`http://localhost/inbox?category=${encodedLegacyCategory}`),
+    } as never)) as { articles: Array<{ id: string }>; totalArticles: number };
+    expect(inboxBeforeRename.totalArticles).toBe(1);
+    expect(inboxBeforeRename.articles.map((row) => row.id)).toEqual([
+      'art-legacy-active',
+    ]);
+
+    // Pre-rename #263 flat OPML import preserves the legacy non-ASCII-padded category rows intact
+    expect(
+      importOpml(
+        `<opml version="2.0"><body>
+          <outline text="Legacy Active" xmlUrl="https://legacy-active.example/rss.xml"/>
+          <outline text="Legacy Paused" xmlUrl="https://legacy-paused.example/rss.xml"/>
+        </body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      updatedFeeds: [],
+      errors: [],
+    });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: '\u00a0Legacy\u00a0Ops\u3000' },
+      { id: 'legacy-paused', category: '\u2003Legacy\u00a0Ops\u202f' },
+    ]);
+
+    // Rejects source/target strings containing ONLY non-ASCII whitespace
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: '\u00a0\u3000',
+            nextCategory: 'Systems',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: 'Legacy\u00a0Ops',
+            nextCategory: '\u00a0\u2003\u3000',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+
+    // Renaming a non-existent category accurately reports updated: 0 and feedIds: []
+    const missingRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Missing Category',
+        nextCategory: 'Systems',
+      }),
+    );
+    expect(missingRes.status).toBe(200);
+    expect(await missingRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 0,
+      category: 'Systems',
+      feedIds: [],
+      updatedSavedSearches: 0,
+    });
+
+    // Atomic rename matches both legacy non-ASCII-padded rows, updates feeds + article_search + saved_searches,
+    // and reports the exact row and saved-search counts.
+    const targetCategory = 'Systems\u00a0&\u00a0Infra';
+    const renameRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Legacy\u00a0Ops',
+        nextCategory: `\u00a0${targetCategory}\u3000`,
+      }),
+    );
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 2,
+      category: targetCategory,
+      feedIds: ['legacy-active', 'legacy-paused'],
+      updatedSavedSearches: 1,
+    });
+
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, category FROM article_search ORDER BY article_id ASC',
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'art-legacy-active', category: targetCategory },
+      { article_id: 'art-legacy-paused', category: targetCategory },
+    ]);
+
+    const updatedSearches = listSavedSearches();
+    expect(
+      updatedSearches.find((entry) => entry.id === legacySearch.id),
+    ).toMatchObject({
+      query: `category:"${targetCategory}" is:unread`,
+      unreadCount: 1,
+    });
+
+    // Verify the renamed category remains intact through #263 OPML imports:
+    // 1) Flat third-party OPML re-import without folder wrapper or category attribute
+    expect(
+      importOpml(
+        `<opml version="2.0"><body>
+          <outline text="External Active Label" xmlUrl="https://legacy-active.example/rss.xml"/>
+          <outline text="External Paused Label" xmlUrl="https://legacy-paused.example/rss.xml"/>
+        </body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      updatedFeeds: [],
+      errors: [],
+    });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+
+    // 2) Full Feed Me Maybe OPML export -> import round-trip is a zero-write no-op
+    const exportedXml = exportOpml();
+    expect(exportedXml).toContain(
+      `<outline text="Systems\u00a0&amp;\u00a0Infra">`,
+    );
+    expect(importOpml(exportedXml)).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      updatedFeeds: [],
+      errors: [],
+    });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+
+    // 3) External folder-wrapped OPML with surrounding non-ASCII whitespace normalizes identically
+    expect(
+      importOpml(
+        `<opml version="2.0"><body>
+          <outline text="&#160;Systems&#160;&amp;&#160;Infra&#12288;">
+            <outline text="External Active Label" xmlUrl="https://legacy-active.example/rss.xml"/>
+          </outline>
+        </body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      updatedFeeds: [],
+      errors: [],
+    });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+
+    // 4) Atomic clear_category also matches legacy non-ASCII-padded rows identically
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      `\u2003${targetCategory}\u3000`,
+      'legacy-paused',
+    );
+    const clearRes = await POST(
+      requestEvent('POST', {
+        action: 'clear_category',
+        category: `\u00a0${targetCategory}\u202f`,
+      }),
+    );
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toEqual({
+      success: true,
+      action: 'clear_category',
+      updated: 2,
+      category: '',
+      feedIds: ['legacy-active', 'legacy-paused'],
+    });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: '' },
+      { id: 'legacy-paused', category: '' },
+    ]);
   });
 
   it('queues a refresh successor on POST /api/feeds/[id]/refresh and wakes poller on force=false', async () => {
@@ -1402,5 +1866,61 @@ describe('feed settings, refresh, and batch APIs', () => {
       attempts: 1,
       scheduledAt: retryAt,
     });
+  });
+
+  it('cancels active fetch logs and reconciles feed status on PATCH disable/URL edit and batch disable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-patch-pause', 'https://pause.example/rss', 'Pause Me', 1, 'fetching', ?, ?, ?),
+              ('feed-batch-pause', 'https://batch.example/rss', 'Batch Pause', 1, 'fetching', NULL, ?, ?)`,
+    ).run(now - 60_000, now, now, now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('pause-prior-ok', 'feed-patch-pause', 'success', ?, ?, ?),
+              ('pause-inflight', 'feed-patch-pause', 'fetching', ?, NULL, ?),
+              ('batch-inflight', 'feed-batch-pause', 'fetching', ?, NULL, ?)`,
+    ).run(now - 60_000, now - 60_000, now - 60_000, now, now, now, now);
+
+    const patchRes = await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-patch-pause' }),
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json();
+    expect(patchBody.feed).toMatchObject({
+      enabled: 0,
+      last_fetch_status: 'success',
+    });
+    expect(patchBody.health.status).toBe('disabled');
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('pause-inflight'),
+    ).toBe('canceled');
+
+    const batchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['feed-batch-pause'],
+        action: 'disable',
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT enabled, last_fetch_status FROM feeds WHERE id = ?')
+        .get('feed-batch-pause'),
+    ).toEqual({ enabled: 0, last_fetch_status: 'never' });
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('batch-inflight'),
+    ).toBe('canceled');
   });
 });

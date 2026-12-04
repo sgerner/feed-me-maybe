@@ -162,29 +162,45 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
 
-  it('toasts once and redirects with sanitized returnTo on online 401 triage and undo responses', async () => {
-    vi.stubGlobal('window', {
-      location: { pathname: '/saved', search: '?page=2', hash: '' },
-    });
+  it('queues online 401 mutations in outbox with blockedStatus 401 and notifies layout status', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
     mocks.fetchWithCsrf.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
     );
 
-    await expect(
-      executeArticleTriage({
-        articleId: 'a-401',
-        action: 'save',
-        scope: 'user-1',
-      }),
-    ).rejects.toMatchObject({ name: 'UnauthorizedError' });
+    const snapshot = {
+      id: 'a-401',
+      url: 'https://example.com/a-401',
+      title: 'Expired session save',
+      saved: true,
+    };
+    const result = await executeArticleTriage({
+      articleId: 'a-401',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
 
-    expect(mocks.addToast).toHaveBeenCalledTimes(1);
-    expect(mocks.goto).toHaveBeenCalledWith(
-      '/login?returnTo=%2Fsaved%3Fpage%3D2',
-      { replace: true },
+    expect(result).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-401',
+      type: 'save',
+      blockedStatus: 401,
+    });
+    expect(dispatchEvent).toHaveBeenCalledOnce();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('Sign in'),
+      'warning',
     );
+    vi.unstubAllGlobals();
+  });
 
-    vi.clearAllMocks();
+  it('toasts once and redirects with sanitized returnTo on online 401 undo responses', async () => {
+    vi.stubGlobal('window', {
+      location: { pathname: '/saved', search: '?page=2', hash: '' },
+    });
     const onUndo = vi.fn();
     mocks.fetchWithCsrf
       .mockResolvedValueOnce(

@@ -1675,7 +1675,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     // Private IndexedDB, private Web Storage, and private image cache cleared; UI prefs and #249 immutable chunk cache preserved!
     expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
     expect(await offlineIndexModule.getCachedDigests('admin')).toEqual([]);
-    expect(harness.meta.get('active-scope')).toBeUndefined();
+    expect(harness.meta.get('active-scope')).toBe('');
     expect(
       localStorageMock.getItem('feed-me-maybe:reading-progress'),
     ).toBeNull();
@@ -1706,7 +1706,27 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     );
     expect(await inFlightRefreshPromise).toBe(false);
     expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
-    expect(harness.meta.get('active-scope')).toBeUndefined();
+    expect(harness.meta.get('active-scope')).toBe('');
+
+    // Delayed async callbacks invoked AFTER sign-out completes must also be fenced by active-scope === ''
+    await offlineIndexModule.cacheOfflineSnapshot('admin', {
+      snapshotAt: 1_700_000_600_000,
+      articles: [
+        {
+          id: 'delayed-post-logout-article',
+          url: 'https://example.com/delayed',
+          title: 'Delayed Post Logout',
+        },
+      ],
+      savedArticles: [],
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'delayed-post-logout-article',
+      type: 'save',
+    });
+    expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
+    expect(await offlineIndexModule.getOfflineMutations('admin')).toEqual([]);
+    expect(harness.meta.get('active-scope')).toBe('');
 
     // 5. Even if IndexedDB clearOfflineStores AND caches.keys() throw AFTER server 200 logout, fallback private cache + Web Storage cleanup still runs, SW message listener deletes private caches while preserving #249 immutable chunks, and performLogout exits the authenticated shell
     existingCaches.add('feed-me-maybe-article-images-v1');

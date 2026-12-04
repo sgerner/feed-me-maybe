@@ -1,6 +1,5 @@
 <script lang="ts">
   import { getContext, untrack } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
@@ -14,7 +13,10 @@
     shouldIgnoreStaleOfflineFallback,
     type CachedLayoutFeedSummary,
   } from '#lib/offline/index.ts';
-  import { buildUnreadSearchQuery } from '#lib/search-query.ts';
+  import {
+    buildCategorySearchUnreadHref,
+    buildCategoryStreamHref,
+  } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -148,11 +150,9 @@
     return params;
   });
 
-  const unreadSearchHref = $derived.by(() => {
-    const params = new SvelteURLSearchParams();
-    params.set('q', buildUnreadSearchQuery(activeCategory));
-    return `/search?${params.toString()}`;
-  });
+  const searchUnreadHref = $derived(
+    buildCategorySearchUnreadHref(activeCategory || ''),
+  );
 
   function setSort(nextSort: ArticleSort) {
     const next = new URL(pageStore.url.href);
@@ -162,8 +162,19 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    const target = `${next.pathname}${next.search}`;
-    void goto(target, { replaceState: true, reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replace: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!activeCategory || unreadOnly) return;
+    const target = buildCategoryStreamHref(activeCategory, false, currentSort);
+    void goto(target, {
+      replace: true,
+      reset: false,
+    });
   }
 
   // Count refreshes can replace page data while reusing the loaded articles.
@@ -263,10 +274,10 @@
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
@@ -285,6 +296,26 @@
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
   />
   <FeedToolbar>
+    {#if activeCategory}
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category stories"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
+        >
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
+      </div>
+    {/if}
     <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
       {#each SORT_OPTIONS as option (option.value)}
         <button
@@ -297,7 +328,7 @@
       {/each}
     </div>
     {#snippet actions()}
-      <a href={unreadSearchHref} class="btn preset-tonal no-underline"
+      <a href={searchUnreadHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
     {/snippet}

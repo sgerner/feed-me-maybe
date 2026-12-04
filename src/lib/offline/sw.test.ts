@@ -169,6 +169,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       pausedFeeds: 2,
       feedCategories: ['News', 'Tech'],
       pinnedSearches: [],
+      savedSearches: [],
       sessionId: 'offline',
       userId: 'admin',
       globalSettings: { articleOpenMode: 'reader', hideOnOpen: true },

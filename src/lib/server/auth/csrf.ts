@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import {
+  shouldUseSecureCookies,
+  type CookieSecurityContext,
+} from '#lib/server/auth/session.ts';
 
 export const CSRF_COOKIE_NAME = 'feed-me-maybe-csrf';
 export const CSRF_HEADER_NAME = 'x-csrf-token';
@@ -8,6 +12,37 @@ export const OFFLINE_PROTOCOL_VERSION = 'v1';
 
 export function createCsrfToken(): string {
   return crypto.randomBytes(32).toString('base64url');
+}
+
+export function getCsrfCookieOptions(context: CookieSecurityContext = {}) {
+  return {
+    path: '/',
+    httpOnly: false,
+    sameSite: 'strict' as const,
+    maxAge: CSRF_MAX_AGE_SECONDS,
+    secure: shouldUseSecureCookies(context),
+  };
+}
+
+export function setCsrfCookie(
+  csrfToken: string,
+  context?: CookieSecurityContext | boolean,
+): string {
+  const secure =
+    typeof context === 'boolean'
+      ? shouldUseSecureCookies({ secure: context })
+      : shouldUseSecureCookies(context);
+  return `${CSRF_COOKIE_NAME}=${csrfToken}; Path=/; SameSite=Strict; Max-Age=${CSRF_MAX_AGE_SECONDS}${secure ? '; Secure' : ''}`;
+}
+
+export function clearCsrfCookie(
+  context?: CookieSecurityContext | boolean,
+): string {
+  const secure =
+    typeof context === 'boolean'
+      ? shouldUseSecureCookies({ secure: context })
+      : shouldUseSecureCookies(context);
+  return `${CSRF_COOKIE_NAME}=; Path=/; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
 function timingSafeEqual(a: string, b: string): boolean {

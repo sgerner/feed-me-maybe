@@ -14,7 +14,7 @@ export function buildSignInHref(
   search = '',
   hash = '',
 ): string {
-  return buildLoginHref(safeReturnTo(`${pathname}${search}${hash}`));
+  return buildLoginHref(`${pathname}${search}${hash}`);
 }
 
 export function isSignedInShellActive(
@@ -123,14 +123,15 @@ export async function exitAuthenticatedShell(): Promise<void> {
 
 const FALLBACK_PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
 const FALLBACK_READING_PROGRESS_KEY = 'feed-me-maybe:reading-progress';
+const FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY =
+  'feed-me-maybe:sidebar-open-categories';
 const FALLBACK_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
 const FALLBACK_SCROLL_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
 function runFallbackWebStorageCleanup(): void {
   if (
     typeof window !== 'undefined' &&
-    typeof window.dispatchEvent === 'function' &&
-    typeof CustomEvent === 'function'
+    typeof window.dispatchEvent === 'function'
   ) {
     try {
       window.dispatchEvent(
@@ -143,6 +144,7 @@ function runFallbackWebStorageCleanup(): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(FALLBACK_READING_PROGRESS_KEY);
+      localStorage.removeItem(FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY);
     }
   } catch {
     // Ignore Web Storage access errors after server logout.
@@ -213,11 +215,13 @@ export async function performLogout(
     )
   ) {
     if (typeof offline.replayOfflineMutations === 'function') {
-      const replayFetch: typeof fetch = (input, init) =>
-        fetchWithCsrf(input, init, options.fetchImpl ?? fetch);
-      await offline
-        .replayOfflineMutations(options.scope, { fetchImpl: replayFetch })
-        .catch(() => undefined);
+      const replayPromise = options.fetchImpl
+        ? offline.replayOfflineMutations(options.scope, {
+            fetchImpl: (input, init) =>
+              fetchWithCsrf(input, init, options.fetchImpl),
+          })
+        : offline.replayOfflineMutations(options.scope);
+      await replayPromise.catch(() => undefined);
     }
     try {
       if (typeof offline.getOfflineMutations !== 'function') {
@@ -257,14 +261,13 @@ export async function performLogout(
 
   let response: Response;
   try {
-    response = await fetchWithCsrf(
-      '/api/logout',
-      {
-        method: 'POST',
-        credentials: 'include',
-      },
-      options.fetchImpl ?? fetch,
-    );
+    response = options.fetchImpl
+      ? await fetchWithCsrf(
+          '/api/logout',
+          { method: 'POST', credentials: 'include' },
+          options.fetchImpl,
+        )
+      : await fetchWithCsrf('/api/logout', { method: 'POST' });
   } catch {
     addToast(
       'Could not log out. Check your connection and try again.',

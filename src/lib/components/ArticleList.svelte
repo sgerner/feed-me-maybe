@@ -105,6 +105,7 @@
     getCachedArticles,
     hasSyntheticOfflineFallback,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    reconcileArticlesWithOfflineState,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineArticleSort,
@@ -407,40 +408,42 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (navigator.onLine === false) {
+    if (navigator.onLine === false || (!forceTab && article.local_only)) {
       if (openCachedArticle) {
         const nextReadArticle = article.read
           ? article
           : { ...article, read: true };
         await openCachedArticle(nextReadArticle);
-        try {
-          if (!article.read) {
-            await enqueueOfflineMutation(offlineScope(), {
-              articleId: article.id,
-              type: 'read',
-            });
-            if (isUnreadOnlyView) {
-              const wasPresent = articles.some(
-                (item: Article) => item.id === article.id,
-              );
-              articles = articles.filter(
-                (item: Article) => item.id !== article.id,
-              );
-              if (wasPresent) {
-                if (liveOnlyArticleIds.has(article.id)) {
-                  onLiveArticleVisibilityChanged?.(article.id, false);
-                } else {
-                  onSnapshotCountDelta?.(-1);
+        if (!article.local_only) {
+          try {
+            if (!article.read) {
+              await enqueueOfflineMutation(offlineScope(), {
+                articleId: article.id,
+                type: 'read',
+              });
+              if (isUnreadOnlyView) {
+                const wasPresent = articles.some(
+                  (item: Article) => item.id === article.id,
+                );
+                articles = articles.filter(
+                  (item: Article) => item.id !== article.id,
+                );
+                if (wasPresent) {
+                  if (liveOnlyArticleIds.has(article.id)) {
+                    onLiveArticleVisibilityChanged?.(article.id, false);
+                  } else {
+                    onSnapshotCountDelta?.(-1);
+                  }
                 }
+              } else {
+                articles = articles.map((item: Article) =>
+                  item.id === article.id ? { ...item, read: true } : item,
+                );
               }
-            } else {
-              articles = articles.map((item: Article) =>
-                item.id === article.id ? { ...item, read: true } : item,
-              );
             }
+          } catch {
+            addToast('Could not queue this article as read', 'error');
           }
-        } catch {
-          addToast('Could not queue this article as read', 'error');
         }
       } else {
         addToast('Could not open article offline', 'error');
@@ -513,21 +516,23 @@
         );
       }
 
-      try {
-        const res = await fetchWithCsrf('/api/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ articleId: article.id, type: 'open' }),
-          keepalive: true,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        void invalidate('app:reader-counts');
-      } catch (err) {
-        console.error('Failed to record open interaction', err);
-        await enqueueOfflineMutation(offlineScope(), {
-          articleId: article.id,
-          type: 'read',
-        }).catch(() => undefined);
+      if (!article.local_only) {
+        try {
+          const res = await fetchWithCsrf('/api/interactions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ articleId: article.id, type: 'open' }),
+            keepalive: true,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          void invalidate('app:reader-counts');
+        } catch (err) {
+          console.error('Failed to record open interaction', err);
+          await enqueueOfflineMutation(offlineScope(), {
+            articleId: article.id,
+            type: 'read',
+          }).catch(() => undefined);
+        }
       }
     } else {
       isRestoringScroll = true;
@@ -560,7 +565,7 @@
             ? article
             : { ...article, read: true };
           await openCachedArticle(nextReadArticle);
-          if (!article.read) {
+          if (!article.read && !article.local_only) {
             await enqueueOfflineMutation(offlineScope(), {
               articleId: article.id,
               type: 'read',
@@ -1269,7 +1274,9 @@
     if (suppressStorageWrites) return;
     try {
       const serialized = serializeReaderQueue({
-        ids: articles.map((item: Article) => item.id),
+        ids: articles
+          .filter((item: Article) => !item.local_only)
+          .map((item: Article) => item.id),
         source: currentStreamOrigin(),
         pagination: currentQueuePagination(),
       });
@@ -1610,7 +1617,7 @@
       const cached = await getCachedArticles(offlineScope(), {
         limit: 150,
         savedOnly,
-        visibleOnly: !savedOnly,
+        visibleOnly: !savedOnly && feedbackMode !== 'boost',
         unreadOnly: isUnreadOnlyView,
         feedId,
         category: savedOnly ? '' : categoryFilter,
@@ -1715,7 +1722,9 @@
     let advanced = false;
     let firstNewItemId: string | null = null;
     try {
-      const existingIds = articles.map((article: Article) => article.id);
+      const existingIds = articles
+        .filter((article: Article) => !article.local_only)
+        .map((article: Article) => article.id);
       const url = buildArticlesUrl({
         page: page + 1,
         offset: Math.max(0, page * 25 - removedFromPage),
@@ -1729,25 +1738,41 @@
       if (res.ok) {
         const data = await res.json();
         if (buildPaginationKey() !== requestPaginationKey) return;
-        if (data.articles.length === 0) {
+        const rawArticles = (data.articles ?? []) as Article[];
+        if (rawArticles.length === 0) {
           hasMore = false;
           writeReaderQueue();
         } else {
+          const reconciledArticles = await reconcileArticlesWithOfflineState(
+            offlineScope(),
+            rawArticles,
+            {
+              savedOnly,
+              unreadOnly: isUnreadOnlyView,
+              visibleOnly: !savedOnly && feedbackMode !== 'boost',
+            },
+          ).catch(() => rawArticles);
+          if (buildPaginationKey() !== requestPaginationKey) return;
+          const filteredOutCount = Math.max(
+            0,
+            rawArticles.length - reconciledArticles.length,
+          );
+          if (savedOnly && filteredOutCount > 0) {
+            onSnapshotCountDelta?.(-filteredOutCount);
+          }
           const seen = new SvelteSet(
             articles.map((article: Article) => article.id),
           );
-          const nextArticles = (data.articles as Article[]).filter(
-            (article) => {
-              if (seen.has(article.id)) return false;
-              seen.add(article.id);
-              return true;
-            },
-          );
+          const nextArticles = reconciledArticles.filter((article) => {
+            if (seen.has(article.id)) return false;
+            seen.add(article.id);
+            return true;
+          });
           firstNewItemId = nextArticles[0]?.id ?? null;
           articles = [...articles, ...nextArticles];
           page += 1;
           advanced = true;
-          if (data.articles.length < 25) hasMore = false;
+          if (rawArticles.length < 25) hasMore = false;
           writeReaderQueue();
         }
         loadingMore = false;
@@ -1996,6 +2021,7 @@
                 read: updated.read,
                 saved: updated.saved,
                 hidden: updated.hidden,
+                thumbs_up: updated.thumbs_up,
                 thumbs_down: updated.thumbs_down,
               }
             : item,

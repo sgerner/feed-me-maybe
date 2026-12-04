@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -820,8 +822,8 @@ function latestServerStateMutationMap(
     ),
   ];
   const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
-
   const db = getDb();
+
   for (
     let offset = 0;
     offset < uniqueIds.length;
@@ -955,7 +957,40 @@ function latestServerStateMutationMap(
       }
     }
   }
+
   return latestById;
+}
+
+export function getServerStateWatermark(): number {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const row = db
+    .prepare(
+      `SELECT MAX(
+        COALESCE((
+          SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
+          FROM article_state_history
+        ), 0),
+        COALESCE((
+          SELECT MAX(COALESCE(timestamp, 0))
+          FROM user_interactions
+          WHERE COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        ), 0),
+        COALESCE((
+          SELECT MAX(
+            MAX(
+              COALESCE(saved_at, 0),
+              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+              COALESCE(rejected_at, 0),
+              CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
+            )
+          )
+          FROM articles
+        ), 0)
+      ) AS watermark`,
+    )
+    .get() as { watermark: number | null } | undefined;
+  return Math.max(0, Math.floor(Number(row?.watermark || 0)));
 }
 
 type ArticleStateUpdateRow = {
@@ -1500,6 +1535,25 @@ export function applyArticleState(
         }
       }
     }
+    const changedForAi = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (changedForAi.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedForAi, now, db);
+      if (
+        input.action === 'save' ||
+        input.action === 'unhide' ||
+        input.action === 'unreject' ||
+        input.action === 'restore' ||
+        input.action === 'boost' ||
+        input.action === 'thumbs_up' ||
+        input.action === 'state_change'
+      ) {
+        if (enqueueAiForEligibleArticles(changedForAi, { now }) > 0) {
+          shouldWakePoller = true;
+        }
+      }
+    }
     return output;
   })();
 
@@ -1844,6 +1898,10 @@ export function undoArticleState(
     }
 
     if (changedRestored.length) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedRestored, now, db);
+      if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
+        shouldWakePoller = true;
+      }
       if (reversedFeatures.size > 0 || includeFeedSiblings) {
         const refresh = refreshRankingAfterReversal({
           articleIds: changedRestored,
@@ -2393,13 +2451,12 @@ export function listRecoveryArticles(
     effectiveReason,
     options.kind,
   );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
-    ...(baseRowCondition !==
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
-      ? [baseRowCondition]
-      : []),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

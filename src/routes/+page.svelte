@@ -12,6 +12,7 @@
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
+  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -142,14 +143,26 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replace: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!activeCategory || !unreadOnly) return;
+    const target = buildCategoryStreamHref(activeCategory, true, currentSort);
+    void goto(target, {
+      replace: true,
+      reset: false,
+    });
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
@@ -162,10 +175,31 @@
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
   <StreamHeader
+    eyebrow={activeCategory ? 'Category' : undefined}
     title={activeCategory || 'All Articles'}
     srOnly={!activeCategory}
   />
   <FeedToolbar>
+    {#if activeCategory}
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category articles"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
+        >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
+      </div>
+    {/if}
     <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
       {#each SORT_OPTIONS as option (option.value)}
         <button

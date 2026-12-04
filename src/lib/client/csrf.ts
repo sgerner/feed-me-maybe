@@ -43,32 +43,10 @@ export type CsrfRequestInit = RequestInit & {
 export async function fetchWithCsrf(
   input: RequestInfo | URL,
   init: CsrfRequestInit = {},
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
 ): Promise<Response> {
+  const effectiveFetch = fetchImpl ?? fetch;
   const { timeoutMs, ...requestInit } = init;
-  const effectiveTimeoutMs =
-    timeoutMs === null
-      ? undefined
-      : (timeoutMs ??
-        (requestInit.signal == null
-          ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
-          : undefined));
-  const buildSignal = (): AbortSignal | undefined => {
-    const timeoutSignal =
-      effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
-        ? AbortSignal.timeout(effectiveTimeoutMs)
-        : undefined;
-    return requestInit.signal && timeoutSignal
-      ? AbortSignal.any([requestInit.signal, timeoutSignal])
-      : (requestInit.signal ?? timeoutSignal);
-  };
-  const baseHeaders =
-    requestInit.headers ??
-    (typeof Request !== 'undefined' && input instanceof Request
-      ? input.headers
-      : undefined);
-  const firstHeaders = csrfHeaders(baseHeaders);
-  const sentToken = firstHeaders.get(CSRF_HEADER_NAME);
   const canRetryBody = !(
     typeof ReadableStream !== 'undefined' &&
     requestInit.body instanceof ReadableStream
@@ -80,22 +58,49 @@ export async function fetchWithCsrf(
     requestInit.body === undefined
       ? input.clone()
       : input;
-  const firstSignal = buildSignal();
-  const response = await fetchImpl(input, {
-    ...requestInit,
-    headers: firstHeaders,
-    ...(firstSignal ? { signal: firstSignal } : {}),
-  });
-  if (response.status === 403 && canRetryBody) {
-    const latestToken = getCsrfToken();
-    if (latestToken && latestToken !== sentToken) {
-      const retrySignal = buildSignal();
-      return fetchImpl(retryInput, {
-        ...requestInit,
-        headers: csrfHeaders(baseHeaders),
-        ...(retrySignal ? { signal: retrySignal } : {}),
-      });
-    }
+  const baseHeaders =
+    requestInit.headers ??
+    (typeof Request !== 'undefined' && input instanceof Request
+      ? input.headers
+      : undefined);
+
+  const createAttemptInit = (headers: Headers): RequestInit => {
+    const effectiveTimeoutMs =
+      timeoutMs === null
+        ? undefined
+        : (timeoutMs ??
+          (requestInit.signal == null
+            ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
+            : undefined));
+    const timeoutSignal =
+      effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
+        ? AbortSignal.timeout(effectiveTimeoutMs)
+        : undefined;
+    const signal =
+      requestInit.signal && timeoutSignal
+        ? AbortSignal.any([requestInit.signal, timeoutSignal])
+        : (requestInit.signal ?? timeoutSignal);
+    return {
+      ...requestInit,
+      headers,
+      ...(signal ? { signal } : {}),
+    };
+  };
+
+  const firstHeaders = csrfHeaders(baseHeaders);
+  const sentToken = firstHeaders.get(CSRF_HEADER_NAME);
+  const response = await effectiveFetch(input, createAttemptInit(firstHeaders));
+  if (response.status !== 403 || !canRetryBody || requestInit.signal?.aborted) {
+    return response;
   }
-  return response;
+
+  const refreshedToken = getCsrfToken();
+  if (!refreshedToken || refreshedToken === sentToken) {
+    return response;
+  }
+
+  return effectiveFetch(
+    retryInput,
+    createAttemptInit(csrfHeaders(baseHeaders)),
+  );
 }

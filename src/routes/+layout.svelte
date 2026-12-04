@@ -8,7 +8,11 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
   } from '#lib/utils/format.ts';
-  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
+  import {
+    findReaderFragmentTarget,
+    openClosedDetailsAncestors,
+    scrollElementIntoContainer,
+  } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -22,22 +26,49 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
+  import FeedIcon from '#lib/components/FeedIcon.svelte';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     focusFirstAvailable,
+    isBodyOrMissingFocus,
+    isFocusWithin,
     runWithFocusHandoff,
   } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
+    isQuickJumpShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    applyFeedStateMutationToCategories,
+    applyFeedStateMutationToFeeds,
+    applyFeedStateMutationToSearches,
+    buildCategoryStreamHref,
+    FEED_STATE_SYNC_EVENT,
+    type FeedStateMutation,
+    type FeedStateSyncEventDetail,
+    filterSidebarFeedGroups,
+    getActiveArticleSort,
+    getBrowseSourcesOpen,
+    getOpenSidebarCategories,
+    getSidebarUnreadOnly,
+    getUnreadToggleHref,
+    resolveAutoExpandedSidebarTargets,
+    setBrowseSourcesOpen,
+    setSidebarUnreadOnly,
+    SIDEBAR_STATE_CHANGE_EVENT,
+    toggleSidebarCategoryOpen,
+    withPreservedArticleSort,
+  } from '#lib/utils/sidebar-state.ts';
+  import { normalizeCategory } from '#lib/category.ts';
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
@@ -49,8 +80,10 @@
     performLogout,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
+  import type { LayoutProps } from './$types';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -77,8 +110,16 @@
   let sidebarEl = $state<HTMLElement | null>(null);
   let mainContentEl = $state<HTMLElement | null>(null);
   let mobileMoreButtonEl = $state<HTMLButtonElement | null>(null);
+  let desktopSyncStatusEl = $state<HTMLDivElement | null>(null);
+  let mobileSyncStatusEl = $state<HTMLDivElement | null>(null);
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
+  let showQuickJump = $state(false);
+  let sidebarStateHydrated = $state(false);
+  let browseSourcesOpen = $state(false);
+  let openCategories = $state<string[]>([]);
+  let sidebarUnreadOnly = $state(false);
+  let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
   let offlineState = $state<
     'online' | 'offline' | 'queued' | 'blocked' | 'syncing'
@@ -92,12 +133,20 @@
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   let suppressAddFeedCleanupFocus = false;
-  const toasts = getToasts();
   let stopOfflineSync: (() => void) | null = null;
   let loggingOut = $state(false);
   let signedOut = $state(false);
   let signedOutSessionId = $state<string | null>(null);
-  let { children, data } = $props();
+  let {
+    children,
+    data,
+  }: {
+    children: LayoutProps['children'];
+    data: Omit<LayoutProps['data'], 'savedSearches'> & {
+      savedSearches?: LayoutProps['data']['savedSearches'];
+    };
+  } = $props();
+  const toasts = getToasts();
   const sessionId = $derived(data.sessionId);
   const isSignedOutPendingLogin = $derived(
     signedOut && (!sessionId || sessionId === signedOutSessionId),
@@ -114,7 +163,9 @@
   const userId = $derived(String(data.userId || 'admin'));
   const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
   let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
-  let cachedPinnedSearches = $state<typeof data.pinnedSearches>([]);
+  let cachedPinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
+    [],
+  );
 
   $effect(() => {
     if (signedOut && sessionId && sessionId !== signedOutSessionId) {
@@ -135,14 +186,58 @@
     }
   });
 
-  const effectiveFeeds = $derived.by(() => {
+  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
+  let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
+    [],
+  );
+  let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
+    [],
+  );
+  type PendingShellFeedMutation = {
+    id: number;
+    mutation: FeedStateMutation;
+    baseFeedsRef: unknown;
+    pruneOnNextServerData: boolean;
+  };
+  let pendingShellFeedMutations = $state.raw<PendingShellFeedMutation[]>([]);
+  let lastServerFeedsRef: unknown = undefined;
+
+  const baseShellFeeds = $derived.by(() => {
     if (
       isFallbackLayout &&
       (!Array.isArray(data.feeds) || data.feeds.length === 0)
     ) {
-      return cachedLayoutSummary?.feeds ?? [];
+      return lastLiveFeeds.length > 0
+        ? lastLiveFeeds
+        : (cachedLayoutSummary?.feeds ?? []);
     }
     return data.feeds || [];
+  });
+  const baseShellFeedCategories = $derived.by(() => {
+    if (
+      isFallbackLayout &&
+      (!Array.isArray(data.feedCategories) || data.feedCategories.length === 0)
+    ) {
+      return lastLiveFeedCategories ?? cachedLayoutSummary?.feedCategories;
+    }
+    return data.feedCategories;
+  });
+  const shellFeeds = $derived.by(() => {
+    let current = baseShellFeeds;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToFeeds(current, entry.mutation, {
+        activeOnly: true,
+      });
+    }
+    return current;
+  });
+  const shellFeedCategories = $derived.by(() => {
+    let current = baseShellFeedCategories;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToCategories(current, entry.mutation);
+    }
+    return current;
   });
   const effectivePausedFeeds = $derived(
     isFallbackLayout
@@ -154,34 +249,70 @@
       ? Number(
           data.totalFeeds ||
             cachedLayoutSummary?.totalFeeds ||
-            effectiveFeeds.length,
+            shellFeeds.length,
         )
-      : Number(data.totalFeeds ?? effectiveFeeds.length),
+      : Number(data.totalFeeds ?? shellFeeds.length),
   );
-  const sidebarFeedGroups = $derived.by(() => {
-    type SidebarFeed = (typeof effectiveFeeds)[number];
-    const groups: Record<string, SidebarFeed[]> = Object.create(null);
-    for (const feed of effectiveFeeds) {
-      const group = feed.category?.trim() || '';
-      const entries = groups[group] || (groups[group] = []);
-      entries.push(feed);
+
+  $effect(() => {
+    if (!effectiveSessionId) {
+      lastLiveFeeds = [];
+      lastLiveFeedCategories = undefined;
+      lastLivePinnedSearches = [];
+      lastLiveSavedSearches = [];
+      pendingShellFeedMutations = [];
+      lastServerFeedsRef = undefined;
+      return;
     }
-    return Object.entries(groups).sort(([left], [right]) =>
-      left.localeCompare(right),
-    );
+    if (!isFallbackLayout) {
+      const serverFeedsChanged = data.feeds !== lastServerFeedsRef;
+      lastServerFeedsRef = data.feeds;
+      if (serverFeedsChanged && pendingShellFeedMutations.length > 0) {
+        const remaining = pendingShellFeedMutations
+          .filter((entry) => !entry.pruneOnNextServerData)
+          .map((entry) =>
+            entry.baseFeedsRef === data.feeds
+              ? entry
+              : { ...entry, baseFeedsRef: data.feeds },
+          );
+        if (remaining.length !== pendingShellFeedMutations.length) {
+          pendingShellFeedMutations = remaining;
+          return;
+        }
+      }
+      lastLiveFeeds = shellFeeds;
+      lastLiveFeedCategories = Array.isArray(shellFeedCategories)
+        ? shellFeedCategories
+        : undefined;
+      lastLivePinnedSearches = pinnedSearches;
+      lastLiveSavedSearches = shellSavedSearches;
+    }
   });
+  const sidebarFilteredSources = $derived(
+    filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
+  );
+  const openCategorySet = $derived(new Set(openCategories));
+  const activeArticleSort = $derived(getActiveArticleSort(page.url));
+  const ssrAutoExpand = $derived(
+    resolveAutoExpandedSidebarTargets(
+      page.url.pathname,
+      page.url.searchParams,
+      shellFeeds,
+    ),
+  );
   const modalCategories = $derived.by(() => {
     if (
-      Array.isArray(data.feedCategories) &&
-      (!isFallbackLayout || data.feedCategories.length > 0)
+      Array.isArray(shellFeedCategories) &&
+      (!isFallbackLayout || shellFeedCategories.length > 0)
     ) {
-      return data.feedCategories;
+      return shellFeedCategories;
     }
     if (cachedLayoutSummary?.feedCategories?.length) {
       return cachedLayoutSummary.feedCategories;
     }
-    return sidebarFeedGroups
-      .map(([category]) => category)
+    const allGroups = filterSidebarFeedGroups(shellFeeds, false).groups;
+    return allGroups
+      .map((group) => group.category)
       .filter((category) => category.length > 0);
   });
   const signInHref = $derived(
@@ -192,7 +323,7 @@
     totalFeeds: effectiveTotalFeeds,
     pausedFeeds: effectivePausedFeeds,
     feedCategories: modalCategories,
-    feeds: effectiveFeeds,
+    feeds: shellFeeds,
   }));
 
   $effect(() => {
@@ -250,6 +381,62 @@
   let cachedArticle = $state<OfflineArticle | null>(null);
 
   onMount(() => {
+    const syncSidebarPreferences = () => {
+      browseSourcesOpen = getBrowseSourcesOpen();
+      openCategories = getOpenSidebarCategories();
+      sidebarUnreadOnly = getSidebarUnreadOnly();
+    };
+    syncSidebarPreferences();
+    sidebarStateHydrated = true;
+    window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
+    const handleFeedStateSync = (event: Event) => {
+      const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
+      if (!detail) return;
+      if (detail.phase === 'apply') {
+        pendingShellFeedMutations = [
+          ...pendingShellFeedMutations,
+          {
+            id: detail.id,
+            mutation: detail.mutation,
+            baseFeedsRef: data.feeds,
+            pruneOnNextServerData: false,
+          },
+        ];
+        lastLiveFeeds = applyFeedStateMutationToFeeds(
+          lastLiveFeeds,
+          detail.mutation,
+          { activeOnly: true },
+        );
+        lastLiveFeedCategories = applyFeedStateMutationToCategories(
+          lastLiveFeedCategories,
+          detail.mutation,
+        );
+        lastLivePinnedSearches = applyFeedStateMutationToSearches(
+          lastLivePinnedSearches,
+          detail.mutation,
+        );
+        lastLiveSavedSearches = applyFeedStateMutationToSearches(
+          lastLiveSavedSearches,
+          detail.mutation,
+        );
+      } else if (detail.phase === 'complete') {
+        pendingShellFeedMutations = pendingShellFeedMutations.flatMap(
+          (entry) => {
+            if (entry.id !== detail.id) return [entry];
+            if (
+              detail.refreshSucceeded &&
+              !isFallbackLayout &&
+              data.feeds !== entry.baseFeedsRef
+            ) {
+              return [];
+            }
+            return [{ ...entry, pruneOnNextServerData: true }];
+          },
+        );
+      }
+    };
+    window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+
     const media = window.matchMedia('(max-width: 767px)');
     const updateViewport = () => {
       isMobileViewport = media.matches;
@@ -257,11 +444,47 @@
     };
     updateViewport();
     media.addEventListener('change', updateViewport);
-    return () => media.removeEventListener('change', updateViewport);
+    return () => {
+      window.removeEventListener(
+        SIDEBAR_STATE_CHANGE_EVENT,
+        syncSidebarPreferences,
+      );
+      window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      media.removeEventListener('change', updateViewport);
+    };
   });
 
   $effect(() => {
-    if (!isMobileViewport || !sidebarOpen || showAddFeedModal || showShortcuts)
+    if (!sidebarStateHydrated) return;
+    const targets = resolveAutoExpandedSidebarTargets(
+      page.url.pathname,
+      page.url.searchParams,
+      shellFeeds,
+    );
+    const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}:${targets.expandCategory || ''}`;
+    if (routeKey === lastAutoExpandedRouteKey) return;
+    lastAutoExpandedRouteKey = routeKey;
+
+    if (targets.expandBrowse && !browseSourcesOpen) {
+      browseSourcesOpen = true;
+      setBrowseSourcesOpen(true);
+    }
+    if (
+      targets.expandCategory &&
+      !openCategories.includes(targets.expandCategory)
+    ) {
+      openCategories = toggleSidebarCategoryOpen(targets.expandCategory, true);
+    }
+  });
+
+  $effect(() => {
+    if (
+      !isMobileViewport ||
+      !sidebarOpen ||
+      showAddFeedModal ||
+      showShortcuts ||
+      showQuickJump
+    )
       return;
 
     const sidebar = sidebarEl;
@@ -291,6 +514,7 @@
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
+    showQuickJump = false;
     if (cachedReader?.open) {
       cachedReader.close();
     }
@@ -400,41 +624,19 @@
     }
     if (!targetEl) return;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== cachedReader) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
-    }
+    openClosedDetailsAncestors(targetEl, cachedReader);
 
     const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
     if (focusEl !== targetEl) {
-      let focusAncestor = focusEl.parentElement;
-      while (focusAncestor && focusAncestor !== cachedReader) {
-        if (
-          focusAncestor instanceof HTMLDetailsElement &&
-          !focusAncestor.open
-        ) {
-          focusAncestor.open = true;
-        }
-        focusAncestor = focusAncestor.parentElement;
-      }
+      openClosedDetailsAncestors(focusEl, cachedReader);
     }
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
-    const dialogRect = cachedReader.getBoundingClientRect();
-    const focusRect = focusEl.getBoundingClientRect();
-    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
-    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
-    const nextTop = Math.max(
-      0,
-      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
-    );
-    cachedReader.scrollTo({ top: nextTop, behavior });
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
     focusEl.focus({ preventScroll: true });
   }
 
@@ -451,21 +653,51 @@
 
   setContext('openAddFeed', openAddFeedModal);
 
-  function applyOfflineStatus(pendingCount: number, blocked = false) {
-    queuedActions = pendingCount;
-    syncNeedsAttention = blocked;
+  function guardSyncStatusFocus(mutate: () => void) {
+    const hadStatusFocus =
+      typeof document !== 'undefined' &&
+      isFocusWithin([desktopSyncStatusEl, mobileSyncStatusEl]);
+    mutate();
+    if (!hadStatusFocus) return;
+    void tick().then(() => {
+      if (!isBodyOrMissingFocus(document.activeElement)) return;
+      focusFirstAvailable(
+        [
+          () =>
+            desktopSyncStatusEl?.querySelector<HTMLElement>(
+              'a, button:not(:disabled)',
+            ),
+          () =>
+            mobileSyncStatusEl?.querySelector<HTMLElement>(
+              'a, button:not(:disabled)',
+            ),
+          () => mainContentEl,
+        ],
+        { preventScroll: true },
+      );
+    });
+  }
 
-    if (syncing) {
-      offlineState = 'syncing';
-    } else if (blocked) {
-      offlineState = 'blocked';
-    } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      offlineState = 'offline';
-    } else if (pendingCount > 0) {
-      offlineState = 'queued';
-    } else {
-      offlineState = 'online';
-    }
+  function applyOfflineStatus(pendingCount: number, blocked = false) {
+    guardSyncStatusFocus(() => {
+      queuedActions = pendingCount;
+      syncNeedsAttention = blocked;
+
+      if (syncing) {
+        offlineState = 'syncing';
+      } else if (blocked) {
+        offlineState = 'blocked';
+      } else if (
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false
+      ) {
+        offlineState = 'offline';
+      } else if (pendingCount > 0) {
+        offlineState = 'queued';
+      } else {
+        offlineState = 'online';
+      }
+    });
   }
 
   function isOffline(): boolean {
@@ -493,15 +725,22 @@
 
   async function handleManualSync() {
     if (syncing) return;
-    syncing = true;
-    offlineState = 'syncing';
+    guardSyncStatusFocus(() => {
+      syncing = true;
+      offlineState = 'syncing';
+    });
     try {
       const synced = await syncFeeds();
-      if (synced && hasSyntheticOfflineFallback(page.data, data)) {
+      if (
+        (synced || !isOffline()) &&
+        hasSyntheticOfflineFallback(page.data, data)
+      ) {
         void refreshAll();
       }
     } finally {
-      syncing = false;
+      guardSyncStatusFocus(() => {
+        syncing = false;
+      });
       void refreshOfflineStatus(userId);
     }
   }
@@ -520,6 +759,14 @@
     }
   }
 
+  const offlineBrowserFetch: typeof fetch = (input, init) => {
+    const method = init?.method?.toUpperCase() ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      return fetch(input, init);
+    }
+    return fetchWithCsrf(input, { ...init, timeoutMs: null });
+  };
+
   async function retryOfflineActions() {
     if (syncing || isOffline()) {
       return;
@@ -529,17 +776,21 @@
       document.activeElement?.closest('.sync-status, .mobile-status-strip'),
     );
     const scope = userId;
-    syncing = true;
-    offlineState = 'syncing';
+    guardSyncStatusFocus(() => {
+      syncing = true;
+      offlineState = 'syncing';
+    });
     try {
       const result = await retryBlockedOfflineMutations(scope, {
-        fetchImpl: (input, init) => fetchWithCsrf(input, init),
+        fetchImpl: offlineBrowserFetch,
       });
-      const queueDrained = isOfflineQueueDrained(result);
+      const queueDrained = isOfflineQueueDrained(result) && !result.needsSignIn;
       syncing = false;
       applyOfflineStatus(
         result.remaining,
-        result.blocked > 0 || result.conflicts > 0,
+        result.state === 'blocked' ||
+          result.blocked > 0 ||
+          result.conflicts > 0,
       );
       const shouldRefreshFallback =
         queueDrained &&
@@ -549,6 +800,7 @@
       if (
         (result.synced > 0 && queueDrained) ||
         result.conflicts > 0 ||
+        result.rollbackDetected ||
         shouldRefreshFallback
       ) {
         void refreshAll();
@@ -565,7 +817,9 @@
     } catch {
       addToast('Could not retry offline actions.', 'error');
     } finally {
-      syncing = false;
+      guardSyncStatusFocus(() => {
+        syncing = false;
+      });
       await refreshOfflineStatus(scope);
       await restoreFocusIfStatusUnmounted(hadStatusFocus);
     }
@@ -578,10 +832,14 @@
       document.activeElement?.closest('.sync-status, .mobile-status-strip'),
     );
     const scope = userId;
-    syncing = true;
+    guardSyncStatusFocus(() => {
+      syncing = true;
+    });
     try {
       const result = await dismissBlockedOfflineMutations(scope);
-      syncing = false;
+      guardSyncStatusFocus(() => {
+        syncing = false;
+      });
       if (result.dismissed > 0) {
         if (!isOffline()) {
           void refreshAll();
@@ -594,7 +852,9 @@
     } catch {
       addToast('Could not dismiss offline conflicts.', 'error');
     } finally {
-      syncing = false;
+      guardSyncStatusFocus(() => {
+        syncing = false;
+      });
       await refreshOfflineStatus(scope);
       await restoreFocusIfStatusUnmounted(hadStatusFocus);
     }
@@ -687,14 +947,17 @@
 
   function startOfflineSyncForScope(scope: string): () => void {
     let pendingSyncedCount = 0;
+    let notifiedBlocked = false;
     return installOfflineSync(scope, {
       onReplay: (result) => {
+        const hasAttentionItems =
+          result.state === 'blocked' ||
+          result.blocked > 0 ||
+          result.conflicts > 0;
         pendingSyncedCount += result.synced;
-        const queueDrained = isOfflineQueueDrained(result);
-        applyOfflineStatus(
-          result.remaining,
-          result.blocked > 0 || result.conflicts > 0,
-        );
+        const queueDrained =
+          isOfflineQueueDrained(result) && !result.needsSignIn;
+        applyOfflineStatus(result.remaining, hasAttentionItems);
         if (result.synced > 0) {
           void refreshOfflineStatus(scope);
         }
@@ -709,6 +972,7 @@
           if (
             syncedCount > 0 ||
             result.conflicts > 0 ||
+            result.rollbackDetected ||
             shouldRefreshFallback
           ) {
             void refreshAll();
@@ -719,12 +983,20 @@
               'success',
             );
           }
-        } else if (result.conflicts > 0) {
+        } else if (result.conflicts > 0 || result.rollbackDetected) {
           void refreshAll();
         }
-        if (result.blocked > 0 || result.conflicts > 0) {
+        if (hasAttentionItems) {
           void refreshOfflineStatus(scope);
-          addToast('An offline action needs your attention', 'error');
+          if (
+            (result.blocked > 0 || result.conflicts > 0) &&
+            !notifiedBlocked
+          ) {
+            notifiedBlocked = true;
+            addToast('An offline action needs your attention', 'error');
+          }
+        } else {
+          notifiedBlocked = false;
         }
       },
     });
@@ -743,10 +1015,18 @@
         },
         onServerLoggedOut: () => {
           signedOut = true;
-          signedOutSessionId = sessionId ?? null;
+          signedOutSessionId = sessionId ?? '__signed_out__';
           sidebarOpen = false;
           showAddFeedModal = false;
           showShortcuts = false;
+          showQuickJump = false;
+          openCategories = [];
+          lastLiveFeeds = [];
+          lastLiveFeedCategories = undefined;
+          lastLivePinnedSearches = [];
+          lastLiveSavedSearches = [];
+          pendingShellFeedMutations = [];
+          lastServerFeedsRef = undefined;
           if (cachedReader?.open) {
             cachedReader.close();
           }
@@ -766,6 +1046,56 @@
     }
   }
 
+  $effect(() =>
+    registerAuthenticatedServiceWorker({
+      enabled: !import.meta.env.DEV,
+      sessionId: effectiveSessionId,
+      pathname: page.url.pathname,
+    }),
+  );
+
+  // Activate the account-scoped offline store in $effect.pre so user switches
+  // queue private-store purging ahead of child-route snapshot cache effects.
+  let activeScopeActivation: {
+    scope: string;
+    promise: Promise<string>;
+  } | null = null;
+  $effect.pre(() => {
+    if (typeof window === 'undefined' || !showAppShell) {
+      activeScopeActivation = null;
+      return;
+    }
+    const scope = userId;
+    if (activeScopeActivation && activeScopeActivation.scope === scope) {
+      return;
+    }
+    if (activeScopeActivation && activeScopeActivation.scope !== scope) {
+      queuedActions = 0;
+      syncNeedsAttention = false;
+      syncNeedsSignIn = false;
+      liveStreamNeedsSignIn = false;
+      cachedArticle = null;
+      cachedLayoutSummary = null;
+      cachedPinnedSearches = [];
+      showQuickJump = false;
+      openCategories = [];
+      lastLiveFeeds = [];
+      lastLiveFeedCategories = undefined;
+      lastLivePinnedSearches = [];
+      lastLiveSavedSearches = [];
+      pendingShellFeedMutations = [];
+      lastServerFeedsRef = undefined;
+      if (cachedReader?.open) {
+        cachedReader.close();
+      }
+    }
+    const promise = activateOfflineUser(scope);
+    promise.catch((error) =>
+      console.debug('Offline user activation unavailable', error),
+    );
+    activeScopeActivation = { scope, promise };
+  });
+
   // Start the small, account-scoped outbox only after the shell is painted.
   // It sleeps while offline/hidden and wakes on an explicit online event or
   // Background Sync, keeping the PWA responsive and battery-conscious.
@@ -774,7 +1104,11 @@
 
     const scope = userId;
     let disposed = false;
-    void activateOfflineUser(scope)
+    const activation =
+      activeScopeActivation?.scope === scope
+        ? activeScopeActivation.promise
+        : activateOfflineUser(scope);
+    void activation
       .then(() => {
         if (disposed) return;
         stopOfflineSync = startOfflineSyncForScope(scope);
@@ -797,7 +1131,9 @@
     const normalizedScope = scope.trim();
     const refresh = () => void refreshOfflineStatus(scope);
     const handleOffline = () => {
-      offlineState = 'offline';
+      guardSyncStatusFocus(() => {
+        offlineState = 'offline';
+      });
       refresh();
     };
     const handleOutboxChange = (event: Event) => {
@@ -879,13 +1215,21 @@
     };
   });
 
-  const G_CHORD_ROUTES: Record<string, string> = {
-    a: '/',
-    u: '/inbox',
-    b: '/saved',
-    d: '/digest',
-    f: '/feeds',
-    s: '/settings',
+  function openQuickJumpModal() {
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    showQuickJump = true;
+  }
+
+  type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
+
+  const G_CHORD_ACTIONS: Record<string, GChordAction> = {
+    a: { type: 'route', href: '/' },
+    u: { type: 'route', href: '/inbox' },
+    b: { type: 'route', href: '/saved' },
+    d: { type: 'route', href: '/digest' },
+    f: { type: 'route', href: '/feeds' },
+    s: { type: 'route', href: '/settings' },
+    c: { type: 'quick-jump' },
   };
 
   async function focusSearchFromShortcut() {
@@ -906,14 +1250,29 @@
   }
 
   const shortcutDispatcher = createShortcutDispatcher({
-    chordRoutes: G_CHORD_ROUTES,
-    onChordNavigate: (chordRoute) => {
+    chordRoutes: G_CHORD_ACTIONS,
+    onChordNavigate: (chordAction) => {
+      if (chordAction.type === 'quick-jump') {
+        openQuickJumpModal();
+        return;
+      }
       const current = `${page.url.pathname}${page.url.search}`;
-      if (current !== chordRoute) {
-        void goto(chordRoute);
+      if (current !== chordAction.href) {
+        void goto(chordAction.href);
       }
     },
     onGlobalShortcut: (action) => {
+      if (action === 'toggle-unread') {
+        const toggleHref = getUnreadToggleHref(page.url);
+        if (!toggleHref) {
+          return false;
+        }
+        const current = `${page.url.pathname}${page.url.search}`;
+        if (toggleHref !== current) {
+          void goto(toggleHref, { replace: true, reset: false });
+        }
+        return true;
+      }
       if (action === 'help') {
         showShortcuts = true;
       } else if (action === 'add-feed') {
@@ -925,7 +1284,11 @@
       }
     },
     isModalOpen: () =>
-      showAddFeedModal || showShortcuts || (isMobileViewport && sidebarOpen),
+      showAddFeedModal ||
+      showShortcuts ||
+      showQuickJump ||
+      Boolean(cachedReader?.open) ||
+      (isMobileViewport && sidebarOpen),
   });
 
   setContext<ShortcutShellContext>(SHORTCUT_SHELL_CONTEXT_KEY, {
@@ -941,6 +1304,20 @@
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
+      if (isQuickJumpShortcut(event)) {
+        if (showAddFeedModal || showShortcuts || cachedReader?.open) {
+          return;
+        }
+        event.preventDefault();
+        shortcutDispatcher.reset();
+        if (showQuickJump) {
+          showQuickJump = false;
+        } else {
+          openQuickJumpModal();
+        }
+        return;
+      }
+
       shortcutDispatcher.handleKeydown(event);
     };
 
@@ -965,12 +1342,36 @@
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
 
-  const pinnedSearches = $derived(
+  const basePinnedSearches = $derived(
     isFallbackLayout &&
       (!Array.isArray(data.pinnedSearches) || data.pinnedSearches.length === 0)
-      ? cachedPinnedSearches || []
+      ? lastLivePinnedSearches.length > 0
+        ? lastLivePinnedSearches
+        : cachedPinnedSearches || []
       : data.pinnedSearches || [],
   );
+  const pinnedSearches = $derived.by(() => {
+    let current = basePinnedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
+  const baseShellSavedSearches = $derived(
+    isFallbackLayout &&
+      (!Array.isArray(data.savedSearches) || data.savedSearches.length === 0)
+      ? lastLiveSavedSearches.length > 0
+        ? lastLiveSavedSearches
+        : basePinnedSearches
+      : data.savedSearches || basePinnedSearches,
+  );
+  const shellSavedSearches = $derived.by(() => {
+    let current = baseShellSavedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
 
   function savedSearchHref(search: {
     query: string;
@@ -1414,7 +1815,7 @@
           >
             {#each navItems as item (item.href)}
               <a
-                href={item.href}
+                href={withPreservedArticleSort(item.href, page.url)}
                 data-sveltekit-preload-data
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
@@ -1487,95 +1888,181 @@
               </div>
             {/if}
 
-            <div class="mt-4 flex items-center justify-between px-3 pb-1">
+            <div class="mt-4 flex items-center justify-between gap-2 px-3 pb-1">
               <div
                 class="text-[10px] font-bold uppercase tracking-widest"
                 style="color: var(--color-surface-300);"
               >
                 Sources
               </div>
-              <button
-                type="button"
-                class="nav-icon-button"
-                onclick={openAddFeedModal}
-                aria-label="Add feed"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="3"
-                  ><line x1="12" y1="5" x2="12" y2="19" /><line
-                    x1="5"
-                    y1="12"
-                    x2="19"
-                    y2="12"
-                  /></svg
+              <div class="flex items-center gap-1.5">
+                {#if shellFeeds.length > 0}
+                  <button
+                    type="button"
+                    data-sidebar-unread-toggle
+                    aria-pressed={sidebarUnreadOnly}
+                    onclick={() => {
+                      sidebarUnreadOnly = !sidebarUnreadOnly;
+                      setSidebarUnreadOnly(sidebarUnreadOnly);
+                    }}
+                    class={'inline-flex min-h-7 items-center rounded-full px-2.5 text-[11px] font-semibold transition-colors max-md:min-h-9 max-md:px-3 ' +
+                      (sidebarUnreadOnly
+                        ? 'bg-primary-500/20 text-primary-300 ring-1 ring-primary-400/40'
+                        : 'bg-white/5 text-surface-300 hover:bg-white/10 hover:text-surface-100')}
+                  >
+                    Unread
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="nav-icon-button"
+                  onclick={openAddFeedModal}
+                  aria-label="Add feed"
                 >
-              </button>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="3"
+                    ><line x1="12" y1="5" x2="12" y2="19" /><line
+                      x1="5"
+                      y1="12"
+                      x2="19"
+                      y2="12"
+                    /></svg
+                  >
+                </button>
+              </div>
             </div>
-            {#if effectiveFeeds.length > 0}
+            {#if shellFeeds.length > 0}
               <details
                 class="nav-feed-group"
-                open={page.url.pathname.startsWith('/feeds/') ||
-                  page.url.searchParams.has('category')}
+                data-sidebar-browse-sources
+                open={sidebarStateHydrated
+                  ? browseSourcesOpen
+                  : ssrAutoExpand.expandBrowse}
+                ontoggle={(event) => {
+                  if (
+                    !sidebarStateHydrated ||
+                    event.target !== event.currentTarget
+                  )
+                    return;
+                  const nextOpen = event.currentTarget.open;
+                  if (nextOpen !== browseSourcesOpen) {
+                    browseSourcesOpen = nextOpen;
+                    setBrowseSourcesOpen(nextOpen);
+                  }
+                }}
               >
-                <summary class="nav-feed-summary">
+                <summary
+                  class="nav-feed-summary"
+                  onclick={(event) => {
+                    if (!sidebarStateHydrated) return;
+                    event.preventDefault();
+                    const nextOpen = !browseSourcesOpen;
+                    browseSourcesOpen = nextOpen;
+                    setBrowseSourcesOpen(nextOpen);
+                  }}
+                >
                   <span>Browse sources</span>
                   <span class="text-[10px] text-surface-300"
-                    >{effectiveFeeds.length}</span
+                    >{sidebarFilteredSources.visibleFeedCount}</span
                   >
                 </summary>
                 <div class="mt-1 flex flex-col gap-1">
-                  {#each sidebarFeedGroups as [category, feeds] (category)}
-                    {#if category}
-                      <details
-                        open={feeds.some(
-                          (feed) => page.url.pathname === `/feeds/${feed.id}`,
-                        ) || page.url.searchParams.get('category') === category}
-                      >
-                        <summary class="nav-feed-summary">
-                          <span>{category}</span>
-                          <span
-                            >{feeds.reduce(
-                              (total, feed) => total + feed.unread_count,
-                              0,
-                            )} unread</span
+                  {#if sidebarFilteredSources.groups.length === 0}
+                    <p class="px-3 py-2 text-xs text-surface-300">
+                      No unread sources
+                    </p>
+                  {:else}
+                    {#each sidebarFilteredSources.groups as group (group.category)}
+                      {#if group.category}
+                        <details
+                          data-sidebar-category={group.category}
+                          open={sidebarStateHydrated
+                            ? openCategorySet.has(group.category)
+                            : ssrAutoExpand.expandCategory === group.category}
+                          ontoggle={(event) => {
+                            if (
+                              !sidebarStateHydrated ||
+                              event.target !== event.currentTarget
+                            )
+                              return;
+                            const nextOpen = event.currentTarget.open;
+                            if (
+                              nextOpen !== openCategorySet.has(group.category)
+                            ) {
+                              openCategories = toggleSidebarCategoryOpen(
+                                group.category,
+                                nextOpen,
+                              );
+                            }
+                          }}
+                        >
+                          <summary
+                            class="nav-feed-summary"
+                            onclick={(event) => {
+                              if (!sidebarStateHydrated) return;
+                              event.preventDefault();
+                              const nextOpen = !openCategorySet.has(
+                                group.category,
+                              );
+                              openCategories = toggleSidebarCategoryOpen(
+                                group.category,
+                                nextOpen,
+                              );
+                            }}
                           >
-                        </summary>
-                        <a
-                          class="nav-item nav-item-subtle"
-                          href="/?category={encodeURIComponent(category)}"
-                          aria-current={page.url.pathname === '/' &&
-                          page.url.searchParams.get('category') === category
-                            ? 'page'
-                            : undefined}>All {category}</a
-                        >
-                        <a
-                          class="nav-item nav-item-subtle"
-                          href="/inbox?category={encodeURIComponent(category)}"
-                          aria-current={page.url.pathname === '/inbox' &&
-                          page.url.searchParams.get('category') === category
-                            ? 'page'
-                            : undefined}>Unread {category}</a
-                        >
-                        {#each feeds as feed (feed.id)}
+                            <span>{group.category}</span>
+                            <span>{group.unreadCount} unread</span>
+                          </summary>
+                          <a
+                            class="nav-item nav-item-subtle"
+                            href={buildCategoryStreamHref(
+                              group.category,
+                              false,
+                              activeArticleSort,
+                            )}
+                            aria-current={page.url.pathname === '/' &&
+                            page.url.searchParams.get('category') ===
+                              group.category
+                              ? 'page'
+                              : undefined}>All {group.category}</a
+                          >
+                          <a
+                            class="nav-item nav-item-subtle"
+                            href={buildCategoryStreamHref(
+                              group.category,
+                              true,
+                              activeArticleSort,
+                            )}
+                            aria-current={page.url.pathname === '/inbox' &&
+                            page.url.searchParams.get('category') ===
+                              group.category
+                              ? 'page'
+                              : undefined}>Unread {group.category}</a
+                          >
+                          {#each group.feeds as feed (feed.id)}
+                            {@render feedLink(feed)}
+                          {/each}
+                        </details>
+                      {:else}
+                        {#each group.feeds as feed (feed.id)}
                           {@render feedLink(feed)}
                         {/each}
-                      </details>
-                    {:else}
-                      {#each feeds as feed (feed.id)}
-                        {@render feedLink(feed)}
-                      {/each}
-                    {/if}
-                  {/each}
+                      {/if}
+                    {/each}
+                  {/if}
                 </div>
-                {#snippet feedLink(feed: (typeof effectiveFeeds)[number])}
+                {#snippet feedLink(feed: (typeof shellFeeds)[number])}
                   <a
-                    href="/feeds/{feed.id}"
+                    href={withPreservedArticleSort(
+                      `/feeds/${feed.id}`,
+                      page.url,
+                    )}
                     aria-current={page.url.pathname === `/feeds/${feed.id}`
                       ? 'page'
                       : undefined}
@@ -1585,31 +2072,7 @@
                         ? ' nav-item-active'
                         : '')}
                   >
-                    <span
-                      class="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-white/5"
-                    >
-                      {#if feed.icon_url}
-                        <img
-                          src={feed.icon_url}
-                          alt=""
-                          class="h-full w-full object-contain"
-                        />
-                      {:else}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          style="color: var(--color-surface-300);"
-                          ><path d="M4 11a9 9 0 0 1 9 9" /><path
-                            d="M4 4a16 16 0 0 1 16 16"
-                          /><circle cx="5" cy="19" r="1" /></svg
-                        >
-                      {/if}
-                    </span>
+                    <FeedIcon src={feed.icon_url} variant="sidebar" />
                     <span class="min-w-0 flex-1 truncate"
                       >{feed.title || 'Untitled'}</span
                     >
@@ -1830,6 +2293,7 @@
             </div>
 
             <div
+              bind:this={desktopSyncStatusEl}
               class="sync-status"
               class:sync-status-attention={syncNeedsAttention}
               aria-live="polite"
@@ -1899,6 +2363,7 @@
 
     {#if offlineState !== 'online'}
       <div
+        bind:this={mobileSyncStatusEl}
         class="mobile-status-strip bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden {isArticleView
           ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
@@ -1951,7 +2416,7 @@
       >
         {#each mobileCoreItems as item (item.href)}
           <a
-            href={item.href}
+            href={withPreservedArticleSort(item.href, page.url)}
             data-sveltekit-preload-data
             class={'mobile-core-nav-link' +
               (isCurrentNavItem(item.href, { ignorePinnedSearch: true })
@@ -2089,12 +2554,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden || cachedArticle?.thumbs_down
+                cachedArticle?.hidden ||
+                  cachedArticle?.rejected ||
+                  cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden || cachedArticle.thumbs_down
+            {cachedArticle.hidden ||
+            cachedArticle.rejected ||
+            cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
@@ -2184,6 +2653,13 @@
     {#if !isArticleView}
       <PWABanner />
     {/if}
+    <QuickJumpModal
+      bind:open={showQuickJump}
+      feeds={shellFeeds}
+      feedCategories={modalCategories}
+      savedSearches={shellSavedSearches}
+      currentUrl={page.url}
+    />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
   </div>
 {:else}
@@ -2195,8 +2671,10 @@
         class="flex min-h-dvh flex-col items-center justify-center gap-3 p-6 text-center text-surface-200"
       >
         <p class="text-sm font-medium">You have been signed out.</p>
-        <a href="/login" class="btn preset-filled-primary-500 no-underline"
-          >Sign in</a
+        <a
+          href="/login"
+          class="btn preset-filled-primary-500 text-sm font-medium no-underline"
+          >Continue to sign in</a
         >
       </div>
     {/if}
