@@ -194,6 +194,29 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       ),
     ).toBeNull();
 
+    // History-only stream cards preserve constant visible prefixes and toggle semantics
+    const historyStreamDoc = renderDom(ArticleList, {
+      articles: [
+        {
+          ...sampleArticles[1],
+          read_at: Date.now() - 60_000,
+        },
+      ],
+      historyOnly: true,
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(historyStreamDoc);
+    expect(
+      historyStreamDoc
+        .querySelector('button[aria-label="Save Compiler Passes"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(
+      historyStreamDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Mark as unread Compiler Passes"]',
+      ),
+    ).not.toBeNull();
+
     // Boost-review cards
     const boostDoc = renderDom(ArticleList, {
       articles: sampleArticles,

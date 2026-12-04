@@ -2330,4 +2330,33 @@ describe('offline article cache', () => {
       vi.unstubAllGlobals();
     }
   });
+  it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {
+    const unread = Array.from({ length: 150 }, (_, idx) => ({
+      id: `u-${idx}`,
+      url: `https://example.com/u-${idx}`,
+      title: `Unread ${idx}`,
+      read: false,
+      saved: false,
+      offline_rank_score: 200 - idx,
+    }));
+    const saved = Array.from({ length: 5 }, (_, idx) => ({
+      id: `s-${idx}`,
+      url: `https://example.com/s-${idx}`,
+      title: `Saved ${idx}`,
+      read: true,
+      saved: true,
+      offline_rank_score: 10,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: unread,
+        savedArticles: saved,
+      }),
+    );
+
+    const allCached = await getCachedArticles('reader');
+    expect(allCached).toHaveLength(155);
+    expect(allCached.filter((item) => item.saved)).toHaveLength(5);
+  });
 });

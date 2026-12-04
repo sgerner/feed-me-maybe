@@ -101,6 +101,7 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getCachedHistoryArticles,
     matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -120,6 +121,7 @@
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
   import {
+    isHistoryStream,
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
     shouldRemoveOfflineUpdatedArticle,
@@ -135,6 +137,8 @@
     external_url?: string | null;
     comments_url?: string | null;
     title: string;
+    author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     title_highlight?: string | null;
     summary_highlight?: string | null;
@@ -144,16 +148,20 @@
     fetched_at?: number | null;
     feed_title?: string | null;
     feed_title_highlight?: string | null;
+    feed_category?: string | null;
     feed_open_mode?: string | null;
     feed_url?: string | null;
+    feed_enabled?: boolean | number | null;
     read?: boolean | null;
+    read_at?: number | null;
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    rejected?: boolean | null;
+    hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     boosted?: boolean | null;
     thumbs_down?: boolean | null;
-    rejected?: boolean | null;
   };
 
   let {
@@ -173,6 +181,11 @@
     matchesArticleFilter = undefined,
     unreadOnly = false,
     savedOnly = false,
+    historyOnly = false,
+    removeOnUnsave = false,
+    removeOnRestore = false,
+    keepHiddenCards = false,
+    allowOfflineFallback = true,
     feedbackMode = 'standard',
     emptyTitle,
     emptyMessage,
@@ -199,6 +212,11 @@
     matchesArticleFilter?: (article: Article) => boolean;
     unreadOnly?: boolean;
     savedOnly?: boolean;
+    historyOnly?: boolean;
+    removeOnUnsave?: boolean;
+    removeOnRestore?: boolean;
+    keepHiddenCards?: boolean;
+    allowOfflineFallback?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
     emptyMessage?: string;
@@ -213,10 +231,18 @@
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
+  const isHistoryView = $derived(
+    isHistoryStream({
+      historyOnly,
+      pathname: pageStore.url.pathname,
+      loadMoreSearchParams,
+    }),
+  );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
       savedOnly,
+      historyOnly,
       feedbackMode,
       pathname: pageStore.url.pathname,
       loadMoreSearchParams,
@@ -380,7 +406,9 @@
               }
             } else {
               articles = articles.map((item: Article) =>
-                item.id === article.id ? { ...item, read: true } : item,
+                item.id === article.id
+                  ? { ...item, read: true, read_at: Date.now() }
+                  : item,
               );
             }
           }
@@ -830,7 +858,13 @@
   // Keep the most recently rendered library available for a fast, private
   // offline reopen. The cache module bounds and account-scopes the records.
   $effect(() => {
-    if (typeof window === 'undefined' || !pageStore.data.sessionId || savedOnly)
+    if (
+      typeof window === 'undefined' ||
+      !pageStore.data.sessionId ||
+      savedOnly ||
+      isHistoryView ||
+      keepHiddenCards
+    )
       return;
     void cacheArticles(offlineScope(), articles.slice(0, 150)).catch(
       (error) => {
@@ -864,6 +898,15 @@
     if (pendingArticleIds[articleId]) return;
     const articleIndex = articles.findIndex((a: Article) => a.id === articleId);
     const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
+    const effectiveRemoveOnUnsave = Boolean(savedOnly || removeOnUnsave);
+    const isCardHidden = Boolean(
+      previousArticle?.hidden ||
+      previousArticle?.rejected ||
+      previousArticle?.thumbs_down,
+    );
+    const isCardRejected = Boolean(
+      previousArticle?.rejected || previousArticle?.thumbs_down,
+    );
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
@@ -1606,11 +1649,14 @@
   }
 
   async function appendCachedFallbackArticles(): Promise<boolean> {
+    if (!allowOfflineFallback) return false;
     try {
-      const cached = await getCachedArticles(offlineScope(), {
-        limit: 150,
-        savedOnly,
-      });
+      const cached = isHistoryView
+        ? await getCachedHistoryArticles(offlineScope())
+        : await getCachedArticles(offlineScope(), {
+            limit: 150,
+            savedOnly,
+          });
       const categoryFilter =
         typeof loadMoreSearchParams.category === 'string'
           ? loadMoreSearchParams.category.trim()
@@ -1637,6 +1683,7 @@
         if (
           !savedOnly &&
           !matchesOfflineVisibility(effectiveArticle, {
+            filter: isHistoryView ? 'history' : 'visible',
             category: categoryFilter,
           })
         ) {
@@ -1726,7 +1773,9 @@
       } else {
         console.error('Failed to load more articles', res.status);
         loadMoreError = true;
-        await appendCachedFallbackArticles();
+        if (allowOfflineFallback) {
+          await appendCachedFallbackArticles();
+        }
         loadingMore = false;
         retryingLoadMore = false;
         if (focusGuard && buildPaginationKey() === requestPaginationKey) {
@@ -1745,7 +1794,9 @@
       if (buildPaginationKey() === requestPaginationKey) {
         console.error(err);
         loadMoreError = true;
-        await appendCachedFallbackArticles();
+        if (allowOfflineFallback) {
+          await appendCachedFallbackArticles();
+        }
         loadingMore = false;
         retryingLoadMore = false;
         if (focusGuard && buildPaginationKey() === requestPaginationKey) {
@@ -2015,7 +2066,12 @@
       navigator.onLine === false ||
       pageStore.data.sessionId === 'offline' ||
       pageStore.data.snapshotAt === 0;
-    if (isOfflineFallback && !hasMore && articles.length === 0) {
+    if (
+      allowOfflineFallback &&
+      isOfflineFallback &&
+      !hasMore &&
+      articles.length === 0
+    ) {
       void appendCachedFallbackArticles().then((loadedFromCache) => {
         if (loadedFromCache && isOfflineFallback) {
           addToast('Showing your saved offline reading shelf', 'info');
@@ -2287,6 +2343,15 @@
     touchStartY = 0;
     activeSwipeId = null;
 
+    const swipedArticle = articles.find((a: Article) => a.id === articleId);
+    const isHiddenCard = Boolean(
+      swipedArticle?.hidden ||
+      swipedArticle?.rejected ||
+      swipedArticle?.thumbs_down,
+    );
+    const isRejectedCard = Boolean(
+      swipedArticle?.rejected || swipedArticle?.thumbs_down,
+    );
     let triggeredAction = false;
     const swipeArticle = articles.find(
       (item: Article) => item.id === articleId,
@@ -2302,6 +2367,8 @@
           canHide: swipeActions.canHide,
           canDislike: swipeActions.canDislike,
           canSave: swipeActions.canSave,
+          isHiddenCard,
+          isRejectedCard,
         })
       : null;
     if (action) {
@@ -2412,6 +2479,9 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const cardActions = cardTriageActions(article)}
       {@const isSaved = Boolean(savedOnly || article.saved)}
+      {@const isHiddenCard = Boolean(
+        article.hidden || article.rejected || article.thumbs_down,
+      )}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
       {@const swipeIndicator = getCardSwipeIndicator({
@@ -2422,8 +2492,11 @@
         canHide: cardActions.canHide,
         canDislike: cardActions.canDislike,
         canSave: cardActions.canSave,
+        isHiddenCard,
       })}
-      {@const articleDate = article.published_at || article.fetched_at}
+      {@const articleDate = isHistoryView
+        ? article.read_at || article.published_at || article.fetched_at
+        : article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
@@ -2446,18 +2519,33 @@
             {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
+                  {#if swipeIndicator.label === 'Restore'}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      ><path d="M3 12a9 9 0 1 0 3-6.7" /><path
+                        d="M3 4v6h6"
+                      /></svg
+                    >
+                  {:else}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/if}
                   {swipeIndicator.label}
                 </div>
               </div>

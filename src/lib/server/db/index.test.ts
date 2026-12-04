@@ -309,7 +309,7 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       const expectedVersions = [
-        ...Array.from({ length: 16 }, (_, i) => i + 1),
+        ...Array.from({ length: 19 }, (_, i) => i + 1),
         20,
         21,
       ];
@@ -325,6 +325,8 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
       expect(articleIndexes).toContain(
         'idx_articles_feed_recovery_uncleared_order',
@@ -349,6 +351,30 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+
+      // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+          (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'backup-article',
+        'backup-feed',
+        'https://example.com/story',
+        'Replaced backup story keyword',
+        now,
+        now,
+        now,
+      );
+      db.exec('VACUUM');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Replaced'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['backup-article']);
       initializeDatabase();
       expect(
         db
@@ -436,7 +462,7 @@ describe('Database initialization', () => {
         });
         const matchHits = restored
           .prepare(
-            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+            'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
           )
           .get('"quorumrestorecheck"') as { count: number };
         expect(matchHits.count).toBe(1);
@@ -491,13 +517,29 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
 
+      const orphanMapPath = join(directory, 'orphan-map.db');
+      copyFileSync(stagedPath, orphanMapPath);
+      const orphanMapDb = new Database(orphanMapPath);
+      try {
+        orphanMapDb
+          .prepare('DELETE FROM article_search_map WHERE article_id = ?')
+          .run('backup-fts-article');
+      } finally {
+        orphanMapDb.close();
+      }
+      expect(() => dockerHarness.run(orphanMapPath)).toThrow(
+        /article_search row parity mismatch/,
+      );
+
       const blankFtsPath = join(directory, 'blank-fts.db');
       copyFileSync(stagedPath, blankFtsPath);
       const blankFtsDb = new Database(blankFtsPath);
       try {
         registerDbFunctions(blankFtsDb);
         const row = blankFtsDb
-          .prepare('SELECT rowid FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT fts_rowid AS rowid FROM article_search_map WHERE article_id = ?',
+          )
           .get('backup-fts-article') as { rowid: number };
         blankFtsDb
           .prepare('DELETE FROM article_search WHERE rowid = ?')
@@ -810,10 +852,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all(),
-    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21]);
+    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
   });
 
-  it('upgrades a populated v16 database to v20/v21 while preserving recovery indexes, archive preferences, and unoccupied v17-v19 slots', async () => {
+  it('upgrades a populated v16 database to v20/v21 while preserving recovery indexes, archive preferences, and v17-v19 migrations', async () => {
     const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v16-upgrade-'));
     const upgradeDbPath = join(upgradeDir, 'populated-v16.db');
     const prevDbUrl = process.env.DATABASE_URL;
@@ -1175,7 +1217,7 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       ]);
 
       expect(
@@ -1326,7 +1368,7 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       ]);
     } finally {
       closeDb();

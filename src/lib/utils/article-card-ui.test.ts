@@ -422,5 +422,55 @@ describe('article-card-ui utilities', () => {
         })?.label,
       ).toBe('Hide');
     });
+
+    it('resolves unhide/restore actions and Restore indicator on right swipes of hidden or rejected cards while disabling left swipes', () => {
+      expect(
+        resolveCardSwipeAction({
+          dx: SWIPE_ACTION_THRESHOLD + 1,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+        }),
+      ).toBe('unhide');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: SWIPE_ACTION_THRESHOLD + 1,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+          isRejectedCard: true,
+        }),
+      ).toBe('restore');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_ACTION_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+        }),
+      ).toBeNull();
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: SWIPE_ACTION_THRESHOLD,
+          isHiddenCard: true,
+        }),
+      ).toEqual({
+        direction: 'right',
+        label: 'Restore',
+        background: 'var(--color-success-500)',
+        willUnsave: false,
+        opacity: 0.8,
+      });
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -80,
+          isHiddenCard: true,
+        }),
+      ).toBeNull();
+    });
   });
 });

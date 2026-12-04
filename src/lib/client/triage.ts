@@ -458,7 +458,8 @@ export async function executeArticleTriage(options: {
     (action === 'save' ||
       action === 'thumbs_up' ||
       action === 'boost' ||
-      action === 'restore')
+      action === 'restore' ||
+      action === 'unhide')
   ) {
     void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
   } else {

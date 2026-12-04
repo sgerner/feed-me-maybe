@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import type { ReaderCrawlStatus } from '#lib/client/reader-crawl.ts';
 import {
   isArticleOpenMode,
   type ArticleOpenMode,
@@ -16,8 +17,17 @@ import {
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
+  ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+  doesCrawlPayloadMatchSettings,
   enqueueAiProcess,
+  enqueueArticleCrawl,
+  hasBlockingArticleCrawlJob,
+  normalizeCrawlSettings,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
@@ -47,44 +57,190 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
-function shouldExtractImmediatelyInAppMode(
+function parseJobResultRecord(
+  raw: string | null | undefined,
+): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+async function resolveAppModeCrawl(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
-): boolean {
+  now = Date.now(),
+): Promise<{ crawlStatus: ReaderCrawlStatus; upgraded: boolean }> {
+  if (article.saved && stripHtmlToText(article.content).length > 0) {
+    return { crawlStatus: 'idle', upgraded: false };
+  }
+
+  const settings = normalizeCrawlSettings({
+    cssSelector:
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector
+        : '',
+    useProxy: Boolean(article.feed_use_proxy),
+  });
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: article.summary,
+    content: article.content,
+  });
+  const eligibleBody = shouldCrawlArticleBody(origin, settings.cssSelector);
+  const forceFullWithSelector = Boolean(
+    settings.cssSelector && origin === 'full',
+  );
+
   const existingJobs = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, payload, result, attempts, scheduled_at FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    payload: string | null;
+    result: string | null;
+    attempts: number;
+    scheduled_at: number | null;
+  }>;
 
-  if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
-  }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
-  ) {
-    return false;
+  if (existingJobs.some((job) => job.status === 'processing')) {
+    return { crawlStatus: 'pending', upgraded: false };
   }
 
-  if (!article.feed_fetch_full_text) {
-    return false;
+  const queuedJob = existingJobs.find((job) => job.status === 'queued');
+
+  if (queuedJob) {
+    const queuedResult = parseJobResultRecord(queuedJob.result);
+    const retryAt =
+      typeof queuedResult.retryAt === 'number' &&
+      Number.isFinite(queuedResult.retryAt)
+        ? queuedResult.retryAt
+        : 0;
+    const settingsMatch = doesCrawlPayloadMatchSettings(
+      queuedJob.payload,
+      settings,
+    );
+    const deferForBackoff =
+      settingsMatch &&
+      (retryAt > now ||
+        (Number(queuedJob.attempts || 0) > 0 &&
+          queuedJob.scheduled_at != null &&
+          Number(queuedJob.scheduled_at) > now));
+
+    if (deferForBackoff) {
+      enqueueArticleCrawl(articleId, {
+        feedId: String(article.feed_id || ''),
+        interactive: true,
+        now,
+        ...(forceFullWithSelector ? { force: true } : {}),
+      });
+      wakePoller();
+      return { crawlStatus: 'pending', upgraded: false };
+    }
+  } else {
+    const latestSettled = existingJobs.find(
+      (job) => job.status === 'completed' || job.status === 'failed',
+    );
+    if (
+      latestSettled &&
+      doesCrawlPayloadMatchSettings(latestSettled.payload, settings)
+    ) {
+      if (latestSettled.status === 'completed') {
+        return { crawlStatus: 'idle', upgraded: false };
+      }
+      if (hasBlockingArticleCrawlJob(articleId, settings, db, now)) {
+        return {
+          crawlStatus: eligibleBody ? 'failed' : 'idle',
+          upgraded: false,
+        };
+      }
+    }
+    if (!article.feed_fetch_full_text || !eligibleBody) {
+      return { crawlStatus: 'idle', upgraded: false };
+    }
   }
 
-  const contentLength = stripHtmlToText(article.content).length;
-  const summaryLength = stripHtmlToText(article.summary).length;
-  return contentLength <= summaryLength;
+  const outcome = await crawlAndSaveArticleFullText(articleId, {
+    interactive: true,
+    ...(forceFullWithSelector ? { force: true } : {}),
+    now,
+  });
+  const failedRetryable =
+    outcome.status === 'failed' && outcome.retryable === true;
+  settleArticleCrawlJob(
+    articleId,
+    outcome.status === 'failed' ? 'failed' : 'completed',
+    {
+      feedId: String(article.feed_id || ''),
+      recordIfMissing: true,
+      now,
+      result:
+        outcome.status === 'failed'
+          ? {
+              upgraded: false,
+              status: 'failed',
+              source: 'app_open',
+              retryable: failedRetryable,
+              permanent: !failedRetryable,
+              ...(failedRetryable
+                ? {
+                    cooldownUntil: Math.max(
+                      now + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+                      outcome.retryAt ?? 0,
+                    ),
+                  }
+                : {}),
+              ...(outcome.retryAt !== undefined
+                ? { retryAt: outcome.retryAt }
+                : {}),
+              ...(outcome.httpStatus !== undefined
+                ? { httpStatus: outcome.httpStatus }
+                : {}),
+              ...(outcome.ssrfBlocked ? { ssrfBlocked: true } : {}),
+            }
+          : {
+              upgraded: outcome.upgraded,
+              status: outcome.status,
+              source: 'app_open',
+            },
+      ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
+    },
+  );
+  if (outcome.status === 'upgraded') {
+    article.content = outcome.content;
+    article.body_origin = 'crawled';
+    if (!article.image_url && outcome.imageUrl) {
+      article.image_url = outcome.imageUrl;
+    }
+    const postExtractRow = db
+      .prepare(
+        `SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
+                am.summary AS ai_summary
+         FROM articles a
+         LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
+         WHERE a.id = ?`,
+      )
+      .get(articleId);
+    if (postExtractRow) Object.assign(article, postExtractRow);
+  }
+  wakePoller();
+  return {
+    crawlStatus: outcome.status === 'failed' ? 'failed' : 'idle',
+    upgraded: outcome.status === 'upgraded',
+  };
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -97,6 +253,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+           f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
@@ -119,10 +276,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
-  const shouldExtractInApp =
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id);
-
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   const { neighbors, returnPath } = resolveStreamNeighbors(
@@ -136,10 +289,13 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('from'),
   );
 
+  let markedReadOnOpen = false;
   const wasOpenable =
     !article.hidden && !article.rejected && !article.thumbs_down;
   if (wasOpenable) {
+    const wasUnread = !article.read;
     recordInteraction(params.id, 'open');
+    markedReadOnOpen = wasUnread;
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
@@ -153,43 +309,12 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   article.explicitly_hidden = hasExplicitHide(params.id);
   article.hide_reason = getArticleHideReason(params.id);
 
+  let crawlStatus: ReaderCrawlStatus = 'idle';
   let upgradedInApp = false;
-  if (shouldExtractInApp) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      upgradedInApp = true;
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-      const postExtractRow = db
-        .prepare(
-          `SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
-                  am.summary AS ai_summary
-           FROM articles a
-           LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
-           WHERE a.id = ?`,
-        )
-        .get(params.id);
-      if (postExtractRow) Object.assign(article, postExtractRow);
-    }
-    wakePoller();
+  if (effectiveMode === 'app') {
+    const crawlResult = await resolveAppModeCrawl(db, article, params.id);
+    crawlStatus = crawlResult.crawlStatus;
+    upgradedInApp = crawlResult.upgraded;
   }
 
   if (
@@ -292,6 +417,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             db,
           );
           if (applied) {
+            article.body_origin = 'crawled';
             const feedId = String(article.feed_id || '');
             settleArticleCrawlJob(params.id, 'completed', {
               feedId,
@@ -354,6 +480,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     neighbors,
     returnPath,
     archiveFailed,
+    markedReadOnOpen,
+    crawlStatus,
   };
 };
 

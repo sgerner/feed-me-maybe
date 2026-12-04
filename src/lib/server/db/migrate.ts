@@ -1,14 +1,17 @@
 import { getDb, registerDbFunctions } from './index';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   parseJsonTextArray,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import {
   parseSearchQuery,
   resolveSearchSort,
   type SearchSort,
-} from '#lib/server/search.ts';
+} from '#lib/search-query.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
 
 type Database = ReturnType<typeof getDb>;
 
@@ -36,6 +39,39 @@ function ensureColumn(
   if (!hasColumn(db, table, column)) {
     db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
   }
+}
+
+function unwrapLegacyEscapedHtml(
+  value: string | null | undefined,
+  articleUrl: string | null | undefined,
+  isSummary: boolean,
+): string | null {
+  if (!value) return null;
+  if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return null;
+
+  const leadingBlockRe =
+    /^\s*(?:&lt;!--[\s\S]*?--&gt;\s*)*&lt;(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])(?:\s(?:[^&]|&(?!gt;))*?)?&gt;/i;
+  if (!leadingBlockRe.test(value)) return null;
+
+  const trailingBlockRe =
+    /&lt;\/(?:div|p|article|section|blockquote|pre|ul|ol|table|figure|h[1-6])\s*&gt;(?:\s*&lt;!--[\s\S]*?--&gt;)*\s*$/i;
+  const hasClosingBlock = trailingBlockRe.test(value);
+  const isTruncatedSummary =
+    isSummary &&
+    !hasClosingBlock &&
+    (value.endsWith('...') || value.endsWith('…'));
+  if (!hasClosingBlock && !isTruncatedSummary) return null;
+
+  const decoded = decodeHtmlEntities(value).trim();
+  if (!decoded) return null;
+
+  if (isSummary && (decoded.length > 500 || isTruncatedSummary)) {
+    const truncated = truncateSummary(decoded);
+    return truncated !== value ? truncated : null;
+  }
+
+  const sanitized = sanitizeHtml(decoded, articleUrl || undefined).trim();
+  return sanitized !== value ? sanitized : null;
 }
 
 const migrations: Migration[] = [
@@ -631,6 +667,33 @@ const migrations: Migration[] = [
     version: 11,
     name: 'strip_html_fts_index_and_triggers',
     apply: (db) => {
+      const hasSearchMap = Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search_map'",
+          )
+          .get(),
+      );
+      if (hasSearchMap) {
+        db.exec(`
+          DELETE FROM article_search;
+          DELETE FROM article_search_map;
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          ORDER BY a.rowid;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          JOIN article_search_map m ON m.article_id = a.id;
+        `);
+        return;
+      }
       db.exec(`
         DROP TRIGGER IF EXISTS articles_search_after_insert;
         DROP TRIGGER IF EXISTS articles_search_after_update;
@@ -811,6 +874,535 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 17,
+    name: 'article_body_origin_provenance',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+
+      if (hasColumn(db, 'articles', 'content_source')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
+            )
+            THEN 'crawled'
+            WHEN content_source IN ('extracted', 'crawled') THEN 'crawled'
+            WHEN content_source = 'empty' THEN 'empty'
+            WHEN content_source IN ('feed', 'feed_full') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'full'
+              END
+            WHEN content_source IN ('summary', 'feed_summary', 'feed_excerpt') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'summary'
+              END
+            ELSE body_origin
+          END
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_source, '') IN (
+              'extracted', 'crawled', 'feed', 'feed_full',
+              'summary', 'feed_summary', 'feed_excerpt', 'empty'
+            );
+        `);
+      }
+
+      if (hasColumn(db, 'articles', 'content_extracted')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = 'crawled'
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_extracted, 0) = 1;
+        `);
+      }
+
+      db.exec(`
+        UPDATE articles
+        SET body_origin = CASE
+          WHEN body_origin = 'extracted' THEN 'crawled'
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND json_valid(j.payload) = 1
+              AND json_extract(j.payload, '$.articleId') = articles.id
+              AND json_valid(j.result) = 1
+              AND json_extract(j.result, '$.upgraded') = 1
+          )
+          THEN 'crawled'
+          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'empty'
+          WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+          WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND json_valid(j.payload) = 1
+              AND json_extract(j.payload, '$.articleId') = articles.id
+              AND json_valid(j.result) = 1
+              AND json_extract(j.result, '$.upgraded') = 0
+          )
+           AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+           AND (
+             length(TRIM(strip_html(COALESCE(content, '')))) <
+               length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+             OR (
+               LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+             )
+           )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'summary'
+          WHEN (
+            length(TRIM(strip_html(COALESCE(content, '')))) <=
+              length(TRIM(strip_html(COALESCE(summary, ''))))
+            OR (
+              length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+              AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+              AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+              AND substr(
+                TRIM(strip_html(COALESCE(content, ''))),
+                1,
+                length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+              ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'summary'
+          ELSE 'full'
+        END
+        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled');
+
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+      `);
+    },
+  },
+  {
+    version: 18,
+    name: 'unwrap_escaped_html_and_decouple_fts_keys',
+    apply: (db) => {
+      const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
+      const now = Date.now();
+      const revisionRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'ranking_feedback_revision'",
+        )
+        .get() as { value: string | null } | undefined;
+      const parsedRevision = Number(revisionRow?.value || 0);
+      const revision =
+        Number.isSafeInteger(parsedRevision) && parsedRevision >= 0
+          ? parsedRevision
+          : 0;
+
+      // 1. Drop legacy rowid-coupled FTS5 triggers before repairing articles or rebuilding FTS.
+      db.exec(`
+        DROP TRIGGER IF EXISTS articles_search_after_insert;
+        DROP TRIGGER IF EXISTS articles_search_after_update;
+        DROP TRIGGER IF EXISTS articles_search_after_delete;
+        DROP TRIGGER IF EXISTS feeds_search_after_update;
+      `);
+
+      // 2. Repair legacy entity-wrapped HTML bodies/summaries ahead of the single final FTS rebuild.
+      const candidateRows = db
+        .prepare(
+          `
+            SELECT a.id,
+                   a.url,
+                   a.summary,
+                   a.content,
+                   a.cleared_at,
+                   a.hidden,
+                   a.rejected,
+                   a.thumbs_down,
+                   f.enabled AS feed_enabled
+            FROM articles a
+            JOIN feeds f ON f.id = a.feed_id
+            WHERE INSTR(COALESCE(a.summary, ''), '&') > 0
+               OR INSTR(COALESCE(a.content, ''), '&') > 0
+          `,
+        )
+        .all() as Array<{
+        id: string;
+        url: string | null;
+        summary: string | null;
+        content: string | null;
+        cleared_at: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        feed_enabled: number | null;
+      }>;
+
+      const updateLegacyHtml = db.prepare(
+        'UPDATE articles SET summary = ?, content = ? WHERE id = ?',
+      );
+      const affectedRows: typeof candidateRows = [];
+      const unwrappedIds: string[] = [];
+
+      for (const row of candidateRows) {
+        const hadEscapedAngle =
+          escapedAngleEntityRe.test(row.summary || '') ||
+          escapedAngleEntityRe.test(row.content || '');
+        if (!hadEscapedAngle) continue;
+
+        const unwrappedSummary = unwrapLegacyEscapedHtml(
+          row.summary,
+          row.url,
+          true,
+        );
+        const unwrappedContent = unwrapLegacyEscapedHtml(
+          row.content,
+          row.url,
+          false,
+        );
+        if (unwrappedSummary !== null || unwrappedContent !== null) {
+          updateLegacyHtml.run(
+            unwrappedSummary ?? (row.summary || ''),
+            unwrappedContent ?? (row.content || ''),
+            row.id,
+          );
+          unwrappedIds.push(row.id);
+        }
+        affectedRows.push(row);
+      }
+
+      if (unwrappedIds.length > 0 && hasColumn(db, 'articles', 'body_origin')) {
+        const refreshUnwrappedBodyOrigin = db.prepare(`
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
+            )
+            THEN 'crawled'
+            WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+             AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'empty'
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 0
+            )
+             AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+             AND (
+               length(TRIM(strip_html(COALESCE(content, '')))) <
+                 length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+               OR (
+                 LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+               )
+             )
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'summary'
+            WHEN (
+              length(TRIM(strip_html(COALESCE(content, '')))) <=
+                length(TRIM(strip_html(COALESCE(summary, ''))))
+              OR (
+                length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+                AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+                AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+                AND substr(
+                  TRIM(strip_html(COALESCE(content, ''))),
+                  1,
+                  length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+                ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+                AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+              )
+            )
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+             AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+            THEN 'summary'
+            ELSE 'full'
+          END
+          WHERE id = ?
+            AND COALESCE(body_origin, '') != 'crawled'
+        `);
+        for (const unwrappedId of unwrappedIds) {
+          refreshUnwrappedBodyOrigin.run(unwrappedId);
+        }
+      }
+
+      const queueRankingRefresh = db.prepare(
+        `
+          INSERT INTO ranking_refresh_queue
+            (article_id, requested_revision, heuristic_revision, not_before, created_at)
+          VALUES (?, ?, NULL, ?, ?)
+          ON CONFLICT(article_id) DO UPDATE SET
+            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+            heuristic_revision = NULL,
+            not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
+        `,
+      );
+      const markAiMetadataPending = db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+        `,
+      );
+
+      for (const row of affectedRows) {
+        markAiMetadataPending.run(row.id);
+
+        if (
+          row.feed_enabled &&
+          row.cleared_at == null &&
+          !row.hidden &&
+          !row.rejected &&
+          !row.thumbs_down
+        ) {
+          queueRankingRefresh.run(row.id, revision, now, now);
+        }
+      }
+
+      // 3. Settle article_search_map + triggers and run one single final FTS rebuild.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_search_map (
+          fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL UNIQUE
+        );
+
+        DROP TABLE IF EXISTS article_search;
+        CREATE VIRTUAL TABLE article_search USING fts5(
+          article_id UNINDEXED,
+          title,
+          author,
+          summary,
+          content,
+          feed_title,
+          category,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        DELETE FROM article_search_map;
+
+        INSERT INTO article_search_map(article_id)
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        ORDER BY a.rowid;
+
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        JOIN article_search_map m ON m.article_id = a.id;
+
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
+          DELETE FROM article_search_map WHERE article_id = NEW.id;
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.feed_id IS NOT NEW.feed_id
+          OR OLD.title IS NOT NEW.title
+          OR OLD.author IS NOT NEW.author
+          OR OLD.summary IS NOT NEW.summary
+          OR OLD.content IS NOT NEW.content
+          OR OLD.categories IS NOT NEW.categories
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id));
+          DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
+
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+          DELETE FROM article_search_map WHERE article_id = OLD.id;
+        END;
+
+        CREATE TRIGGER feeds_search_after_update
+        AFTER UPDATE OF title, category ON feeds
+        WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (
+            SELECT m.fts_rowid
+            FROM article_search_map m
+            JOIN articles a ON a.id = m.article_id
+            WHERE a.feed_id = OLD.id
+          );
+          DELETE FROM article_search_map
+          WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(NEW.title, ''),
+                 TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN article_search_map m ON m.article_id = a.id
+          WHERE a.feed_id = NEW.id;
+        END;
+      `);
+    },
+  },
+  {
+    version: 19,
+    name: 'articles_read_order_index',
+    apply: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_read_order;
+        CREATE INDEX IF NOT EXISTS idx_articles_read_order
+          ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE read = 1;
+        DROP INDEX IF EXISTS idx_articles_search_counts;
+        CREATE INDEX IF NOT EXISTS idx_articles_search_counts
+          ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id)
+          WHERE read = 0;
+      `);
+    },
+  },
+  {
     version: 20,
     name: 'separate_bounded_strength_and_raw_mass',
     apply: (db) => {
@@ -936,7 +1528,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
 
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, boosted INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
   ).run();
   // Feed clearing is a non-destructive hide operation. Keep a marker so these
   // rows do not crowd the reader's recovery queue.
@@ -999,7 +1591,7 @@ export function initializeDatabase(): void {
     "CREATE TABLE IF NOT EXISTS user_interactions (id TEXT PRIMARY KEY, article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE, interaction_type TEXT NOT NULL, timestamp INTEGER NOT NULL, metadata TEXT DEFAULT '{}')",
   ).run();
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS user_preference_memory (id TEXT PRIMARY KEY, label TEXT NOT NULL, type TEXT NOT NULL, polarity TEXT NOT NULL DEFAULT 'positive', strength REAL NOT NULL DEFAULT 0.5, raw_mass REAL, evidence_count INTEGER NOT NULL DEFAULT 1, last_reinforced INTEGER NOT NULL, explanation TEXT DEFAULT '', created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS user_preference_memory (id TEXT PRIMARY KEY, label TEXT NOT NULL, type TEXT NOT NULL, polarity TEXT NOT NULL DEFAULT 'positive', strength REAL NOT NULL DEFAULT 0.5, evidence_count INTEGER NOT NULL DEFAULT 1, last_reinforced INTEGER NOT NULL, explanation TEXT DEFAULT '', created_at INTEGER NOT NULL)",
   ).run();
   db.prepare(
     "CREATE TABLE IF NOT EXISTS provider_configs (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, api_key_encrypted TEXT DEFAULT '', api_key_nonce TEXT DEFAULT '', custom_base_url TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
@@ -1032,13 +1624,22 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1',
   ).run();
   db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_read_order ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC) WHERE read = 1',
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
   ).run();
   db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_id ON feed_fetch_logs(feed_id)',
@@ -1115,18 +1716,8 @@ export function initializeDatabase(): void {
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
 
-  console.log('[db] Database initialized. First run:', !row);
   initializedConnections.add(db);
-}
-
-/**
- * Ensures the active SQLite connection has run schema bootstrap and migrations
- * at least once, without re-executing ~40 DDL/PRAGMA checks on every API call.
- */
-export function ensureDatabaseInitialized(): void {
-  const db = getDb();
-  if (initializedConnections.has(db)) return;
-  initializeDatabase();
+  console.log('[db] Database initialized. First run:', !row);
 }
 
 /**
@@ -1150,4 +1741,10 @@ export function runPendingRankingRepair(rebuild: () => number): number {
     `[db] Rebuilt heuristic and combined scores for ${repaired} articles.`,
   );
   return repaired;
+}
+
+export function ensureDatabaseInitialized(): void {
+  const db = getDb();
+  if (initializedConnections.has(db)) return;
+  initializeDatabase();
 }
