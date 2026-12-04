@@ -56,8 +56,8 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
-    expect(serviceWorker).toContain("routePath !== '/history'");
-    expect(serviceWorker).toContain("routePath !== '/search'");
+    expect(serviceWorker).toContain("routePath === '/history'");
+    expect(serviceWorker).toContain("routePath === '/search'");
     expect(serviceWorker).toContain('savedSearches: 1');
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
@@ -1581,6 +1581,189 @@ describe('offline PWA contract', () => {
           /^offline-idempotency-\d+-[a-z0-9]+$/,
         );
       }
+    });
+
+    it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
+      const catInboxEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        search: '?category=Systems&sort=newest',
+        articles: [
+          {
+            id: 'sys-older',
+            title: 'Older High Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 1000,
+            offline_rank_score: 99,
+          },
+          {
+            id: 'sys-newer',
+            title: 'Newer Low Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 5000,
+            offline_rank_score: 5,
+          },
+          {
+            id: 'sys-read',
+            title: 'Already Read',
+            feed_category: 'Systems',
+            read: true,
+            published_at: 9000,
+            offline_rank_score: 100,
+          },
+        ],
+      });
+      expect(catInboxEnv.heading.textContent).toBe('Systems inbox');
+      expect(
+        Array.from(catInboxEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sys-newer', 'sys-older']);
+
+      const feedUnreadEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-1',
+        search: '?unread=1&sort=oldest',
+        articles: [
+          {
+            id: 'f1-unread-new',
+            feed_id: 'feed-1',
+            title: 'Unread Newer',
+            read: false,
+            published_at: 4000,
+          },
+          {
+            id: 'f1-unread-old',
+            feed_id: 'feed-1',
+            title: 'Unread Older',
+            read: false,
+            published_at: 1000,
+          },
+          {
+            id: 'f1-read',
+            feed_id: 'feed-1',
+            title: 'Read Story',
+            read: true,
+            published_at: 500,
+          },
+        ],
+      });
+      expect(
+        Array.from(feedUnreadEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['f1-unread-old', 'f1-unread-new']);
+    });
+
+    it('returns devalue-compatible offline __data.json envelopes in src/sw.ts for stream, search, feeds, and feed detail routes with activeScope userId', async () => {
+      const { unflatten } = await import('devalue');
+      const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+      const fnStart = swSource.indexOf(
+        'function buildOfflineSvelteKitDataResponse(',
+      );
+      const fnEnd = swSource.indexOf(
+        '// Keep authenticated SSR navigations',
+        fnStart,
+      );
+      expect(fnStart).toBeGreaterThan(-1);
+      expect(fnEnd).toBeGreaterThan(fnStart);
+      const fnTs = swSource
+        .slice(fnStart, fnEnd)
+        .replace(
+          /\(\s*url:\s*URL,\s*activeScope:\s*string,?\s*\):\s*Response\s*\|\s*null/,
+          '(url, activeScope)',
+        )
+        .replace(/:\s*Record<string,\s*unknown>\s*\|\s*null/, '');
+      const buildFallback = vm.runInNewContext(
+        `${fnTs}\nbuildOfflineSvelteKitDataResponse;`,
+        { URL, Response },
+      ) as (url: URL, activeScope: string) => Response | null;
+
+      const inboxRes = buildFallback(
+        new URL(
+          'http://localhost/inbox/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      expect(inboxRes).not.toBeNull();
+      const inboxJson = (await inboxRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(inboxJson.nodes[0]!.data)).toMatchObject({
+        sessionId: 'offline',
+        userId: 'user-42',
+        feeds: [],
+      });
+      expect(unflatten(inboxJson.nodes[1]!.data)).toEqual({
+        category: 'Systems',
+        sort: 'newest',
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        snapshotAt: 0,
+      });
+
+      const searchRes = buildFallback(
+        new URL(
+          'http://localhost/search/__data.json?q=category%3ASystems&x-sveltekit-invalidated=10',
+        ),
+        'user-42',
+      );
+      const searchJson = (await searchRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
+        userId: 'user-42',
+      });
+      expect(searchJson.nodes[1]).toMatchObject({
+        type: 'data',
+        data: [{ savedSearches: 1 }, []],
+      });
+
+      const feedsRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/__data.json?x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      const feedsJson = (await feedsRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(feedsJson.nodes[0]).toBeNull();
+      expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
+        feeds: [],
+        userId: 'user-42',
+      });
+
+      const detailRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/feed%20alpha/__data.json?unread=1&sort=oldest',
+        ),
+        'user-42',
+      );
+      const detailJson = (await detailRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(detailJson.nodes[1]!.data)).toEqual({
+        feed: {
+          id: 'feed alpha',
+          error_count: 0,
+          enabled: true,
+          saved_count: 0,
+        },
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        hiddenContentLimit: null,
+        showHiddenContent: false,
+        unreadOnly: true,
+        sort: 'oldest',
+        snapshotAt: 0,
+        feedId: 'feed alpha',
+        proxyAvailable: false,
+      });
     });
 
     it('prefers live briefings on /digest while serving saved historical snapshots on /digest?signature=... in static/offline.js', async () => {

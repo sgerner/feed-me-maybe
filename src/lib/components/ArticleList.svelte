@@ -56,6 +56,7 @@
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -86,6 +87,10 @@
     type ShortcutKeyEvent,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
   import {
     clampCardSwipeOffset,
     closeOpenOverflowMenus,
@@ -227,6 +232,9 @@
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   const isHistoryView = $derived(
     isHistoryStream({
       historyOnly,
@@ -246,23 +254,34 @@
   );
 
   const totalFeedsCount = $derived(
-    Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
+    pageStore.data.sessionId === 'offline' && shellFeedState
+      ? shellFeedState.getTotalFeeds()
+      : Number(
+          pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0),
+        ),
   );
-  const pausedFeedsCount = $derived(Number(pageStore.data.pausedFeeds ?? 0));
+  const pausedFeedsCount = $derived(
+    pageStore.data.sessionId === 'offline' && shellFeedState
+      ? shellFeedState.getPausedFeeds()
+      : Number(pageStore.data.pausedFeeds ?? 0),
+  );
   const activeFeedsCount = $derived(
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const categoryFilter = $derived(
-    feedId ? '' : pageStore.url.searchParams.get('category')?.trim() || '',
+    feedId ? '' : normalizeCategory(pageStore.url.searchParams.get('category')),
   );
   const activeScopedFeedsCount = $derived.by(() => {
     if (!categoryFilter) return activeFeedsCount;
-    const activeFeeds = Array.isArray(pageStore.data.feeds)
-      ? pageStore.data.feeds
-      : [];
+    const activeFeeds =
+      pageStore.data.sessionId === 'offline' && shellFeedState
+        ? shellFeedState.getFeeds()
+        : Array.isArray(pageStore.data.feeds)
+          ? pageStore.data.feeds
+          : [];
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
-        (feed.category?.trim() || '') === categoryFilter,
+        normalizeCategory(feed.category) === categoryFilter,
     ).length;
   });
   const pausedEmptyState = $derived(
@@ -309,7 +328,9 @@
   );
 
   function offlineScope(): string {
-    return String(pageStore.data.userId || 'admin');
+    return (
+      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin')
+    );
   }
 
   function stripSummaryLinks(html: string): string {
@@ -1619,13 +1640,17 @@
           });
       const categoryFilter =
         typeof loadMoreSearchParams.category === 'string'
-          ? loadMoreSearchParams.category.trim()
+          ? normalizeCategory(loadMoreSearchParams.category)
           : '';
+      const feedsSource =
+        Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
+          ? pageStore.data.feeds
+          : (shellFeedState?.getFeeds() ?? []);
       const feedCategoryById: Record<string, string> = Object.create(null);
-      if (categoryFilter && Array.isArray(pageStore.data.feeds)) {
-        for (const feed of pageStore.data.feeds) {
+      if (categoryFilter) {
+        for (const feed of feedsSource) {
           if (feed?.id && typeof feed.category === 'string') {
-            feedCategoryById[feed.id] = feed.category.trim();
+            feedCategoryById[feed.id] = normalizeCategory(feed.category);
           }
         }
       }

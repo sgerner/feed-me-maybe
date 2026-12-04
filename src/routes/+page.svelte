@@ -1,16 +1,19 @@
 <script lang="ts">
+  import { getContext } from 'svelte';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
+  import { getCachedArticles } from '#lib/offline/index.ts';
   import {
-    getCachedArticles,
-    matchesOfflineVisibility,
-  } from '#lib/offline/index.ts';
-  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
+    buildCategoryStreamHref,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -37,6 +40,9 @@
     };
   }>();
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   let articles = $state<Article[]>([]);
   let syncing = $state(false);
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
@@ -61,7 +67,8 @@
   });
 
   $effect(() => {
-    const activeCategory = pageData.category?.trim() || '';
+    const activeCategory = normalizeCategory(pageData.category);
+    const sort = currentSort;
     if (
       typeof navigator === 'undefined' ||
       navigator.onLine !== false ||
@@ -69,32 +76,34 @@
     ) {
       return;
     }
+    const feedsSource =
+      Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
+        ? pageStore.data.feeds
+        : (shellFeedState?.getFeeds() ?? []);
     const feedCategoryById: Record<string, string> = Object.create(null);
-    if (Array.isArray(pageStore.data.feeds)) {
-      for (const feed of pageStore.data.feeds) {
-        if (feed?.id && typeof feed.category === 'string') {
-          feedCategoryById[feed.id] = feed.category.trim();
-        }
+    for (const feed of feedsSource) {
+      if (feed?.id && typeof feed.category === 'string') {
+        feedCategoryById[feed.id] = normalizeCategory(feed.category);
       }
     }
-    void getCachedArticles(String(pageStore.data.userId || 'admin'), {
+    const scope =
+      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin');
+    let cancelled = false;
+    void getCachedArticles(scope, {
+      visibleOnly: true,
+      category: activeCategory,
+      feedCategoryById,
+      sort,
       limit: 150,
     })
       .then((cached) => {
-        if (loadedArticles.length > 0) return;
-        articles = cached.filter((article) => {
-          const effectiveArticle =
-            article.feed_category === undefined &&
-            article.feed_id &&
-            feedCategoryById[article.feed_id] !== undefined
-              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
-              : article;
-          return matchesOfflineVisibility(effectiveArticle, {
-            category: activeCategory,
-          });
-        });
+        if (cancelled || loadedArticles.length > 0) return;
+        articles = cached;
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   });
 
   function setSort(nextSort: ArticleSort) {

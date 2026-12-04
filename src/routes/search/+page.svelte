@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from 'svelte';
+  import { getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto, replaceState } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -65,6 +65,8 @@
     applyFeedStateMutationToSearches,
     FEED_STATE_SYNC_EVENT,
     type FeedStateSyncEventDetail,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   let { data: pageData }: Partial<PageProps> = $props();
@@ -143,6 +145,9 @@
     return value === 'recent' ? 'Newest' : 'Relevance';
   }
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   const SortLabelUnused = sortLabel;
   void SortLabelUnused;
 
@@ -156,6 +161,8 @@
     untrack(() => {
       const isOfflineShell = pageStore.data?.sessionId === 'offline';
       const pageItems = pageData?.savedSearches;
+      const cachedItems = shellFeedState?.getSavedSearches();
+      if (isOfflineShell && cachedItems?.length) return cachedItems;
       if (
         Array.isArray(pageItems) &&
         (!isOfflineShell || pageItems.length > 0)
@@ -166,7 +173,9 @@
         ((pageStore.data?.savedSearches ||
           pageData?.pinnedSearches ||
           pageStore.data?.pinnedSearches) as
-          Partial<SavedSearchItem>[] | undefined) || []
+          Partial<SavedSearchItem>[] | undefined) ||
+        shellFeedState?.getSavedSearches() ||
+        []
       );
     }).map(normalizeSavedSearchItem),
   );
@@ -228,14 +237,16 @@
   });
 
   const availableFeeds = $derived.by<FeedPickerOption[]>(() => {
-    const rawFeeds =
-      (pageStore.data.feeds as
-        | Array<{
-            id?: unknown;
-            title?: unknown;
-            category?: unknown;
-          }>
-        | undefined) || [];
+    const pageFeeds = pageStore.data.feeds as
+      | Array<{
+          id?: unknown;
+          title?: unknown;
+          category?: unknown;
+        }>
+      | undefined;
+    const rawFeeds = pageFeeds?.length
+      ? pageFeeds
+      : (shellFeedState?.getFeeds() ?? []);
     return rawFeeds
       .map((feed) => ({
         id: String(feed.id || '').trim(),
@@ -575,7 +586,7 @@
     const { sequence, searchQuery, requestedSort, updateUrl, params } = options;
     try {
       const cached = await getCachedArticles(
-        String(pageStore.data.userId || 'admin'),
+        shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin'),
       ).catch(() => []);
       if (sequence !== searchSequence) return;
       const result = searchCachedArticles(cached, {
