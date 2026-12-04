@@ -52,7 +52,24 @@ export type SuppressibleEventLike = {
 export type CardBodyClickResolution =
   | { action: 'ignore' }
   | { action: 'open-article' }
-  | { action: 'open-new-tab'; writeQueue: boolean };
+  | {
+      action: 'open-new-tab';
+      writeQueue: boolean;
+      recordExternalOpen: boolean;
+    };
+
+export type CardLinkClickResolution =
+  | { action: 'ignore' }
+  | { action: 'prevent-default' }
+  | { action: 'open-article' }
+  | {
+      action: 'allow-new-tab';
+      writeQueue: boolean;
+      recordExternalOpen: boolean;
+    };
+
+export type BackgroundTabOpenResult =
+  'synthetic-click' | 'window-open' | 'ignored';
 
 export type OverflowMenuPlacement = 'up' | 'down';
 
@@ -188,11 +205,15 @@ export function resolveCardBodyClickAction(
   }
 
   const button = event.button ?? 0;
-  const writeQueue = options.articleOpenMode !== 'tab';
+  const isTabMode = options.articleOpenMode === 'tab';
+  const writeQueue = !isTabMode;
+  const recordExternalOpen = isTabMode;
+
+  if (event.altKey) return { action: 'ignore' };
 
   if (event.type === 'auxclick') {
     if (button === 1) {
-      return { action: 'open-new-tab', writeQueue };
+      return { action: 'open-new-tab', writeQueue, recordExternalOpen };
     }
     return { action: 'ignore' };
   }
@@ -200,12 +221,188 @@ export function resolveCardBodyClickAction(
   if (button !== 0) return { action: 'ignore' };
 
   if (event.metaKey || event.ctrlKey || event.shiftKey) {
-    return { action: 'open-new-tab', writeQueue };
+    return { action: 'open-new-tab', writeQueue, recordExternalOpen };
   }
 
+  return { action: 'open-article' };
+}
+
+/**
+ * Resolves `a.article-card-link` `click` and `auxclick` events so modified
+ * primary clicks and middle clicks keep native browser new-tab navigation while
+ * recording external `tab` opens or reader queue state, and ignoring right
+ * clicks, `Alt` clicks, active text selections, and post-swipe cooldowns.
+ */
+export function resolveCardLinkClickAction(
+  event: CardBodyMouseEventLike & { detail?: number },
+  options: {
+    selection?: SelectionLike | null;
+    now?: number;
+    lastSwipeTime?: number;
+    swipeCooldownMs?: number;
+    articleOpenMode?: string;
+  } = {},
+): CardLinkClickResolution {
+  if (event.defaultPrevented) return { action: 'ignore' };
+
+  const button = event.button ?? 0;
+  const isTabMode = options.articleOpenMode === 'tab';
+  const writeQueue = !isTabMode;
+  const recordExternalOpen = isTabMode;
+
+  if (event.type === 'auxclick') {
+    if (button !== 1) return { action: 'ignore' };
+    if (event.altKey) return { action: 'ignore' };
+    if (hasSelectedText(options.selection)) {
+      return { action: 'prevent-default' };
+    }
+    const now = options.now ?? Date.now();
+    const lastSwipeTime = options.lastSwipeTime ?? 0;
+    const cooldownMs = options.swipeCooldownMs ?? DEFAULT_SWIPE_COOLDOWN_MS;
+    if (lastSwipeTime > 0 && now - lastSwipeTime < cooldownMs) {
+      return { action: 'prevent-default' };
+    }
+    return { action: 'allow-new-tab', writeQueue, recordExternalOpen };
+  }
+
+  if (button !== 0) return { action: 'ignore' };
   if (event.altKey) return { action: 'ignore' };
 
+  if ((event.detail ?? 1) > 0 && hasSelectedText(options.selection)) {
+    return { action: 'prevent-default' };
+  }
+
+  const now = options.now ?? Date.now();
+  const lastSwipeTime = options.lastSwipeTime ?? 0;
+  const cooldownMs = options.swipeCooldownMs ?? DEFAULT_SWIPE_COOLDOWN_MS;
+  if (lastSwipeTime > 0 && now - lastSwipeTime < cooldownMs) {
+    return { action: 'prevent-default' };
+  }
+
+  if (event.metaKey || event.ctrlKey || event.shiftKey) {
+    return { action: 'allow-new-tab', writeQueue, recordExternalOpen };
+  }
+
   return { action: 'open-article' };
+}
+
+export function isApplePlatform(platform?: string | null): boolean {
+  if (!platform) return false;
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+type BackgroundAnchorLike = {
+  href: string;
+  target: string;
+  rel: string;
+  style?: { display?: string };
+  dispatchEvent: (event: MouseEvent) => boolean;
+  remove?: () => void;
+};
+
+type BackgroundDocumentLike = {
+  createElement?: (tagName: string) => BackgroundAnchorLike;
+  body?: {
+    appendChild?: (node: unknown) => unknown;
+    removeChild?: (node: unknown) => unknown;
+  } | null;
+};
+
+type BackgroundWindowLike = {
+  open?: (url?: string | URL, target?: string, features?: string) => unknown;
+  navigator?: {
+    platform?: string;
+    userAgent?: string;
+    userAgentData?: { platform?: string };
+  };
+};
+
+/**
+ * Dispatches a synthetic modified click (`Cmd+click` on Apple platforms,
+ * `Ctrl+click` elsewhere) on a temporary `<a target="_blank" rel="noopener noreferrer">`
+ * to request a background tab, falling back to `window.open` if synthetic
+ * click creation or dispatch fails or is cancelled.
+ */
+export function openUrlInBackgroundTab(
+  url: string,
+  options: {
+    doc?: BackgroundDocumentLike | null;
+    win?: BackgroundWindowLike | null;
+    platform?: string | null;
+    createClickEvent?: (init: MouseEventInit) => MouseEvent;
+  } = {},
+): BackgroundTabOpenResult {
+  const normalizedUrl = url.trim();
+  if (!normalizedUrl) return 'ignored';
+
+  const win =
+    options.win !== undefined
+      ? options.win
+      : typeof window !== 'undefined'
+        ? (window as unknown as BackgroundWindowLike)
+        : null;
+  const doc =
+    options.doc !== undefined
+      ? options.doc
+      : typeof document !== 'undefined'
+        ? (document as unknown as BackgroundDocumentLike)
+        : null;
+
+  const detectedPlatform =
+    options.platform ??
+    win?.navigator?.userAgentData?.platform ??
+    win?.navigator?.platform ??
+    win?.navigator?.userAgent ??
+    '';
+  const applePlatform = isApplePlatform(detectedPlatform);
+
+  if (doc && typeof doc.createElement === 'function') {
+    let anchor: BackgroundAnchorLike | null = null;
+    let appended = false;
+    try {
+      anchor = doc.createElement('a');
+      anchor.href = normalizedUrl;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      if (anchor.style) {
+        anchor.style.display = 'none';
+      }
+      const eventInit: MouseEventInit = {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        ctrlKey: !applePlatform,
+        metaKey: applePlatform,
+      };
+      const clickEvent = options.createClickEvent
+        ? options.createClickEvent(eventInit)
+        : new MouseEvent('click', eventInit);
+      if (doc.body && typeof doc.body.appendChild === 'function') {
+        doc.body.appendChild(anchor);
+        appended = true;
+      }
+      if (anchor.dispatchEvent(clickEvent)) {
+        return 'synthetic-click';
+      }
+    } catch {
+      // Fall back to window.open below.
+    } finally {
+      if (anchor && appended) {
+        if (typeof anchor.remove === 'function') {
+          anchor.remove();
+        } else if (doc.body && typeof doc.body.removeChild === 'function') {
+          doc.body.removeChild(anchor);
+        }
+      }
+    }
+  }
+
+  if (win && typeof win.open === 'function') {
+    win.open(normalizedUrl, '_blank', 'noopener,noreferrer');
+    return 'window-open';
+  }
+
+  return 'ignored';
 }
 
 export interface OverflowMenuDismissalGuard {
@@ -351,6 +548,21 @@ export function createOverflowMenuDismissalGuard(
     isArmed,
     reset,
   };
+}
+
+/**
+ * Estimates the unmeasured height of `[data-article-overflow]` before `<details>`
+ * opens (`106px` for 2 items, `154px` for 3 items, `202px` for 4 items).
+ */
+export function getOverflowFallbackMenuHeight(
+  options: {
+    savedOnly?: boolean;
+    isDesktop?: boolean;
+    includeReaderLink?: boolean;
+  } = {},
+): number {
+  const baseHeight = options.savedOnly || options.isDesktop ? 106 : 154;
+  return options.includeReaderLink ? baseHeight + 48 : baseHeight;
 }
 
 /**
