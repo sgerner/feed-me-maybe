@@ -12,6 +12,7 @@ import {
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  previewPublisherArticle,
   validateCssSelector,
 } from './archive';
 import { createTestDb } from './db/test-db';
@@ -1422,120 +1423,114 @@ describe('archive fetching safety and challenge detection', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('attaches Authorization and Cookie only to matching feedOrigin, bypasses proxy for credentialed requests, and strips credentials on cross-origin redirects', async () => {
-    const articleHtml = `<!doctype html>
+  it('strips remove_selector nodes before normalization in both CSS selector and Readability modes and reports preview match counts', async () => {
+    const clutteredHtml = `<!doctype html>
       <html>
-        <head><title>Subscriber Story</title></head>
+        <head><title>Cluttered Tech Post</title></head>
         <body>
-          <article>
-            <h1>Subscriber Story</h1>
-            <p>Subscriber exclusive paragraph one with detailed analysis and full prose for Readability extraction.</p>
-            <p>Subscriber exclusive paragraph two continuing the article so that extracted text passes validation cleanly.</p>
+          <article class="post-root">
+            <h1>Cluttered Tech Post</h1>
+            <p>First clean editorial paragraph describing the kernel subsystem design and trade-offs in full detail.</p>
+            <div class="newsletter-cta" data-widget="promo">
+              <p>Subscribe to our daily newsletter for exclusive insider updates and sponsor messages!</p>
+            </div>
+            <p>Second clean editorial paragraph walking through benchmark methodology, memory footprint, and latency results.</p>
+            <aside id="related-links">
+              <p>Read next: 10 unrelated clickbait stories you should not index.</p>
+            </aside>
+            <p>Third clean editorial paragraph summarizing the rollout lessons and operational recommendations.</p>
           </article>
         </body>
       </html>`;
 
-    const seenCalls: Array<{
-      url: string;
-      authorization: string | null;
-      cookie: string | null;
-      userAgent: string | null;
-    }> = [];
+    // 1. Direct CSS selector extraction strips remove_selector before sanitization strips classes
+    linkedomTracker.parseHtmlCalls = 0;
+    const cssCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/cluttered',
+      'article.post-root',
+      '.newsletter-cta, #related-links',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(cssCleaned?.content).toContain('First clean editorial paragraph');
+    expect(cssCleaned?.content).toContain('Second clean editorial paragraph');
+    expect(cssCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(cssCleaned?.content).not.toContain('unrelated clickbait stories');
 
     const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        const target = String(input);
-        const headers = new Headers(init?.headers);
-        seenCalls.push({
-          url: target,
-          authorization: headers.get('authorization'),
-          cookie: headers.get('cookie'),
-          userAgent: headers.get('user-agent'),
-        });
-
-        if (target === 'https://members.example.com/redirect-out') {
-          return new Response(null, {
-            status: 302,
-            headers: { location: 'https://cdn.external.example/story' },
-          });
-        }
-
-        return new Response(articleHtml, {
+      async () =>
+        new Response(clutteredHtml, {
           status: 200,
           headers: { 'content-type': 'text/html; charset=utf-8' },
-        });
-      },
+        }),
     );
     vi.stubGlobal('fetch', fetchMock);
-    const memberAuthHeader = `Basic ${Buffer.from(['member', 'pass'].join(':')).toString('base64')}`;
 
-    // 1. Same-origin publisher request sends Authorization, Cookie, and User-Agent directly (skipping proxy)
-    const sameOrigin = await fetchPublisherArticle(
-      'https://members.example.com/posts/1',
-      'https://proxy.example.workers.dev',
+    // 2. Readability mode (no cssSelector) ALSO strips remove_selector before Readability parses DOM in a single parse
+    linkedomTracker.parseHtmlCalls = 0;
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/cluttered',
       undefined,
+      undefined,
+      '[data-widget="promo"], #related-links',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(readabilityCleaned?.content).toContain(
+      'First clean editorial paragraph',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'unrelated clickbait stories',
+    );
+
+    // 3. previewPublisherArticle returns match counts, plainTextLength, mode, fallback info, and blocks SSRF in a single parse
+    linkedomTracker.parseHtmlCalls = 0;
+    const previewCss = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
       {
-        authorization: memberAuthHeader,
-        cookie: 'tier=member',
-        userAgent: 'CustomExtractor/1.0',
-        feedOrigin: 'https://members.example.com',
+        cssSelector: 'article.post-root',
+        removeSelector: '.newsletter-cta, #related-links',
       },
     );
-    expect(sameOrigin?.content).toContain('Subscriber exclusive paragraph one');
-    expect(seenCalls[0]).toEqual({
-      url: 'https://members.example.com/posts/1',
-      authorization: memberAuthHeader,
-      cookie: 'tier=member',
-      userAgent: 'CustomExtractor/1.0',
-    });
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(previewCss).not.toBeNull();
+    expect(previewCss?.mode).toBe('selector');
+    expect(previewCss?.usedFallback).toBe(false);
+    expect(previewCss?.selectorMatches).toBe(1);
+    expect(previewCss?.removedMatches).toBe(2);
+    expect(previewCss?.matchCounts).toEqual({ selector: 1, removed: 2 });
+    expect(previewCss?.plainTextLength).toBeGreaterThan(150);
+    expect(previewCss?.content).not.toContain('newsletter');
 
-    // 2. Cross-origin initial URL strips Authorization and Cookie while preserving User-Agent (and can use proxy)
-    seenCalls.length = 0;
-    await fetchPublisherArticle(
-      'https://other-publisher.example.org/posts/1',
-      undefined,
-      undefined,
+    linkedomTracker.parseHtmlCalls = 0;
+    const previewFallback = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
       {
-        authorization: memberAuthHeader,
-        cookie: 'tier=member',
-        userAgent: 'CustomExtractor/1.0',
-        feedOrigin: 'https://members.example.com',
+        cssSelector: '.missing-body',
+        removeSelector: '.newsletter-cta, #related-links',
       },
     );
-    expect(seenCalls[0]).toEqual({
-      url: 'https://other-publisher.example.org/posts/1',
-      authorization: null,
-      cookie: null,
-      userAgent: 'CustomExtractor/1.0',
-    });
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(previewFallback?.mode).toBe('readability');
+    expect(previewFallback?.usedFallback).toBe(true);
+    expect(previewFallback?.selectorMatches).toBe(0);
+    expect(previewFallback?.removedMatches).toBe(2);
+    expect(previewFallback?.content).not.toContain('newsletter');
 
-    // 3. Cross-origin redirect from matching origin strips Authorization and Cookie on redirect hop
-    seenCalls.length = 0;
-    await fetchPublisherArticle(
-      'https://members.example.com/redirect-out',
-      undefined,
-      undefined,
+    fetchMock.mockClear();
+    const previewPrivate = await previewPublisherArticle(
+      'http://127.0.0.1/private-post',
       {
-        authorization: memberAuthHeader,
-        cookie: 'tier=member',
-        userAgent: 'CustomExtractor/1.0',
-        feedOrigin: 'https://members.example.com',
+        cssSelector: 'article',
+        removeSelector: '.newsletter-cta',
       },
     );
-    expect(seenCalls).toEqual([
-      {
-        url: 'https://members.example.com/redirect-out',
-        authorization: memberAuthHeader,
-        cookie: 'tier=member',
-        userAgent: 'CustomExtractor/1.0',
-      },
-      {
-        url: 'https://cdn.external.example/story',
-        authorization: null,
-        cookie: null,
-        userAgent: 'CustomExtractor/1.0',
-      },
-    ]);
+    expect(previewPrivate).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('returns retry metadata for HTTP 408/425/429/5xx, timeouts, and DNS errors while returning null for permanent 4xx and SSRF errors', async () => {
@@ -2409,6 +2404,108 @@ describe('archive fetching safety and challenge detection', () => {
     }
   });
 
+  it('coordinates PublisherArticleRequestOptions (#172) with removeSelector (#162), quote-safe attribute selectors, proxy bypass, and #188 selectorMatched', async () => {
+    const multiSpaceSelector = '[data-slot="sponsor   banner"], .promo-rail';
+    const validated = validateCssSelector(multiSpaceSelector);
+    expect(validated).toEqual({
+      valid: true,
+      normalized: '[data-slot="sponsor   banner"], .promo-rail',
+    });
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Authenticated Essay</title></head>
+        <body>
+          <article class="member-body">
+            <h1>Authenticated Essay</h1>
+            <p>Exclusive subscriber analysis of distributed consensus protocols and quorum read trade-offs across regions.</p>
+            <div data-slot="sponsor   banner"><p>Sponsor message with triple-spaced attribute token</p></div>
+            <aside class="promo-rail"><p>Sidebar upsell widget</p></aside>
+            <p>Second subscriber paragraph detailing leader lease durations, clock drift bounds, and recovery latency.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const seenRequests: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        seenRequests.push({
+          url: reqUrl,
+          headers: new Headers(init?.headers),
+        });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const tokenValue = Buffer.from(
+      ['member', 'dynamic-pass'].join(':'),
+      'utf8',
+    ).toString('base64');
+    const authHeader = `Basic ${tokenValue}`;
+    const cookieHeader = ['sid', 'dynamic-cookie-val'].join('=');
+
+    // 1. Same-origin request attaches Authorization, Cookie, and User-Agent while bypassing external proxyBaseUrl
+    const sameOriginResult = await fetchPublisherArticle(
+      'https://93.184.216.34/member-post',
+      'https://93.184.216.34:8443/proxy',
+      'article.member-body',
+      {
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://93.184.216.34',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(sameOriginResult?.selectorMatched).toBe(true);
+    expect(sameOriginResult?.content).toContain(
+      'Exclusive subscriber analysis',
+    );
+    expect(sameOriginResult?.content).not.toContain('Sponsor message');
+    expect(sameOriginResult?.content).not.toContain('Sidebar upsell widget');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].url).toBe('https://93.184.216.34/member-post');
+    expect(seenRequests[0].headers.get('authorization')).toBe(authHeader);
+    expect(seenRequests[0].headers.get('cookie')).toBe(cookieHeader);
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
+
+    // 2. Cross-origin publisher URL withholds Authorization and Cookie, retains User-Agent, and strips removeSelector in Readability fallback
+    seenRequests.length = 0;
+    const crossOriginPreview = await previewPublisherArticle(
+      'https://93.184.216.34/public-story',
+      {
+        cssSelector: '.non-existent-selector',
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://example.org',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(crossOriginPreview?.mode).toBe('readability');
+    expect(crossOriginPreview?.usedFallback).toBe(true);
+    expect(crossOriginPreview?.removedMatches).toBe(2);
+    expect(crossOriginPreview?.content).not.toContain('Sponsor message');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].headers.get('authorization')).toBeNull();
+    expect(seenRequests[0].headers.get('cookie')).toBeNull();
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
+  });
+
   it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {
     const storyParagraph =
       'Clean editorial paragraph with substantive reporting on compiler design and memory layouts. '.repeat(
@@ -2645,5 +2742,120 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(fallbackHit?.selectorMatched).toBe(false);
     expect(fallbackHit?.content).toContain('Fallback Readability paragraph');
+  });
+  it('attaches Authorization and Cookie only to matching feedOrigin, bypasses proxy for credentialed requests, and strips credentials on cross-origin redirects', async () => {
+    const articleHtml = `<!doctype html>
+      <html>
+        <head><title>Subscriber Story</title></head>
+        <body>
+          <article>
+            <h1>Subscriber Story</h1>
+            <p>Subscriber exclusive paragraph one with detailed analysis and full prose for Readability extraction.</p>
+            <p>Subscriber exclusive paragraph two continuing the article so that extracted text passes validation cleanly.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const seenCalls: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        seenCalls.push({
+          url: target,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+
+        if (target === 'https://members.example.com/redirect-out') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn.external.example/story' },
+          });
+        }
+
+        return new Response(articleHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const memberAuthHeader = `Basic ${Buffer.from(['member', 'pass'].join(':')).toString('base64')}`;
+
+    // 1. Same-origin publisher request sends Authorization, Cookie, and User-Agent directly (skipping proxy)
+    const sameOrigin = await fetchPublisherArticle(
+      'https://members.example.com/posts/1',
+      'https://proxy.example.workers.dev',
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(sameOrigin?.content).toContain('Subscriber exclusive paragraph one');
+    expect(seenCalls[0]).toEqual({
+      url: 'https://members.example.com/posts/1',
+      authorization: memberAuthHeader,
+      cookie: 'tier=member',
+      userAgent: 'CustomExtractor/1.0',
+    });
+
+    // 2. Cross-origin initial URL strips Authorization and Cookie while preserving User-Agent (and can use proxy)
+    seenCalls.length = 0;
+    await fetchPublisherArticle(
+      'https://other-publisher.example.org/posts/1',
+      undefined,
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(seenCalls[0]).toEqual({
+      url: 'https://other-publisher.example.org/posts/1',
+      authorization: null,
+      cookie: null,
+      userAgent: 'CustomExtractor/1.0',
+    });
+
+    // 3. Cross-origin redirect from matching origin strips Authorization and Cookie on redirect hop
+    seenCalls.length = 0;
+    await fetchPublisherArticle(
+      'https://members.example.com/redirect-out',
+      undefined,
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(seenCalls).toEqual([
+      {
+        url: 'https://members.example.com/redirect-out',
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+      },
+      {
+        url: 'https://cdn.external.example/story',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomExtractor/1.0',
+      },
+    ]);
   });
 });

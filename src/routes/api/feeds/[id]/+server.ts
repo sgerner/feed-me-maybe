@@ -39,6 +39,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
@@ -86,12 +87,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
     ).map((col) => col.name),
   );
-  const selectPollSuspended = feedCols.has('poll_suspended_reason')
-    ? ', poll_suspended_reason'
-    : '';
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count${selectPollSuspended} FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -107,9 +105,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         auth_password: string | null;
         cookie_header: string | null;
         user_agent: string | null;
+        remove_selector: string | null;
         poll_interval_mins: number | null;
+        poll_suspended_reason: string | null;
+        redirected_from_url: string | null;
         error_count: number | null;
-        poll_suspended_reason?: string | null;
       }
     | undefined;
   if (!existing) {
@@ -128,12 +128,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
+  const existingCssSelector = (existing.css_selector ?? '').trim();
+  const existingRemoveSelector = (existing.remove_selector ?? '').trim();
+  let nextCssSelector = existingCssSelector;
+  let nextRemoveSelector = existingRemoveSelector;
   let useProxyChanged = false;
   let authOrHeadersChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
+  let removeSelectorChanged = false;
+  let reloadArticles = false;
   let reEnabled = false;
+  let resumedSuspended = false;
   let pollIntervalChanged = false;
   const discover = body.discover !== false;
   const candidateTitle =
@@ -182,7 +189,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextEnabled = body.enabled;
+    const isStandaloneEnable =
+      body.enabled && Object.keys(body).every((key) => key === 'enabled');
     reEnabled = body.enabled && !existing.enabled;
+    resumedSuspended =
+      isStandaloneEnable &&
+      Boolean(existing.enabled) &&
+      Boolean(existing.poll_suspended_reason?.trim());
     updates.push('enabled = ?');
     values.push(body.enabled ? 1 : 0);
   }
@@ -213,11 +226,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
-  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
-        { error: 'css_selector must be a string or null' },
+        {
+          error: 'css_selector must be a string or null',
+          field: 'css_selector',
+        },
         { status: 400 },
       );
     }
@@ -229,10 +244,45 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextCssSelector = validation.normalized;
-    cssSelectorChanged =
-      validation.normalized !== (existing.css_selector ?? '').trim();
+    cssSelectorChanged = nextCssSelector !== existingCssSelector;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
+  }
+
+  if (body.remove_selector !== undefined) {
+    if (
+      body.remove_selector !== null &&
+      typeof body.remove_selector !== 'string'
+    ) {
+      return Response.json(
+        {
+          error: 'remove_selector must be a string or null',
+          field: 'remove_selector',
+        },
+        { status: 400 },
+      );
+    }
+    const validation = validateCssSelector(body.remove_selector ?? '');
+    if (!validation.valid) {
+      return Response.json(
+        { error: validation.error, field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    nextRemoveSelector = validation.normalized;
+    removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
+    updates.push('remove_selector = ?');
+    values.push(validation.normalized);
+  }
+
+  if (body.reload_articles !== undefined) {
+    if (typeof body.reload_articles !== 'boolean') {
+      return Response.json(
+        { error: 'reload_articles must be a boolean' },
+        { status: 400 },
+      );
+    }
+    reloadArticles = body.reload_articles;
   }
 
   if (
@@ -478,7 +528,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let consumedAuthFingerprint = '';
   if (parsedBodyUrl !== undefined) {
     let url = parsedBodyUrl;
-    if (url !== existing.url) {
+    const requestedNormalizedUrl = url;
+    const shouldResolveInterruptedRedirect =
+      nextEnabled &&
+      (existing.poll_suspended_reason === 'auth_redirect' ||
+        existing.poll_suspended_reason === 'duplicate_redirect');
+    if (url !== existing.url || shouldResolveInterruptedRedirect) {
+      let resolvedRedirectedFromUrl: string | null;
+
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
       resolvedProxyBaseUrl = proxyBaseUrl;
       const requestedUseProxy =
@@ -546,6 +603,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedUrlCrossedOrigin =
           url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
         validatedUrlResult = cached.fetchResult;
+        resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
         resolvedSourceMetadata = cached.sourceMetadata;
         resolvedAutoEnabledProxy =
@@ -607,6 +665,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 const cleanCandidateUrl = redactUrlCredentials(candidate.url);
                 return {
                   url: cleanCandidateUrl,
+                  ...(candidate.redirectedFromUrl
+                    ? {
+                        redirectedFromUrl: redactUrlCredentials(
+                          candidate.redirectedFromUrl,
+                        ),
+                      }
+                    : {}),
                   title:
                     candidate.title === candidate.url
                       ? cleanCandidateUrl
@@ -648,6 +713,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedUrlCrossedOrigin =
           url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
         validatedUrlResult = discovered.fetchResult;
+        resolvedRedirectedFromUrl =
+          discovered.candidates[0]?.redirectedFromUrl ?? null;
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
@@ -704,6 +771,33 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
       if (urlChanged) {
+        let crossesOrigin: boolean;
+        try {
+          crossesOrigin = new URL(url).origin !== new URL(existing.url).origin;
+        } catch {
+          crossesOrigin = true;
+        }
+        if (crossesOrigin) {
+          for (const credCol of [
+            'auth_username',
+            'auth_password',
+            'cookie_header',
+          ] as const) {
+            if (feedCols.has(credCol) && body[credCol] === undefined) {
+              updates.push(`${credCol} = ''`);
+            }
+          }
+        }
+        const priorOriginUrl =
+          requestedNormalizedUrl === existing.url &&
+          existing.redirected_from_url
+            ? normalizeFeedUrl(existing.redirected_from_url)
+            : null;
+        const nextRedirectedFromUrl = priorOriginUrl
+          ? priorOriginUrl === url
+            ? null
+            : priorOriginUrl
+          : resolvedRedirectedFromUrl;
         updates.push(
           'url = ?',
           'etag = ?',
@@ -713,23 +807,21 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           "last_fetch_status = 'never'",
           'error_count = 0',
           'fetch_count_since_change = 0',
+          'poll_suspended_reason = NULL',
+          'last_http_status = NULL',
+          'redirected_from_url = ?',
         );
-        if (feedCols.has('poll_suspended_reason')) {
-          updates.push('poll_suspended_reason = NULL');
-        }
-        if (feedCols.has('last_http_status')) {
-          updates.push('last_http_status = NULL');
-        }
-        if (feedCols.has('redirected_from_url')) {
-          updates.push('redirected_from_url = NULL');
-        }
         values.push(
           url,
           validatedUrlResult.etag || null,
           validatedUrlResult.lastModified || null,
+          nextRedirectedFromUrl,
         );
-      } else if (existing.poll_suspended_reason) {
-        reEnabled = true;
+      } else if (existing.poll_suspended_reason && nextEnabled) {
+        // Submitting an interrupted redirect URL that now resolves back to the
+        // current canonical URL clears suspension without treating an already
+        // enabled feed as disabled.
+        resumedSuspended = Boolean(existing.enabled);
       }
     }
   }
@@ -795,18 +887,29 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(nextUseProxy ? 1 : 0);
   }
 
-  if (!urlChanged && (useProxyChanged || reEnabled || authOrHeadersChanged)) {
+  if (
+    !urlChanged &&
+    (reloadArticles ||
+      (fullTextEnabledNow &&
+        (cssSelectorChanged ||
+          removeSelectorChanged ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))))
+  ) {
+    updates.push('etag = NULL', 'last_modified_header = NULL');
+  }
+
+  if (
+    !urlChanged &&
+    (authOrHeadersChanged || useProxyChanged || reEnabled || resumedSuspended)
+  ) {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
+      'poll_suspended_reason = NULL',
+      'last_http_status = NULL',
       "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
     );
-    if (feedCols.has('poll_suspended_reason')) {
-      updates.push('poll_suspended_reason = NULL');
-    }
-    if (feedCols.has('last_http_status')) {
-      updates.push('last_http_status = NULL');
-    }
   }
 
   if (updates.length === 0) {
@@ -829,11 +932,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const shouldForceOverwriteBackfill =
+    nextEnabled &&
+    !disabledNow &&
+    !fullTextDisabledNow &&
+    (reloadArticles ||
+      (removeSelectorChanged &&
+        body.fetch_full_text !== false &&
+        (nextFetchFullText ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))));
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
 
-  let crawlsQueued = 0;
+  let queuedCrawls = 0;
+
   try {
     const changed = db
       .transaction(() => {
@@ -878,15 +992,23 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         } else {
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], { now, db });
-          } else if (authOrHeadersChanged && nextEnabled) {
-            enqueueFeedFetch(params.id, { force: true, now });
-          } else if (useProxyChanged && nextEnabled) {
+          } else if (
+            (authOrHeadersChanged || useProxyChanged || resumedSuspended) &&
+            nextEnabled &&
+            (!validatedUrlResult || validatedUrlResult.items.length === 0)
+          ) {
             enqueueFeedFetch(params.id, {
-              force: Boolean(existing.error_count),
+              force: Boolean(
+                existing.error_count ||
+                resumedSuspended ||
+                authOrHeadersChanged,
+              ),
               now,
             });
           }
-          if (
+          if (shouldForceOverwriteBackfill) {
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+          } else if (
             nextEnabled &&
             nextFetchFullText &&
             (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
@@ -901,7 +1023,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 db,
               );
             }
-            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
+            queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow || cssSelectorChanged,
@@ -922,7 +1044,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
 
     if (
-      urlChanged &&
+      (urlChanged || resumedSuspended) &&
       validatedUrlResult &&
       validatedUrlResult.items.length > 0
     ) {
@@ -933,6 +1055,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         customTitle: nextCustomTitle,
         fetchCountSinceChange: 0,
       });
+    }
+    if (shouldForceOverwriteBackfill && urlChanged) {
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
     }
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint')) {
@@ -957,10 +1082,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       useProxyChanged ||
       reEnabled ||
       authOrHeadersChanged ||
+      resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       (nextFetchFullText && cssSelectorChanged) ||
-      crawlsQueued > 0) &&
+      shouldForceOverwriteBackfill ||
+      queuedCrawls > 0) &&
     nextEnabled
   ) {
     wakePoller();
@@ -968,7 +1095,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     scheduleNextPoll();
   }
   const feed = readFeedWithCounts(params.id);
-  return Response.json({ feed, health: getFeedHealth(params.id) });
+  return Response.json({
+    feed,
+    health: getFeedHealth(params.id),
+    queuedCrawls,
+  });
 };
 
 export const DELETE: RequestHandler = async ({ params, locals }) => {

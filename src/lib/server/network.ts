@@ -553,6 +553,7 @@ export async function fetchSafe(
       ? stripSensitiveAuthHeaders(init)
       : init;
   let allPermanentRedirects = true;
+  const visitedUrls = new Set<string>([target.url.href]);
 
   for (let redirectCount = 0; ; redirectCount += 1) {
     const request = proxyUrl
@@ -589,6 +590,13 @@ export async function fetchSafe(
         new URL(location, target.url),
         { allowLoopback: allowLoopback && isLoopbackUrl(target.url) },
       );
+      if (visitedUrls.has(nextTarget.url.href)) {
+        throw new SafeFetchError(
+          'Redirect loop detected',
+          'too_many_redirects',
+        );
+      }
+      visitedUrls.add(nextTarget.url.href);
       if (target.url.origin !== nextTarget.url.origin) {
         requestInit = stripSensitiveAuthHeaders(requestInit);
       }

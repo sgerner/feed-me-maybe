@@ -353,6 +353,69 @@ describe('safe server-side networking', () => {
     });
   });
 
+  it('flags permanentRedirect only when redirectCount > 0 and every hop is 301 or 308', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const runChain = async (statuses: number[]) => {
+      const fetchMock = vi.fn();
+      statuses.forEach((status, index) => {
+        fetchMock.mockResolvedValueOnce(
+          new Response(null, {
+            status,
+            headers: {
+              location: `https://publisher.example/hop-${index + 1}`,
+            },
+          }),
+        );
+      });
+      fetchMock.mockResolvedValueOnce(new Response('ok', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await fetchSafe('https://origin.example/feed.xml');
+      await result.response.body?.cancel();
+      return result;
+    };
+
+    expect(await runChain([])).toMatchObject({
+      finalUrl: 'https://origin.example/feed.xml',
+      permanentRedirect: false,
+    });
+    expect(await runChain([301])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: true,
+    });
+    expect(await runChain([308])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: true,
+    });
+    expect(await runChain([301, 308])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-2',
+      permanentRedirect: true,
+    });
+    expect(await runChain([302])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: false,
+    });
+    expect(await runChain([303])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([307])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([301, 302])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-2',
+      permanentRedirect: false,
+    });
+    expect(await runChain([308, 307])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([302, 301])).toMatchObject({
+      permanentRedirect: false,
+    });
+  });
+
   it('blocks unmocked external fetch, DNS, and pinned socket calls while allowing loopback HTTP servers', async () => {
     await expect(fetch('https://models.dev/api.json')).rejects.toThrow(
       /blocked live network fetch/i,
@@ -378,6 +441,119 @@ describe('safe server-side networking', () => {
 
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(await response.text()).toBe('loopback-ok');
+  });
+
+  it('strips Authorization, Cookie, and Proxy-Authorization on cross-origin redirects and cross-origin proxy routing while preserving same-origin hops', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const readSentHeaders = (callInit: RequestInit | undefined) => {
+      const headers = new Headers(callInit?.headers);
+      return {
+        authorization: headers.get('authorization'),
+        cookie: headers.get('cookie'),
+        proxyAuthorization: headers.get('proxy-authorization'),
+        accept: headers.get('accept'),
+      };
+    };
+
+    const basicHeader = [
+      'Basic',
+      Buffer.from('acct:tok').toString('base64'),
+    ].join(' ');
+
+    // 1. Same-origin 301 keeps credentials, then cross-origin 301 -> bounce-back 302 strips and keeps stripped
+    const redirectFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://origin-a.example/v2/rss.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://origin-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://origin-a.example/final.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+    vi.stubGlobal('fetch', redirectFetch);
+
+    const chainRes = await fetchSafe(
+      'https://origin-a.example/v1/rss.xml',
+      {
+        headers: {
+          Authorization: basicHeader,
+          Cookie: 'sid=secret-cookie',
+          'Proxy-Authorization': basicHeader,
+          Accept: 'application/rss+xml',
+        },
+      },
+      { maxRedirects: 3 },
+    );
+    await chainRes.response.body?.cancel();
+
+    expect(readSentHeaders(redirectFetch.mock.calls[0]?.[1])).toEqual({
+      authorization: basicHeader,
+      cookie: 'sid=secret-cookie',
+      proxyAuthorization: basicHeader,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[1]?.[1])).toEqual({
+      authorization: basicHeader,
+      cookie: 'sid=secret-cookie',
+      proxyAuthorization: basicHeader,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[2]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[3]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
+
+    // 2. Routing through a cross-origin proxyBaseUrl strips sensitive headers immediately
+    const proxyFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('proxied', { status: 200 }));
+    vi.stubGlobal('fetch', proxyFetch);
+
+    const proxiedRes = await fetchSafe(
+      'https://private-feed.example/rss.xml',
+      {
+        headers: {
+          Authorization: basicHeader,
+          Cookie: 'sid=secret-cookie',
+          Accept: 'application/rss+xml',
+        },
+      },
+      {
+        maxRedirects: 2,
+        proxyBaseUrl: 'https://relay-proxy.example/fetch',
+      },
+    );
+    await proxiedRes.response.body?.cancel();
+
+    expect(readSentHeaders(proxyFetch.mock.calls[0]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
   });
 
   it('recognizes loopback HTTP/HTTPS URLs with full browser/server IPv4-mapped IPv6 parity while keeping validatePublicUrl and assertPublicNetworkUrl strict', async () => {
@@ -806,5 +982,40 @@ describe('safe server-side networking', () => {
       ),
     ).toBe(true);
     expect(isPermanentSafeFetchError(new Error('Generic error'))).toBe(false);
+  });
+
+  it('aborts 301/308 redirect loops immediately on the cycle hop with permanent too_many_redirects', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const loopFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://loop-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://loop-a.example/feed.xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', loopFetch);
+
+    await expect(
+      fetchSafe('https://loop-a.example/feed.xml', {}, { maxRedirects: 4 }),
+    ).rejects.toMatchObject({
+      code: 'too_many_redirects',
+      message: 'Redirect loop detected',
+    });
+    expect(loopFetch).toHaveBeenCalledTimes(2);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Redirect loop detected', 'too_many_redirects'),
+      ),
+    ).toBe(true);
   });
 });

@@ -6,6 +6,7 @@ import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueFeedFetch,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -225,27 +226,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
-        const disabledRows = db
+        const candidateRows = db
           .prepare(
-            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
+            `SELECT id, enabled FROM feeds
+             WHERE id IN (${placeholders})
+               AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
-          .all(...feedIds) as Array<{ id: string }>;
+          .all(...feedIds) as Array<{ id: string; enabled: number | null }>;
         const result = db
           .prepare(
             `
             UPDATE feeds
             SET enabled = 1,
-                error_count = CASE WHEN enabled = 0 THEN 0 ELSE error_count END,
-                last_error = CASE WHEN enabled = 0 THEN NULL ELSE last_error END,
-                last_fetch_status = CASE WHEN enabled = 0 AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                error_count = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN 0 ELSE error_count END,
+                last_error = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_error END,
+                poll_suspended_reason = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE poll_suspended_reason END,
+                last_http_status = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_http_status END,
+                last_fetch_status = CASE WHEN (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '') AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
                 updated_at = ?
             WHERE id IN (${placeholders})
           `,
           )
           .run(now, ...feedIds);
-        const resumedFeedIds = disabledRows.map((row) => row.id);
-        reconcileResumedFeeds(resumedFeedIds, { now, db });
-        shouldWakePoller = resumedFeedIds.length > 0;
+        const resumedDisabledIds = candidateRows
+          .filter((row) => !row.enabled)
+          .map((row) => row.id);
+        const resumedSuspendedIds = candidateRows
+          .filter((row) => Boolean(row.enabled))
+          .map((row) => row.id);
+        if (resumedDisabledIds.length > 0) {
+          reconcileResumedFeeds(resumedDisabledIds, { now, db });
+        }
+        for (const suspendedId of resumedSuspendedIds) {
+          enqueueFeedFetch(suspendedId, { force: true, now });
+        }
+        shouldWakePoller = candidateRows.length > 0;
         return result.changes;
       }
 

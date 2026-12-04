@@ -1729,8 +1729,18 @@ export async function fetchFeed(
               return false;
             }
           })();
+          const normalizedCandidateHref = normalizeFeedSourceUrl(candidate.url);
+          const normalizedSubscriptionHref = normalizeFeedSourceUrl(
+            candidateResult.subscriptionUrl,
+          );
+          const redirectedFromUrl =
+            candidateResult.permanentRedirect === true &&
+            normalizedSubscriptionHref !== normalizedCandidateHref
+              ? normalizedCandidateHref
+              : undefined;
           return {
             url: candidateResult.subscriptionUrl,
+            ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
             linkTitle: candidate.linkTitle,
             mimeType: candidate.mimeType,
             format:

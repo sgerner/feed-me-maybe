@@ -29,6 +29,7 @@
 
   export type DiscoveredCandidateOption = {
     url: string;
+    redirectedFromUrl?: string;
     title: string;
     type?: FeedPreviewFormat;
     format?: FeedPreviewFormat;
@@ -110,12 +111,14 @@
   } | null>(null);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let removeSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
   let authInvalidField = $state<string | null>(null);
   let cssSelectorInvalid = $state(false);
+  let removeSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -126,6 +129,7 @@
   let formEl = $state<HTMLFormElement | null>(null);
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let cssSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let removeSelectorInputEl = $state<HTMLInputElement | null>(null);
   let previewContainerEl = $state<HTMLElement | null>(null);
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let cancelButtonEl = $state<HTMLButtonElement | null>(null);
@@ -381,6 +385,7 @@
     authInvalidField = null;
     fetchFullText = false;
     cssSelector = '';
+    removeSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
@@ -388,6 +393,7 @@
     postSaveError = '';
     feedUrlInvalid = false;
     cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
     });
@@ -430,13 +436,13 @@
       timedOut = true;
       controller.abort();
     }, FEED_DISCOVERY_TIMEOUT_MS);
-
     setBusy(true);
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
     authInvalidField = null;
     cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
 
     try {
       const previewRequestBody: Record<string, unknown> = { url: targetUrl };
@@ -603,13 +609,13 @@
     const focusGuard = captureFormFocusGuard();
     activePreviewController?.abort();
     activePreviewController = null;
-
     setBusy(true);
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
     authInvalidField = null;
     cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
 
     let createdFeeds: Array<Record<string, unknown>>;
     let keepOpen: boolean;
@@ -617,6 +623,14 @@
     try {
       const trimmedTitle = feedTitle.trim();
       const trimmedCssSelector = cssSelector.trim();
+      const trimmedRemoveSelector = removeSelector.trim();
+      const extractionOverrides = {
+        ...(fetchFullText ? { fetch_full_text: true } : {}),
+        ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
+        ...(trimmedRemoveSelector
+          ? { remove_selector: trimmedRemoveSelector }
+          : {}),
+      };
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -626,14 +640,13 @@
           url: targetUrl,
           title: trimmedTitle,
           category: feedCategory.trim(),
-          ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
           (matchedCandidate.hasStreamTitle || isMultiStream)
             ? { candidateTitle: matchedCandidate.title }
             : {}),
+          ...extractionOverrides,
         };
       } else {
         const candidateTitles: Record<string, string> = {};
@@ -646,12 +659,11 @@
         requestBody = {
           urls: targetUrls,
           category: feedCategory.trim(),
-          ...(fetchFullText ? { fetch_full_text: true } : {}),
-          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }
             : {}),
+          ...extractionOverrides,
         };
       }
 
@@ -720,11 +732,13 @@
             showAuthOptions = true;
           }
           cssSelectorInvalid = payload?.field === 'css_selector';
+          removeSelectorInvalid = payload?.field === 'remove_selector';
           setBusy(false);
           await handoffFormFocus(
             [
               () => getAuthFieldFocusTarget(authInvalidField),
               () => (cssSelectorInvalid ? cssSelectorInputEl : null),
+              () => (removeSelectorInvalid ? removeSelectorInputEl : null),
               () =>
                 previewContainerEl?.querySelector<HTMLInputElement>(
                   'input[type="checkbox"]:not(:disabled)',
@@ -819,7 +833,9 @@
         authInvalidField = null;
         fetchFullText = false;
         cssSelector = '';
+        removeSelector = '';
         cssSelectorInvalid = false;
+        removeSelectorInvalid = false;
         candidates = [];
         selectedCandidateUrls = [];
         submittedSiteUrl = '';
@@ -963,6 +979,18 @@
     </p>
   {/if}
 
+  {#if candidate.redirectedFromUrl}
+    <p
+      class="mt-1.5 truncate text-xs text-surface-400"
+      title="Redirected from {candidate.redirectedFromUrl}"
+    >
+      Redirected from
+      <span class="text-surface-300"
+        >{formatDisplaySiteUrl(candidate.redirectedFromUrl)}</span
+      >
+    </p>
+  {/if}
+
   {#if candidate.siteUrl}
     <div class="mt-1.5 flex items-center gap-1.5 text-xs">
       <span class="text-surface-400">Site:</span>
@@ -1023,7 +1051,10 @@
   class="space-y-4"
   novalidate
   aria-busy={loading || undefined}
-  aria-describedby={feedError && !feedUrlInvalid && !cssSelectorInvalid
+  aria-describedby={feedError &&
+  !feedUrlInvalid &&
+  !cssSelectorInvalid &&
+  !removeSelectorInvalid
     ? `${idPrefix}-error`
     : postSaveError
       ? `${idPrefix}-post-save-status`
@@ -1379,6 +1410,44 @@
     </span>
   </label>
 
+  <label class="label block">
+    <span class="mb-1 block text-sm font-medium text-surface-200">
+      Remove elements selector
+      <span class="font-normal text-surface-300">(optional)</span>
+    </span>
+    <input
+      bind:this={removeSelectorInputEl}
+      id="{idPrefix}-remove-selector"
+      name="removeSelector"
+      type="text"
+      bind:value={removeSelector}
+      oninput={() => {
+        if (removeSelectorInvalid) {
+          feedError = '';
+          removeSelectorInvalid = false;
+        }
+      }}
+      placeholder="e.g. .ads, #sidebar, .newsletter-signup"
+      autocomplete="off"
+      spellcheck="false"
+      class="input glass-input w-full font-mono text-sm"
+      aria-invalid={removeSelectorInvalid ? 'true' : undefined}
+      aria-describedby={removeSelectorInvalid
+        ? `${idPrefix}-remove-selector-help ${idPrefix}-error`
+        : `${idPrefix}-remove-selector-help`}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
+    />
+    <span
+      id="{idPrefix}-remove-selector-help"
+      class="mt-1 block text-xs text-surface-300"
+    >
+      Stripped from extracted HTML before sanitization in both selector and
+      Readability modes.
+    </span>
+  </label>
   <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button
       type="button"
