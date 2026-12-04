@@ -86,7 +86,12 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     vi.mocked(fetchFeed).mockReset();
     vi.mocked(fetchRedditSource).mockReset();
     vi.mocked(broadcast).mockReset();
-    vi.mocked(dispatchWebhookEvent).mockReset().mockResolvedValue(undefined);
+    vi.mocked(dispatchWebhookEvent).mockReset().mockResolvedValue({
+      queued: 0,
+      failed: 0,
+      deliveryIds: [],
+      errors: [],
+    });
     vi.mocked(wakePoller).mockReset();
   });
 
@@ -134,16 +139,20 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     );
     expect(unauthPreview.status).toBe(401);
 
+    const loopbackAuth = ['private-user', 'private-pass'].join(':');
     for (const unsafeUrl of [
       'http://127.0.0.1/feed.xml',
       'http://localhost:8080/rss',
       'http://192.168.1.10/feed.xml',
       'file:///etc/passwd',
-      'https://user:pass@example.com/feed.xml',
+      `http://${loopbackAuth}@127.0.0.1/feed.xml`,
     ]) {
       const badPreview = await sendPreview({ url: unsafeUrl });
       expect(badPreview.status).toBe(400);
-      expect(await badPreview.json()).toEqual({
+      const badPreviewText = await badPreview.text();
+      expect(badPreviewText).not.toContain('private-user');
+      expect(badPreviewText).not.toContain('private-pass');
+      expect(JSON.parse(badPreviewText)).toEqual({
         error: 'Only public http/https feed URLs are supported',
         field: 'url',
       });
@@ -152,7 +161,10 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         urls: ['https://example.com/ok.xml', unsafeUrl],
       });
       expect(badMultiCreate.status).toBe(400);
-      expect(await badMultiCreate.json()).toEqual({
+      const badMultiText = await badMultiCreate.text();
+      expect(badMultiText).not.toContain('private-user');
+      expect(badMultiText).not.toContain('private-pass');
+      expect(JSON.parse(badMultiText)).toEqual({
         error: 'Only public http/https feed URLs are supported',
         field: 'url',
       });
@@ -760,6 +772,471 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         Date.now(),
       ),
     ).not.toBeNull();
+  });
+
+  it('authenticates preview requests, strips credentials from preview and error responses, scopes cache by auth fingerprint, and scopes multi-stream confirmation credentials by origin', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { buildBasicAuthorizationHeader, revealFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const expectedAuth = buildBasicAuthorizationHeader(
+      'sub@user',
+      'super-secret-pass',
+    );
+    const leakyCreds = ['leaky-user', 'leaky-pass'].join(':');
+    const itemCreds = ['item-user', 'item-pass'].join(':');
+    const subPreviewCreds = ['sub%40user', 'super-secret-pass'].join(':');
+    const errCreds = ['err-user', 'err-pass'].join(':');
+
+    // 1. Credentialed preview bypasses global proxy, authenticates upstream, and never leaks secrets in preview JSON
+    vi.mocked(fetchFeed).mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://members.example.com/private.xml');
+      expect(opts?.proxyBaseUrl).toBeUndefined();
+      expect(opts?.authorization).toBe(expectedAuth);
+      expect(opts?.cookie).toBe('sid=top-secret-cookie');
+      expect(opts?.userAgent).toBe('PrivatePreviewBot/1.0');
+      return {
+        success: true,
+        subscriptionUrl: 'https://members.example.com/private.xml',
+        title: 'Subscriber Edition',
+        description: 'Members-only briefings',
+        link: `https://${leakyCreds}@members.example.com/home`,
+        format: 'rss',
+        items: [
+          {
+            guid: 'priv-1',
+            url: `https://${itemCreds}@members.example.com/posts/1`,
+            title: 'Private Dispatch #1',
+            publishedAt: new Date(nowMs - DAY_MS),
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const previewRes = await sendPreview({
+      url: `https://${subPreviewCreds}@members.example.com/private.xml`,
+      cookie_header: 'sid=top-secret-cookie',
+      user_agent: 'PrivatePreviewBot/1.0',
+    });
+    expect(previewRes.status).toBe(200);
+    const rawPreviewJson = await previewRes.text();
+    for (const secretToken of [
+      'sub@user',
+      'sub%40user',
+      'super-secret-pass',
+      'top-secret-cookie',
+      'leaky-user',
+      'leaky-pass',
+      'item-user',
+      'item-pass',
+      'Basic ',
+      'v1:',
+    ]) {
+      expect(rawPreviewJson).not.toContain(secretToken);
+    }
+
+    const previewPayload = JSON.parse(rawPreviewJson) as FeedPreviewResponse;
+    expect(previewPayload.requestedUrl).toBe(
+      'https://members.example.com/private.xml',
+    );
+    expect(previewPayload.candidates[0]).toMatchObject({
+      url: 'https://members.example.com/private.xml',
+      siteUrl: 'https://members.example.com/home',
+      sampleItems: [
+        {
+          title: 'Private Dispatch #1',
+          url: 'https://members.example.com/posts/1',
+        },
+      ],
+    });
+
+    // Unauthenticated cache lookup must miss an authenticated preview entry
+    expect(
+      getCachedFeedPreview(
+        'https://members.example.com/private.xml',
+        'https://proxy.example.workers.dev',
+        nowMs,
+      ),
+    ).toBeNull();
+
+    // Unauthenticated POST /api/feeds misses the authenticated cache and fails upstream 401
+    vi.mocked(fetchFeed)
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 401,
+        error: 'HTTP 401 Unauthorized',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 401,
+        error: 'HTTP 401 Unauthorized',
+        items: [],
+      });
+    const unauthConfirm = await sendCreate({
+      url: 'https://members.example.com/private.xml',
+    });
+    expect(unauthConfirm.status).toBe(422);
+    expect(fetchFeed).toHaveBeenCalledTimes(3);
+
+    // Authenticated POST /api/feeds with matching credentials hits cache (0 extra fetchFeed calls!)
+    const authedConfirm = await sendCreate({
+      url: 'https://members.example.com/private.xml',
+      origin_url: 'https://members.example.com/private.xml',
+      auth_username: 'sub@user',
+      auth_password: 'super-secret-pass',
+      cookie_header: 'sid=top-secret-cookie',
+      user_agent: 'PrivatePreviewBot/1.0',
+    });
+    expect(authedConfirm.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(3); // Zero extra upstream fetches!
+
+    const confirmRaw = await authedConfirm.text();
+    expect(confirmRaw).not.toContain('super-secret-pass');
+    expect(confirmRaw).not.toContain('top-secret-cookie');
+    expect(confirmRaw).not.toContain('v1:');
+    const confirmBody = JSON.parse(confirmRaw) as {
+      feed: {
+        id: string;
+        url: string;
+        auth_username: string;
+        has_auth_password: boolean;
+        has_cookie_header: boolean;
+        user_agent: string;
+        use_proxy: number;
+      };
+    };
+    expect(confirmBody.feed).toMatchObject({
+      url: 'https://members.example.com/private.xml',
+      auth_username: 'sub@user',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'PrivatePreviewBot/1.0',
+      use_proxy: 0,
+    });
+    const storedPrivate = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get(confirmBody.feed.id) as {
+      auth_password: string;
+      cookie_header: string;
+    };
+    expect(revealFeedSecret(storedPrivate.auth_password)).toBe(
+      'super-secret-pass',
+    );
+    expect(revealFeedSecret(storedPrivate.cookie_header)).toBe(
+      'sid=top-secret-cookie',
+    );
+
+    // 2. Failed preview redacts any embedded URL credentials from upstream error strings
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      error: `Upstream rejected https://${errCreds}@members.example.com/fail.xml`,
+      items: [],
+    });
+    const failedPreview = await sendPreview({
+      url: `https://${errCreds}@members.example.com/fail.xml`,
+    });
+    expect(failedPreview.status).toBe(422);
+    const failedText = await failedPreview.text();
+    expect(failedText).not.toContain('err-user');
+    expect(failedText).not.toContain('err-pass');
+
+    // 3. Multi-stream preview + confirmation scopes sensitive credentials strictly to same-origin streams and redacts feeds[]
+    const sameOriginStream = {
+      success: true,
+      subscriptionUrl: 'https://hub.example.com/insider.xml',
+      title: 'Insider Stream',
+      format: 'rss' as const,
+      items: [],
+    };
+    const crossOriginStream = {
+      success: true,
+      subscriptionUrl: 'https://cdn.external.org/public.atom',
+      title: 'Public CDN Stream',
+      format: 'atom' as const,
+      items: [],
+    };
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...sameOriginStream,
+      discoveredFeeds: [
+        {
+          url: sameOriginStream.subscriptionUrl,
+          linkTitle: 'Insider Stream',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: sameOriginStream,
+          usedSensitiveAuthHeaders: true,
+        },
+        {
+          url: crossOriginStream.subscriptionUrl,
+          linkTitle: 'Public CDN Stream',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: crossOriginStream,
+          usedSensitiveAuthHeaders: false,
+        },
+      ],
+    });
+
+    const multiPreviewRes = await sendPreview({
+      url: 'https://hub.example.com/',
+      auth_username: 'hub-member',
+      auth_password: 'hub-password',
+      cookie_header: 'hub_sid=secret-999',
+      user_agent: 'HubReader/2.0',
+    });
+    expect(multiPreviewRes.status).toBe(200);
+    const callsBeforeMultiConfirm = vi.mocked(fetchFeed).mock.calls.length;
+
+    const multiConfirmRes = await sendCreate({
+      urls: [
+        'https://hub.example.com/insider.xml',
+        'https://cdn.external.org/public.atom',
+      ],
+      discover: false,
+      origin_url: 'https://hub.example.com/',
+      auth_username: 'hub-member',
+      auth_password: 'hub-password',
+      cookie_header: 'hub_sid=secret-999',
+      user_agent: 'HubReader/2.0',
+    });
+    expect(multiConfirmRes.status).toBe(201);
+    // Both same-origin and cross-origin streams hit their respective preview cache entries!
+    expect(vi.mocked(fetchFeed).mock.calls.length).toBe(
+      callsBeforeMultiConfirm,
+    );
+
+    const multiRaw = await multiConfirmRes.text();
+    expect(multiRaw).not.toContain('hub-password');
+    expect(multiRaw).not.toContain('secret-999');
+    expect(multiRaw).not.toContain('v1:');
+    const multiBody = JSON.parse(multiRaw) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        auth_username: string;
+        has_auth_password: boolean;
+        has_cookie_header: boolean;
+        user_agent: string;
+      }>;
+    };
+    expect(multiBody.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://hub.example.com/insider.xml',
+        auth_username: 'hub-member',
+        has_auth_password: true,
+        has_cookie_header: true,
+        user_agent: 'HubReader/2.0',
+      }),
+      expect.objectContaining({
+        url: 'https://cdn.external.org/public.atom',
+        auth_username: '',
+        has_auth_password: false,
+        has_cookie_header: false,
+        user_agent: 'HubReader/2.0',
+      }),
+    ]);
+
+    const cdnStored = db
+      .prepare(
+        'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+      )
+      .get('https://cdn.external.org/public.atom');
+    expect(cdnStored).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'HubReader/2.0',
+    });
+  });
+
+  it('drops Authorization and Cookie when POST /api/feeds/preview follows a cross-origin redirect and never echoes secrets', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher = await vi.importActual<
+      typeof import('#lib/server/feed/fetcher.ts')
+    >('#lib/server/feed/fetcher.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const observedHops: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        observedHops.push({
+          url: target,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        if (target === 'https://origin-a.example.com/private-feed.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn-b.example.net/public-feed.xml' },
+          });
+        }
+        return new Response(
+          '<rss version="2.0"><channel><title>Redirected Preview</title><item><title>Item 1</title><link>https://cdn-b.example.net/1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }),
+    );
+    vi.mocked(fetchFeed).mockImplementationOnce(actualFetcher.fetchFeed);
+
+    try {
+      const redirCreds = ['redir-user', 'redir-secret'].join(':');
+      const res = await sendPreview({
+        url: `https://${redirCreds}@origin-a.example.com/private-feed.xml`,
+        cookie_header: 'auth_token=never-cross-origin',
+        user_agent: 'PreviewRedirectAgent/1.0',
+      });
+      expect(res.status).toBe(200);
+
+      expect(observedHops).toEqual([
+        {
+          url: 'https://origin-a.example.com/private-feed.xml',
+          authorization: `Basic ${Buffer.from(redirCreds, 'utf8').toString('base64')}`,
+          cookie: 'auth_token=never-cross-origin',
+          userAgent: 'PreviewRedirectAgent/1.0',
+        },
+        {
+          url: 'https://cdn-b.example.net/public-feed.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PreviewRedirectAgent/1.0',
+        },
+      ]);
+
+      const text = await res.text();
+      expect(text).not.toContain('redir-user');
+      expect(text).not.toContain('redir-secret');
+      expect(text).not.toContain('never-cross-origin');
+      expect(text).not.toContain('Basic ');
+
+      // Permanent 301 cross-origin redirect drops sensitive headers, hits preview cache on confirm, and clears stored credentials on the created feed
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      observedHops.length = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const target = String(input);
+          const headers = new Headers(init?.headers);
+          observedHops.push({
+            url: target,
+            authorization: headers.get('authorization'),
+            cookie: headers.get('cookie'),
+            userAgent: headers.get('user-agent'),
+          });
+          if (target === 'https://origin-a.example.com/permanent-feed.xml') {
+            return new Response(null, {
+              status: 301,
+              headers: {
+                location: 'https://cdn-b.example.net/permanent-public.xml',
+              },
+            });
+          }
+          return new Response(
+            '<rss version="2.0"><channel><title>Permanent Redirected Feed</title><item><guid>p-1</guid><title>Perm Item 1</title><link>https://cdn-b.example.net/p1</link></item></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }),
+      );
+      vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+      const permCreds = ['perm-user', 'perm-secret'].join(':');
+      const permPreviewRes = await sendPreview({
+        url: `https://${permCreds}@origin-a.example.com/permanent-feed.xml`,
+        cookie_header: 'perm_sid=never-persist-cross-origin',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
+      expect(permPreviewRes.status).toBe(200);
+      expect(observedHops).toEqual([
+        {
+          url: 'https://origin-a.example.com/permanent-feed.xml',
+          authorization: `Basic ${Buffer.from(permCreds, 'utf8').toString('base64')}`,
+          cookie: 'perm_sid=never-persist-cross-origin',
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+        {
+          url: 'https://cdn-b.example.net/permanent-public.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+      ]);
+
+      const permPreviewRaw = await permPreviewRes.text();
+      for (const secret of [
+        'perm-user',
+        'perm-secret',
+        'never-persist-cross-origin',
+        'Basic ',
+        'v1:',
+      ]) {
+        expect(permPreviewRaw).not.toContain(secret);
+      }
+      const permPreviewBody = JSON.parse(permPreviewRaw) as FeedPreviewResponse;
+      expect(permPreviewBody.candidates[0]?.url).toBe(
+        'https://cdn-b.example.net/permanent-public.xml',
+      );
+
+      // Confirming subscription hits preview cache (zero extra upstream HTTP hops!) and does not persist old-origin secrets
+      observedHops.length = 0;
+      const permConfirmRes = await sendCreate({
+        url: 'https://cdn-b.example.net/permanent-public.xml',
+        discover: false,
+        origin_url: 'https://origin-a.example.com/permanent-feed.xml',
+        auth_username: 'perm-user',
+        auth_password: 'perm-secret',
+        cookie_header: 'perm_sid=never-persist-cross-origin',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
+      expect(permConfirmRes.status).toBe(201);
+      expect(observedHops).toEqual([]);
+
+      const permConfirmRaw = await permConfirmRes.text();
+      for (const secret of [
+        'perm-user',
+        'perm-secret',
+        'never-persist-cross-origin',
+        'Basic ',
+        'v1:',
+      ]) {
+        expect(permConfirmRaw).not.toContain(secret);
+      }
+
+      const permStored = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://cdn-b.example.net/permanent-public.xml');
+      expect(permStored).toEqual({
+        url: 'https://cdn-b.example.net/permanent-public.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
   });
 
   it('preserves cached preview streams across css_selector validation errors and queues provenance-aware crawls on multi-stream confirmation', async () => {
@@ -1484,5 +1961,196 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         proxyBaseUrl: 'https://proxy.example.workers.dev',
       },
     ]);
+  });
+  it('preserves redirected_from_url and last_http_status across preview + confirm on 301/308 redirects and returns 409 with feedId on duplicate confirmation', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'cp-1',
+          url: 'https://canonical-preview.example.com/1',
+          title: 'Moved Post',
+          publishedAt: new Date(nowMs - DAY_MS),
+          categories: [],
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://legacy-preview.example.com/rss',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates[0]?.url).toBe(
+      'https://canonical-preview.example.com/feed.xml',
+    );
+    expect(previewBody.candidates[0]?.redirectedFromUrl).toBe(
+      'https://legacy-preview.example.com/rss',
+    );
+
+    const confirmRes = await sendCreate({
+      url: 'https://canonical-preview.example.com/feed.xml',
+    });
+    expect(confirmRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    const confirmed = (await confirmRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+        last_http_status: number | null;
+      };
+    };
+    expect(confirmed.feed).toMatchObject({
+      url: 'https://canonical-preview.example.com/feed.xml',
+      redirected_from_url: 'https://legacy-preview.example.com/rss',
+      last_http_status: 200,
+    });
+
+    // Previewing a second 308 alias for the now-subscribed canonical URL marks alreadySubscribed and 409s with feedId on confirm
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [],
+    });
+    const dupPreview = await sendPreview({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupPreview.status).toBe(200);
+    const dupPreviewBody = (await dupPreview.json()) as FeedPreviewResponse;
+    expect(dupPreviewBody.candidates[0]?.alreadySubscribed).toBe(true);
+
+    const dupConfirm = await sendCreate({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupConfirm.status).toBe(409);
+    expect(await dupConfirm.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: confirmed.feed.id,
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
+  });
+
+  it('tracks redirectedFromUrl for HTML-discovered multi-stream candidates that 301/308 redirect and returns 409 with feedId on multi-URL alias collision', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const essaysResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss' as const,
+      items: [],
+    };
+    const notesResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: false,
+      subscriptionUrl: 'https://pub-home.example.com/notes.atom',
+      title: 'Notes Stream',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...essaysResult,
+      discoveredFeeds: [
+        {
+          url: 'https://cdn-pub.example.com/essays.xml',
+          redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+          linkTitle: 'Essays',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: essaysResult,
+        },
+        {
+          url: 'https://pub-home.example.com/notes.atom',
+          linkTitle: 'Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: notesResult,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://pub-home.example.com',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates).toHaveLength(2);
+    expect(previewBody.candidates[0]).toMatchObject({
+      url: 'https://cdn-pub.example.com/essays.xml',
+      redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+    });
+    expect(previewBody.candidates[1]?.redirectedFromUrl).toBeUndefined();
+
+    const batchConfirm = await sendCreate({
+      urls: [
+        'https://cdn-pub.example.com/essays.xml',
+        'https://pub-home.example.com/notes.atom',
+      ],
+    });
+    expect(batchConfirm.status).toBe(201);
+    const batchBody = (await batchConfirm.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+      }>;
+    };
+    expect(batchBody.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://cdn-pub.example.com/essays.xml',
+        redirected_from_url: 'https://pub-home.example.com/old-essays.xml',
+      }),
+      expect.objectContaining({
+        url: 'https://pub-home.example.com/notes.atom',
+        redirected_from_url: null,
+      }),
+    ]);
+
+    // Submitting a multi-URL batch where an uncached alias resolves to an existing stream returns 409 with feedId
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss',
+      items: [],
+    });
+    const aliasBatch = await sendCreate({
+      urls: ['https://legacy-essays.example.com/rss.xml'],
+    });
+    expect(aliasBatch.status).toBe(409);
+    expect(await aliasBatch.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: batchBody.feeds[0]?.id,
+    });
   });
 });

@@ -11,13 +11,23 @@ import {
 import dns from 'node:dns/promises';
 import {
   createWebhook,
+  dispatchManualArticleSave,
   dispatchWebhookEvent,
   deleteWebhook,
   getWebhooks,
+  replayWebhookDelivery,
   testWebhook,
   updateWebhook,
   validatePublicUrlWithDns,
 } from './webhooks';
+import {
+  reclaimInterruptedProcessingJobs,
+  recoverAbandonedJobs,
+  runDueJobs,
+  WEBHOOK_DELIVER_JOB_TYPE,
+  WEBHOOK_DELIVER_LEASE_MS,
+} from './feed/job-queue';
+import { pruneOperationalHistory } from './logging';
 import { recordInteraction } from './interactions';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
@@ -119,13 +129,21 @@ describe('Webhooks', () => {
     );
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await dispatchWebhookEvent({
+      const dispatchResult = await dispatchWebhookEvent({
         type: 'article.saved',
         timestamp: Date.now(),
         payload: { article: { id: 'test' } },
       });
 
+      expect(dispatchResult.queued).toBe(0);
+      expect(dispatchResult.failed).toBe(1);
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'webhook_deliver'")
+          .pluck()
+          .get(),
+      ).toBe(0);
       expect(
         db
           .prepare(
@@ -569,5 +587,1763 @@ describe('Webhooks', () => {
     expect(receivedRequest.body.payload.article.id).toBe('test-article');
 
     deleteWebhook(hookId);
+  });
+
+  it('formats payloads for Linkding, Karakeep, Wallabag, and Readwise Reader presets with encrypted custom headers', async () => {
+    const db = getDb();
+    const articlePayload = {
+      article: {
+        id: 'preset-art',
+        url: 'https://example.com/deep-dive',
+        title: 'Systems Deep Dive',
+        author: 'Ada Lovelace',
+        summary: 'Concise summary',
+        content: '<p>Full body</p>',
+        feed_title: 'Systems Weekly',
+      },
+      feed: {
+        id: 'feed-1',
+        title: 'Systems Weekly',
+        url: 'https://example.com/rss.xml',
+      },
+    };
+
+    const presets: Array<{
+      preset: string;
+      headers: Record<string, string>;
+      checkBody: (body: Record<string, unknown>) => void;
+    }> = [
+      {
+        preset: 'linkding',
+        headers: { Authorization: 'Token ld-secret-token' },
+        checkBody: (body) => {
+          expect(body).toMatchObject({
+            url: 'https://example.com/deep-dive',
+            title: 'Systems Deep Dive',
+            description: 'Concise summary',
+          });
+        },
+      },
+      {
+        preset: 'karakeep',
+        headers: { Authorization: 'Bearer kk-api-key' },
+        checkBody: (body) => {
+          expect(body).toMatchObject({
+            type: 'link',
+            url: 'https://example.com/deep-dive',
+            title: 'Systems Deep Dive',
+          });
+        },
+      },
+      {
+        preset: 'wallabag',
+        headers: { Authorization: 'Bearer wb-oauth-token' },
+        checkBody: (body) => {
+          expect(body).toMatchObject({
+            url: 'https://example.com/deep-dive',
+            title: 'Systems Deep Dive',
+            content: '<p>Full body</p>',
+          });
+        },
+      },
+      {
+        preset: 'readwise',
+        headers: {
+          Authorization: 'Token rw-access-token',
+          'X-Custom-Tag': 'rss',
+        },
+        checkBody: (body) => {
+          expect(body).toMatchObject({
+            url: 'https://example.com/deep-dive',
+            title: 'Systems Deep Dive',
+            summary: 'Concise summary',
+            author: 'Ada Lovelace',
+            saved_using: 'Feed Me Maybe',
+          });
+        },
+      },
+    ];
+
+    for (const item of presets) {
+      receivedRequest = null;
+      const hookId = await createWebhook(
+        `Preset ${item.preset}`,
+        WEBHOOK_URL,
+        ['article.manual_save'],
+        undefined,
+        { preset: item.preset, headers: item.headers },
+      );
+
+      const rawRow = db
+        .prepare('SELECT preset, headers FROM webhooks WHERE id = ?')
+        .get(hookId) as { preset: string; headers: string };
+      expect(rawRow.preset).toBe(item.preset);
+      expect(rawRow.headers).toMatch(/^v1:/);
+      expect(rawRow.headers).not.toContain(
+        Object.values(item.headers)[0] as string,
+      );
+
+      const publicHook = getWebhooks().find((h) => h.id === hookId);
+      expect(publicHook).toMatchObject({
+        preset: item.preset,
+        has_headers: 1,
+      });
+      expect(publicHook).not.toHaveProperty('headers');
+
+      await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: Date.now(),
+        payload: articlePayload,
+      });
+
+      expect(receivedRequest).not.toBeNull();
+      expect(receivedRequest.headers.get('authorization')).toBe(
+        item.headers.Authorization,
+      );
+      if (item.headers['X-Custom-Tag']) {
+        expect(receivedRequest.headers.get('x-custom-tag')).toBe('rss');
+      }
+      item.checkBody(receivedRequest.body);
+      deleteWebhook(hookId);
+    }
+  });
+
+  it('fails immediately without sending unauthenticated requests when encrypted headers cannot be decrypted', async () => {
+    const hookId = await createWebhook(
+      'Corrupted Header Hook',
+      WEBHOOK_URL,
+      ['article.saved'],
+      undefined,
+      {
+        preset: 'linkding',
+        headers: { Authorization: 'Token super-secret' },
+      },
+    );
+    const db = getDb();
+    db.prepare('UPDATE webhooks SET headers = ? WHERE id = ?').run(
+      'v1:broken:ciphertext',
+      hookId,
+    );
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: {
+          article: { id: 'a1', url: 'https://example.com/a1', title: 'A1' },
+        },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      const hook = getWebhooks().find((h) => h.id === hookId);
+      expect(hook?.last_error).toContain('Webhook headers are unreadable');
+      expect(hook?.deliveries[0]?.status).toBe('failed');
+    } finally {
+      errorLog.mockRestore();
+      deleteWebhook(hookId);
+    }
+  });
+
+  it('retries 503 and 429 deliveries with exponential backoff, fails 400 permanently, and recovers in-flight processing deliveries', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = getDb();
+    try {
+      const retryHookId = await createWebhook('Retry Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Unavailable', { status: 503 }),
+      );
+      const { deliveryIds } = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: {
+          article: {
+            id: 'retry-1',
+            url: 'https://example.com/r1',
+            title: 'R1',
+          },
+        },
+      });
+      expect(deliveryIds).toHaveLength(1);
+      const deliveryId = deliveryIds[0]!;
+
+      let hook = getWebhooks().find((h) => h.id === retryHookId)!;
+      expect(hook.deliveries[0]).toMatchObject({
+        id: deliveryId,
+        status: 'retrying',
+        attempts: 1,
+        response_status: 503,
+      });
+      expect(hook.deliveries[0]?.next_retry_at).toBeGreaterThan(Date.now());
+
+      // Advance past retry schedule and run due jobs: succeeds on attempt 2
+      await runDueJobs({
+        now: Date.now() + 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      hook = getWebhooks().find((h) => h.id === retryHookId)!;
+      expect(hook.deliveries[0]).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+      });
+
+      // Permanent 400 fails immediately without retries
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Request', { status: 400 }),
+      );
+      const perm = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: {
+          article: { id: 'perm-1', url: 'https://example.com/p1', title: 'P1' },
+        },
+      });
+      const permDelivery = getWebhooks()
+        .find((h) => h.id === retryHookId)!
+        .deliveries.find((d) => d.id === perm.deliveryIds[0]);
+      expect(permDelivery).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        response_status: 400,
+      });
+      expect(permDelivery?.next_retry_at).toBeNull();
+
+      // Simulate restart mid-delivery (job & delivery stuck in 'processing')
+      const crashDeliveryId = 'crash-delivery-1';
+      const crashJobId = 'crash-job-1';
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES (?, ?, 'processing', ?, 1, 4, ?, ?, ?)`,
+      ).run(
+        crashJobId,
+        WEBHOOK_DELIVER_JOB_TYPE,
+        JSON.stringify({ deliveryId: crashDeliveryId, webhookId: retryHookId }),
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+      );
+      db.prepare(
+        `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, error_message, created_at, updated_at)
+         VALUES (?, ?, ?, 'article.saved', ?, 'processing', 1, 4, '', ?, ?)`,
+      ).run(
+        crashDeliveryId,
+        retryHookId,
+        crashJobId,
+        JSON.stringify({
+          type: 'article.saved',
+          timestamp: now,
+          payload: {
+            article: { id: 'crash-art', url: 'https://example.com/c' },
+          },
+        }),
+        now - 5_000,
+        now - 5_000,
+      );
+
+      const recovery = reclaimInterruptedProcessingJobs(now);
+      expect(recovery.jobsRequeued).toBe(1);
+
+      const afterRecovery = db
+        .prepare(
+          'SELECT status, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(crashDeliveryId) as { status: string; next_retry_at: number };
+      expect(afterRecovery.status).toBe('retrying');
+      expect(afterRecovery.next_retry_at).toBeGreaterThanOrEqual(now);
+
+      await runDueJobs({
+        now: afterRecovery.next_retry_at + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      const recoveredDelivery = db
+        .prepare('SELECT status, attempts FROM webhook_deliveries WHERE id = ?')
+        .get(crashDeliveryId) as { status: string; attempts: number };
+      expect(recoveredDelivery).toEqual({ status: 'delivered', attempts: 1 });
+
+      deleteWebhook(retryHookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('retains failure logs and failed deliveries after a 200 test ping and replays stored payloads', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = getDb();
+    try {
+      const hookId = await createWebhook('Replay Hook', WEBHOOK_URL, [
+        'article.manual_save',
+      ]);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Gateway', { status: 400 }),
+      );
+      const failed = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000000000,
+        payload: {
+          article: {
+            id: 'replay-art',
+            title: 'Replayable Story',
+            url: 'https://example.com/replay',
+          },
+        },
+      });
+      const failedDeliveryId = failed.deliveryIds[0]!;
+
+      // Send a successful 200 test ping
+      const ping = await testWebhook(hookId);
+      expect(ping.ok).toBe(true);
+
+      // Historical failure log in app_error_logs and failed delivery row MUST still exist
+      const storedErrorLogs = db
+        .prepare(
+          "SELECT message FROM app_error_logs WHERE source = 'webhooks' AND details LIKE ?",
+        )
+        .pluck()
+        .all(`%${failedDeliveryId}%`) as string[];
+      expect(storedErrorLogs.length).toBeGreaterThanOrEqual(1);
+
+      const hookAfterPing = getWebhooks().find((h) => h.id === hookId)!;
+      expect(hookAfterPing.failed_deliveries_count).toBe(1);
+      const retainedFailed = hookAfterPing.deliveries.find(
+        (d) => d.id === failedDeliveryId,
+      );
+      expect(retainedFailed?.status).toBe('failed');
+
+      // Replay the failed delivery when destination returns 200
+      receivedRequest = null;
+      const replayed = await replayWebhookDelivery(hookId, failedDeliveryId);
+      expect(replayed.status).toBe('delivered');
+      expect(replayed.response_status).toBe(200);
+      expect(receivedRequest.body.payload.article.title).toBe(
+        'Replayable Story',
+      );
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('dispatches article.manual_save for unread and already-saved articles without altering articles.saved, and prunes 30-day history', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, site_url, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'manual-feed',
+      'https://example.com/manual.xml',
+      'Manual Feed',
+      'https://example.com',
+      'Research',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)',
+    ).run(
+      'unread-unsaved',
+      'manual-feed',
+      'https://example.com/u1',
+      'Unread Unsaved Story',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, read, saved, saved_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'already-saved',
+      'manual-feed',
+      'https://example.com/s1',
+      'Already Saved Story',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const hookId = await createWebhook('Manual Save Hook', WEBHOOK_URL, [
+      'article.manual_save',
+    ]);
+
+    await dispatchManualArticleSave('unread-unsaved');
+    expect(receivedRequest.headers.get('x-feed-me-maybe-event')).toBe(
+      'article.manual_save',
+    );
+    expect(receivedRequest.body.payload.article).toMatchObject({
+      id: 'unread-unsaved',
+      feed_title: 'Manual Feed',
+      feed_category: 'Research',
+    });
+    expect(
+      db
+        .prepare('SELECT read, saved FROM articles WHERE id = ?')
+        .get('unread-unsaved'),
+    ).toEqual({ read: 0, saved: 0 });
+
+    await dispatchManualArticleSave('already-saved');
+    expect(receivedRequest.body.payload.article.id).toBe('already-saved');
+    expect(
+      db
+        .prepare('SELECT read, saved FROM articles WHERE id = ?')
+        .get('already-saved'),
+    ).toEqual({ read: 1, saved: 1 });
+
+    // Insert 31-day-old finished webhook_deliver job and delivery and verify pruneOperationalHistory cleans them
+    const thirtyOneDaysAgo = now - 31 * 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('old-wh-job', ?, 'completed', '{}', 1, 4, ?, ?)`,
+    ).run(WEBHOOK_DELIVER_JOB_TYPE, thirtyOneDaysAgo, thirtyOneDaysAgo);
+    db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
+       VALUES ('old-wh-del', ?, NULL, 'article.manual_save', '{}', 'delivered', 1, 4, ?, ?, ?)`,
+    ).run(hookId, thirtyOneDaysAgo, thirtyOneDaysAgo, thirtyOneDaysAgo);
+
+    pruneOperationalHistory(now);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'old-wh-job'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare("SELECT id FROM webhook_deliveries WHERE id = 'old-wh-del'")
+        .get(),
+    ).toBeUndefined();
+
+    deleteWebhook(hookId);
+  });
+
+  it('surfaces unreadable signing secrets and headers before enqueueing or replaying while isolating healthy same-origin webhooks', async () => {
+    const db = getDb();
+    const originalSecret = process.env.APP_SECRET;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      process.env.APP_SECRET = 'd'.repeat(32);
+      const brokenSecretHookId = await createWebhook(
+        'Broken Secret Hook',
+        'https://1.1.1.1/broken-secret',
+        ['article.saved'],
+        'rotated-secret-value',
+      );
+      const brokenHeadersHookId = await createWebhook(
+        'Broken Headers Hook',
+        'https://1.1.1.1/broken-headers',
+        ['article.saved'],
+        undefined,
+        {
+          preset: 'linkding',
+          headers: { Authorization: 'Token secret-token' },
+        },
+      );
+
+      // Rotate APP_SECRET so the two earlier hooks cannot decrypt their credentials,
+      // then register a healthy sibling on the exact same https://1.1.1.1 origin.
+      process.env.APP_SECRET = 'e'.repeat(32);
+      const healthySiblingId = await createWebhook(
+        'Healthy Sibling Hook',
+        'https://1.1.1.1/healthy-sibling',
+        ['article.saved'],
+        'current-valid-secret',
+      );
+
+      // Before enqueueing or sending, getWebhooks() surfaces unreadable credentials per-webhook only.
+      const initialHooks = getWebhooks();
+      expect(
+        initialHooks.find((h) => h.id === brokenSecretHookId),
+      ).toMatchObject({
+        has_secret: 0,
+        secret_unreadable: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(
+        initialHooks.find((h) => h.id === brokenHeadersHookId),
+      ).toMatchObject({
+        has_headers: 0,
+        headers_unreadable: true,
+        last_error:
+          'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.',
+      });
+      expect(initialHooks.find((h) => h.id === healthySiblingId)).toMatchObject(
+        {
+          has_secret: 1,
+          secret_unreadable: false,
+          headers_unreadable: false,
+          last_error: null,
+        },
+      );
+
+      const { enqueueWebhookEvent } = await import('./webhooks');
+      const enqueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700000005000,
+        payload: {
+          article: {
+            id: 'pre-enqueue-art',
+            title: 'Pre-Enqueue Check',
+            url: 'https://example.com/pre-enqueue',
+          },
+        },
+      });
+
+      // Unreadable hooks fail BEFORE enqueueing into `jobs`; only the healthy sibling is queued.
+      expect(enqueued.queued).toBe(1);
+      expect(enqueued.failed).toBe(2);
+      const queuedJobs = db
+        .prepare(
+          "SELECT json_extract(payload, '$.webhookId') AS webhookId FROM jobs WHERE type = ?",
+        )
+        .pluck()
+        .all(WEBHOOK_DELIVER_JOB_TYPE);
+      expect(queuedJobs).toEqual([healthySiblingId]);
+
+      const brokenSecretDelivery = db
+        .prepare(
+          'SELECT id, job_id, status, attempts, error_message FROM webhook_deliveries WHERE webhook_id = ?',
+        )
+        .get(brokenSecretHookId) as {
+        id: string;
+        job_id: string | null;
+        status: string;
+        attempts: number;
+        error_message: string;
+      };
+      expect(brokenSecretDelivery).toMatchObject({
+        job_id: null,
+        status: 'failed',
+        attempts: 0,
+      });
+      expect(brokenSecretDelivery.error_message).toContain(
+        'Webhook signing secret is unreadable',
+      );
+
+      // Drain due jobs: only the healthy sibling sends a network request.
+      await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+        'https://1.1.1.1/healthy-sibling',
+      );
+
+      // Replaying or testing while the signing secret is still unreadable fails pre-enqueue / pre-send with 0 jobs and 0 network calls.
+      fetchMock.mockClear();
+      const failedReplay = await replayWebhookDelivery(
+        brokenSecretHookId,
+        brokenSecretDelivery.id,
+      );
+      expect(failedReplay.status).toBe('failed');
+      expect(failedReplay.attempts).toBe(0);
+      expect(failedReplay.error_message).toContain(
+        'Webhook signing secret is unreadable',
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = ? AND json_extract(payload, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(WEBHOOK_DELIVER_JOB_TYPE, brokenSecretHookId),
+      ).toBe(0);
+
+      const failedTest = await testWebhook(brokenSecretHookId);
+      expect(failedTest).toEqual({
+        ok: false,
+        status: null,
+        durationMs: 0,
+        error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Healthy sibling remains completely unaffected on the shared origin.
+      expect(
+        getWebhooks().find((h) => h.id === healthySiblingId)?.last_error,
+      ).toBeNull();
+
+      // Once APP_SECRET is restored, replaying the stored delivery enqueues and succeeds.
+      process.env.APP_SECRET = 'd'.repeat(32);
+      const recoveredReplay = await replayWebhookDelivery(
+        brokenSecretHookId,
+        brokenSecretDelivery.id,
+      );
+      expect(recoveredReplay.status).toBe('delivered');
+      expect(recoveredReplay.response_status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      deleteWebhook(brokenSecretHookId);
+      deleteWebhook(brokenHeadersHookId);
+      deleteWebhook(healthySiblingId);
+    } finally {
+      errorLog.mockRestore();
+      if (originalSecret === undefined) {
+        delete process.env.APP_SECRET;
+      } else {
+        process.env.APP_SECRET = originalSecret;
+      }
+    }
+  });
+
+  it('preserves the same delivery ID across retries and replays and guards settlement against stale attempts', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const hookId = await createWebhook(
+        'Durable Guard Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'guard-signing-secret',
+      );
+
+      // 1. Verify X-Feed-Me-Maybe-Delivery stays identical across initial 503, 429 retry, 200 success, and manual replay.
+      const seenDeliveryHeaders: string[] = [];
+      let callIndex = 0;
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          seenDeliveryHeaders.push(
+            headers.get('x-feed-me-maybe-delivery') || '',
+          );
+          callIndex += 1;
+          if (callIndex === 1) {
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          if (callIndex === 2) {
+            return new Response('Too Many Requests', {
+              status: 429,
+              headers: { 'Retry-After': '1' },
+            });
+          }
+          return new Response('OK', { status: 200 });
+        },
+      );
+
+      const baseNow = Date.now();
+      const firstDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: baseNow,
+        payload: {
+          article: {
+            id: 'stable-id-art',
+            title: 'Stable Delivery ID',
+            url: 'https://example.com/stable-id',
+          },
+        },
+      });
+      const stableDeliveryId = firstDispatch.deliveryIds[0]!;
+      expect(seenDeliveryHeaders).toEqual([stableDeliveryId]);
+
+      await runDueJobs({
+        now: baseNow + 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(seenDeliveryHeaders).toEqual([stableDeliveryId, stableDeliveryId]);
+
+      await runDueJobs({
+        now: baseNow + 180_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(seenDeliveryHeaders).toEqual([
+        stableDeliveryId,
+        stableDeliveryId,
+        stableDeliveryId,
+      ]);
+
+      const replayedStable = await replayWebhookDelivery(
+        hookId,
+        stableDeliveryId,
+      );
+      expect(replayedStable).toMatchObject({
+        id: stableDeliveryId,
+        status: 'delivered',
+        attempts: 1,
+        response_status: 200,
+      });
+      expect(seenDeliveryHeaders).toEqual([
+        stableDeliveryId,
+        stableDeliveryId,
+        stableDeliveryId,
+        stableDeliveryId,
+      ]);
+
+      // 2. Guard settlement by active attempt after lease expiry:
+      // Stalled Attempt 1 finishes with 500 AFTER Attempt 2 already delivered 200.
+      let resolveStalledAttempt1!: (res: Response) => void;
+      let notifyAttempt1Started!: () => void;
+      const attempt1Started = new Promise<void>((resolve) => {
+        notifyAttempt1Started = resolve;
+      });
+      const leaseTestHeaderIds: string[] = [];
+      let leaseCall = 0;
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          leaseTestHeaderIds.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          leaseCall += 1;
+          if (leaseCall === 1) {
+            notifyAttempt1Started();
+            return await new Promise<Response>((resolve) => {
+              resolveStalledAttempt1 = resolve;
+            });
+          }
+          return new Response('Delivered by Attempt 2', { status: 200 });
+        },
+      );
+
+      const { enqueueWebhookEvent } = await import('./webhooks');
+      const leaseEnqueue = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: baseNow + 200_000,
+        payload: {
+          article: {
+            id: 'lease-guard-art',
+            title: 'Lease Guard Article',
+            url: 'https://example.com/lease-guard',
+          },
+        },
+      });
+      const leaseDeliveryId = leaseEnqueue.deliveryIds[0]!;
+      const stalledRun = runDueJobs({
+        now: baseNow + 200_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await attempt1Started;
+
+      // Expire Attempt 1's lease and run Attempt 2 while Attempt 1 is still pending in memory.
+      const leaseExpiredNow =
+        baseNow + 200_000 + WEBHOOK_DELIVER_LEASE_MS + 5_000;
+      const leaseRecovery = recoverAbandonedJobs(leaseExpiredNow);
+      expect(leaseRecovery.jobsRequeued).toBe(1);
+
+      const afterLeaseRecovery = db
+        .prepare(
+          'SELECT id, job_id, status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(leaseDeliveryId) as {
+        id: string;
+        job_id: string;
+        status: string;
+        attempts: number;
+        next_retry_at: number;
+      };
+      expect(afterLeaseRecovery.status).toBe('retrying');
+
+      // Claim and settle Attempt 2 directly via runWebhookJobAttempt while stalledRun is still awaiting Attempt 1.
+      const { runWebhookJobAttempt } = await import('./feed/job-queue');
+      const attempt2Disposition = await runWebhookJobAttempt(
+        afterLeaseRecovery.job_id,
+        afterLeaseRecovery.next_retry_at + 1_000,
+      );
+      expect(attempt2Disposition).toBe('completed');
+      expect(leaseTestHeaderIds).toEqual([leaseDeliveryId, leaseDeliveryId]);
+
+      // Clear any historical error logs before Attempt 1 settles late with HTTP 500.
+      db.prepare('DELETE FROM app_error_logs').run();
+      resolveStalledAttempt1(
+        new Response('Late Upstream Failure', { status: 500 }),
+      );
+      await stalledRun;
+
+      const settledAfterLateFailure = db
+        .prepare(
+          'SELECT status, attempts, response_status, error_message FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(leaseDeliveryId);
+      expect(settledAfterLateFailure).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        error_message: '',
+      });
+      const jobAfterLateFailure = db
+        .prepare(
+          'SELECT status, attempts, error_message FROM jobs WHERE id = ?',
+        )
+        .get(afterLeaseRecovery.job_id);
+      expect(jobAfterLateFailure).toEqual({
+        status: 'completed',
+        attempts: 2,
+        error_message: '',
+      });
+      expect(
+        db.prepare('SELECT COUNT(*) FROM app_error_logs').pluck().get(),
+      ).toBe(0);
+
+      // 3. Guard settlement on startup reclaim at identical synthetic timestamp:
+      // Stalled Attempt 1 resolves 200 OK AFTER reclaimed Attempt 2 failed permanently with 400.
+      let resolveLate200!: (res: Response) => void;
+      let notifyReclaimAttempt1Started!: () => void;
+      const reclaimAttempt1Started = new Promise<void>((resolve) => {
+        notifyReclaimAttempt1Started = resolve;
+      });
+      let reclaimCall = 0;
+      fetchMock.mockImplementation(async () => {
+        reclaimCall += 1;
+        if (reclaimCall === 1) {
+          notifyReclaimAttempt1Started();
+          return await new Promise<Response>((resolve) => {
+            resolveLate200 = resolve;
+          });
+        }
+        return new Response('Permanent Rejection', { status: 400 });
+      });
+
+      const reclaimTime = baseNow + 500_000;
+      const reclaimEnqueue = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: reclaimTime,
+        payload: {
+          article: {
+            id: 'reclaim-guard-art',
+            title: 'Reclaim Guard Article',
+            url: 'https://example.com/reclaim-guard',
+          },
+        },
+      });
+      const reclaimDeliveryId = reclaimEnqueue.deliveryIds[0]!;
+      const stalledReclaimRun = runDueJobs({
+        now: reclaimTime,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await reclaimAttempt1Started;
+
+      // Reclaim at the exact same timestamp (refunds attempts 1 -> 0, then Attempt 2 claims attempts = 1, started_at = reclaimTime).
+      expect(reclaimInterruptedProcessingJobs(reclaimTime).jobsRequeued).toBe(
+        1,
+      );
+      const reclaimJobId = db
+        .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(reclaimDeliveryId) as string;
+      expect(await runWebhookJobAttempt(reclaimJobId, reclaimTime)).toBe(
+        'failed',
+      );
+
+      // Now let stale Attempt 1 resolve with 200 OK: it must NOT overwrite the failed settlement.
+      resolveLate200(new Response('Stale Success', { status: 200 }));
+      await stalledReclaimRun;
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(reclaimDeliveryId),
+      ).toEqual({
+        status: 'failed',
+        attempts: 1,
+        response_status: 400,
+      });
+      expect(
+        db
+          .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+          .get(reclaimJobId),
+      ).toEqual({
+        status: 'failed',
+        attempts: 1,
+      });
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('replays deliveries while an attempt is actively running or while the webhook is disabled', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const hookId = await createWebhook(
+        'Replay Running/Disabled Hook',
+        WEBHOOK_URL,
+        ['article.manual_save'],
+      );
+
+      // 1. Replay while an attempt is actively running ('processing')
+      let resolveRunningAttempt!: (res: Response) => void;
+      let notifyRunningStarted!: () => void;
+      const runningStarted = new Promise<void>((resolve) => {
+        notifyRunningStarted = resolve;
+      });
+      const runningDeliveryHeaders: string[] = [];
+      let runningCall = 0;
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          runningDeliveryHeaders.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          runningCall += 1;
+          if (runningCall === 1) {
+            notifyRunningStarted();
+            return await new Promise<Response>((resolve) => {
+              resolveRunningAttempt = resolve;
+            });
+          }
+          return new Response('Replay Succeeded Immediately', { status: 200 });
+        },
+      );
+
+      const { enqueueWebhookEvent } = await import('./webhooks');
+      const enqueuedRunning = enqueueWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000100000,
+        payload: {
+          article: {
+            id: 'running-art',
+            title: 'In-Flight Replay Story',
+            url: 'https://example.com/in-flight',
+          },
+        },
+      });
+      const runningDeliveryId = enqueuedRunning.deliveryIds[0]!;
+      const initialJobId = db
+        .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(runningDeliveryId) as string;
+
+      const inFlightDispatch = runDueJobs({
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await runningStarted;
+
+      // Confirm Attempt 1 is currently 'processing'
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(runningDeliveryId),
+      ).toEqual({ status: 'processing', attempts: 1 });
+
+      // Trigger manual replay while Attempt 1 is still unresolved — must NOT deadlock on inFlightDispatch!
+      const replayedWhileRunning = await replayWebhookDelivery(
+        hookId,
+        runningDeliveryId,
+      );
+      expect(replayedWhileRunning).toMatchObject({
+        id: runningDeliveryId,
+        status: 'delivered',
+        attempts: 1,
+        response_status: 200,
+      });
+      expect(runningDeliveryHeaders).toEqual([
+        runningDeliveryId,
+        runningDeliveryId,
+      ]);
+
+      // Superseded initial job is marked completed with supersededBy metadata
+      const supersededInitialJob = db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get(initialJobId) as { status: string; result: string };
+      expect(supersededInitialJob.status).toBe('completed');
+      expect(JSON.parse(supersededInitialJob.result)).toHaveProperty(
+        'supersededBy',
+      );
+
+      // Now let the superseded first attempt resolve with 504: delivery and hook diagnostics stay clean
+      db.prepare('DELETE FROM app_error_logs').run();
+      resolveRunningAttempt(new Response('Gateway Timeout', { status: 504 }));
+      await inFlightDispatch;
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(runningDeliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 1,
+        response_status: 200,
+        error_message: '',
+      });
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      // 2. Replay while the webhook is disabled (including retry backoff on the replay job)
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Request', { status: 400 }),
+      );
+      const initialFailed = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000200000,
+        payload: {
+          article: {
+            id: 'disabled-replay-art',
+            title: 'Disabled Replay Story',
+            url: 'https://example.com/disabled-replay',
+          },
+        },
+      });
+      const disabledDeliveryId = initialFailed.deliveryIds[0]!;
+
+      await updateWebhook(hookId, { enabled: false });
+      expect(getWebhooks().find((h) => h.id === hookId)?.enabled).toBe(0);
+
+      // Ordinary event dispatch skips the disabled webhook
+      fetchMock.mockClear();
+      const skippedWhileDisabled = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000250000,
+        payload: {
+          article: {
+            id: 'skipped-art',
+            title: 'Skipped While Disabled',
+            url: 'https://example.com/skipped',
+          },
+        },
+      });
+      expect(skippedWhileDisabled.queued).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Manual replay while disabled: first attempt gets 503 (enters retrying), second attempt gets 200 (delivers!)
+      const disabledReplayHeaders: string[] = [];
+      let disabledReplayCall = 0;
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          disabledReplayHeaders.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          disabledReplayCall += 1;
+          if (disabledReplayCall === 1) {
+            return new Response('Temporary Outage', { status: 503 });
+          }
+          return new Response('Accepted On Retry While Disabled', {
+            status: 200,
+          });
+        },
+      );
+
+      const replayAttempt1 = await replayWebhookDelivery(
+        hookId,
+        disabledDeliveryId,
+      );
+      expect(replayAttempt1).toMatchObject({
+        id: disabledDeliveryId,
+        status: 'retrying',
+        attempts: 1,
+        response_status: 503,
+      });
+
+      await runDueJobs({
+        now: (replayAttempt1.next_retry_at ?? Date.now()) + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      const disabledHookAfterReplay = getWebhooks().find(
+        (h) => h.id === hookId,
+      )!;
+      expect(disabledHookAfterReplay.enabled).toBe(0);
+      expect(
+        disabledHookAfterReplay.deliveries.find(
+          (d) => d.id === disabledDeliveryId,
+        ),
+      ).toMatchObject({
+        id: disabledDeliveryId,
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+      });
+      expect(disabledReplayHeaders).toEqual([
+        disabledDeliveryId,
+        disabledDeliveryId,
+      ]);
+
+      // 3. Disabling a webhook while a non-replay retry is queued fails the retry
+      // without sending an extra HTTP attempt or inflating attempts, while manual
+      // replay still succeeds with the same deliveryId.
+      await updateWebhook(hookId, { enabled: true });
+      fetchMock.mockResolvedValueOnce(
+        new Response('Upstream Retry Needed', { status: 503 }),
+      );
+      const retryingDispatch = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000300000,
+        payload: {
+          article: {
+            id: 'disabled-mid-retry-art',
+            title: 'Disabled Mid Retry Story',
+            url: 'https://example.com/disabled-mid-retry',
+          },
+        },
+      });
+      const midRetryDeliveryId = retryingDispatch.deliveryIds[0]!;
+      const midRetryBeforeDisable = db
+        .prepare(
+          'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(midRetryDeliveryId) as {
+        status: string;
+        attempts: number;
+        next_retry_at: number;
+      };
+      expect(midRetryBeforeDisable).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+      });
+
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await runDueJobs({
+        now: midRetryBeforeDisable.next_retry_at + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(midRetryDeliveryId),
+      ).toEqual({
+        status: 'failed',
+        attempts: 1,
+        error_message: 'Webhook disabled',
+        next_retry_at: null,
+      });
+
+      fetchMock.mockImplementationOnce(
+        async (_input: string | URL, init?: RequestInit) => {
+          expect(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery'),
+          ).toBe(midRetryDeliveryId);
+          return new Response('Delivered On Manual Replay While Disabled', {
+            status: 200,
+          });
+        },
+      );
+      const recoveredMidRetry = await replayWebhookDelivery(
+        hookId,
+        midRetryDeliveryId,
+      );
+      expect(recoveredMidRetry).toMatchObject({
+        id: midRetryDeliveryId,
+        status: 'delivered',
+        attempts: 1,
+        response_status: 200,
+      });
+
+      // 4. Replaying an older delivery after a newer 200 test ping reflects the
+      // replay's failure and recovery in last_error / last_failure without leaking
+      // to a sibling hook on the same origin.
+      const siblingHookId = await createWebhook(
+        'Same Origin Healthy Sibling',
+        `${WEBHOOK_URL}/sibling`,
+        ['article.manual_save'],
+      );
+      await updateWebhook(hookId, { enabled: true });
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Initial Failure', { status: 500 }),
+      );
+      const olderDispatch = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700000400000,
+        payload: {
+          article: {
+            id: 'older-replay-diag-art',
+            title: 'Older Replay Diagnostic Story',
+            url: 'https://example.com/older-replay-diag',
+          },
+        },
+      });
+      const olderDeliveryId = olderDispatch.deliveryIds[0]!;
+
+      // Newer test ping succeeds, clearing last_error while olderDeliveryId remains earlier in created_at order.
+      fetchMock.mockResolvedValueOnce(new Response('Pong', { status: 200 }));
+      expect((await testWebhook(hookId)).ok).toBe(true);
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      // Replaying the older delivery fails permanently (400): last_error must surface this replay failure!
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Payload', {
+          status: 400,
+          statusText: 'Bad Request',
+        }),
+      );
+      const failedOlderReplay = await replayWebhookDelivery(
+        hookId,
+        olderDeliveryId,
+      );
+      expect(failedOlderReplay).toMatchObject({
+        id: olderDeliveryId,
+        status: 'failed',
+        response_status: 400,
+      });
+      const afterFailedOlderReplay = getWebhooks();
+      expect(afterFailedOlderReplay.find((h) => h.id === hookId)).toMatchObject(
+        {
+          last_error: 'HTTP 400: Bad Request',
+          last_failure: {
+            message: 'HTTP 400: Bad Request',
+            event: 'article.manual_save',
+          },
+        },
+      );
+      expect(
+        afterFailedOlderReplay.find((h) => h.id === siblingHookId)?.last_error,
+      ).toBeNull();
+
+      // Replaying the older delivery again with 200 clears last_error cleanly.
+      fetchMock.mockResolvedValueOnce(new Response('Fixed', { status: 200 }));
+      const recoveredOlderReplay = await replayWebhookDelivery(
+        hookId,
+        olderDeliveryId,
+      );
+      expect(recoveredOlderReplay.status).toBe('delivered');
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      deleteWebhook(siblingHookId);
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('preserves #196 Retry-After deadlines (including >1h delays, decimals, and HTTP-dates) and recovers interrupted retries across restarts', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const hookId = await createWebhook(
+        'Restart & Retry-After Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'restart-retry-secret',
+      );
+
+      // 1. Multi-hour Retry-After (7200s = 2h) must NOT be clamped to the 1h AI cooldown cap,
+      // must survive startup recovery while queued, and must refund Attempt 2 if interrupted mid-retry.
+      let notifyAttempt2Started!: () => void;
+      const attempt2Started = new Promise<void>((resolve) => {
+        notifyAttempt2Started = resolve;
+      });
+      let releaseInterruptedAttempt2!: (res: Response) => void;
+      const seenDeliveryHeaders: string[] = [];
+      let callCount = 0;
+
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          seenDeliveryHeaders.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          callCount += 1;
+          if (callCount === 1) {
+            return new Response('Rate Limited', {
+              status: 429,
+              headers: { 'Retry-After': '7200' },
+            });
+          }
+          if (callCount === 2) {
+            notifyAttempt2Started();
+            return await new Promise<Response>((resolve) => {
+              releaseInterruptedAttempt2 = resolve;
+            });
+          }
+          return new Response('Delivered After Restart', { status: 200 });
+        },
+      );
+
+      const beforeDispatch = Date.now();
+      const dispatched = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: beforeDispatch,
+        payload: {
+          article: {
+            id: 'multi-hour-retry-art',
+            title: 'Two Hour Retry-After Story',
+            url: 'https://example.com/two-hour-retry',
+          },
+        },
+      });
+      const deliveryId = dispatched.deliveryIds[0]!;
+      const twoHoursMs = 7_200 * 1_000;
+
+      const after429 = db
+        .prepare(
+          'SELECT job_id, status, attempts, response_status, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        job_id: string;
+        status: string;
+        attempts: number;
+        response_status: number;
+        next_retry_at: number;
+      };
+      expect(after429).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+        response_status: 429,
+      });
+      // Full 2-hour Retry-After preserved (well above 1-hour AI cooldown cap)
+      expect(after429.next_retry_at).toBeGreaterThanOrEqual(
+        beforeDispatch + twoHoursMs - 1_000,
+      );
+
+      // Process restarts at +30m while the 2-hour retry is queued: scheduled_at / next_retry_at stay intact.
+      expect(
+        reclaimInterruptedProcessingJobs(beforeDispatch + 30 * 60_000)
+          .jobsRequeued,
+      ).toBe(0);
+      await runDueJobs({
+        now: beforeDispatch + 65 * 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(callCount).toBe(1);
+
+      // At +2h + 5s, Attempt 2 starts and is interrupted mid-flight by a process restart.
+      const attempt2StartNow = after429.next_retry_at + 5_000;
+      const inFlightAttempt2 = runDueJobs({
+        now: attempt2StartNow,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await attempt2Started;
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({ status: 'processing', attempts: 2 });
+
+      const restartAt = attempt2StartNow + 2_000;
+      expect(reclaimInterruptedProcessingJobs(restartAt).jobsRequeued).toBe(1);
+
+      const refundedAfterRestart = db
+        .prepare(
+          'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        status: string;
+        attempts: number;
+        next_retry_at: number;
+      };
+      expect(refundedAfterRestart).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+      });
+      expect(
+        db
+          .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+          .get(after429.job_id),
+      ).toEqual({
+        status: 'queued',
+        attempts: 1,
+      });
+
+      // Stale pre-restart Attempt 2 failure settles late and is ignored; post-restart worker delivers Attempt 2 cleanly.
+      releaseInterruptedAttempt2(
+        new Response('Connection Reset', { status: 502 }),
+      );
+      await inFlightAttempt2;
+
+      await runDueJobs({
+        now: refundedAfterRestart.next_retry_at + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        error_message: '',
+        next_retry_at: null,
+      });
+      expect(seenDeliveryHeaders).toEqual([deliveryId, deliveryId, deliveryId]);
+
+      // 2. Verify decimal delay-seconds ('45.5' > 30s attempt-1 backoff floor) and future HTTP-date Retry-After headers.
+      const httpDateTarget = new Date(Date.now() + 90_000);
+      fetchMock
+        .mockResolvedValueOnce(
+          new Response('Slow Down Decimal', {
+            status: 429,
+            headers: { 'Retry-After': '45.5' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Slow Down HTTP-Date', {
+            status: 503,
+            headers: { 'Retry-After': httpDateTarget.toUTCString() },
+          }),
+        );
+
+      const decimalStart = Date.now();
+      const decimalDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: decimalStart,
+        payload: {
+          article: {
+            id: 'decimal-retry-art',
+            title: 'Decimal Retry Story',
+            url: 'https://example.com/decimal-retry',
+          },
+        },
+      });
+      const decimalRetryAt = db
+        .prepare('SELECT next_retry_at FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(decimalDispatch.deliveryIds[0]!) as number;
+      expect(decimalRetryAt).toBeGreaterThanOrEqual(decimalStart + 45_400);
+      expect(decimalRetryAt).toBeLessThan(decimalStart + 48_000);
+
+      const dateDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: {
+          article: {
+            id: 'date-retry-art',
+            title: 'HTTP Date Retry Story',
+            url: 'https://example.com/date-retry',
+          },
+        },
+      });
+      const dateRetryAt = db
+        .prepare('SELECT next_retry_at FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(dateDispatch.deliveryIds[0]!) as number;
+      const truncatedTargetMs =
+        Math.floor(httpDateTarget.getTime() / 1_000) * 1_000;
+      expect(dateRetryAt).toBeGreaterThanOrEqual(truncatedTargetMs);
+      expect(dateRetryAt).toBeLessThanOrEqual(truncatedTargetMs + 2_000);
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('deduplicates webhook events by idempotencyKey and avoids duplicate producer events on repeated interactions', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('idem-feed', 'https://example.com/idem.xml', 'Idem Feed', now, now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, read, saved, thumbs_up, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?)',
+    ).run(
+      'idem-art-1',
+      'idem-feed',
+      'https://example.com/idem-1',
+      'Idempotent Story 1',
+      now,
+      now,
+      now,
+    );
+
+    const hookA = await createWebhook('Idem Hook A', `${WEBHOOK_URL}/a`, [
+      'article.ingested',
+      'article.read',
+      'article.saved',
+      'article.thumbs_up',
+      'article.manual_save',
+    ]);
+    const hookB = await createWebhook('Idem Hook B', `${WEBHOOK_URL}/b`, [
+      'article.ingested',
+    ]);
+
+    // 1. Direct idempotencyKey deduplication across multiple subscribed webhooks
+    const firstIngest = await dispatchWebhookEvent({
+      type: 'article.ingested',
+      idempotencyKey: 'article.ingested:idem-art-1',
+      timestamp: now,
+      payload: {
+        article: {
+          id: 'idem-art-1',
+          title: 'Idempotent Story 1',
+          url: 'https://example.com/idem-1',
+        },
+      },
+    });
+    expect(firstIngest.queued).toBe(2);
+    expect(firstIngest.deliveryIds).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const duplicateIngest = await dispatchWebhookEvent({
+      type: 'article.ingested',
+      idempotencyKey: 'article.ingested:idem-art-1',
+      timestamp: now + 1_000,
+      payload: {
+        article: {
+          id: 'idem-art-1',
+          title: 'Idempotent Story 1',
+          url: 'https://example.com/idem-1',
+        },
+      },
+    });
+    expect(duplicateIngest.queued).toBe(0);
+    expect(duplicateIngest.deliveryIds).toEqual(firstIngest.deliveryIds);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 2. Producer transition idempotency:
+    // - explicit 'read' followed by 'open' emits article.read only once
+    // - 'thumbs_up' followed by 'boost' emits article.thumbs_up only once
+    // - applyArticleState 'save' replayed with same key or repeated on already-saved article emits article.saved only once
+    fetchMock.mockClear();
+    recordInteraction('idem-art-1', 'read');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    recordInteraction('idem-art-1', 'open');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    recordInteraction('idem-art-1', 'thumbs_up');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    recordInteraction('idem-art-1', 'boost');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const { applyArticleState } = await import('./article-state');
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-1',
+    });
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Replay same idempotencyKey + repeat save action with a new key on already-saved article
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-1',
+    });
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-2',
+    });
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Explicit manual external save (no idempotencyKey) still dispatches on each intentional click
+    await dispatchManualArticleSave('idem-art-1');
+    await dispatchManualArticleSave('idem-art-1');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    deleteWebhook(hookA);
+    deleteWebhook(hookB);
+  });
+
+  it('recovers interrupted initial deliveries, interrupted retries, and scheduled Retry-After retries across poller restart', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { enqueueWebhookEvent } = await import('./webhooks');
+    const { getNextQueuedJobAt } = await import('./feed/job-queue');
+    const { pollFeeds, startPolling, stopPolling } = await import('./poller');
+
+    try {
+      stopPolling();
+      const hookId = await createWebhook('Restart Recovery Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      const baseNow = Date.now();
+      vi.useFakeTimers();
+      vi.setSystemTime(baseNow);
+
+      // 1. Enqueue a delivery that fails Attempt 1 with HTTP 429 + 2-hour Retry-After,
+      //    then simulate a server crash while Attempt 2 was mid-flight ('processing', attempts = 2).
+      fetchMock.mockResolvedValueOnce(
+        new Response('Rate Limited', {
+          status: 429,
+          headers: { 'Retry-After': '7200' },
+        }),
+      );
+      const retryDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-retry-art',
+        timestamp: baseNow,
+        payload: {
+          article: {
+            id: 'restart-retry-art',
+            title: 'Interrupted Retry Story',
+            url: 'https://example.com/restart-retry',
+          },
+        },
+      });
+      const retryDeliveryId = retryDispatch.deliveryIds[0]!;
+      const retryRowBeforeCrash = db
+        .prepare(
+          'SELECT job_id, next_retry_at, response_status, error_message FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(retryDeliveryId) as {
+        job_id: string;
+        next_retry_at: number;
+        response_status: number;
+        error_message: string;
+      };
+      expect(retryRowBeforeCrash.response_status).toBe(429);
+      expect(retryRowBeforeCrash.error_message).toContain('HTTP 429');
+      expect(retryRowBeforeCrash.next_retry_at).toBe(baseNow + 7_200_000);
+
+      // Simulate Attempt 2 having been claimed right before an unclean shutdown
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = 2, started_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 500, retryRowBeforeCrash.job_id);
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'processing', attempts = 2, updated_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 500, retryDeliveryId);
+
+      // 2. Enqueue an initial delivery interrupted mid-flight ('processing', attempts = 1)
+      const interruptedInitial = enqueueWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-initial-art',
+        timestamp: baseNow + 1_000,
+        payload: {
+          article: {
+            id: 'restart-initial-art',
+            title: 'Interrupted Initial Story',
+            url: 'https://example.com/restart-initial',
+          },
+        },
+      });
+      const interruptedInitialId = interruptedInitial.deliveryIds[0]!;
+      const interruptedInitialJobId = db
+        .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(interruptedInitialId) as string;
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = 1, started_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 1_000, interruptedInitialJobId);
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'processing', attempts = 1, updated_at = ?
+         WHERE id = ?`,
+      ).run(baseNow + 1_000, interruptedInitialId);
+
+      // 3. Enqueue an unclaimed queued delivery right before shutdown
+      const unclaimedQueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        idempotencyKey: 'article.saved:restart-queued-art',
+        timestamp: baseNow + 1_500,
+        payload: {
+          article: {
+            id: 'restart-queued-art',
+            title: 'Unclaimed Queued Story',
+            url: 'https://example.com/restart-queued',
+          },
+        },
+      });
+      const unclaimedQueuedId = unclaimedQueued.deliveryIds[0]!;
+
+      // 4. Simulate server restart via startPolling():
+      //    startPolling() synchronously reclaims interrupted processing jobs and schedules pollFeeds().
+      const postRestartDeliveredIds: string[] = [];
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          postRestartDeliveredIds.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          return new Response('Delivered After Restart', { status: 200 });
+        },
+      );
+
+      const restartNow = baseNow + 5_000;
+      vi.setSystemTime(restartNow);
+      startPolling();
+      // Stop background timers immediately after startup reclaim so we can inspect
+      // the reclaimed DB state deterministically and then drive pollFeeds() directly.
+      stopPolling();
+
+      // Verify interrupted Attempt 2 preserved its prior HTTP 429 error & uncapped 2-hour Retry-After!
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(retryDeliveryId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 1,
+        response_status: 429,
+        error_message: retryRowBeforeCrash.error_message,
+        next_retry_at: baseNow + 7_200_000,
+      });
+
+      // Verify interrupted Attempt 1 was refunded to attempts = 0 and ready immediately
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(interruptedInitialId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 0,
+        next_retry_at: restartNow,
+      });
+
+      // Drive post-restart worker cycle: delivers both due initial deliveries on Attempt 1,
+      // while keeping the 2-hour Retry-After delivery held until its Retry-After window expires.
+      await pollFeeds();
+      expect(postRestartDeliveredIds.sort()).toEqual(
+        [interruptedInitialId, unclaimedQueuedId].sort(),
+      );
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(interruptedInitialId),
+      ).toEqual({ status: 'delivered', attempts: 1, response_status: 200 });
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(unclaimedQueuedId),
+      ).toEqual({ status: 'delivered', attempts: 1, response_status: 200 });
+
+      // Scheduler reports the exact uncapped 2-hour Retry-After wake-up timestamp
+      expect(getNextQueuedJobAt(restartNow)).toBe(baseNow + 7_200_000);
+
+      // Advance past the 2-hour Retry-After window and run pollFeeds(): retry settles as delivered (attempts = 2)!
+      vi.setSystemTime(baseNow + 7_200_000 + 1_000);
+      await pollFeeds();
+      expect(postRestartDeliveredIds).toContain(retryDeliveryId);
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(retryDeliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        error_message: '',
+        next_retry_at: null,
+      });
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      deleteWebhook(hookId);
+    } finally {
+      stopPolling();
+      vi.useRealTimers();
+      errorLog.mockRestore();
+      logSpy.mockRestore();
+    }
   });
 });

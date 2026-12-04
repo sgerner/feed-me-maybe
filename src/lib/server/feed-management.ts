@@ -3,6 +3,7 @@ import {
   normalizeFeedSourceUrl,
 } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   fetchFeed,
   type FeedFormat,
@@ -34,12 +35,21 @@ export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
-  'healthy' | 'queued' | 'stale' | 'error' | 'fetching' | 'never' | 'disabled';
+  | 'healthy'
+  | 'queued'
+  | 'stale'
+  | 'error'
+  | 'suspended'
+  | 'fetching'
+  | 'never'
+  | 'disabled';
 
 export type FeedHealth = {
   feedId: string;
   status: FeedHealthStatus;
   enabled: boolean;
+  pollSuspendedReason: string | null;
+  lastHttpStatus: number | null;
   stale: boolean;
   ageMs: number | null;
   ageMins: number | null;
@@ -84,6 +94,8 @@ type FeedHealthRow = {
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
+  poll_suspended_reason: string | null;
+  last_http_status: number | null;
   last_fetch_status: string | null;
   last_fetch_at: number | null;
   last_error: string | null;
@@ -144,6 +156,7 @@ type GroupedFeedHealthRow = FeedHealthRow & {
   recent_error_count: number | null;
   job_id: string | null;
   job_status: string | null;
+  job_forced: number | null;
   job_attempts: number | null;
   job_max_attempts: number | null;
   job_scheduled_at: number | null;
@@ -161,6 +174,8 @@ const GROUPED_FEED_HEALTH_SELECT = `
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
+    f.poll_suspended_reason,
+    f.last_http_status,
     f.last_fetch_status,
     f.last_fetch_at,
     f.last_error,
@@ -169,6 +184,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
     COALESCE(l.recent_error_count, 0) AS recent_error_count,
     j.job_id,
     j.job_status,
+    j.job_forced,
     j.job_attempts,
     j.job_max_attempts,
     j.job_scheduled_at,
@@ -191,6 +207,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
       feed_id,
       id AS job_id,
       status AS job_status,
+      job_forced,
       attempts AS job_attempts,
       max_attempts AS job_max_attempts,
       scheduled_at AS job_scheduled_at,
@@ -200,13 +217,18 @@ const GROUPED_FEED_HEALTH_SELECT = `
         json_extract(payload, '$.feedId') AS feed_id,
         id,
         status,
+        CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 1 ELSE 0 END AS job_forced,
         attempts,
         max_attempts,
         scheduled_at,
         started_at,
         ROW_NUMBER() OVER (
           PARTITION BY json_extract(payload, '$.feedId')
-          ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, created_at ASC, id ASC
+          ORDER BY
+            CASE status WHEN 'processing' THEN 0 ELSE 1 END,
+            CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 0 ELSE 1 END,
+            created_at ASC,
+            id ASC
         ) AS rn
       FROM jobs
       WHERE type = 'feed_fetch'
@@ -297,27 +319,40 @@ function buildFeedHealthFromRow(
       : null);
   const ageMs = lastSuccessAt == null ? null : Math.max(0, now - lastSuccessAt);
   const ageMins = ageMs == null ? null : Math.floor(ageMs / 60_000);
+  const pollSuspendedReason = feed.poll_suspended_reason?.trim() || null;
+  const isSuspended = Boolean(feed.enabled) && Boolean(pollSuspendedReason);
   const stale =
     Boolean(feed.enabled) &&
+    !isSuspended &&
     (lastSuccessAt == null || ageMs == null || ageMs > staleAfterMins * 60_000);
-  const activeJob: FeedHealth['activeJob'] = feed.job_id
-    ? {
-        id: feed.job_id,
-        status: feed.job_status || 'queued',
-        attempts: Number(feed.job_attempts || 0),
-        maxAttempts: Number(feed.job_max_attempts || 0),
-        scheduledAt:
-          feed.job_scheduled_at == null ? null : Number(feed.job_scheduled_at),
-        startedAt:
-          feed.job_started_at == null ? null : Number(feed.job_started_at),
-      }
-    : null;
+  const hasRunnableJob =
+    Boolean(feed.job_id) &&
+    (feed.job_status === 'processing' ||
+      !isSuspended ||
+      Boolean(feed.job_forced));
+  const activeJob: FeedHealth['activeJob'] =
+    hasRunnableJob && feed.job_id
+      ? {
+          id: feed.job_id,
+          status: feed.job_status || 'queued',
+          attempts: Number(feed.job_attempts || 0),
+          maxAttempts: Number(feed.job_max_attempts || 0),
+          scheduledAt:
+            feed.job_scheduled_at == null
+              ? null
+              : Number(feed.job_scheduled_at),
+          startedAt:
+            feed.job_started_at == null ? null : Number(feed.job_started_at),
+        }
+      : null;
   const activeFetchLog = Boolean(feed.has_active_fetch);
 
   let status: FeedHealthStatus;
   if (!feed.enabled) status = 'disabled';
   else if (activeFetchLog || activeJob?.status === 'processing')
     status = 'fetching';
+  else if (isSuspended && activeJob?.status === 'queued') status = 'queued';
+  else if (isSuspended) status = 'suspended';
   else if (
     feed.last_fetch_status === 'error' ||
     Number(feed.error_count || 0) > 0
@@ -332,19 +367,22 @@ function buildFeedHealthFromRow(
     feedId: feed.id,
     status,
     enabled: Boolean(feed.enabled),
+    pollSuspendedReason,
+    lastHttpStatus:
+      feed.last_http_status == null ? null : Number(feed.last_http_status),
     stale,
     ageMs,
     ageMins,
     effectivePollIntervalMins,
     staleAfterMins,
-    nextDueAt: Math.min(
-      feed.last_fetch_at == null
-        ? now
-        : feed.last_fetch_at + effectivePollIntervalMins * 60_000,
+    nextDueAt:
       activeJob?.status === 'queued' && activeJob.scheduledAt != null
         ? activeJob.scheduledAt
-        : Number.POSITIVE_INFINITY,
-    ),
+        : isSuspended
+          ? null
+          : feed.last_fetch_at == null
+            ? now
+            : feed.last_fetch_at + effectivePollIntervalMins * 60_000,
     errorCount: Number(feed.error_count || 0),
     recentErrorCount: Number(feed.recent_error_count || 0),
     lastFetchStatus: feed.last_fetch_status || 'never',
@@ -501,29 +539,34 @@ export function clearFeedArticles(feedId: string): {
   preservedSaved: number;
 } {
   const db = getDb();
-  return db.transaction(() => {
-    const now = Date.now();
-    const preserved = db
-      .prepare(
-        'SELECT COUNT(*) AS count FROM articles WHERE feed_id = ? AND COALESCE(saved, 0) = 1 AND COALESCE(hidden, 0) = 0',
-      )
-      .get(feedId) as { count: number };
-    const result = db
-      .prepare(
-        `UPDATE articles
+  return db
+    .transaction(() => {
+      const now = Date.now();
+      const preserved = db
+        .prepare(
+          'SELECT COUNT(*) AS count FROM articles WHERE feed_id = ? AND COALESCE(saved, 0) = 1 AND COALESCE(hidden, 0) = 0',
+        )
+        .get(feedId) as { count: number };
+      const result = db
+        .prepare(
+          `UPDATE articles
          SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
              read = 1, read_at = COALESCE(read_at, ?),
              cleared_at = ?, updated_at = ?, state_version = state_version + 1
          WHERE feed_id = ? AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
-      )
-      .run(now, now, now, now, feedId);
-    cancelQueuedWorkForClearedArticles(feedId, db);
-    db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(now, feedId);
-    return {
-      cleared: result.changes,
-      preservedSaved: Number(preserved.count || 0),
-    };
-  })();
+        )
+        .run(now, now, now, now, feedId);
+      cancelQueuedWorkForClearedArticles(feedId, db);
+      db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(
+        now,
+        feedId,
+      );
+      return {
+        cleared: result.changes,
+        preservedSaved: Number(preserved.count || 0),
+      };
+    })
+    .immediate();
 }
 
 export function serializeRedditSourceMetadata(
@@ -750,7 +793,11 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   }
 
   const db = getDb();
-  const feeds = db.prepare('SELECT id FROM feeds WHERE enabled = 1').all() as {
+  const feeds = db
+    .prepare(
+      "SELECT id FROM feeds WHERE enabled = 1 AND COALESCE(poll_suspended_reason, '') = ''",
+    )
+    .all() as {
     id: string;
   }[];
   const now = Date.now();
@@ -779,6 +826,7 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
 
 export type DiscoveredFeedCandidate = {
   url: string;
+  redirectedFromUrl?: string;
   title: string;
   format: FeedFormat;
   type: FeedFormat;
@@ -789,6 +837,7 @@ export type DiscoveredFeedCandidate = {
   autoEnabledProxy: boolean;
   hasStreamTitle: boolean;
   fetchResult: FetchResult;
+  usedSensitiveAuthHeaders?: boolean;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
@@ -856,6 +905,9 @@ export async function discoverAndValidateFeedSource(input: {
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
   discover?: boolean;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
@@ -863,7 +915,19 @@ export async function discoverAndValidateFeedSource(input: {
     requestedUseProxy = false,
     allowProxyFallback = true,
     discover = true,
+    authorization,
+    cookie,
+    userAgent,
   } = input;
+  const hasSensitiveAuthHeaders = Boolean(authorization || cookie);
+  const effectiveProxyBaseUrl = hasSensitiveAuthHeaders
+    ? undefined
+    : proxyBaseUrl;
+  const authFetchOptions = {
+    ...(authorization ? { authorization } : {}),
+    ...(cookie ? { cookie } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
     AbortSignal.any([
@@ -873,22 +937,24 @@ export async function discoverAndValidateFeedSource(input: {
 
   if (isRedditUrl(url)) {
     const redditSource = normalizeRedditUrl(url);
-    let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+    let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
     let autoEnabledProxy = false;
     let validation = await fetchRedditSource(redditSource, {
-      proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (
       !validation.success &&
       !useProxy &&
       allowProxyFallback &&
-      proxyBaseUrl &&
+      effectiveProxyBaseUrl &&
       !overallDeadline.aborted
     ) {
       const proxied = await fetchRedditSource(redditSource, {
-        proxyBaseUrl,
+        proxyBaseUrl: effectiveProxyBaseUrl,
         deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
       });
       if (proxied.success) {
         validation = proxied;
@@ -925,24 +991,26 @@ export async function discoverAndValidateFeedSource(input: {
     };
   }
 
-  let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+  let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
   let autoEnabledProxy = false;
   const canFallbackToProxy = Boolean(
-    !useProxy && allowProxyFallback && proxyBaseUrl,
+    !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
   let result = await fetchFeed(url, {
     discover,
-    proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
     fallbackProxyBaseUrl:
-      discover && canFallbackToProxy ? proxyBaseUrl : undefined,
+      discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
     deadline:
       !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    ...authFetchOptions,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
       discover,
-      proxyBaseUrl,
+      proxyBaseUrl: effectiveProxyBaseUrl,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (proxied.success) {
       result = proxied;
@@ -951,10 +1019,20 @@ export async function discoverAndValidateFeedSource(input: {
     }
   }
   if (!result.success || !result.subscriptionUrl) {
+    const crossOriginAuthRedirectTarget =
+      hasSensitiveAuthHeaders &&
+      result.permanentRedirect === true &&
+      result.subscriptionUrl &&
+      !isSameHttpOrigin(result.subscriptionUrl, url) &&
+      (result.httpStatus === 401 || result.httpStatus === 403)
+        ? normalizeFeedUrl(result.subscriptionUrl)
+        : null;
     return {
       ok: false,
       sourceType: 'rss',
-      error: result.error || 'This URL did not return a readable feed',
+      error: crossOriginAuthRedirectTarget
+        ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirectTarget}); enter that URL directly to authorize credentials for the new origin.`
+        : result.error || 'This URL did not return a readable feed',
       useProxy,
       fetchResult: result,
     };
@@ -968,6 +1046,9 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const redirectedFromUrl = entry.redirectedFromUrl
+        ? normalizeFeedUrl(entry.redirectedFromUrl)
+        : undefined;
       const resolvedTitle = resolveDiscoveredCandidateTitle(
         entry.linkTitle,
         entry.fetchResult.title,
@@ -975,6 +1056,9 @@ export async function discoverAndValidateFeedSource(input: {
       );
       candidates.push({
         url: candidateUrl,
+        ...(redirectedFromUrl && redirectedFromUrl !== candidateUrl
+          ? { redirectedFromUrl }
+          : {}),
         title: resolvedTitle.title,
         format: entry.format,
         type: entry.format,
@@ -985,15 +1069,25 @@ export async function discoverAndValidateFeedSource(input: {
         autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
         hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
+        ...(entry.usedSensitiveAuthHeaders !== undefined
+          ? { usedSensitiveAuthHeaders: entry.usedSensitiveAuthHeaders }
+          : {}),
       });
     }
   } else {
+    const normalizedRequestedUrl = normalizeFeedUrl(url);
     const normalizedCandidateUrl = normalizeFeedUrl(result.subscriptionUrl);
+    const redirectedFromUrl =
+      result.permanentRedirect === true &&
+      normalizedCandidateUrl !== normalizedRequestedUrl
+        ? normalizedRequestedUrl
+        : undefined;
     const format = result.format ?? 'rss';
     const coercedTitle = coerceText(result.title);
     candidates = [
       {
         url: normalizedCandidateUrl,
+        ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
         title: coercedTitle || normalizedCandidateUrl,
         format,
         type: format,
@@ -1003,6 +1097,10 @@ export async function discoverAndValidateFeedSource(input: {
         autoEnabledProxy,
         hasStreamTitle: false,
         fetchResult: result,
+        usedSensitiveAuthHeaders: Boolean(
+          hasSensitiveAuthHeaders &&
+          isSameHttpOrigin(normalizedCandidateUrl, url),
+        ),
       },
     ];
   }

@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
+import { buildPureHideOnOpenWhereClause } from '#lib/server/history.ts';
 
 type ExistingArticleAiRow = {
   read: number | null;
@@ -17,6 +18,19 @@ type ExistingArticleAiRow = {
 const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+
+function hasHideOnOpenAutoHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM articles a WHERE a.id = ? AND ${buildPureHideOnOpenWhereClause('a')}`,
+      )
+      .get(articleId),
+  );
+}
 
 export function hasPreferenceModelAutoHide(
   articleId: string,
@@ -51,7 +65,7 @@ export function hasInteractiveCrawlUpgrade(
   articleId: string,
   db: Database.Database = getDb(),
 ): boolean {
-  if (!articleId || hasExplicitHide(articleId)) return false;
+  if (!articleId || hasExplicitHide(articleId, db)) return false;
   const rows = db
     .prepare(
       `SELECT result FROM jobs
@@ -124,7 +138,7 @@ function evaluateRowAiEligibility(
     return true;
   }
 
-  if (hasExplicitHide(articleId)) {
+  if (hasExplicitHide(articleId, options.db)) {
     return false;
   }
 
@@ -143,9 +157,7 @@ function evaluateRowAiEligibility(
     return true;
   }
 
-  return (
-    Boolean(row.read) && !hasPreferenceModelAutoHide(articleId, options.db)
-  );
+  return Boolean(row.read) && hasHideOnOpenAutoHide(articleId, options.db);
 }
 
 /**

@@ -806,9 +806,9 @@ describe(
       insertSkipped.run(
         'rec-interaction-unhide',
         'https://recover.example/6',
-        'Recovered Interaction Unhide',
-        'Teaser 6.',
-        '<p>Teaser 6.</p>',
+        'Orthogonal Digest Entry',
+        'Briefing alpha.',
+        '<p>Briefing alpha.</p>',
         1,
         0,
         0,

@@ -41,17 +41,20 @@ export type FeedFormat = 'rss' | 'atom' | 'json';
 
 export interface DiscoveredFeedLinkResult {
   url: string;
+  redirectedFromUrl?: string;
   linkTitle?: string;
   mimeType: string;
   format: FeedFormat;
   useProxy?: boolean;
   autoEnabledProxy?: boolean;
   fetchResult: FetchResult;
+  usedSensitiveAuthHeaders?: boolean;
 }
 
 export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
+  permanentRedirect?: boolean;
   title?: string;
   description?: string;
   link?: string;
@@ -1476,6 +1479,9 @@ export async function fetchFeed(
     fallbackProxyBaseUrl?: string;
     discover?: boolean;
     deadline?: AbortSignal;
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
   } = {},
 ): Promise<FetchResult> {
   try {
@@ -1507,7 +1513,7 @@ export async function fetchFeed(
       ? AbortSignal.any([overallDeadline, AbortSignal.timeout(15000)])
       : overallDeadline;
     const headers: Record<string, string> = {
-      'User-Agent': 'FeedMeMaybe/1.0 RSS Reader',
+      'User-Agent': options.userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
       Accept:
         'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml' +
         (options.discover
@@ -1515,6 +1521,12 @@ export async function fetchFeed(
           : ''),
     };
 
+    if (options.authorization) {
+      headers['Authorization'] = options.authorization;
+    }
+    if (options.cookie) {
+      headers['Cookie'] = options.cookie;
+    }
     if (options.etag) {
       headers['If-None-Match'] = options.etag;
     }
@@ -1522,7 +1534,7 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
-    const { response, finalUrl } = await fetchSafe(
+    const { response, finalUrl, permanentRedirect } = await fetchSafe(
       parsedUrl.href,
       {
         headers,
@@ -1547,13 +1559,26 @@ export async function fetchFeed(
         ],
       },
     );
+    const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
 
     if (response.status === 304) {
-      return { success: true, items: [], notModified: true, httpStatus: 304 };
+      return {
+        success: true,
+        subscriptionUrl,
+        permanentRedirect,
+        items: [],
+        notModified: true,
+        httpStatus: 304,
+        etag: response.headers.get('etag') || undefined,
+        lastModified: response.headers.get('last-modified') || undefined,
+      };
     }
 
     if (!response.ok) {
-      return buildHttpErrorFetchResult(response);
+      return {
+        ...(await buildHttpErrorFetchResult(response)),
+        ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+      };
     }
 
     const xml = await readResponseText(
@@ -1628,6 +1653,14 @@ export async function fetchFeed(
         };
       }
 
+      const initialOriginMatches = (() => {
+        try {
+          return new URL(finalUrl).origin === parsedUrl.origin;
+        } catch {
+          return false;
+        }
+      })();
+
       const settledCandidates = await mapWithConcurrency(
         candidates,
         MAX_CONCURRENT_DISCOVERY_FETCHES,
@@ -1637,16 +1670,33 @@ export async function fetchFeed(
             overallDeadline,
             AbortSignal.timeout(15000),
           ]);
+          const forwardSensitiveHeaders =
+            initialOriginMatches &&
+            (() => {
+              try {
+                return new URL(candidate.url).origin === parsedUrl.origin;
+              } catch {
+                return false;
+              }
+            })();
           let candidateUseProxy = Boolean(options.proxyBaseUrl);
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
+            ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+            ...(forwardSensitiveHeaders && options.authorization
+              ? { authorization: options.authorization }
+              : {}),
+            ...(forwardSensitiveHeaders && options.cookie
+              ? { cookie: options.cookie }
+              : {}),
           });
           if (
             (!candidateResult.success || !candidateResult.subscriptionUrl) &&
             !options.proxyBaseUrl &&
             options.fallbackProxyBaseUrl &&
+            !(options.authorization || options.cookie) &&
             !overallDeadline.aborted &&
             candidateResult.errorCode !== 'invalid_url' &&
             candidateResult.errorCode !== 'private_network'
@@ -1658,6 +1708,7 @@ export async function fetchFeed(
             const proxiedResult = await fetchFeed(candidate.url, {
               deadline: proxyDeadline,
               proxyBaseUrl: options.fallbackProxyBaseUrl,
+              ...(options.userAgent ? { userAgent: options.userAgent } : {}),
             });
             if (proxiedResult.success && proxiedResult.subscriptionUrl) {
               candidateResult = proxiedResult;
@@ -1668,8 +1719,28 @@ export async function fetchFeed(
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
             return null;
           }
+          const finalCandidateMatchesOrigin = (() => {
+            try {
+              return (
+                new URL(candidateResult.subscriptionUrl).origin ===
+                parsedUrl.origin
+              );
+            } catch {
+              return false;
+            }
+          })();
+          const normalizedCandidateHref = normalizeFeedSourceUrl(candidate.url);
+          const normalizedSubscriptionHref = normalizeFeedSourceUrl(
+            candidateResult.subscriptionUrl,
+          );
+          const redirectedFromUrl =
+            candidateResult.permanentRedirect === true &&
+            normalizedSubscriptionHref !== normalizedCandidateHref
+              ? normalizedCandidateHref
+              : undefined;
           return {
             url: candidateResult.subscriptionUrl,
+            ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
             linkTitle: candidate.linkTitle,
             mimeType: candidate.mimeType,
             format:
@@ -1678,6 +1749,11 @@ export async function fetchFeed(
             useProxy: candidateUseProxy,
             autoEnabledProxy: candidateAutoEnabledProxy,
             fetchResult: candidateResult,
+            usedSensitiveAuthHeaders: Boolean(
+              forwardSensitiveHeaders &&
+              finalCandidateMatchesOrigin &&
+              (options.authorization || options.cookie),
+            ),
           };
         },
       );
@@ -1868,7 +1944,9 @@ export async function fetchFeed(
 
     return {
       success: true,
-      subscriptionUrl: parsedUrl.href,
+      subscriptionUrl,
+      permanentRedirect,
+      httpStatus: response.status,
       title: coercedTitle,
       description: coercedDescription,
       link: safeHttpUrl(channelLink, finalUrl) || undefined,

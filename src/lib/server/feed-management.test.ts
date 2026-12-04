@@ -626,6 +626,73 @@ describe('feed management', () => {
     }
   });
 
+  it('reports suspended health state and excludes suspended feeds from dispatchAllFeedsRefresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedHealth, dispatchAllFeedsRefresh } =
+      await import('./feed-management');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const { vi } = await import('vitest');
+    const db = getDb();
+    const now = Date.now();
+
+    const ingestedFeedIds: string[] = [];
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        ingestedFeedIds.push(feedId);
+        return { success: true, articlesFound: 0, articlesNew: 0 };
+      });
+
+    try {
+      db.prepare("DELETE FROM jobs WHERE type = 'feed_fetch'").run();
+      db.prepare(
+        `INSERT OR REPLACE INTO feeds (
+          id, url, enabled, poll_interval_mins, error_count,
+          poll_suspended_reason, last_http_status, last_fetch_status, last_fetch_at,
+          last_error, created_at, updated_at
+        ) VALUES
+          ('mgmt-active', 'https://mgmt-active.example/rss', 1, 15, 0, NULL, 200, 'success', ?, '', ?, ?),
+          ('mgmt-susp-410', 'https://mgmt-410.example/rss', 1, 15, 1, 'gone_410', 410, 'error', ?, 'HTTP 410', ?, ?),
+          ('mgmt-susp-err', 'https://mgmt-err.example/rss', 1, 15, 10, 'error_limit', 502, 'error', ?, 'HTTP 502', ?, ?)`,
+      ).run(
+        now - 120 * 60_000,
+        now,
+        now,
+        now - 120 * 60_000,
+        now,
+        now,
+        now - 120 * 60_000,
+        now,
+        now,
+      );
+
+      const suspHealth = getFeedHealth('mgmt-susp-410', now);
+      expect(suspHealth).toMatchObject({
+        status: 'suspended',
+        stale: false,
+        nextDueAt: null,
+        pollSuspendedReason: 'gone_410',
+        lastHttpStatus: 410,
+      });
+
+      const dispatched = dispatchAllFeedsRefresh({ force: true });
+      const dispatchedFeedIds = dispatched.jobs.map(
+        (j) => (j.payload as { feedId: string }).feedId,
+      );
+      expect(dispatchedFeedIds).toContain('mgmt-active');
+      expect(dispatchedFeedIds).not.toContain('mgmt-susp-410');
+      expect(dispatchedFeedIds).not.toContain('mgmt-susp-err');
+
+      await vi.waitFor(() => {
+        expect(ingestedFeedIds).toContain('mgmt-active');
+      });
+      expect(ingestedFeedIds).not.toContain('mgmt-susp-410');
+      expect(ingestedFeedIds).not.toContain('mgmt-susp-err');
+    } finally {
+      ingestSpy.mockRestore();
+    }
+  });
+
   it('returns an empty object from parseRedditSourceMetadata for JSON "null" and non-string originalUrl values', async () => {
     const { parseRedditSourceMetadata } = await import('./feed-management');
 
@@ -770,5 +837,85 @@ describe('feed management', () => {
       status: 'never',
       lastSuccessAt: null,
     });
+  });
+
+  it('skips external proxy fallback when Authorization or Cookie headers exist while allowing proxy with User-Agent only', async () => {
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const { vi } = await import('vitest');
+    const spy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockResolvedValue({ success: false, items: [], error: 'HTTP 401' });
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+      const basicHeader = `Basic ${Buffer.from(['user', 'pass'].join(':')).toString('base64')}`;
+
+      // Sensitive Authorization header skips proxy fallback (only 1 direct call)
+      const withAuth = await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        authorization: basicHeader,
+        userAgent: 'CustomUA/1.0',
+      });
+      expect(withAuth.ok).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenLastCalledWith(
+        'https://members.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          authorization: basicHeader,
+          userAgent: 'CustomUA/1.0',
+        }),
+      );
+
+      // Cross-origin permanent redirect failing 401 after stripping credentials prompts explicit reauthorization
+      spy.mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 401,
+        permanentRedirect: true,
+        subscriptionUrl: 'https://new-origin.example.org/private.xml',
+        error: 'HTTP error 401',
+      });
+      const redirectedAuthFailure = await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        authorization: basicHeader,
+      });
+      expect(redirectedAuthFailure).toMatchObject({
+        ok: false,
+        error:
+          'Feed permanently redirects to a new origin (https://new-origin.example.org/private.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
+
+      spy.mockClear();
+
+      // Sensitive Cookie header skips proxy fallback (only 1 direct call)
+      await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        cookie: 'sid=abc',
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      spy.mockClear();
+
+      // User-Agent alone still falls back to proxy on direct failure (2 calls)
+      await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        userAgent: 'CustomUA/1.0',
+      });
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenLastCalledWith(
+        'https://members.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          userAgent: 'CustomUA/1.0',
+        }),
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

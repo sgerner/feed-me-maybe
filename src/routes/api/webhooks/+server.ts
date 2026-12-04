@@ -16,7 +16,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   const body = await readJsonObject(request);
   if (!body) return invalidWebhookBodyResponse();
-  const { name, url, events, secret } = body;
+  const { name, url, events, secret, preset, headers } = body;
 
   const missingField =
     typeof name !== 'string' || !name.trim()
@@ -42,6 +42,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       { status: 400 },
     );
   }
+  if (preset != null && typeof preset !== 'string') {
+    return Response.json(
+      { error: 'Preset must be text', field: 'preset' },
+      { status: 400 },
+    );
+  }
 
   try {
     const id = await createWebhook(
@@ -49,6 +55,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       (url as string).trim(),
       events as string[],
       typeof secret === 'string' ? secret : undefined,
+      {
+        ...(typeof preset === 'string' ? { preset } : {}),
+        ...(headers !== undefined
+          ? { headers: headers as Record<string, unknown> | null }
+          : {}),
+      },
     );
     return Response.json({ success: true, id });
   } catch (err) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { fade, fly } from 'svelte/transition';
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { beforeNavigate, goto, refreshAll } from '$app/navigation';
@@ -99,10 +100,14 @@
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
   import {
+    canRestoreReaderArticle,
+    deriveInitialReaderHideReason,
     executeArticleTriage,
+    resolveReaderInteraction,
+    resolveReaderToggleRead,
     invalidateReaderCounts,
     shareArticleLink,
-    type TriageAction,
+    type ReaderHideReason,
   } from '#lib/client/triage.ts';
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
   import {
@@ -160,12 +165,15 @@
     read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | number | null;
     thumbs_down?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_reason?: ReaderHideReason | null;
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
+    feed_remove_selector?: string | null;
   };
 
   let { data: pageData } = $props<{
@@ -187,6 +195,7 @@
 
   // Reactive interaction state
   let liked = $state(untrack(() => Boolean(article.thumbs_up)));
+  let boosted = $state(untrack(() => Boolean(article.boosted)));
   let disliked = $state(
     untrack(() => Boolean(article.thumbs_down || article.rejected)),
   );
@@ -194,6 +203,9 @@
   let hidden = $state(untrack(() => Boolean(article.hidden)));
   let explicitlyHidden = $state(
     untrack(() => Boolean(article.explicitly_hidden)),
+  );
+  let hideReason = $state<ReaderHideReason | null>(
+    untrack(() => deriveInitialReaderHideReason(article)),
   );
   let read = $state(untrack(() => Boolean(article.read)));
   let pendingAction = $state<InteractionType | null>(null);
@@ -695,10 +707,12 @@
   $effect(() => {
     const nextArticleId = article.id;
     liked = !!article.thumbs_up;
+    boosted = !!article.boosted;
     disliked = !!article.thumbs_down || !!article.rejected;
     saved = !!article.saved;
     hidden = !!article.hidden;
     explicitlyHidden = Boolean(article.explicitly_hidden);
+    hideReason = deriveInitialReaderHideReason(article);
     read = !!article.read;
     if (
       pageData.markedReadOnOpen &&
@@ -762,7 +776,19 @@
       : 2,
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
-  const canRestore = $derived(hidden || explicitlyHidden || disliked);
+  const canRestore = $derived(
+    canRestoreReaderArticle({
+      hidden,
+      explicitlyHidden,
+      disliked,
+      hideReason,
+    }),
+  );
+  const hasFeedSelectors = $derived(
+    Boolean(
+      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+    ),
+  );
   const primaryExternalHref = $derived(
     resolveArticlePrimaryExternalUrl(article) || article.url,
   );
@@ -816,7 +842,9 @@
     read: boolean;
     saved: boolean;
     hidden: boolean;
+    hideReason: ReaderHideReason | null;
     thumbsUp: boolean;
+    boosted?: boolean;
     thumbsDown: boolean;
     rejected?: boolean;
     readAt?: number | null;
@@ -896,9 +924,14 @@
           read_at: resolvedReadAt,
           saved: state.saved,
           hidden: state.hidden,
-          rejected: resolvedRejected,
+          hide_reason:
+            state.hidden && state.hideReason !== 'cleared'
+              ? state.hideReason
+              : null,
           thumbs_up: state.thumbsUp,
+          boosted: state.boosted ?? boosted,
           thumbs_down: state.thumbsDown,
+          rejected: state.thumbsDown,
           hide_on_open: isPureHideOnOpen,
           history_cached: isHistoryEligible,
         },
@@ -915,6 +948,9 @@
     if (detail.status === 'failed') {
       if (!hasLoadedFullText) {
         crawlStatus = 'failed';
+        if (detail.error?.trim()) {
+          fetchContentError = detail.error.trim();
+        }
       }
       return;
     }
@@ -1026,6 +1062,7 @@
         hidden,
         thumbsUp: liked,
         thumbsDown: disliked,
+        hideReason,
       },
       detail.articleId,
     );
@@ -1295,7 +1332,9 @@
         read,
         saved,
         hidden,
+        hideReason,
         thumbsUp: liked,
+        boosted,
         thumbsDown: disliked,
         rejected: Boolean(article.rejected || disliked),
         readAt: read ? (article.read_at ?? null) : null,
@@ -2816,6 +2855,11 @@
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
       return true;
     }
+    if (key === 'b') {
+      event.preventDefault();
+      openUrlInBackgroundTab(resolveArticlePrimaryExternalUrl(article));
+      return true;
+    }
     if (key === 'v') {
       event.preventDefault();
       window.open(primaryExternalHref, '_blank', 'noopener,noreferrer');
@@ -2903,67 +2947,68 @@
         ? [targetArticleId]
         : undefined;
 
+    if (
+      type !== 'thumbs_up' &&
+      type !== 'thumbs_down' &&
+      type !== 'save' &&
+      type !== 'hide'
+    ) {
+      return;
+    }
+
     // Optimistic UI updates
     const prevLiked = liked;
+    const prevBoosted = boosted;
     const prevDisliked = disliked;
     const prevSaved = saved;
     const prevHidden = hidden;
     const prevExplicitlyHidden = explicitlyHidden;
+    const prevHideReason = hideReason;
     const prevRead = read;
+    const prevDismissed = dismissedQueueIds.includes(targetArticleId);
     pendingAction = type;
 
-    const restoring =
-      type === 'hide' && (prevHidden || prevExplicitlyHidden || prevDisliked);
-    const restoringRejection = restoring && prevDisliked;
-    const shouldHide =
-      (!restoring && type === 'hide') || type === 'thumbs_down';
+    const {
+      action: actualType,
+      optimistic,
+      queueDismissal,
+    } = resolveReaderInteraction(
+      {
+        liked: prevLiked,
+        disliked: prevDisliked,
+        saved: prevSaved,
+        hidden: prevHidden,
+        explicitlyHidden: prevExplicitlyHidden,
+        hideReason: prevHideReason,
+        read: prevRead,
+      },
+      type,
+    );
+    const shouldHide = queueDismissal === 'dismiss';
 
-    if (type === 'thumbs_up') {
-      liked = !liked;
-      if (liked) {
-        disliked = false;
-        hidden = false;
-        explicitlyHidden = false;
-      }
-    } else if (type === 'thumbs_down') {
-      disliked = true;
-      liked = false;
-      hidden = true;
-    } else if (type === 'save') {
-      saved = !saved;
-    } else if (restoring) {
-      hidden = false;
-      explicitlyHidden = false;
-      if (restoringRejection) disliked = false;
-    } else if (shouldHide) {
-      hidden = true;
-      if (type === 'hide') explicitlyHidden = true;
+    liked = optimistic.liked;
+    if (actualType === 'boost') {
+      boosted = true;
+    } else if (actualType === 'unthumbs_up' || actualType === 'thumbs_down') {
+      boosted = false;
     }
+    disliked = optimistic.disliked;
+    saved = optimistic.saved;
+    hidden = optimistic.hidden;
+    explicitlyHidden = optimistic.explicitlyHidden;
+    hideReason = optimistic.hideReason;
 
     if (isSavedQueue) {
       if (type === 'save') {
         markQueueArticleDismissed(targetArticleId, !saved);
       }
-    } else if (shouldHide) {
+    } else if (queueDismissal === 'dismiss') {
       markQueueArticleDismissed(targetArticleId, true);
-    } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
+    } else if (queueDismissal === 'restore') {
       markQueueArticleDismissed(targetArticleId, false);
     }
 
     try {
-      const actualType: TriageAction =
-        type === 'save' && prevSaved
-          ? 'unsave'
-          : type === 'thumbs_up' && prevLiked
-            ? 'unthumbs_up'
-            : type === 'thumbs_up' && (prevHidden || prevDisliked)
-              ? 'boost'
-              : type === 'hide' && restoring
-                ? restoringRejection
-                  ? 'restore'
-                  : 'unhide'
-                : type;
-
       const result = await executeArticleTriage({
         articleId: targetArticleId,
         action: actualType,
@@ -2972,16 +3017,15 @@
         onUndo: async () => {
           if (article.id === targetArticleId) {
             liked = prevLiked;
+            boosted = prevBoosted;
             disliked = prevDisliked;
             saved = prevSaved;
             hidden = prevHidden;
             explicitlyHidden = prevExplicitlyHidden;
+            hideReason = prevHideReason;
             read = prevRead;
           }
-          markQueueArticleDismissed(
-            targetArticleId,
-            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
-          );
+          markQueueArticleDismissed(targetArticleId, prevDismissed);
           void cacheArticles(offlineScope(), [
             {
               ...targetArticleSnapshot,
@@ -2989,9 +3033,14 @@
               read_at: prevRead ? (article.read_at ?? Date.now()) : null,
               saved: prevSaved,
               hidden: prevHidden,
-              rejected: Boolean(prevDisliked),
+              hide_reason:
+                prevHidden && prevHideReason !== 'cleared'
+                  ? prevHideReason
+                  : null,
               thumbs_up: prevLiked,
+              boosted: prevBoosted,
               thumbs_down: prevDisliked,
+              rejected: prevDisliked,
               hide_on_open:
                 prevHidden && !prevExplicitlyHidden && !prevDisliked,
               history_cached:
@@ -3009,12 +3058,32 @@
 
       if (result.mode === 'online' && article.id === targetArticleId) {
         const after = result.after;
+        let nextExplicitlyHidden = explicitlyHidden;
+        let nextHideReason = hideReason;
+        if (actualType === 'hide') {
+          nextExplicitlyHidden = true;
+          nextHideReason = 'manual_hide';
+        } else if (actualType === 'thumbs_down') {
+          nextHideReason = 'rejected';
+        } else if (
+          actualType === 'restore' ||
+          actualType === 'unhide' ||
+          actualType === 'boost' ||
+          (after && !after.hidden)
+        ) {
+          nextExplicitlyHidden = false;
+          nextHideReason = null;
+        }
+        explicitlyHidden = nextExplicitlyHidden;
+        hideReason = nextHideReason;
         const state = after
           ? {
               read: after.read,
               saved: after.saved,
               hidden: after.hidden,
+              hideReason: after.hidden ? nextHideReason : null,
               thumbsUp: after.thumbsUp,
+              boosted: after.boosted ?? boosted,
               thumbsDown: after.thumbsDown,
               rejected: after.thumbsDown,
               readAt: after.read ? (article.read_at ?? Date.now()) : null,
@@ -3023,7 +3092,9 @@
               read,
               saved,
               hidden,
+              hideReason: hidden ? nextHideReason : null,
               thumbsUp: liked,
+              boosted,
               thumbsDown: disliked,
               rejected: disliked,
               readAt: read ? (article.read_at ?? Date.now()) : null,
@@ -3033,20 +3104,13 @@
           saved = state.saved;
           hidden = state.hidden;
           liked = state.thumbsUp;
+          boosted = state.boosted;
           disliked = state.thumbsDown;
           if (isSavedQueue) {
             markQueueArticleDismissed(targetArticleId, !state.saved);
           }
         }
-        if (actualType === 'hide') explicitlyHidden = true;
-        else if (
-          actualType === 'restore' ||
-          actualType === 'unhide' ||
-          actualType === 'boost'
-        ) {
-          explicitlyHidden = false;
-        }
-        void cacheReaderState({ ...state, explicitlyHidden }, targetArticleId);
+        void cacheReaderState(state, targetArticleId);
       } else if (result.mode === 'offline') {
         void cacheArticles(offlineScope(), [
           {
@@ -3055,9 +3119,11 @@
             read_at: read ? (article.read_at ?? Date.now()) : null,
             saved,
             hidden,
-            rejected: disliked,
+            hide_reason: hidden && hideReason !== 'cleared' ? hideReason : null,
             thumbs_up: liked,
+            boosted,
             thumbs_down: disliked,
+            rejected: disliked,
             hide_on_open: false,
             history_cached: read && !saved && !disliked && !hidden,
           },
@@ -3088,16 +3154,15 @@
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
+        boosted = prevBoosted;
         disliked = prevDisliked;
         saved = prevSaved;
         hidden = prevHidden;
         explicitlyHidden = prevExplicitlyHidden;
+        hideReason = prevHideReason;
         read = prevRead;
       }
-      markQueueArticleDismissed(
-        targetArticleId,
-        isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
-      );
+      markQueueArticleDismissed(targetArticleId, prevDismissed);
       if (!isUnauthorizedError(err)) {
         addToast('Action failed', 'error');
       }
@@ -3115,13 +3180,21 @@
     const targetArticleId = article.id;
     const prevRead = read;
     const prevHidden = hidden;
-    const wasPureHideOnOpen = prevHidden && !explicitlyHidden && !disliked;
-    const nextAction: TriageAction = prevRead ? 'unread' : 'read';
+    const prevExplicitlyHidden = explicitlyHidden;
+    const prevHideReason = hideReason;
+    const { action: nextAction, optimistic } = resolveReaderToggleRead({
+      liked,
+      disliked,
+      saved,
+      hidden: prevHidden,
+      explicitlyHidden: prevExplicitlyHidden,
+      hideReason: prevHideReason,
+      read: prevRead,
+    });
     pendingAction = nextAction;
-    read = !prevRead;
-    if (nextAction === 'unread' && wasPureHideOnOpen) {
-      hidden = false;
-    }
+    read = optimistic.read;
+    hidden = optimistic.hidden;
+    hideReason = optimistic.hideReason;
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -3131,12 +3204,15 @@
           if (article.id === targetArticleId) {
             read = prevRead;
             hidden = prevHidden;
+            explicitlyHidden = prevExplicitlyHidden;
+            hideReason = prevHideReason;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
               hidden: prevHidden,
+              hideReason: prevHideReason,
               thumbsUp: liked,
               thumbsDown: disliked,
               rejected: disliked,
@@ -3154,16 +3230,18 @@
       ) {
         read = result.after.read;
         hidden = result.after.hidden;
+        if (!result.after.hidden) {
+          explicitlyHidden = false;
+          hideReason = null;
+        }
         void cacheReaderState(
           {
             read: result.after.read,
             saved: result.after.saved,
             hidden: result.after.hidden,
+            hideReason: result.after.hidden ? hideReason : null,
             thumbsUp: result.after.thumbsUp,
             thumbsDown: result.after.thumbsDown,
-            rejected: result.after.thumbsDown,
-            readAt: result.after.read ? Date.now() : null,
-            explicitlyHidden,
           },
           targetArticleId,
         );
@@ -3172,6 +3250,8 @@
       if (article.id === targetArticleId) {
         read = prevRead;
         hidden = prevHidden;
+        explicitlyHidden = prevExplicitlyHidden;
+        hideReason = prevHideReason;
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -3269,6 +3349,7 @@
             read,
             saved,
             hidden,
+            hideReason,
             thumbsUp: liked,
             thumbsDown: disliked,
             rejected: disliked,
@@ -3474,7 +3555,7 @@
                 force:
                   crawlStatus === 'failed' ||
                   Boolean(fetchContentError) ||
-                  Boolean(article.feed_css_selector?.trim()),
+                  hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {
