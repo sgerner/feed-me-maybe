@@ -8,6 +8,8 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
+  stampLegacyCrawlJobSettingsForFeed,
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
@@ -220,6 +222,7 @@ export type OpmlImportSummary = {
   updated: number;
   unchanged: number;
   errors: string[];
+  warnings?: string[];
   updatedFeeds: UpdatedOpmlFeedSummary[];
 };
 
@@ -844,6 +847,7 @@ export function importOpml(xml: string): OpmlImportSummary {
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
   const errors: string[] = [];
+  const warnings: string[] = [];
 
   const feedCols = new Set(
     (
@@ -856,20 +860,22 @@ export function importOpml(xml: string): OpmlImportSummary {
   const sawExplicitEnable = new Map<string, boolean>();
 
   type OutlineOutcome =
-    | { status: 'skipped' }
-    | { status: 'added'; feedId: string }
+    | { status: 'skipped'; warning?: string | null }
+    | { status: 'added'; feedId: string; warning?: string | null }
     | {
         status: 'updated';
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
         disabledStep: boolean;
         explicitFmmEnabled: boolean | null;
+        warning?: string | null;
       }
     | {
         status: 'unchanged';
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
         explicitFmmEnabled: boolean | null;
+        warning?: string | null;
       };
 
   const selectExistingFeed = db.prepare(
@@ -1034,6 +1040,7 @@ export function importOpml(xml: string): OpmlImportSummary {
             const rawCssSelector =
               outline.fmmCssSelector ?? outline.scraperRules;
             let nextCssSelector = existingCssSelector;
+            let selectorWarning: string | null = null;
             if (rawCssSelector !== undefined) {
               if (!rawCssSelector.trim()) {
                 nextCssSelector = '';
@@ -1041,6 +1048,14 @@ export function importOpml(xml: string): OpmlImportSummary {
                 const validated = validateCssSelector(rawCssSelector);
                 if (validated.valid) {
                   nextCssSelector = validated.normalized;
+                } else {
+                  nextCssSelector = '';
+                  if (
+                    outline.fmmCssSelector !== undefined ||
+                    Boolean(nextFetchFullText)
+                  ) {
+                    selectorWarning = `Ignored invalid CSS selector for ${outline.text || outline.xmlUrl}: ${validated.error}`;
+                  }
                 }
               }
             } else if (isFullFmmOutline) {
@@ -1171,6 +1186,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 feedId: existing.id,
                 initialRow: existing,
                 explicitFmmEnabled,
+                warning: selectorWarning,
               };
             }
 
@@ -1187,6 +1203,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 feedId: existing.id,
                 initialRow: existing,
                 explicitFmmEnabled,
+                warning: selectorWarning,
               };
             }
 
@@ -1196,6 +1213,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               initialRow: existing,
               disabledStep,
               explicitFmmEnabled,
+              warning: selectorWarning,
             };
           }
 
@@ -1208,7 +1226,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               : parseOpmlBoolean(outline.crawler, false);
           const rawCssSelector = outline.fmmCssSelector ?? outline.scraperRules;
           const validatedCssSelector =
-            rawCssSelector !== undefined
+            rawCssSelector !== undefined && rawCssSelector.trim()
               ? validateCssSelector(rawCssSelector)
               : null;
           const cssSelector =
@@ -1226,6 +1244,12 @@ export function importOpml(xml: string): OpmlImportSummary {
           } else if (outline.rewriteRules !== undefined) {
             removeSelector = parseMinifluxRemoveSelector(outline.rewriteRules);
           }
+          const selectorWarning =
+            validatedCssSelector &&
+            !validatedCssSelector.valid &&
+            (outline.fmmCssSelector !== undefined || Boolean(fetchFullText))
+              ? `Ignored invalid CSS selector for ${outline.text || outline.xmlUrl}: ${validatedCssSelector.error}`
+              : null;
           const customTitle =
             parseOpmlBoolean(outline.fmmCustomTitle, false) &&
             Boolean(outline.text?.trim())
@@ -1283,8 +1307,13 @@ export function importOpml(xml: string): OpmlImportSummary {
           return {
             status: 'added',
             feedId: id,
+            warning: selectorWarning,
           };
         })();
+
+        if (outcome.warning) {
+          warnings.push(outcome.warning);
+        }
 
         if (outcome.status === 'added') {
           addedFeedIds.add(outcome.feedId);
@@ -1380,16 +1409,21 @@ export function importOpml(xml: string): OpmlImportSummary {
       const netRemoveSelectorChanged =
         (final.remove_selector ?? '').trim() !==
         (initial.remove_selector ?? '').trim();
-      const netShouldBackfillCrawls =
+      const netShouldForceOverwriteBackfill =
         isEnabled &&
         !netDisabledNow &&
         !netFullTextDisabledNow &&
+        netRemoveSelectorChanged &&
+        (Boolean(final.fetch_full_text) ||
+          Boolean((final.css_selector ?? '').trim()) ||
+          Boolean((final.remove_selector ?? '').trim()));
+      const shouldBackfillCrawls =
+        isEnabled &&
+        Boolean(final.fetch_full_text) &&
         (netFullTextEnabledNow ||
-          (netUseProxyChanged && Boolean(final.fetch_full_text)) ||
-          ((netCssSelectorChanged || netRemoveSelectorChanged) &&
-            (Boolean(final.fetch_full_text) ||
-              Boolean((final.css_selector ?? '').trim()) ||
-              Boolean((final.remove_selector ?? '').trim()))));
+          netReEnabled ||
+          netCssSelectorChanged ||
+          netUseProxyChanged);
 
       if (isEnabled && netFullTextEnabledNow) {
         db.prepare(
@@ -1418,6 +1452,34 @@ export function importOpml(xml: string): OpmlImportSummary {
         cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
+      } else if (netShouldForceOverwriteBackfill) {
+        const queuedCrawls = enqueueFeedCrawlBackfill(feedId, {
+          now: reconcileNow,
+        });
+        if (queuedCrawls > 0 || netFullTextEnabledNow) {
+          shouldWakePoller = true;
+        }
+      } else if (shouldBackfillCrawls) {
+        if (netCssSelectorChanged || netUseProxyChanged) {
+          stampLegacyCrawlJobSettingsForFeed(
+            feedId,
+            {
+              cssSelector: initial.css_selector ?? '',
+              useProxy: initial.use_proxy ? 1 : 0,
+            },
+            db,
+          );
+        }
+        const queuedCrawls = enqueueUnreadStubCrawlsForFeed(feedId, {
+          now: reconcileNow,
+          clearTombstones: netCssSelectorChanged || netUseProxyChanged,
+          reextractCrawledWithSelector: Boolean(
+            netCssSelectorChanged && final.css_selector,
+          ),
+        });
+        if (queuedCrawls > 0) {
+          shouldWakePoller = true;
+        }
       }
 
       if (netReEnabled) {
@@ -1425,15 +1487,6 @@ export function importOpml(xml: string): OpmlImportSummary {
       } else if ((netUseProxyChanged || resumedSuspended) && isEnabled) {
         enqueueFeedFetch(feedId, { force: true, now: reconcileNow });
         shouldWakePoller = true;
-      }
-
-      if (netShouldBackfillCrawls) {
-        const queuedCrawls = enqueueFeedCrawlBackfill(feedId, {
-          now: reconcileNow,
-        });
-        if (queuedCrawls > 0 || netFullTextEnabledNow) {
-          shouldWakePoller = true;
-        }
       }
 
       updatedFeedIds.add(feedId);
@@ -1467,6 +1520,7 @@ export function importOpml(xml: string): OpmlImportSummary {
     updated,
     unchanged,
     errors,
+    ...(warnings.length > 0 ? { warnings } : {}),
     updatedFeeds: [...updatedFeedMap.values()],
   };
 }

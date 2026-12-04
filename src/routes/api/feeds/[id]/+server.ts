@@ -27,7 +27,9 @@ import {
   deleteJobsForFeeds,
   enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
+  stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -75,7 +77,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const hasRedirectedFromCol = feedCols.has('redirected_from_url');
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, poll_interval_mins${
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, poll_interval_mins, error_count${
         hasPollSuspendedCol ? ', poll_suspended_reason' : ''
       } FROM feeds WHERE id = ?`,
     )
@@ -91,6 +93,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         css_selector: string | null;
         remove_selector: string | null;
         poll_interval_mins: number | null;
+        error_count: number | null;
         poll_suspended_reason?: string | null;
       }
     | undefined;
@@ -517,7 +520,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(nextUseProxy ? 1 : 0);
   }
 
-  if (!urlChanged && (fullTextEnabledNow || reloadArticles)) {
+  if (
+    !urlChanged &&
+    (reloadArticles ||
+      (fullTextEnabledNow &&
+        (cssSelectorChanged ||
+          removeSelectorChanged ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))))
+  ) {
     updates.push('etag = NULL', 'last_modified_header = NULL');
   }
 
@@ -547,14 +558,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
-  const shouldBackfillCrawls =
+  const shouldForceOverwriteBackfill =
     nextEnabled &&
     !disabledNow &&
     !fullTextDisabledNow &&
-    (fullTextEnabledNow ||
-      reloadArticles ||
-      (useProxyChanged && nextFetchFullText) ||
-      ((cssSelectorChanged || removeSelectorChanged) &&
+    (reloadArticles ||
+      (removeSelectorChanged &&
         body.fetch_full_text !== false &&
         (nextFetchFullText ||
           Boolean(nextCssSelector) ||
@@ -606,14 +615,42 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-        } else if (reEnabled && nextEnabled) {
-          reconcileResumedFeeds([params.id], { now, db });
-        } else if (useProxyChanged && nextEnabled) {
-          enqueueFeedFetch(params.id, { force: true, now });
-        }
-
-        if (shouldBackfillCrawls && !urlChanged) {
-          queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+        } else {
+          if (reEnabled && nextEnabled) {
+            reconcileResumedFeeds([params.id], { now, db });
+          } else if (useProxyChanged && nextEnabled) {
+            enqueueFeedFetch(params.id, {
+              force: Boolean(existing.error_count),
+              now,
+            });
+          }
+          if (shouldForceOverwriteBackfill) {
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+          } else if (
+            nextEnabled &&
+            nextFetchFullText &&
+            (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
+          ) {
+            if (cssSelectorChanged || useProxyChanged) {
+              stampLegacyCrawlJobSettingsForFeed(
+                params.id,
+                {
+                  cssSelector: existing.css_selector,
+                  useProxy: existing.use_proxy,
+                },
+                db,
+              );
+            }
+            queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
+              now,
+              clearTombstones: Boolean(
+                fullTextEnabledNow || cssSelectorChanged,
+              ),
+              reextractCrawledWithSelector: Boolean(
+                cssSelectorChanged && nextCssSelector,
+              ),
+            });
+          }
         }
         return result.changes;
       })
@@ -637,7 +674,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         fetchCountSinceChange: 0,
       });
     }
-    if (shouldBackfillCrawls && urlChanged) {
+    if (shouldForceOverwriteBackfill && urlChanged) {
       queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
     }
   } catch (error) {
@@ -655,7 +692,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (
-    (urlChanged || useProxyChanged || reEnabled || shouldBackfillCrawls) &&
+    (urlChanged ||
+      useProxyChanged ||
+      reEnabled ||
+      fullTextEnabledNow ||
+      fullTextDisabledNow ||
+      (nextFetchFullText && cssSelectorChanged) ||
+      shouldForceOverwriteBackfill ||
+      queuedCrawls > 0) &&
     nextEnabled
   ) {
     wakePoller();

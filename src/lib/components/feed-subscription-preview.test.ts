@@ -72,8 +72,9 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
 
     expect(body).toContain('Feed URL');
     expect(body).toContain('Preview feed');
-    expect(body).toContain('Full-text &amp; extraction options');
-    expect(body).not.toContain('modal-feed-extraction-options');
+    expect(body).toContain('Fetch full text automatically');
+    expect(body).toContain('CSS selector');
+    expect(body).toContain('Remove elements selector');
     expect(body).toContain('Add another feed after subscribing');
   });
 

@@ -308,10 +308,12 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        ...Array.from({ length: 16 }, (_, i) => i + 1),
+      const expectedVersions = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
         162,
-      ]);
+      ];
+      expect(versions).toEqual(expectedVersions);
+      expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -320,11 +322,24 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_url');
+      expect(articleIndexes).toContain('idx_articles_normalized_title');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
       expect(articleIndexes).toContain(
         'idx_articles_feed_recovery_uncleared_order',
       );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const aiMetadataIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'article_ai_metadata'",
+        )
+        .pluck()
+        .all();
+      expect(aiMetadataIndexes).toContain(
+        'idx_article_ai_metadata_status_recency',
+      );
       const interactionIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
@@ -344,6 +359,30 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+
+      // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+          (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'backup-article',
+        'backup-feed',
+        'https://example.com/story',
+        'Replaced backup story keyword',
+        now,
+        now,
+        now,
+      );
+      db.exec('VACUUM');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Replaced'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['backup-article']);
       initializeDatabase();
       expect(
         db
@@ -366,7 +405,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 162]);
+      ).toEqual(expectedVersions);
       expect(
         db
           .prepare(
@@ -381,11 +420,11 @@ describe('Database initialization', () => {
         'idx_user_interactions_visibility_manual',
       ]);
 
-      // Verify migration 162 applies cleanly alongside v16 and sibling migrations without disturbing v14–v16
+      // Verify migration 162 applies cleanly alongside v1..v23 and sibling migrations without disturbing existing versions
       db.prepare('DELETE FROM schema_migrations WHERE version = 162').run();
       db.prepare(
-        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (17, ?, ?), (172, ?, ?), (222, ?, ?)',
-      ).run('sibling_v17', now, 'sibling_v172', now, 'sibling_v222', now);
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (172, ?, ?), (222, ?, ?)',
+      ).run('sibling_v172', now, 'sibling_v222', now);
       initializeDatabase();
       expect(
         db
@@ -393,15 +432,15 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 162, 172,
-        222,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+        162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'remove_selector' }),
         ]),
       );
-      db.exec('DELETE FROM schema_migrations WHERE version IN (17, 172, 222)');
+      db.exec('DELETE FROM schema_migrations WHERE version IN (172, 222)');
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -453,7 +492,7 @@ describe('Database initialization', () => {
         });
         const matchHits = restored
           .prepare(
-            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+            'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
           )
           .get('"quorumrestorecheck"') as { count: number };
         expect(matchHits.count).toBe(1);
@@ -473,6 +512,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
+      expect(defaultOut).toContain('schemaVersion: 162');
+      expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
         envFlags: ['BACKUP_DB=/app/data/feed-me-maybe.db'],
@@ -481,6 +522,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
+      expect(healthyOut).toContain('schemaVersion: 162');
+      expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -508,13 +551,29 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
 
+      const orphanMapPath = join(directory, 'orphan-map.db');
+      copyFileSync(stagedPath, orphanMapPath);
+      const orphanMapDb = new Database(orphanMapPath);
+      try {
+        orphanMapDb
+          .prepare('DELETE FROM article_search_map WHERE article_id = ?')
+          .run('backup-fts-article');
+      } finally {
+        orphanMapDb.close();
+      }
+      expect(() => dockerHarness.run(orphanMapPath)).toThrow(
+        /article_search row parity mismatch/,
+      );
+
       const blankFtsPath = join(directory, 'blank-fts.db');
       copyFileSync(stagedPath, blankFtsPath);
       const blankFtsDb = new Database(blankFtsPath);
       try {
         registerDbFunctions(blankFtsDb);
         const row = blankFtsDb
-          .prepare('SELECT rowid FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT fts_rowid AS rowid FROM article_search_map WHERE article_id = ?',
+          )
           .get('backup-fts-article') as { rowid: number };
         blankFtsDb
           .prepare('DELETE FROM article_search WHERE rowid = ?')
@@ -541,6 +600,1320 @@ describe('Database initialization', () => {
     }
   });
 
+  it('upgrades a populated production v13 database to migration 23 without touching credential/config policy and survives a second startup', async () => {
+    const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
+    const upgradeDbPath = join(upgradeDir, 'prod-v13.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb, registerDbFunctions } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+
+    try {
+      // Seed a baseline schema, then strip Migration 23 columns/triggers/indexes
+      // to match the exact production Migration 13 database layout.
+      closeDb();
+      process.env.DATABASE_URL = upgradeDbPath;
+      initializeDatabase();
+      closeDb();
+
+      const rawV13 = new Database(upgradeDbPath);
+      try {
+        registerDbFunctions(rawV13);
+        rawV13.pragma('foreign_keys = OFF');
+        rawV13.exec(`
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+          DROP INDEX IF EXISTS idx_jobs_article_lookup;
+          DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+          DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+          DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+          DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+          DROP INDEX IF EXISTS idx_articles_url;
+          DROP INDEX IF EXISTS idx_articles_normalized_title;
+          DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          ALTER TABLE articles DROP COLUMN comments_url;
+          ALTER TABLE articles DROP COLUMN normalized_title;
+          ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN model_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DELETE FROM schema_migrations WHERE version >= 14;
+        `);
+        rawV13.pragma('foreign_keys = ON');
+
+        expect(
+          rawV13
+            .prepare('SELECT version FROM schema_migrations ORDER BY version')
+            .pluck()
+            .all(),
+        ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+        const now = Date.now();
+        rawV13
+          .prepare(
+            'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+          )
+          .run('v13-feed', 'https://example.com/v13.xml', 'V13 Feed', now, now);
+
+        rawV13
+          .prepare(
+            `INSERT INTO provider_configs
+             (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+             VALUES ('cfg-inactive', 'deepseek', 'deepseek-chat', 'enc', 'nonce', NULL, 0, ?, ?),
+                    ('cfg-active', 'openrouter', 'anthropic/claude-3.5-haiku', 'enc', 'nonce', 'https://gateway.example/v1///', 1, ?, ?)`,
+          )
+          .run(now - 1000, now - 1000, now, now);
+
+        const over239Title = `<h1>${'A'.repeat(255)}</h1>`;
+        const insertV13Article = rawV13.prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, 'v13-feed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        insertV13Article.run(
+          'v13-html-title',
+          'g-1',
+          'https://www.reddit.com/r/systems/comments/v13post/breaking_systems/',
+          '  <strong>Breaking &amp; Systems</strong>  ',
+          'Summary 1',
+          'Body 1',
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-long-title',
+          'g-2',
+          'https://example.com/v13-2',
+          over239Title,
+          'Summary 2',
+          'Body 2',
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-failed-art',
+          'g-3',
+          'https://example.com/v13-3',
+          'Failed Story',
+          'Summary 3',
+          'Body 3',
+          now,
+          now,
+          now,
+        );
+
+        rawV13
+          .prepare(
+            `INSERT INTO article_ai_metadata
+             (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+             VALUES
+               ('m-ready', 'v13-html-title', 'Existing ready summary', 'ready', '', ?, ?),
+               ('m-pending', 'v13-long-title', '', 'pending', '', NULL, ?),
+               ('m-failed', 'v13-failed-art', '', 'failed', 'HTTP 429', ?, ?)`,
+          )
+          .run(now, now, now, now, now);
+      } finally {
+        rawV13.close();
+      }
+
+      // Run startup upgrade from Migration 13 -> Migrations 14, 15, 16, and 23
+      initializeDatabase();
+      const upgraded = getDb();
+
+      expect(
+        upgraded
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+        162,
+      ]);
+      expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
+
+      // Existing v13 titles and Reddit comments_url backfilled accurately
+      expect(
+        upgraded
+          .prepare(
+            'SELECT id, normalized_title, comments_url FROM articles ORDER BY id',
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: 'v13-failed-art',
+          normalized_title: 'failed story',
+          comments_url: '',
+        },
+        {
+          id: 'v13-html-title',
+          normalized_title: 'breaking & systems',
+          comments_url:
+            'https://www.reddit.com/r/systems/comments/v13post/breaking_systems/',
+        },
+        {
+          id: 'v13-long-title',
+          normalized_title: 'a'.repeat(239),
+          comments_url: '',
+        },
+      ]);
+
+      // Schema migration stays decoupled from credential/config policy: legacy rows keep neutral empty scope defaults
+      expect(
+        upgraded
+          .prepare(
+            `SELECT article_id, analysis_status, provider_id, model_id, custom_base_url
+             FROM article_ai_metadata
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          article_id: 'v13-failed-art',
+          analysis_status: 'failed',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+        {
+          article_id: 'v13-html-title',
+          analysis_status: 'ready',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+        {
+          article_id: 'v13-long-title',
+          analysis_status: 'pending',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+      ]);
+
+      // Post-upgrade INSERT and UPDATE triggers maintain normalized_title
+      const postNow = Date.now();
+      upgraded
+        .prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+           VALUES ('v23-inserted', 'v13-feed', 'g-4', 'https://example.com/v23-4', '<em>New &amp; Improved</em>', ?, ?, ?)`,
+        )
+        .run(postNow, postNow, postNow);
+      expect(
+        upgraded
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('new & improved');
+
+      upgraded
+        .prepare("UPDATE articles SET title = ? WHERE id = 'v23-inserted'")
+        .run('<h2>Updated Headline</h2>');
+      expect(
+        upgraded
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('updated headline');
+
+      // Second startup on upgraded schema is idempotent and preserves indexed query plans
+      closeDb();
+      initializeDatabase();
+      const secondStartup = getDb();
+      expect(
+        secondStartup
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+        162,
+      ]);
+      expect(
+        secondStartup
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('updated headline');
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades a populated live v19 database to v23, survives a second startup, preserves #266 revision/snapshot evidence, and uses indexed query plans', async () => {
+    const liveDir = mkdtempSync(join(tmpdir(), 'feed-db-live-v16-upgrade-'));
+    const liveDbPath = join(liveDir, 'live-v16.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb, registerDbFunctions } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const {
+      hashPromptEquivalenceInput,
+      readPersistedPromptSnapshotForRow,
+      resetInMemoryPromptSnapshots,
+      serializePromptSnapshotModelScope,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+    const { buildReusableAnalysisQuery, processArticle } =
+      await import('#lib/server/ai/processor.ts');
+
+    try {
+      closeDb();
+      process.env.DATABASE_URL = liveDbPath;
+      initializeDatabase();
+      closeDb();
+
+      const rawV16 = new Database(liveDbPath);
+      const longContent =
+        'Detailed distributed database consensus analysis with benchmarks across multi-region deployments. '.repeat(
+          3,
+        );
+      const now = Date.now();
+      const promptHash0 = hashPromptEquivalenceInput({
+        title: '  <h2>Live Headline 0 &amp; Report</h2> ',
+        author: '',
+        categories: '',
+        summary: 'Summary',
+        content: longContent,
+      });
+      const promptHash1 = hashPromptEquivalenceInput({
+        title: '  <h2>Live Headline 1 &amp; Report</h2> ',
+        author: '',
+        categories: '',
+        summary: 'Summary',
+        content: longContent,
+      });
+      try {
+        registerDbFunctions(rawV16);
+        rawV16.pragma('foreign_keys = OFF');
+        rawV16.exec(`
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+          DROP INDEX IF EXISTS idx_articles_url;
+          DROP INDEX IF EXISTS idx_articles_normalized_title;
+          DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          ALTER TABLE articles DROP COLUMN normalized_title;
+          ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN model_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DELETE FROM schema_migrations WHERE version IN (23, 162);
+        `);
+        rawV16.pragma('foreign_keys = ON');
+
+        expect(
+          rawV16
+            .prepare('SELECT version FROM schema_migrations ORDER BY version')
+            .pluck()
+            .all(),
+        ).toEqual(Array.from({ length: 19 }, (_, i) => i + 1));
+
+        const insFeed = rawV16.prepare(
+          'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+        );
+        for (let f = 1; f <= 5; f += 1) {
+          insFeed.run(
+            `live-feed-${f}`,
+            `https://example.com/live-${f}.xml`,
+            `Live Feed ${f}`,
+            now,
+            now,
+          );
+        }
+
+        const encryptedCreds = encrypt(
+          JSON.stringify({ apiKey: 'sk-live-upgrade-test' }),
+        );
+        rawV16
+          .prepare(
+            `INSERT INTO provider_configs
+             (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+             VALUES ('cfg-live-openai', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+          )
+          .run(encryptedCreds.encrypted, encryptedCreds.nonce, now, now);
+
+        rawV16
+          .prepare(
+            `INSERT INTO app_settings (key, value, updated_at)
+             VALUES ('ai_enabled', 'true', ?),
+                    ('ai_config_revision', '3', ?),
+                    ('ai_prompt_snapshots', ?, ?)`,
+          )
+          .run(
+            now,
+            now,
+            JSON.stringify({
+              'live-art-0': {
+                m: 'live-meta-0',
+                c: now,
+                r: 3,
+                p: promptHash0,
+                k: 'rank-hash-0',
+                s: serializePromptSnapshotModelScope({
+                  providerId: 'openai',
+                  modelId: 'gpt-4o-mini',
+                  customBaseUrl: '',
+                }),
+              },
+              'live-art-1': {
+                m: 'live-meta-1',
+                c: now - 1000,
+                r: 2,
+                p: promptHash1,
+                k: 'rank-hash-1',
+                s: serializePromptSnapshotModelScope({
+                  providerId: 'anthropic',
+                  modelId: 'claude-3-5-sonnet',
+                  customBaseUrl: '',
+                }),
+              },
+            }),
+            now,
+          );
+
+        const insArt = rawV16.prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'Summary', ?, ?, ?, ?)`,
+        );
+        const insMeta = rawV16.prepare(
+          `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        rawV16.transaction(() => {
+          for (let i = 0; i < 300; i += 1) {
+            const ts = now - i * 1000;
+            const failed = i % 30 === 0 && i > 0;
+            insArt.run(
+              `live-art-${i}`,
+              `live-feed-${(i % 5) + 1}`,
+              `g-${i}`,
+              `https://live.example/post-${i}`,
+              `  <h2>Live Headline ${i} &amp; Report</h2> `,
+              longContent,
+              ts,
+              ts,
+              ts,
+            );
+            insMeta.run(
+              `live-meta-${i}`,
+              `live-art-${i}`,
+              failed ? '' : `Summary ${i}`,
+              failed ? 'failed' : 'ready',
+              failed ? 'HTTP 503' : '',
+              ts,
+              ts,
+            );
+          }
+        })();
+      } finally {
+        rawV16.close();
+      }
+
+      // First startup upgrades v19 -> v23
+      initializeDatabase();
+      // Second startup verifies idempotency on upgraded database
+      closeDb();
+      resetInMemoryPromptSnapshots();
+      initializeDatabase();
+      const db = getDb();
+
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+        162,
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'live-art-0'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('live headline 0 & report');
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'ai_config_revision'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('3');
+      expect(
+        db
+          .prepare(
+            "SELECT provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE id = 'live-meta-0'",
+          )
+          .get(),
+      ).toEqual({
+        provider_id: '',
+        model_id: '',
+        custom_base_url: '',
+      });
+      expect(
+        readPersistedPromptSnapshotForRow(db, 'live-art-0', {
+          metadataId: 'live-meta-0',
+          createdAt: now,
+        }),
+      ).toMatchObject({
+        m: 'live-meta-0',
+        c: now,
+        r: 3,
+        p: promptHash0,
+        s: 'openai\ngpt-4o-mini\n',
+      });
+
+      db.exec('ANALYZE');
+
+      const activeScope = {
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+      };
+
+      const urlOnlyQuery = buildReusableAnalysisQuery(
+        'probe-art',
+        {
+          url: 'https://live.example/post-5',
+          title: 'Short',
+          content: 'Short body',
+        },
+        activeScope,
+      );
+      const urlOnlyPlan = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${urlOnlyQuery.sql}`)
+          .all(...urlOnlyQuery.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        urlOnlyPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_url'),
+        ),
+      ).toBe(true);
+      expect(urlOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const titleOnlyQuery = buildReusableAnalysisQuery(
+        'probe-art',
+        {
+          url: '',
+          title: 'Live Headline 5 & Report',
+          content: longContent,
+        },
+        activeScope,
+      );
+      const titleOnlyPlan = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${titleOnlyQuery.sql}`)
+          .all(...titleOnlyQuery.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        titleOnlyPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+        ),
+      ).toBe(true);
+      expect(titleOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const unionQuery = buildReusableAnalysisQuery(
+        'probe-art',
+        {
+          url: 'https://live.example/post-5',
+          title: 'Live Headline 5 & Report',
+          content: longContent,
+        },
+        activeScope,
+      );
+      const unionPlan = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${unionQuery.sql}`)
+          .all(...unionQuery.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        unionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_url'),
+        ),
+      ).toBe(true);
+      expect(
+        unionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+        ),
+      ).toBe(true);
+      expect(unionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const statusCountsPlan = (
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT analysis_status, COUNT(*) AS count
+             FROM article_ai_metadata
+             GROUP BY analysis_status`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        statusCountsPlan.some((d) =>
+          d.includes(
+            'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+          ),
+        ),
+      ).toBe(true);
+
+      const failuresPlan = (
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT am.article_id, a.title, f.title AS feed_title,
+                    am.analysis_status, am.analysis_error, am.processed_at
+             FROM article_ai_metadata am
+             JOIN articles a ON a.id = am.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE am.analysis_status IN ('failed', 'skipped')
+               AND COALESCE(am.analysis_error, '') != ''
+             ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+             LIMIT 12`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        failuresPlan.some((d) =>
+          d.includes('idx_article_ai_metadata_status_recency'),
+        ),
+      ).toBe(true);
+      expect(failuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      // End-to-end #266 + v23 integration on upgraded live DB:
+      // 1. Syndicated mirror of pre-v23 #266-evidenced live-art-0 reuses cache with zero LLM calls and stamps v23 scope columns
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('live-art-0-mirror', 'live-feed-2', 'g-mirror-0', 'https://mirror.example/post-0', '<h1>Live Headline 0 &amp; Report</h1>', 'Summary', ?, ?, ?, ?)`,
+      ).run(longContent, now + 500, now + 500, now + 500);
+
+      const mirrorHit = await processArticle('live-art-0-mirror');
+      expect(mirrorHit).toEqual({ cached: true });
+      expect(
+        db
+          .prepare(
+            "SELECT summary, provider_id, model_id, custom_base_url, analysis_status FROM article_ai_metadata WHERE article_id = 'live-art-0-mirror'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Summary 0',
+        provider_id: 'openai',
+        model_id: 'gpt-4o-mini',
+        custom_base_url: '',
+        analysis_status: 'ready',
+      });
+
+      // 2. Self-reusing pre-v23 live-art-0 preserves summary and backfills v23 scope columns on live-meta-0
+      const selfHit = await processArticle('live-art-0');
+      expect(selfHit).toEqual({ cached: true });
+      expect(
+        db
+          .prepare(
+            "SELECT summary, provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE id = 'live-meta-0'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Summary 0',
+        provider_id: 'openai',
+        model_id: 'gpt-4o-mini',
+        custom_base_url: '',
+      });
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(liveDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades an existing v16 production database through the coordinated v17..v23 combined schema and survives a second startup', async () => {
+    const combinedDir = mkdtempSync(join(tmpdir(), 'feed-db-combined-v23-'));
+    const combinedDbPath = join(combinedDir, 'combined-v16-to-v23.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb, registerDbFunctions } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+
+    try {
+      // 1. Seed an authentic production v1..v16 database (including v14 idx_jobs_article_lookup,
+      //    v15 comments_url, and v16 recovery visibility/uncleared indexes) with crawl evidence,
+      //    entity-escaped HTML, preferences, boost interactions, and AI metadata.
+      closeDb();
+      process.env.DATABASE_URL = combinedDbPath;
+      initializeDatabase();
+      closeDb();
+
+      const rawDb = new Database(combinedDbPath);
+      let ftsMapAfterV18: Array<{ article_id: string; fts_rowid: number }> = [];
+      try {
+        registerDbFunctions(rawDb);
+        rawDb.pragma('foreign_keys = OFF');
+        rawDb.exec(`
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+          DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+          DROP INDEX IF EXISTS idx_articles_url;
+          DROP INDEX IF EXISTS idx_articles_normalized_title;
+          DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          ALTER TABLE articles DROP COLUMN normalized_title;
+          ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN model_id;
+          ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 23, 162);
+        `);
+        rawDb.pragma('foreign_keys = ON');
+
+        expect(
+          rawDb
+            .prepare('SELECT version FROM schema_migrations ORDER BY version')
+            .pluck()
+            .all(),
+        ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
+
+        const now = Date.now();
+        const insertFeed = rawDb.prepare(
+          'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+        );
+        insertFeed.run(
+          'comb-feed',
+          'https://example.com/combined.xml',
+          'Combined Dispatch',
+          'Systems',
+          now,
+          now,
+        );
+        for (let f = 2; f <= 5; f += 1) {
+          insertFeed.run(
+            `comb-feed-${f}`,
+            `https://example.com/combined-${f}.xml`,
+            `Combined Dispatch ${f}`,
+            'Systems',
+            now,
+            now,
+          );
+        }
+
+        const insertArticle = rawDb.prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, comments_url, title, summary, content, read, thumbs_up, fetched_at, created_at, updated_at)
+           VALUES (?, 'comb-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        insertArticle.run(
+          'art-crawled',
+          'g-crawled',
+          'https://www.reddit.com/r/systems/comments/comb1/crawled/',
+          'https://www.reddit.com/r/systems/comments/comb1/crawled/',
+          '  <b>Crawled &amp; Upgraded</b>  ',
+          'Short RSS teaser',
+          '<article><p>Full upgraded body text from readability crawl.</p></article>',
+          1,
+          0,
+          now,
+          now,
+          now,
+        );
+        insertArticle.run(
+          'art-escaped',
+          'g-escaped',
+          'https://example.com/escaped',
+          '',
+          '&lt;em&gt;Escaped &amp;amp; Headline&lt;/em&gt;',
+          '&lt;p&gt;Escaped summary&lt;/p&gt;',
+          '&lt;article&gt;&lt;p&gt;Body with &lt;strong&gt;quorumcombinedfts&lt;/strong&gt; token.&lt;/p&gt;&lt;/article&gt;',
+          0,
+          1,
+          now + 10,
+          now + 10,
+          now + 10,
+        );
+        insertArticle.run(
+          'art-rss',
+          'g-rss',
+          'https://example.com/rss-only',
+          '',
+          'Plain RSS Headline',
+          'RSS summary',
+          '<p>Standard RSS content</p>',
+          0,
+          0,
+          now + 20,
+          now + 20,
+          now + 20,
+        );
+
+        rawDb
+          .prepare(
+            `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+             VALUES
+               ('job-crawl-ok', 'article_crawl', 'completed', '{"articleId":"art-crawled"}', '{"upgraded":1}', ?, ?),
+               ('job-crawl-noop', 'article_crawl', 'completed', '{"articleId":"art-rss"}', '{"skipped":"already_full_text"}', ?, ?),
+               ('job-ai-queued', 'ai_process', 'queued', '{"articleId":"art-rss"}', '{}', ?, NULL)`,
+          )
+          .run(now, now, now, now, now);
+
+        rawDb
+          .prepare(
+            "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES ('int-boost', 'art-escaped', 'boost', ?, '{}')",
+          )
+          .run(now);
+
+        rawDb
+          .prepare(
+            `INSERT INTO user_preference_memory
+             (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+             VALUES ('pref-1', 'compilers', 'topic', 'positive', 1.6, 4, ?, '', ?)`,
+          )
+          .run(now, now);
+
+        rawDb
+          .prepare(
+            `INSERT INTO article_ai_metadata
+             (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+             VALUES
+               ('meta-crawled', 'art-crawled', 'Legacy summary', 'ready', '', ?, ?),
+               ('meta-failed', 'art-rss', '', 'failed', 'HTTP 502', ?, ?)`,
+          )
+          .run(now, now, now, now);
+
+        const insertPopMeta = rawDb.prepare(
+          `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        rawDb.transaction(() => {
+          for (let i = 0; i < 150; i += 1) {
+            const ts = now - (i + 1) * 1000;
+            const failed = i % 25 === 0 && i > 0;
+            insertArticle.run(
+              `comb-pop-${i}`,
+              `g-comb-pop-${i}`,
+              `https://example.com/combined-pop-${i}`,
+              '',
+              `<h3>Combined Series Story ${i} &amp; Notes</h3>`,
+              'Populated summary',
+              '<article><p>Populated combined upgrade body text exceeding one hundred characters for indexed cache lookup verification.</p></article>',
+              i % 3 === 0 ? 1 : 0,
+              0,
+              ts,
+              ts,
+              ts,
+            );
+            insertPopMeta.run(
+              `comb-meta-${i}`,
+              `comb-pop-${i}`,
+              failed ? '' : `Combined summary ${i}`,
+              failed ? 'failed' : 'ready',
+              failed ? 'HTTP 503' : '',
+              ts,
+              ts,
+            );
+          }
+        })();
+
+        // 2. Apply coordinated v17..v21 (+ v222) migrations on top of live v16 with recursive_triggers = ON:
+        //    - One body_origin backfill (v17) BEFORE pruning article_crawl evidence
+        //    - One final FTS5 rebuild (v18) AFTER HTML normalization and article_search_map row-key setup
+        //    - Remaining schema slots v19..v21 and v222
+        rawDb.pragma('recursive_triggers = ON');
+        const applyCoordinatedSlot = (
+          version: number,
+          name: string,
+          sql: string,
+        ) => {
+          rawDb.transaction(() => {
+            rawDb.exec(sql);
+            rawDb
+              .prepare(
+                'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+              )
+              .run(version, name, now + version);
+          })();
+        };
+
+        applyCoordinatedSlot(
+          17,
+          'body_origin_backfill_and_crawl_evidence_prune',
+          `
+            UPDATE articles SET body_origin = 'rss';
+            UPDATE articles
+            SET body_origin = 'crawled'
+            WHERE EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_extract(j.result, '$.upgraded') = 1
+            );
+            DELETE FROM jobs
+            WHERE type = 'article_crawl' AND status = 'completed';
+          `,
+        );
+
+        applyCoordinatedSlot(
+          18,
+          'normalize_escaped_html_and_decouple_fts_row_keys',
+          `
+            UPDATE articles
+            SET title = REPLACE(REPLACE(REPLACE(title, '&lt;', '<'), '&gt;', '>'), '&amp;', '&'),
+                summary = REPLACE(REPLACE(REPLACE(summary, '&lt;', '<'), '&gt;', '>'), '&amp;', '&'),
+                content = REPLACE(REPLACE(REPLACE(content, '&lt;', '<'), '&gt;', '>'), '&amp;', '&')
+            WHERE title LIKE '%&lt;%' OR summary LIKE '%&lt;%' OR content LIKE '%&lt;%';
+
+            DROP TRIGGER IF EXISTS feeds_search_after_update;
+            DROP TABLE IF EXISTS article_search_map;
+            CREATE TABLE article_search_map (
+              fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+              article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE
+            );
+
+            DROP TRIGGER IF EXISTS articles_search_after_insert;
+            DROP TRIGGER IF EXISTS articles_search_after_delete;
+            DROP TRIGGER IF EXISTS articles_search_after_update;
+            DROP TABLE IF EXISTS article_search;
+
+            CREATE VIRTUAL TABLE article_search USING fts5(
+              article_id UNINDEXED,
+              title,
+              author,
+              summary,
+              content,
+              feed_title,
+              category,
+              tokenize = 'unicode61 remove_diacritics 2'
+            );
+
+            INSERT INTO article_search_map (article_id)
+            SELECT id FROM articles ORDER BY rowid;
+
+            INSERT INTO article_search(
+              rowid, article_id, title, author, summary, content, feed_title, category
+            )
+            SELECT
+              m.fts_rowid,
+              a.id,
+              strip_html(a.title),
+              COALESCE(a.author, ''),
+              strip_html(a.summary),
+              strip_html(a.content),
+              COALESCE(f.title, ''),
+              COALESCE(f.category, '')
+            FROM article_search_map m
+            JOIN articles a ON a.id = m.article_id
+            LEFT JOIN feeds f ON f.id = a.feed_id;
+
+            CREATE TRIGGER articles_search_after_insert
+            AFTER INSERT ON articles
+            BEGIN
+              INSERT INTO article_search_map (article_id) VALUES (NEW.id);
+              INSERT INTO article_search(
+                rowid, article_id, title, author, summary, content, feed_title, category
+              )
+              VALUES (
+                (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id),
+                NEW.id,
+                strip_html(NEW.title),
+                COALESCE(NEW.author, ''),
+                strip_html(NEW.summary),
+                strip_html(NEW.content),
+                COALESCE((SELECT title FROM feeds WHERE id = NEW.feed_id), ''),
+                COALESCE((SELECT category FROM feeds WHERE id = NEW.feed_id), '')
+              );
+            END;
+
+            CREATE TRIGGER articles_search_after_delete
+            AFTER DELETE ON articles
+            BEGIN
+              DELETE FROM article_search
+              WHERE rowid = (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+              DELETE FROM article_search_map WHERE article_id = OLD.id;
+            END;
+
+            CREATE TRIGGER articles_search_after_update
+            AFTER UPDATE OF title, author, summary, content, feed_id ON articles
+            BEGIN
+              DELETE FROM article_search
+              WHERE rowid = (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+              INSERT OR IGNORE INTO article_search_map (article_id) VALUES (NEW.id);
+              INSERT INTO article_search(
+                rowid, article_id, title, author, summary, content, feed_title, category
+              )
+              VALUES (
+                (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id),
+                NEW.id,
+                strip_html(NEW.title),
+                COALESCE(NEW.author, ''),
+                strip_html(NEW.summary),
+                strip_html(NEW.content),
+                COALESCE((SELECT title FROM feeds WHERE id = NEW.feed_id), ''),
+                COALESCE((SELECT category FROM feeds WHERE id = NEW.feed_id), '')
+              );
+            END;
+          `,
+        );
+
+        ftsMapAfterV18 = rawDb
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all() as Array<{ article_id: string; fts_rowid: number }>;
+
+        applyCoordinatedSlot(
+          19,
+          'articles_read_order_index',
+          `
+            CREATE INDEX IF NOT EXISTS idx_articles_read_order
+              ON articles(updated_at DESC, fetched_at DESC)
+              WHERE read = 1;
+          `,
+        );
+
+        applyCoordinatedSlot(
+          20,
+          'separate_bounded_strength_and_raw_mass',
+          `
+            ALTER TABLE user_preference_memory ADD COLUMN raw_mass REAL;
+            UPDATE user_preference_memory
+            SET raw_mass = MAX(0.05, strength),
+                strength = MIN(1.0, MAX(0.05, strength));
+          `,
+        );
+
+        applyCoordinatedSlot(
+          21,
+          'articles_boosted_state',
+          `
+            ALTER TABLE articles ADD COLUMN boosted INTEGER NOT NULL DEFAULT 0;
+            UPDATE articles
+            SET boosted = 1
+            WHERE EXISTS (
+              SELECT 1 FROM user_interactions ui
+              WHERE ui.article_id = articles.id
+                AND ui.interaction_type = 'boost'
+            );
+          `,
+        );
+
+        applyCoordinatedSlot(
+          222,
+          'feed_redirect_and_poll_suspension_lifecycle',
+          `
+            ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT;
+            ALTER TABLE feeds ADD COLUMN last_http_status INTEGER;
+            ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT;
+          `,
+        );
+      } finally {
+        rawDb.close();
+      }
+
+      // 3. First app startup upgrades v23 on top of the coordinated schema
+      initializeDatabase();
+      const firstCombined = getDb();
+      firstCombined.pragma('recursive_triggers = ON');
+
+      const expectedVersions = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 23, 162, 222,
+      ];
+      expect(
+        firstCombined
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedVersions);
+
+      // v23 normalized_title backfill does not churn v18's single final FTS5 rebuild
+      expect(
+        firstCombined
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual(ftsMapAfterV18);
+
+      // Durable body_origin survives crawl-job pruning, and normalized_title reflects normalized HTML
+      expect(
+        firstCombined
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'completed'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        firstCombined.prepare('SELECT COUNT(*) FROM articles').pluck().get(),
+      ).toBe(153);
+      expect(
+        firstCombined
+          .prepare(
+            "SELECT id, body_origin, boosted, normalized_title FROM articles WHERE id IN ('art-crawled', 'art-escaped', 'art-rss') ORDER BY id",
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: 'art-crawled',
+          body_origin: 'crawled',
+          boosted: 0,
+          normalized_title: 'crawled & upgraded',
+        },
+        {
+          id: 'art-escaped',
+          body_origin: 'rss',
+          boosted: 1,
+          normalized_title: 'escaped & headline',
+        },
+        {
+          id: 'art-rss',
+          body_origin: 'rss',
+          boosted: 0,
+          normalized_title: 'plain rss headline',
+        },
+      ]);
+      expect(
+        firstCombined
+          .prepare(
+            "SELECT strength, raw_mass FROM user_preference_memory WHERE id = 'pref-1'",
+          )
+          .get(),
+      ).toEqual({ strength: 1, raw_mass: 1.6 });
+
+      // 4. Second startup on the combined v1..v23 schema is idempotent and preserves
+      //    all coordinated columns, indexes, FTS row keys, and trigger cooperation.
+      closeDb();
+      initializeDatabase();
+      const secondCombined = getDb();
+      secondCombined.pragma('recursive_triggers = ON');
+
+      expect(
+        secondCombined
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedVersions);
+      expect(
+        secondCombined
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual(ftsMapAfterV18);
+
+      const allIndexes = secondCombined
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .pluck()
+        .all();
+      expect(allIndexes).toEqual(
+        expect.arrayContaining([
+          'idx_articles_recovery_uncleared_order',
+          'idx_articles_read_order',
+          'idx_jobs_article_lookup',
+          'idx_articles_url',
+          'idx_articles_normalized_title',
+          'idx_article_ai_metadata_status_recency',
+        ]),
+      );
+
+      const escapedFtsHits = secondCombined
+        .prepare(
+          `SELECT a.id FROM articles a
+           JOIN article_search_map m ON m.article_id = a.id
+           JOIN article_search ON article_search.rowid = m.fts_rowid
+           WHERE article_search MATCH ?`,
+        )
+        .pluck()
+        .all('"quorumcombinedfts"');
+      expect(escapedFtsHits).toEqual(['art-escaped']);
+      expect(
+        secondCombined
+          .prepare(
+            'SELECT COUNT(*) FROM article_search WHERE article_search MATCH ?',
+          )
+          .pluck()
+          .get('"strong"'),
+      ).toBe(0);
+
+      // Verify combined FTS + normalized_title triggers cooperate without recursion loops on INSERT, UPDATE, and DELETE
+      const liveNow = Date.now();
+      secondCombined
+        .prepare(
+          `INSERT INTO articles
+           (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES ('comb-live', 'comb-feed', 'g-live', 'https://example.com/live', '<h3>Post-Upgrade &amp; Live</h3>', 'Summary', '<p>Live <b>quorumsecondstartup</b> content</p>', ?, ?, ?)`,
+        )
+        .run(liveNow, liveNow, liveNow);
+      expect(
+        secondCombined
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'comb-live'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('post-upgrade & live');
+      expect(
+        secondCombined
+          .prepare(
+            `SELECT a.id FROM articles a
+             JOIN article_search_map m ON m.article_id = a.id
+             JOIN article_search ON article_search.rowid = m.fts_rowid
+             WHERE article_search MATCH ?`,
+          )
+          .pluck()
+          .all('"quorumsecondstartup"'),
+      ).toEqual(['comb-live']);
+
+      secondCombined
+        .prepare("UPDATE articles SET title = ? WHERE id = 'comb-live'")
+        .run('<h4>Renamed &amp; Verified</h4>');
+      expect(
+        secondCombined
+          .prepare(
+            "SELECT normalized_title FROM articles WHERE id = 'comb-live'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('renamed & verified');
+      expect(
+        secondCombined
+          .prepare(
+            `SELECT a.id FROM articles a
+             JOIN article_search_map m ON m.article_id = a.id
+             JOIN article_search ON article_search.rowid = m.fts_rowid
+             WHERE article_search MATCH ?`,
+          )
+          .pluck()
+          .all('"renamed"'),
+      ).toEqual(['comb-live']);
+
+      secondCombined
+        .prepare("DELETE FROM articles WHERE id = 'comb-live'")
+        .run();
+      expect(
+        secondCombined
+          .prepare(
+            "SELECT COUNT(*) FROM article_search_map WHERE article_id = 'comb-live'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // Verify query plans on the ANALYZEd combined v1..v23 (+ v222) schema after second startup
+      const { buildReusableAnalysisQuery: buildCombinedQuery } =
+        await import('#lib/server/ai/processor.ts');
+      secondCombined.exec('ANALYZE');
+      const combinedUnion = buildCombinedQuery(
+        'probe-combined',
+        {
+          url: 'https://example.com/escaped',
+          title: 'Escaped & Headline',
+          content: 'x'.repeat(140),
+        },
+        {
+          providerId: 'openai',
+          modelId: 'gpt-4o-mini',
+          customBaseUrl: '',
+        },
+      );
+      const combinedUnionPlan = (
+        secondCombined
+          .prepare(`EXPLAIN QUERY PLAN ${combinedUnion.sql}`)
+          .all(...combinedUnion.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedUnionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_url'),
+        ),
+      ).toBe(true);
+      expect(
+        combinedUnionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+        ),
+      ).toBe(true);
+      expect(combinedUnionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const combinedStatusPlan = (
+        secondCombined
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT analysis_status, COUNT(*) AS count
+             FROM article_ai_metadata
+             GROUP BY analysis_status`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedStatusPlan.some((d) =>
+          d.includes(
+            'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+          ),
+        ),
+      ).toBe(true);
+
+      const combinedFailuresPlan = (
+        secondCombined
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT am.article_id, a.title, f.title AS feed_title,
+                    am.analysis_status, am.analysis_error, am.processed_at
+             FROM article_ai_metadata am
+             JOIN articles a ON a.id = am.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE am.analysis_status IN ('failed', 'skipped')
+               AND COALESCE(am.analysis_error, '') != ''
+             ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+             LIMIT 12`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedFailuresPlan.some((d) =>
+          d.includes('idx_article_ai_metadata_status_recency'),
+        ),
+      ).toBe(true);
+      expect(combinedFailuresPlan.some((d) => d.startsWith('SCAN '))).toBe(
+        false,
+      );
+
+      // Verify standalone read-only snapshot integrity without custom functions registered
+      const readonlyCombined = new Database(combinedDbPath, { readonly: true });
+      try {
+        expect(
+          readonlyCombined.pragma('integrity_check', { simple: true }),
+        ).toBe('ok');
+      } finally {
+        readonlyCombined.close();
+      }
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(combinedDir, { recursive: true, force: true });
+    }
+  });
+
   it('registers deterministic strip_html on in-memory SQLite connections', async () => {
     const { registerDbFunctions } = await import('./index');
     const memoryDb = new Database(':memory:');
@@ -564,6 +1937,10 @@ describe('Database initialization', () => {
       expect(doc).toContain('feed-me-maybe-20250101-120000:/source:ro');
       expect(doc.match(/chown -R 1000:1000 \/app\/data/g)?.length).toBe(2);
       expect(doc).toContain('strip_html');
+      expect(doc).toContain(
+        '## Post-Restore Client Reconciliation (IndexedDB)',
+      );
+      expect(doc).toContain('serverStateAt');
 
       const sourceDir = join(directory, 'source-backup-20250101-120000');
       mkdirSync(sourceDir);

@@ -87,6 +87,15 @@ let sessionBrowseSourcesOpen: boolean | undefined;
 let sessionOpenCategories: string[] | undefined;
 let sessionSidebarUnreadOnly: boolean | undefined;
 
+if (
+  typeof window !== 'undefined' &&
+  typeof window.addEventListener === 'function'
+) {
+  window.addEventListener('feed-me-maybe:private-data-cleared', () => {
+    sessionOpenCategories = undefined;
+  });
+}
+
 function emitSidebarStateChange(): void {
   if (
     typeof window !== 'undefined' &&
@@ -269,6 +278,18 @@ export function resolveAutoExpandedSidebarTargets(
     } catch {
       feedId = rawSegment;
     }
+    if (feedId) {
+      const matched = feeds.find((feed) => feed.id === feedId);
+      const feedCategory = normalizeCategory(matched?.category);
+      return {
+        expandBrowse: true,
+        expandCategory: feedCategory || null,
+      };
+    }
+  }
+
+  if (pathname === '/digest') {
+    const feedId = (searchParams.get('feedId') ?? '').trim();
     if (feedId) {
       const matched = feeds.find((feed) => feed.id === feedId);
       const feedCategory = normalizeCategory(matched?.category);
@@ -525,3 +546,39 @@ export function applyFeedStateMutationToSearches<T extends { query: string }>(
       : { ...search, query: rewritten };
   });
 }
+
+export const SHELL_FEED_STATE_CONTEXT_KEY = 'feed-me-maybe:shell-feed-state';
+
+export type ShellFeedStateContext = {
+  getFeeds: () => ReadonlyArray<{
+    id: string;
+    url?: string;
+    title?: string | null;
+    icon_url?: string | null;
+    category?: string | null;
+    unread_count?: number;
+    enabled?: boolean | number;
+    error_count?: number;
+    last_fetch_status?: string | null;
+    last_fetch_at?: number | null;
+    last_error?: string | null;
+    health_status?: string;
+    health_stale?: boolean;
+    saved_count?: number;
+    visible_count?: number;
+  }>;
+  getFeedCategories: () => ReadonlyArray<string> | undefined;
+  getSavedSearches: () => ReadonlyArray<{
+    id: string;
+    name: string;
+    query: string;
+    sort: 'relevance' | 'recent';
+    pinned: boolean;
+    unreadCount?: number;
+    totalCount?: number;
+    updatedAt?: number;
+  }>;
+  getUserId: () => string;
+  getTotalFeeds: () => number;
+  getPausedFeeds: () => number;
+};

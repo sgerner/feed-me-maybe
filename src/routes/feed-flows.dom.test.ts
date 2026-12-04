@@ -29,6 +29,8 @@ const csrfMocks = vi.hoisted(() => ({
 const offlineMocks = vi.hoisted(() => ({
   activateOfflineUser: vi.fn(async () => undefined),
   applyMutationToArticle: vi.fn((a) => a),
+  cacheLayoutFeedSummary: vi.fn(async () => undefined),
+  OFFLINE_ARTICLES_CHANGED_EVENT: 'offline-articles-changed',
   OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
   dismissBlockedOfflineMutations: vi.fn(async () => ({
     dismissed: 0,
@@ -42,6 +44,7 @@ const offlineMocks = vi.hoisted(() => ({
     needsSignIn: false,
   })),
   getCachedArticles: vi.fn(async () => []),
+  getCachedLayoutFeedSummary: vi.fn(async () => null),
   installOfflineSync: vi.fn(() => () => undefined),
   retryBlockedOfflineMutations: vi.fn(async () => ({
     remaining: 0,
@@ -72,14 +75,26 @@ vi.mock('#lib/client/csrf.ts', () => ({
   DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
-vi.mock('#lib/feeds.ts', () => ({
-  importOpmlWithToasts: vi.fn(),
-  reconcileOpmlOfflineCache: vi.fn(async () => undefined),
-  openOpmlImportPicker: vi.fn(),
-  syncFeeds: vi.fn(async () => undefined),
-  syncFeed: vi.fn(async () => 'completed'),
-}));
-vi.mock('#lib/offline/index.ts', () => offlineMocks);
+vi.mock('#lib/feeds.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
+  return {
+    ...actual,
+    cancelFeedSync: vi.fn(),
+    importOpmlWithToasts: vi.fn(),
+    reconcileOpmlOfflineCache: vi.fn(async () => undefined),
+    openOpmlImportPicker: vi.fn(),
+    syncFeeds: vi.fn(async () => undefined),
+    syncFeed: vi.fn(async () => 'completed'),
+    retryFailedCrawls: vi.fn(async () => ({ queuedCount: 0 })),
+  };
+});
+vi.mock('#lib/offline/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/index.ts')>();
+  return {
+    ...actual,
+    ...offlineMocks,
+  };
+});
 vi.mock('#lib/components/PWABanner.svelte', () => ({
   default: () => {},
 }));
@@ -903,6 +918,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       flushSync();
       expect(offlineMocks.retryBlockedOfflineMutations).toHaveBeenCalledWith(
         'admin',
+        { fetchImpl: expect.any(Function) },
       );
       expect(
         env.container.querySelector('.mobile-status-strip')?.textContent,
