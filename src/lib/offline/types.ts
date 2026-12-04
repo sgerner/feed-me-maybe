@@ -75,6 +75,7 @@ export interface OfflineArticle {
   history_cached?: boolean | null;
   rejected?: boolean | null;
   thumbs_up?: boolean | null;
+  boosted?: boolean | null;
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
   state_changed_at?: number | null;

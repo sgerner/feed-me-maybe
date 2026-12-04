@@ -729,6 +729,149 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     }
   });
 
+  it('forwards optional authentication and header fields through preview and confirmation, auto-expands on auth errors, and resets secrets on success', async () => {
+    const onSuccess = vi.fn();
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: 'Username cannot contain colons.',
+            field: 'auth_username',
+          },
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://members.example.com',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://members.example.com/private.xml',
+              title: 'Members Dispatch',
+              hasStreamTitle: true,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-auth-1',
+              url: 'https://members.example.com/private.xml',
+              title: 'Members Dispatch',
+              category: '',
+              has_auth_password: true,
+              has_cookie_header: true,
+            },
+          },
+          { status: 201 },
+        ),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'modal-feed',
+        onSuccess,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'members.example.com');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    // Trigger auth-field server validation error while disclosure is collapsed -> auto-opens
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.document.getElementById('modal-feed-auth-username'),
+      ).toBeTruthy();
+    });
+
+    const usernameInput = env.document.getElementById(
+      'modal-feed-auth-username',
+    ) as HTMLInputElement;
+    const passwordInput = env.document.getElementById(
+      'modal-feed-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = env.document.getElementById(
+      'modal-feed-cookie-header',
+    ) as HTMLInputElement;
+    const userAgentInput = env.document.getElementById(
+      'modal-feed-user-agent',
+    ) as HTMLInputElement;
+    expect(usernameInput.getAttribute('aria-invalid')).toBe('true');
+
+    setInputValue(usernameInput, 'member');
+    setInputValue(passwordInput, 'member-secret');
+    setInputValue(cookieInput, 'sid=tok123');
+    setInputValue(userAgentInput, 'CustomReader/2.0');
+    flushSync();
+
+    // Preview step with auth fields
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    const [, previewInit] = csrfMocks.fetchWithCsrf.mock.calls[1] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(previewInit.body))).toEqual({
+      url: 'members.example.com',
+      auth_username: 'member',
+      auth_password: 'member-secret',
+      cookie_header: 'sid=tok123',
+      user_agent: 'CustomReader/2.0',
+    });
+
+    // Confirm step forwards origin_url + auth fields alongside discover: false
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+    });
+    await tick();
+    flushSync();
+
+    const [, confirmInit] = csrfMocks.fetchWithCsrf.mock.calls[2] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(confirmInit.body))).toEqual({
+      url: 'https://members.example.com/private.xml',
+      title: '',
+      category: '',
+      discover: false,
+      candidateTitle: 'Members Dispatch',
+      origin_url: 'https://members.example.com',
+      auth_username: 'member',
+      auth_password: 'member-secret',
+      cookie_header: 'sid=tok123',
+      user_agent: 'CustomReader/2.0',
+    });
+
+    // Auth disclosure and secret inputs reset cleanly after saving
+    expect(env.document.getElementById('modal-feed-auth-password')).toBeNull();
+  });
+
   it('submits fetch_full_text and css_selector when configured, surfaces css_selector validation errors, and resets both on success', async () => {
     const submittedBodies: Array<Record<string, unknown>> = [];
     csrfMocks.fetchWithCsrf

@@ -33,6 +33,11 @@ export function sqlArticleNeedsEligibleCrawl(
             AND crawl_prev.status = 'completed'
             AND CASE WHEN json_valid(crawl_prev.payload) = 1
                      THEN json_extract(crawl_prev.payload, '$.articleId') END = +${articleAlias}.id
+            AND NOT (
+              json_valid(crawl_prev.payload) = 1
+              AND json_extract(crawl_prev.payload, '$.forceOverwrite') IN (1, true)
+              AND json_type(crawl_prev.payload, '$.cssSelector') IS NULL
+            )
             AND TRIM(COALESCE(
               CASE WHEN json_valid(crawl_prev.payload) = 1
                    THEN json_extract(crawl_prev.payload, '$.cssSelector') END,
@@ -71,16 +76,26 @@ export function sqlArticleNeedsEligibleCrawl(
             ''
           ) != 'skipped'
         )
-        AND TRIM(COALESCE(
-          CASE WHEN json_valid(crawl_done.payload) = 1
-               THEN json_extract(crawl_done.payload, '$.cssSelector') END,
-          ''
-        )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
-        AND CASE
-              WHEN json_valid(crawl_done.payload) = 1
-               AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
-              THEN 1 ELSE 0
-            END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+        AND (
+          (
+            json_valid(crawl_done.payload) = 1
+            AND json_extract(crawl_done.payload, '$.forceOverwrite') IN (1, true)
+            AND json_type(crawl_done.payload, '$.cssSelector') IS NULL
+            AND json_type(crawl_done.payload, '$.useProxy') IS NULL
+          )
+          OR (
+            TRIM(COALESCE(
+              CASE WHEN json_valid(crawl_done.payload) = 1
+                   THEN json_extract(crawl_done.payload, '$.cssSelector') END,
+              ''
+            )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
+            AND CASE
+                  WHEN json_valid(crawl_done.payload) = 1
+                   AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
+                  THEN 1 ELSE 0
+                END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+          )
+        )
     )
   )`;
 }

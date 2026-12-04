@@ -46,6 +46,11 @@ export const feeds = sqliteTable('feeds', {
     .notNull()
     .default(false),
   cssSelector: text('css_selector').default(''),
+  authUsername: text('auth_username').default(''),
+  authPassword: text('auth_password').default(''),
+  cookieHeader: text('cookie_header').default(''),
+  userAgent: text('user_agent').default(''),
+  removeSelector: text('remove_selector').default(''),
   errorCount: integer('error_count').notNull().default(0),
   pollSuspendedReason: text('poll_suspended_reason'),
   lastHttpStatus: integer('last_http_status'),
@@ -97,6 +102,7 @@ export const articles = sqliteTable(
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
+    boosted: integer('boosted', { mode: 'boolean' }).notNull().default(false),
     thumbsDown: integer('thumbs_down', { mode: 'boolean' })
       .notNull()
       .default(false),
@@ -308,7 +314,7 @@ export const jobs = sqliteTable(
   'jobs',
   {
     id: text('id').primaryKey(),
-    type: text('type').notNull(), // feed_fetch, article_crawl, ai_process, jev_process, memory_summarize
+    type: text('type').notNull(), // feed_fetch, article_crawl, ai_process, jev_process, memory_summarize, webhook_deliver
     status: text('status').notNull().default('queued'), // queued, processing, completed, failed
     payload: text('payload').default('{}'), // JSON
     result: text('result').default('{}'), // JSON
@@ -363,7 +369,7 @@ export const jobs = sqliteTable(
       index('idx_jobs_prunable_completed')
         .on(table.completedAt)
         .where(
-          sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process') AND ${table.status} IN ('completed', 'failed')`,
+          sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND ${table.status} IN ('completed', 'failed')`,
         ),
     ];
   },
@@ -412,6 +418,7 @@ export const userPreferenceMemory = sqliteTable(
     type: text('type').notNull(), // topic, entity, signal, author, content_type, negative_filter
     polarity: text('polarity').notNull().default('positive'), // positive, negative
     strength: real('strength').notNull().default(0.5),
+    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull().default(1),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),
@@ -431,6 +438,7 @@ export const userPreferenceMemoryArchive = sqliteTable(
     type: text('type').notNull(),
     polarity: text('polarity').notNull(),
     strength: real('strength').notNull(),
+    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull(),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),
@@ -473,12 +481,44 @@ export const webhooks = sqliteTable('webhooks', {
   id: text('id').primaryKey(),
   url: text('url').notNull(),
   name: text('name').notNull(),
+  preset: text('preset').notNull().default('json'),
   secret: text('secret'), // signing secret
+  headers: text('headers'), // encrypted custom headers JSON
   events: text('events').notNull().default('[]'), // JSON array of event types
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
 });
+
+export const webhookDeliveries = sqliteTable(
+  'webhook_deliveries',
+  {
+    id: text('id').primaryKey(),
+    webhookId: text('webhook_id')
+      .notNull()
+      .references(() => webhooks.id, { onDelete: 'cascade' }),
+    jobId: text('job_id'),
+    eventType: text('event_type').notNull(),
+    payload: text('payload').notNull().default('{}'),
+    status: text('status').notNull().default('queued'), // queued, processing, retrying, delivered, failed
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(4),
+    responseStatus: integer('response_status'),
+    durationMs: integer('duration_ms'),
+    errorMessage: text('error_message').notNull().default(''),
+    nextRetryAt: integer('next_retry_at', { mode: 'timestamp' }),
+    completedAt: integer('completed_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_webhook_deliveries_webhook_created').on(
+      table.webhookId,
+      sql`${table.createdAt} DESC`,
+    ),
+    index('idx_webhook_deliveries_completed').on(table.completedAt),
+  ],
+);
 
 export const appErrorLogs = sqliteTable(
   'app_error_logs',
