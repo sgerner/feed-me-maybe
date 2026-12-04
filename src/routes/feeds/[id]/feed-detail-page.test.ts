@@ -1228,6 +1228,8 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           use_proxy: false,
           fetch_full_text: false,
           css_selector: '',
+          auth_username: '',
+          user_agent: '',
           remove_selector: '',
           poll_interval_mins: null,
         }),

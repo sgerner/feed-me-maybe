@@ -9,6 +9,7 @@ import {
 } from '#lib/server/article-state.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 
 export type InteractionType =
   | 'read'
@@ -117,7 +118,7 @@ export function recordInteraction(
         'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
       ).run(now, now, articleId);
 
-      if (firstOpen) pendingWebhook = 'article.read';
+      if (firstOpen && !current.read) pendingWebhook = 'article.read';
 
       // Handle "Hide on Open" global setting
       const hideSetting = db
@@ -187,14 +188,12 @@ export function recordInteraction(
   }
 
   if (outcome.skipped || !pendingWebhook) return outcome.flags;
-  const article = db
-    .prepare('SELECT * FROM articles WHERE id = ?')
-    .get(articleId) as Record<string, unknown> | undefined;
-  if (article) {
+  const webhookPayload = buildArticleWebhookPayload(articleId, db);
+  if (webhookPayload) {
     dispatchWebhookEvent({
       type: pendingWebhook,
       timestamp: now,
-      payload: { article },
+      payload: webhookPayload,
     });
   }
   return outcome.flags;

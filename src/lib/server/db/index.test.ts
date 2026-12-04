@@ -317,7 +317,9 @@ describe('Database initialization', () => {
         20,
         21,
         23,
+        156,
         162,
+        172,
         222,
       ];
       expect(versions).toEqual(expectedVersions);
@@ -441,7 +443,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -734,7 +736,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -838,7 +840,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(
         secondStartup
@@ -924,7 +926,12 @@ describe('Database initialization', () => {
             .prepare('SELECT version FROM schema_migrations ORDER BY version')
             .pluck()
             .all(),
-        ).toEqual([...Array.from({ length: 21 }, (_, i) => i + 1), 222]);
+        ).toEqual([
+          ...Array.from({ length: 21 }, (_, i) => i + 1),
+          156,
+          172,
+          222,
+        ]);
 
         const insFeed = rawV16.prepare(
           'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
@@ -1045,7 +1052,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -1299,6 +1306,8 @@ describe('Database initialization', () => {
           ...Array.from({ length: 16 }, (_, i) => i + 1),
           20,
           21,
+          156,
+          172,
           222,
         ]);
 
@@ -1616,7 +1625,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ];
       expect(
         firstCombined
@@ -2261,7 +2270,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      23, 162, 222,
+      23, 156, 162, 172, 222,
     ]);
   });
 
@@ -2628,7 +2637,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
 
       expect(
@@ -2780,7 +2789,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
     } finally {
       closeDb();
@@ -2791,6 +2800,289 @@ describe('Database initialization', () => {
       }
       initializeDatabase();
       testDb.db = getDb();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+  it('upgrades a released v13 schema database to migration v172 while preserving feeds, articles, and encrypted secret round-trips', async () => {
+    const { closeDb, registerDbFunctions } = await import('./index');
+    const { protectFeedSecret, redactFeedSecrets, revealFeedSecret } =
+      await import('../feed-auth');
+
+    const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
+    const v13DbPath = join(upgradeDir, 'released-v13.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const now = Date.now();
+
+    // Build a genuine released-schema (v13) SQLite database with all v1..v13 tables, indexes, and FTS5 triggers, minus v14+ changes
+    try {
+      closeDb();
+      process.env.DATABASE_URL = v13DbPath;
+      initializeDatabase();
+      closeDb();
+    } catch (err) {
+      closeDb();
+      throw err;
+    }
+
+    const seedDb = new Database(v13DbPath);
+    try {
+      registerDbFunctions(seedDb);
+      seedDb.pragma('foreign_keys = OFF');
+      seedDb.exec(`
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+        DROP INDEX IF EXISTS idx_jobs_article_lookup;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+        DROP INDEX IF EXISTS idx_articles_url;
+        DROP INDEX IF EXISTS idx_articles_normalized_title;
+        DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+        ALTER TABLE articles DROP COLUMN body_origin;
+        ALTER TABLE articles DROP COLUMN comments_url;
+        ALTER TABLE articles DROP COLUMN normalized_title;
+        ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
+        ALTER TABLE article_ai_metadata DROP COLUMN model_id;
+        ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+        ALTER TABLE feeds DROP COLUMN auth_username;
+        ALTER TABLE feeds DROP COLUMN auth_password;
+        ALTER TABLE feeds DROP COLUMN cookie_header;
+        ALTER TABLE feeds DROP COLUMN user_agent;
+        DELETE FROM schema_migrations WHERE version >= 14;
+      `);
+      seedDb.pragma('foreign_keys = ON');
+
+      expect(
+        seedDb
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+      seedDb
+        .prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, enabled, fetch_full_text, css_selector, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 1, 1, '.article-body', ?, ?), (?, ?, ?, ?, 1, 0, '', ?, ?)`,
+        )
+        .run(
+          'released-feed-1',
+          'https://released.example.com/rss.xml',
+          'Released Dispatch',
+          'Tech',
+          now,
+          now,
+          'released-reddit-feed',
+          'https://www.reddit.com/r/programming',
+          'r/programming',
+          'Dev',
+          now,
+          now,
+        );
+
+      seedDb
+        .prepare(
+          `INSERT INTO articles (
+            id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+          ) VALUES
+            (?, ?, ?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?),
+            (?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)`,
+        )
+        .run(
+          'released-article-1',
+          'released-feed-1',
+          'rel-guid-1',
+          'https://released.example.com/post-1',
+          'Released Schema Upgrade Story',
+          'Pre-upgrade summary',
+          '<p>Pre-upgrade body</p>',
+          now,
+          now,
+          now,
+          'released-reddit-article-1',
+          'released-reddit-feed',
+          't3_rel1',
+          'https://www.reddit.com/r/programming/comments/rel1/schema_upgrade_test/',
+          'Reddit Thread Backfill Check',
+          'Pre-upgrade thread summary',
+          '<p>Thread body</p>',
+          now,
+          now,
+          now,
+        );
+
+      seedDb
+        .prepare(
+          `INSERT INTO user_interactions (
+            id, article_id, interaction_type, timestamp, metadata
+          ) VALUES (?, ?, 'hide', ?, '{"auto":false}')`,
+        )
+        .run('released-interaction-1', 'released-reddit-article-1', now);
+
+      seedDb
+        .prepare(
+          `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+           VALUES ('poll_interval_mins', '30', ?)`,
+        )
+        .run(now);
+
+      const preUpgradeCols = (
+        seedDb.pragma('table_info(feeds)') as Array<{ name: string }>
+      ).map((col) => col.name);
+      expect(preUpgradeCols).not.toContain('auth_username');
+      expect(preUpgradeCols).not.toContain('auth_password');
+      expect(preUpgradeCols).not.toContain('cookie_header');
+      expect(preUpgradeCols).not.toContain('user_agent');
+    } finally {
+      seedDb.close();
+    }
+
+    try {
+      closeDb();
+      process.env.DATABASE_URL = v13DbPath;
+      initializeDatabase();
+      const upgradedDb = getDb();
+      const expectedUpgradedVersions = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 23, 156, 162, 172, 222,
+      ];
+
+      expect(
+        upgradedDb
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedUpgradedVersions);
+
+      const upgradedFeed = upgradedDb
+        .prepare(
+          `SELECT id, url, title, category, fetch_full_text, css_selector,
+                  auth_username, auth_password, cookie_header, user_agent
+           FROM feeds WHERE id = ?`,
+        )
+        .get('released-feed-1') as Record<string, unknown>;
+      expect(upgradedFeed).toEqual({
+        id: 'released-feed-1',
+        url: 'https://released.example.com/rss.xml',
+        title: 'Released Dispatch',
+        category: 'Tech',
+        fetch_full_text: 1,
+        css_selector: '.article-body',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+        user_agent: '',
+      });
+
+      expect(
+        upgradedDb
+          .prepare('SELECT id, read, saved FROM articles WHERE id = ?')
+          .get('released-article-1'),
+      ).toEqual({
+        id: 'released-article-1',
+        read: 1,
+        saved: 1,
+      });
+      expect(
+        upgradedDb
+          .prepare('SELECT comments_url FROM articles WHERE id = ?')
+          .get('released-reddit-article-1'),
+      ).toEqual({
+        comments_url:
+          'https://www.reddit.com/r/programming/comments/rel1/schema_upgrade_test/',
+      });
+      expect(
+        upgradedDb
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'poll_interval_mins'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('30');
+      expect(
+        upgradedDb
+          .prepare(
+            'SELECT COUNT(*) FROM article_search WHERE article_search MATCH ?',
+          )
+          .pluck()
+          .get('"Upgrade"'),
+      ).toBe(2);
+
+      // Verify upgraded table stores encrypted secrets and redacts masked responses
+      upgradedDb
+        .prepare(
+          `UPDATE feeds
+           SET auth_username = ?, auth_password = ?, cookie_header = ?, user_agent = ?
+           WHERE id = ?`,
+        )
+        .run(
+          'upgraded-reader',
+          protectFeedSecret('upgraded-secret-password'),
+          protectFeedSecret('sid=upgraded-cookie'),
+          'UpgradedAgent/1.0',
+          'released-feed-1',
+        );
+
+      const storedAfterWrite = upgradedDb
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('released-feed-1') as Record<string, string>;
+      expect(storedAfterWrite.auth_password.startsWith('v1:')).toBe(true);
+      expect(revealFeedSecret(storedAfterWrite.auth_password)).toBe(
+        'upgraded-secret-password',
+      );
+      expect(revealFeedSecret(storedAfterWrite.cookie_header)).toBe(
+        'sid=upgraded-cookie',
+      );
+      const { exportOpml } = await import('../opml');
+      expect(redactFeedSecrets(storedAfterWrite)).toEqual({
+        auth_username: 'upgraded-reader',
+        has_auth_password: true,
+        has_cookie_header: true,
+        user_agent: 'UpgradedAgent/1.0',
+      });
+
+      const exportedOpml = exportOpml();
+      expect(exportedOpml).toContain(
+        'xmlUrl="https://released.example.com/rss.xml"',
+      );
+      expect(exportedOpml).toContain('fmmUserAgent="UpgradedAgent/1.0"');
+      expect(exportedOpml).not.toContain('upgraded-reader');
+      expect(exportedOpml).not.toContain('upgraded-secret-password');
+      expect(exportedOpml).not.toContain('upgraded-cookie');
+      expect(exportedOpml).not.toContain('CURLOPT_COOKIE');
+
+      // Re-running initializeDatabase() on the already-upgraded v172 DB is idempotent and preserves encrypted values
+      closeDb();
+      initializeDatabase();
+      const reopenedDb = getDb();
+      expect(
+        reopenedDb
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedUpgradedVersions);
+      const reopenedSecretRow = reopenedDb
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('released-feed-1') as Record<string, string>;
+      expect(revealFeedSecret(reopenedSecretRow.auth_password)).toBe(
+        'upgraded-secret-password',
+      );
+      expect(revealFeedSecret(reopenedSecretRow.cookie_header)).toBe(
+        'sid=upgraded-cookie',
+      );
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
       rmSync(upgradeDir, { recursive: true, force: true });
     }
   });

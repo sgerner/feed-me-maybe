@@ -76,6 +76,8 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     expect(body).toContain('CSS selector');
     expect(body).toContain('Remove elements selector');
     expect(body).toContain('Add another feed after subscribing');
+    expect(body).toContain('Authentication &amp; headers');
+    expect(body).toContain('https://user:pass@host/feed.xml');
   });
 
   it('renders single-stream dormant preview warning, status badge, site link, and headlines', () => {

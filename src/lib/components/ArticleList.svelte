@@ -83,6 +83,7 @@
   import {
     applyTriageActionToArticle,
     executeArticleTriage,
+    sendArticleToExternalService,
     getCardTriageActions,
     shareArticleLink,
     type TriageAction,
@@ -1356,11 +1357,21 @@
     if (!canTriggerSingleKeyShortcut(e, { allowRepeat })) {
       return false;
     }
-    if (e.shiftKey) {
-      return false;
-    }
 
     syncFocusedIndexFromDom();
+
+    if (e.shiftKey) {
+      if (focusedIndex < 0 || !articles[focusedIndex]) {
+        return false;
+      }
+      const focusedArticle = articles[focusedIndex];
+      if (e.key === 'S' || e.key === 's') {
+        e.preventDefault();
+        void sendArticleToExternalService(focusedArticle);
+        return true;
+      }
+      return false;
+    }
 
     if (e.key === ' ') {
       const targetEl =
@@ -3367,7 +3378,8 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    data-article-overflow-menu
+                    class="absolute right-0 z-40 flex min-w-56 flex-col gap-1 overflow-y-auto overscroll-contain whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
                     'down'
                       ? 'top-full mt-1.5'
                       : 'bottom-full mb-1.5'}"
@@ -3465,6 +3477,33 @@
                         Open discussion
                       </a>
                     {/if}
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Send to external service: {article.title}"
+                      title="Send to external service (Shift+S)"
+                      onclick={(e) => {
+                        closeDisclosureMenu(e.currentTarget);
+                        void sendArticleToExternalService(article);
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><path d="M22 2 11 13" /><path
+                          d="m22 2-7 20-4-9-9-4Z"
+                        /></svg
+                      >
+                      Send to external service
+                    </button>
                     <button
                       type="button"
                       class="article-menu-item"

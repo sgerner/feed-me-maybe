@@ -2743,4 +2743,119 @@ describe('archive fetching safety and challenge detection', () => {
     expect(fallbackHit?.selectorMatched).toBe(false);
     expect(fallbackHit?.content).toContain('Fallback Readability paragraph');
   });
+  it('attaches Authorization and Cookie only to matching feedOrigin, bypasses proxy for credentialed requests, and strips credentials on cross-origin redirects', async () => {
+    const articleHtml = `<!doctype html>
+      <html>
+        <head><title>Subscriber Story</title></head>
+        <body>
+          <article>
+            <h1>Subscriber Story</h1>
+            <p>Subscriber exclusive paragraph one with detailed analysis and full prose for Readability extraction.</p>
+            <p>Subscriber exclusive paragraph two continuing the article so that extracted text passes validation cleanly.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const seenCalls: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        seenCalls.push({
+          url: target,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+
+        if (target === 'https://members.example.com/redirect-out') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn.external.example/story' },
+          });
+        }
+
+        return new Response(articleHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const memberAuthHeader = `Basic ${Buffer.from(['member', 'pass'].join(':')).toString('base64')}`;
+
+    // 1. Same-origin publisher request sends Authorization, Cookie, and User-Agent directly (skipping proxy)
+    const sameOrigin = await fetchPublisherArticle(
+      'https://members.example.com/posts/1',
+      'https://proxy.example.workers.dev',
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(sameOrigin?.content).toContain('Subscriber exclusive paragraph one');
+    expect(seenCalls[0]).toEqual({
+      url: 'https://members.example.com/posts/1',
+      authorization: memberAuthHeader,
+      cookie: 'tier=member',
+      userAgent: 'CustomExtractor/1.0',
+    });
+
+    // 2. Cross-origin initial URL strips Authorization and Cookie while preserving User-Agent (and can use proxy)
+    seenCalls.length = 0;
+    await fetchPublisherArticle(
+      'https://other-publisher.example.org/posts/1',
+      undefined,
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(seenCalls[0]).toEqual({
+      url: 'https://other-publisher.example.org/posts/1',
+      authorization: null,
+      cookie: null,
+      userAgent: 'CustomExtractor/1.0',
+    });
+
+    // 3. Cross-origin redirect from matching origin strips Authorization and Cookie on redirect hop
+    seenCalls.length = 0;
+    await fetchPublisherArticle(
+      'https://members.example.com/redirect-out',
+      undefined,
+      undefined,
+      {
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+    expect(seenCalls).toEqual([
+      {
+        url: 'https://members.example.com/redirect-out',
+        authorization: memberAuthHeader,
+        cookie: 'tier=member',
+        userAgent: 'CustomExtractor/1.0',
+      },
+      {
+        url: 'https://cdn.external.example/story',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomExtractor/1.0',
+      },
+    ]);
+  });
 });

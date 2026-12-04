@@ -4150,11 +4150,11 @@ describe('feed job queue', () => {
     expect(
       db
         .prepare(
-          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 222) ORDER BY version',
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 156, 222) ORDER BY version',
         )
         .pluck()
         .all(),
-    ).toEqual([14, 15, 16, 222]);
+    ).toEqual([14, 15, 16, 156, 222]);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

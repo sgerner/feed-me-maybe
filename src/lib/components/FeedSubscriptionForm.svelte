@@ -99,6 +99,16 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let showAuthOptions = $state(false);
+  let authUsername = $state('');
+  let authPassword = $state('');
+  let cookieHeader = $state('');
+  let userAgent = $state('');
+  let candidateFallbackAuth = $state<{
+    origin: string | null;
+    username: string;
+    password: string;
+  } | null>(null);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
   let removeSelector = $state('');
@@ -106,6 +116,7 @@
   let feedError = $state('');
   let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
+  let authInvalidField = $state<string | null>(null);
   let cssSelectorInvalid = $state(false);
   let removeSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
@@ -123,6 +134,21 @@
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let cancelButtonEl = $state<HTMLButtonElement | null>(null);
   let submitButtonEl = $state<HTMLButtonElement | null>(null);
+  let authUsernameInputEl = $state<HTMLInputElement | null>(null);
+  let authPasswordInputEl = $state<HTMLInputElement | null>(null);
+  let cookieHeaderInputEl = $state<HTMLInputElement | null>(null);
+  let userAgentInputEl = $state<HTMLInputElement | null>(null);
+
+  function getAuthFieldFocusTarget(
+    field: string | null,
+  ): HTMLInputElement | null {
+    if (field === 'auth_username') return authUsernameInputEl;
+    if (field === 'auth_password') return authPasswordInputEl;
+    if (field === 'cookie_header') return cookieHeaderInputEl;
+    if (field === 'user_agent') return userAgentInputEl;
+    return null;
+  }
+
   let unmounted = false;
   let activePreviewController: AbortController | null = null;
 
@@ -165,6 +191,14 @@
       (isMultiStream && selectedCount > 1),
   );
   const formDisabled = $derived(loading || disabled);
+  const hasConfiguredAuthOrHeaders = $derived(
+    Boolean(
+      authUsername.trim() ||
+      authPassword.length > 0 ||
+      cookieHeader.trim().length > 0 ||
+      userAgent.trim().length > 0,
+    ),
+  );
   const uniqueCategories = $derived(
     Array.from(
       new Set(
@@ -188,6 +222,44 @@
 
   function formDisabledHelper(isBusy: boolean, isDisabled: boolean): boolean {
     return isBusy || isDisabled;
+  }
+
+  function extractClientUrlCredentials(rawUrl: string): {
+    cleanUrl: string;
+    origin: string | null;
+    username: string;
+    password: string;
+  } {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
+      }
+      let username = '';
+      let password = '';
+      if (parsed.username) {
+        try {
+          username = decodeURIComponent(parsed.username);
+        } catch {
+          username = parsed.username;
+        }
+      }
+      if (parsed.password) {
+        try {
+          password = decodeURIComponent(parsed.password);
+        } catch {
+          password = parsed.password;
+        }
+      }
+      return {
+        cleanUrl: `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`,
+        origin: parsed.origin,
+        username,
+        password,
+      };
+    } catch {
+      return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
+    }
   }
 
   function setBusy(nextBusy: boolean) {
@@ -284,6 +356,7 @@
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
+    candidateFallbackAuth = null;
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
@@ -303,6 +376,13 @@
     }
     feedUrl = '';
     feedTitle = '';
+    authUsername = '';
+    authPassword = '';
+    cookieHeader = '';
+    userAgent = '';
+    showAuthOptions = false;
+    candidateFallbackAuth = null;
+    authInvalidField = null;
     fetchFullText = false;
     cssSelector = '';
     removeSelector = '';
@@ -360,14 +440,29 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    authInvalidField = null;
     cssSelectorInvalid = false;
     removeSelectorInvalid = false;
 
     try {
+      const previewRequestBody: Record<string, unknown> = { url: targetUrl };
+      if (authUsername.trim()) {
+        previewRequestBody.auth_username = authUsername.trim();
+      }
+      if (authPassword.length > 0) {
+        previewRequestBody.auth_password = authPassword;
+      }
+      if (cookieHeader.trim()) {
+        previewRequestBody.cookie_header = cookieHeader.trim();
+      }
+      if (userAgent.trim()) {
+        previewRequestBody.user_agent = userAgent.trim();
+      }
+
       const response = await fetchWithCsrf('/api/feeds/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl }),
+        body: JSON.stringify(previewRequestBody),
         signal: controller.signal,
         timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
@@ -387,11 +482,27 @@
       if (!response.ok) {
         if (unmounted) return;
         feedError = payload?.error || 'Failed to preview feed';
-        feedUrlInvalid =
-          payload?.field === 'url' || [400, 409, 422].includes(response.status);
+        if (
+          payload?.field === 'auth_username' ||
+          payload?.field === 'auth_password' ||
+          payload?.field === 'cookie_header' ||
+          payload?.field === 'user_agent'
+        ) {
+          authInvalidField = payload.field;
+          showAuthOptions = true;
+          feedUrlInvalid = false;
+        } else {
+          feedUrlInvalid =
+            payload?.field === 'url' ||
+            [400, 409, 422].includes(response.status);
+        }
         setBusy(false);
         await handoffFormFocus(
-          [() => urlInputEl, () => submitButtonEl],
+          [
+            () => getAuthFieldFocusTarget(authInvalidField),
+            () => urlInputEl,
+            () => submitButtonEl,
+          ],
           focusGuard,
         );
         return;
@@ -413,8 +524,17 @@
       }
 
       if (unmounted) return;
+      const extractedUrl = extractClientUrlCredentials(targetUrl);
       candidates = previewCandidates;
-      submittedSiteUrl = payload?.requestedUrl || targetUrl;
+      submittedSiteUrl = payload?.requestedUrl || extractedUrl.cleanUrl;
+      candidateFallbackAuth =
+        extractedUrl.username || extractedUrl.password
+          ? {
+              origin: extractedUrl.origin,
+              username: extractedUrl.username,
+              password: extractedUrl.password,
+            }
+          : null;
       selectedCandidateUrls = buildInitialSelectedUrls(previewCandidates);
       if (
         previewCandidates.length === 1 &&
@@ -493,6 +613,7 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    authInvalidField = null;
     cssSelectorInvalid = false;
     removeSelectorInvalid = false;
 
@@ -546,6 +667,36 @@
         };
       }
 
+      const effectiveUsername =
+        authUsername.trim() || (candidateFallbackAuth?.username ?? '');
+      const effectivePassword =
+        authPassword.length > 0
+          ? authPassword
+          : (candidateFallbackAuth?.password ?? '');
+      const trimmedCookie = cookieHeader.trim();
+      const trimmedUserAgent = userAgent.trim();
+      const hasSensitive =
+        effectiveUsername.length > 0 ||
+        effectivePassword.length > 0 ||
+        trimmedCookie.length > 0;
+
+      if (effectiveUsername) {
+        requestBody.auth_username = effectiveUsername;
+      }
+      if (effectivePassword.length > 0) {
+        requestBody.auth_password = effectivePassword;
+      }
+      if (trimmedCookie) {
+        requestBody.cookie_header = trimmedCookie;
+      }
+      if (trimmedUserAgent) {
+        requestBody.user_agent = trimmedUserAgent;
+      }
+      if (hasSensitive && (candidateFallbackAuth?.origin || submittedSiteUrl)) {
+        requestBody.origin_url =
+          candidateFallbackAuth?.origin || submittedSiteUrl;
+      }
+
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -571,11 +722,21 @@
       if (!response.ok) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
+          if (
+            payload?.field === 'auth_username' ||
+            payload?.field === 'auth_password' ||
+            payload?.field === 'cookie_header' ||
+            payload?.field === 'user_agent'
+          ) {
+            authInvalidField = payload.field;
+            showAuthOptions = true;
+          }
           cssSelectorInvalid = payload?.field === 'css_selector';
           removeSelectorInvalid = payload?.field === 'remove_selector';
           setBusy(false);
           await handoffFormFocus(
             [
+              () => getAuthFieldFocusTarget(authInvalidField),
               () => (cssSelectorInvalid ? cssSelectorInputEl : null),
               () => (removeSelectorInvalid ? removeSelectorInputEl : null),
               () =>
@@ -597,7 +758,7 @@
           normalizeDiscoveredToPreviewCandidate,
         );
         candidates = discoveredCandidates;
-        submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
+        submittedSiteUrl = submittedSiteUrl || targetUrls[0] || '';
         selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
         if (
           discoveredCandidates.length === 1 &&
@@ -663,6 +824,13 @@
         feedUrl = '';
         feedTitle = '';
         feedCategory = '';
+        authUsername = '';
+        authPassword = '';
+        cookieHeader = '';
+        userAgent = '';
+        showAuthOptions = false;
+        candidateFallbackAuth = null;
+        authInvalidField = null;
         fetchFullText = false;
         cssSelector = '';
         removeSelector = '';
@@ -1108,7 +1276,8 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        RSS, Atom, JSON Feed, website, or Reddit URLs work too.
+        RSS, Atom, JSON Feed, website, Reddit, or
+        <code>https://user:pass@host/feed.xml</code> URLs work too.
       </span>
     </label>
   {/if}
@@ -1279,6 +1448,182 @@
       Readability modes.
     </span>
   </label>
+  <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+    <button
+      type="button"
+      class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+      aria-expanded={showAuthOptions}
+      aria-controls="{idPrefix}-auth-options"
+      aria-disabled={formDisabled}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, formDisabled)) return;
+        showAuthOptions = !showAuthOptions;
+      }}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+    >
+      <span class="flex items-center gap-2">
+        <span>Authentication &amp; headers</span>
+        <span class="font-normal text-surface-300">(optional)</span>
+        {#if hasConfiguredAuthOrHeaders}
+          <span
+            class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+          >
+            Configured
+          </span>
+        {/if}
+      </span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 transition-transform {showAuthOptions
+          ? 'rotate-180'
+          : ''}"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+
+    {#if showAuthOptions}
+      <div
+        id="{idPrefix}-auth-options"
+        class="space-y-3 border-t border-white/10 px-3 py-3"
+      >
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              HTTP Username
+            </span>
+            <input
+              bind:this={authUsernameInputEl}
+              id="{idPrefix}-auth-username"
+              name="authUsername"
+              type="text"
+              maxlength={256}
+              bind:value={authUsername}
+              oninput={() => {
+                feedError = '';
+                authInvalidField = null;
+              }}
+              placeholder="Optional username"
+              autocomplete="off"
+              class="input glass-input w-full text-sm"
+              aria-invalid={authInvalidField === 'auth_username'
+                ? 'true'
+                : undefined}
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, formDisabled, {
+                  keys: ['Enter'],
+                })}
+            />
+          </label>
+
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              HTTP Password
+            </span>
+            <input
+              bind:this={authPasswordInputEl}
+              id="{idPrefix}-auth-password"
+              name="authPassword"
+              type="password"
+              maxlength={512}
+              bind:value={authPassword}
+              oninput={() => {
+                feedError = '';
+                authInvalidField = null;
+              }}
+              placeholder="Optional password"
+              autocomplete="new-password"
+              class="input glass-input w-full text-sm"
+              aria-invalid={authInvalidField === 'auth_password'
+                ? 'true'
+                : undefined}
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, formDisabled, {
+                  keys: ['Enter'],
+                })}
+            />
+          </label>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Cookie header
+          </span>
+          <input
+            bind:this={cookieHeaderInputEl}
+            id="{idPrefix}-cookie-header"
+            name="cookieHeader"
+            type="password"
+            maxlength={4096}
+            bind:value={cookieHeader}
+            oninput={() => {
+              feedError = '';
+              authInvalidField = null;
+            }}
+            placeholder="e.g. session=...; subscriber=1"
+            autocomplete="off"
+            class="input glass-input w-full text-sm"
+            aria-invalid={authInvalidField === 'cookie_header'
+              ? 'true'
+              : undefined}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+        </label>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Custom User-Agent
+          </span>
+          <input
+            bind:this={userAgentInputEl}
+            id="{idPrefix}-user-agent"
+            name="userAgent"
+            type="text"
+            maxlength={512}
+            bind:value={userAgent}
+            oninput={() => {
+              feedError = '';
+              authInvalidField = null;
+            }}
+            placeholder="Use default Feed Me Maybe User-Agent"
+            autocomplete="off"
+            class="input glass-input w-full text-sm"
+            aria-invalid={authInvalidField === 'user_agent'
+              ? 'true'
+              : undefined}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+        </label>
+
+        <p class="text-[11px] text-surface-300">
+          Passwords and cookies are encrypted at rest and never included in OPML
+          exports.
+        </p>
+      </div>
+    {/if}
+  </div>
+
   {#if allowAddAnother}
     <label
       class="flex cursor-pointer items-center gap-2.5 text-xs text-surface-200"
