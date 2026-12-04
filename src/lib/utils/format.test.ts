@@ -833,6 +833,20 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).toMatch(/\.prose-glass \[id\]\s*\{[^}]*scroll-margin-top:/s);
   });
 
+  it('styles bare mark and source badge mark elements with OKLCH theme tokens in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).toMatch(/--fmm-mark-bg:\s*color-mix\(\s*in oklch,/s);
+    expect(css).toMatch(/--fmm-mark-fg:\s*color-mix\(\s*in oklch,/s);
+    expect(css).toMatch(
+      /\nmark\s*\{[^}]*background-color:\s*var\(--fmm-mark-bg\)[^}]*padding:[^;}]+[^}]*color:\s*var\(--fmm-mark-fg\)/s,
+    );
+    expect(css).toMatch(
+      /\.article-source-badge mark\s*\{[^}]*background-color:\s*var\(--fmm-mark-badge-bg\)[^}]*color:\s*var\(--fmm-mark-badge-fg\)/s,
+    );
+    expect(css).not.toContain('rgb(255, 255, 0)');
+  });
+
   it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
 
@@ -1090,6 +1104,14 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(sanitized).toContain(
       '<pre tabindex="0"><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>',
     );
+
+    const renderedWithCopyButton = renderContent(
+      '<div class="code-wrapper"><button class="copy-btn">Copy snippet</button><pre><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre></div>',
+    );
+    expect(renderedWithCopyButton).toContain(
+      '<pre tabindex="0"><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre>',
+    );
+    expect(renderedWithCopyButton).not.toContain('Copy snippet');
   });
 });
 

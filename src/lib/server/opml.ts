@@ -56,6 +56,7 @@ type ExistingOpmlFeedRow = {
   css_selector: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
+  poll_suspended_reason: string | null;
   updated_at: number | null;
 };
 
@@ -838,6 +839,7 @@ export function importOpml(xml: string): OpmlImportSummary {
   const initialExistingFeeds = new Map<string, ExistingOpmlFeedRow>();
   const sawDisableTransition = new Set<string>();
   const netDisabledFeedIds = new Set<string>();
+  const lastExplicitEnabledByFeed = new Map<string, boolean>();
   const needsResumeReconcile = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
@@ -852,19 +854,21 @@ export function importOpml(xml: string): OpmlImportSummary {
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
         disabledStep: boolean;
+        explicitEnabled?: boolean;
         warning?: string | null;
       }
     | {
         status: 'unchanged';
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
+        explicitEnabled?: boolean;
         warning?: string | null;
       };
 
   const selectExistingFeed = db.prepare(
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
             category, enabled, use_proxy, fetch_full_text, css_selector,
-            open_mode, poll_interval_mins, updated_at
+            open_mode, poll_interval_mins, poll_suspended_reason, updated_at
      FROM feeds
      WHERE id = ?`,
   );
@@ -895,7 +899,15 @@ export function importOpml(xml: string): OpmlImportSummary {
                 db
                   .prepare('SELECT id FROM feeds WHERE url = ?')
                   .get(storedUrl) as { id: string } | undefined
-              )?.id ?? null);
+              )?.id ??
+              (
+                db
+                  .prepare(
+                    'SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1',
+                  )
+                  .get(storedUrl) as { id: string } | undefined
+              )?.id ??
+              null);
 
           const now = Date.now();
           if (existingId) {
@@ -1117,11 +1129,17 @@ export function importOpml(xml: string): OpmlImportSummary {
               values.push(nextPollIntervalMins);
             }
 
+            const explicitEnabled =
+              outline.fmmEnabled !== undefined
+                ? Boolean(nextEnabled)
+                : undefined;
+
             if (updates.length === 0) {
               return {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
+                explicitEnabled,
                 warning: selectorWarning,
               };
             }
@@ -1138,6 +1156,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
+                explicitEnabled,
                 warning: selectorWarning,
               };
             }
@@ -1147,6 +1166,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               feedId: existing.id,
               initialRow: existing,
               disabledStep,
+              explicitEnabled,
               warning: selectorWarning,
             };
           }
@@ -1252,6 +1272,12 @@ export function importOpml(xml: string): OpmlImportSummary {
           if (outcome.status === 'updated' && outcome.disabledStep) {
             sawDisableTransition.add(outcome.feedId);
           }
+          if (outcome.explicitEnabled !== undefined) {
+            lastExplicitEnabledByFeed.set(
+              outcome.feedId,
+              outcome.explicitEnabled,
+            );
+          }
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
@@ -1278,7 +1304,15 @@ export function importOpml(xml: string): OpmlImportSummary {
         ExistingOpmlFeedRow | undefined;
       if (!final) continue;
 
+      const wasEnabled = Boolean(initial.enabled);
+      const isEnabled = Boolean(final.enabled);
+      const netResumedSuspended =
+        Boolean(initial.poll_suspended_reason?.trim()) &&
+        isEnabled &&
+        lastExplicitEnabledByFeed.get(feedId) === true;
+
       const hasNetChange =
+        netResumedSuspended ||
         (final.title ?? '') !== (initial.title ?? '') ||
         (final.custom_title ? 1 : 0) !== (initial.custom_title ? 1 : 0) ||
         (final.description ?? '') !== (initial.description ?? '') ||
@@ -1304,8 +1338,6 @@ export function importOpml(xml: string): OpmlImportSummary {
         continue;
       }
 
-      const wasEnabled = Boolean(initial.enabled);
-      const isEnabled = Boolean(final.enabled);
       const netReEnabled = !wasEnabled && isEnabled;
       const netDisabledNow = wasEnabled && !isEnabled;
       const netUseProxyChanged =
@@ -1324,14 +1356,22 @@ export function importOpml(xml: string): OpmlImportSummary {
           netCssSelectorChanged ||
           netUseProxyChanged);
 
-      if (netUseProxyChanged || netReEnabled) {
+      if (netUseProxyChanged || netReEnabled || netResumedSuspended) {
         db.prepare(
           `UPDATE feeds
            SET error_count = 0,
                last_error = NULL,
-               last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END
+               poll_suspended_reason = NULL,
+               last_http_status = NULL,
+               last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+               updated_at = ?
            WHERE id = ?`,
-        ).run(feedId);
+        ).run(
+          final.updated_at !== initial.updated_at
+            ? final.updated_at
+            : reconcileNow,
+          feedId,
+        );
       }
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
@@ -1367,7 +1407,7 @@ export function importOpml(xml: string): OpmlImportSummary {
 
       if (netReEnabled) {
         needsResumeReconcile.add(feedId);
-      } else if (netUseProxyChanged && isEnabled) {
+      } else if ((netUseProxyChanged || netResumedSuspended) && isEnabled) {
         enqueueFeedFetch(feedId, {
           force: true,
           resetAttempts: true,

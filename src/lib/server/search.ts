@@ -1,10 +1,22 @@
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  buildPureHideOnOpenWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
+import {
+  effectiveScoreExpression,
+  rankingScoreExpression,
+} from '#lib/server/ranking.ts';
 import {
   EMPTY_SEARCH_QUERY_MESSAGE,
   extractStandaloneNegation,
+  hasPositiveSearchTerms,
   MAX_SEARCH_LENGTH,
   normalizeFtsSearchQuery,
+  parseDate,
   parseSearchQuery,
+  resolveSearchSort,
   SearchQueryError,
   type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
@@ -17,7 +29,9 @@ export {
   extractStandaloneNegation,
   MAX_SEARCH_LENGTH,
   normalizeFtsSearchQuery,
+  parseDate,
   parseSearchQuery,
+  resolveSearchSort,
   SearchQueryError,
   type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
@@ -45,6 +59,7 @@ export type SearchArticle = {
   saved: number;
   hidden: number;
   thumbsUp: number;
+  boosted: number;
   thumbsDown: number;
   rejected: number;
   readAt: number | null;
@@ -82,6 +97,7 @@ type SearchCursor = {
   rank?: number;
   timestamp: number;
   id: string;
+  snapshotAt?: number;
 };
 
 function encodeCursor(cursor: SearchCursor): string {
@@ -98,7 +114,10 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
       typeof cursor.id !== 'string' ||
       !cursor.id ||
       !Number.isFinite(cursor.timestamp) ||
-      (sort === 'relevance' && !Number.isFinite(cursor.rank))
+      (sort === 'relevance' &&
+        (!Number.isFinite(cursor.rank) ||
+          !Number.isFinite(cursor.snapshotAt))) ||
+      (cursor.snapshotAt !== undefined && !Number.isFinite(cursor.snapshotAt))
     ) {
       throw new Error('invalid');
     }
@@ -112,19 +131,24 @@ function dateExpression(): string {
   return 'COALESCE(a.published_at, a.fetched_at)';
 }
 
-type QueryParts = {
-  from: string;
-  where: string;
-  params: Array<string | number>;
-  hasPositiveFts: boolean;
-};
+function sortDateExpression(parsed: ParsedSearchQuery): string {
+  if (parsed.filters.read && !parsed.filters.unread) {
+    return readOrderExpression('a');
+  }
+  return dateExpression();
+}
 
-export type SearchFilterClauses = {
-  searchJoin: string;
-  whereParts: string[];
-  params: Array<string | number>;
-  hasPositiveFts: boolean;
-};
+// Column 0 is UNINDEXED article_id; columns 1..6 are title, author, summary,
+// content, feed_title, and category.
+const WEIGHTED_BM25_EXPRESSION =
+  'bm25(article_search, 0.0, 8.0, 2.0, 3.0, 1.5, 0.35, 0.25)';
+
+function hybridRelevanceExpression(alias = 'a'): string {
+  const rawLexical = `MAX(0.0, -(${WEIGHTED_BM25_EXPRESSION}))`;
+  const normalizedLexical = `((${rawLexical}) / ((${rawLexical}) + 1.5))`;
+  const boundedEffective = `MIN(100.0, MAX(0.0, ${effectiveScoreExpression(alias)}))`;
+  return `(60.0 * ${normalizedLexical} + 0.4 * ${boundedEffective})`;
+}
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
@@ -172,6 +196,96 @@ function articleUrlHostSql(): string {
 
 const ARTICLE_URL_HOST_SQL = articleUrlHostSql();
 
+function appendStructuredFilterPredicates(
+  conds: string[],
+  params: Array<string | number>,
+  filters: SearchFilters,
+): void {
+  if (filters.feed) {
+    conds.push(feedPredicateSql());
+    pushFeedPredicateParams(params, filters.feed);
+  }
+  if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
+    for (const feedVal of filters.excludeFeeds) {
+      conds.push(`NOT ${feedPredicateSql()}`);
+      pushFeedPredicateParams(params, feedVal);
+    }
+  }
+
+  if (filters.category) {
+    conds.push(categoryPredicateSql());
+    pushCategoryPredicateParams(params, filters.category);
+  }
+  if (filters.excludeCategories && filters.excludeCategories.length > 0) {
+    for (const catVal of filters.excludeCategories) {
+      conds.push(`NOT ${categoryPredicateSql()}`);
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+
+  if (filters.url && filters.url.length > 0) {
+    for (const urlVal of filters.url) {
+      conds.push("LOWER(a.url) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+  if (filters.excludeUrl && filters.excludeUrl.length > 0) {
+    for (const urlVal of filters.excludeUrl) {
+      conds.push("LOWER(a.url) NOT LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+
+  if (filters.domain && filters.domain.length > 0) {
+    for (const domVal of filters.domain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      conds.push(
+        `((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+  if (filters.excludeDomain && filters.excludeDomain.length > 0) {
+    for (const domVal of filters.excludeDomain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      conds.push(
+        `NOT ((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+
+  if (filters.before !== undefined) {
+    conds.push(`${dateExpression()} < ?`);
+    params.push(filters.before);
+  }
+  if (filters.after !== undefined) {
+    conds.push(`${dateExpression()} >= ?`);
+    params.push(filters.after);
+  }
+}
+
+type QueryParts = {
+  from: string;
+  where: string;
+  params: Array<string | number>;
+  hasPositiveFts: boolean;
+};
+
+export type SearchFilterClauses = {
+  searchJoin: string;
+  whereParts: string[];
+  params: Array<string | number>;
+  hasPositiveFts: boolean;
+};
+
+function resolveStandaloneNegation(parsed: ParsedSearchQuery): string | null {
+  if (parsed.standaloneNegation !== undefined) {
+    return parsed.standaloneNegation;
+  }
+  return parsed.text ? extractStandaloneNegation(parsed.text) : null;
+}
+
 export function appendSearchFilterClauses(
   parsed: ParsedSearchQuery,
   options: {
@@ -183,15 +297,10 @@ export function appendSearchFilterClauses(
   const { filters } = parsed;
   const params: Array<string | number> = [];
   const whereParts: string[] = [];
-  const standaloneNegation =
-    parsed.standaloneNegation !== undefined
-      ? parsed.standaloneNegation
-      : parsed.text
-        ? extractStandaloneNegation(parsed.text)
-        : null;
-  const hasPositiveFts = Boolean(parsed.text && !standaloneNegation);
+  const standaloneNegation = resolveStandaloneNegation(parsed);
+  const hasPositiveFts = hasPositiveSearchTerms(parsed);
   const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
+    ? 'JOIN article_search ON article_search.article_id = a.id'
     : '';
 
   if (hasPositiveFts) {
@@ -199,68 +308,11 @@ export function appendSearchFilterClauses(
     params.push(parsed.text);
   } else if (standaloneNegation) {
     whereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.article_id = a.id AND article_search MATCH ?)',
     );
     params.push(standaloneNegation);
   }
-  if (filters.feed) {
-    whereParts.push(feedPredicateSql());
-    pushFeedPredicateParams(params, filters.feed);
-  }
-  if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
-    for (const feedVal of filters.excludeFeeds) {
-      whereParts.push(`NOT ${feedPredicateSql()}`);
-      pushFeedPredicateParams(params, feedVal);
-    }
-  }
-  if (filters.category) {
-    whereParts.push(categoryPredicateSql());
-    pushCategoryPredicateParams(params, filters.category);
-  }
-  if (filters.excludeCategories && filters.excludeCategories.length > 0) {
-    for (const catVal of filters.excludeCategories) {
-      whereParts.push(`NOT ${categoryPredicateSql()}`);
-      pushCategoryPredicateParams(params, catVal);
-    }
-  }
-  if (filters.url && filters.url.length > 0) {
-    for (const urlVal of filters.url) {
-      whereParts.push("LOWER(a.url) LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
-    }
-  }
-  if (filters.excludeUrl && filters.excludeUrl.length > 0) {
-    for (const urlVal of filters.excludeUrl) {
-      whereParts.push("LOWER(a.url) NOT LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
-    }
-  }
-  if (filters.domain && filters.domain.length > 0) {
-    for (const domVal of filters.domain) {
-      const normalizedDom = domVal.trim().toLowerCase();
-      whereParts.push(
-        `((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
-      );
-      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
-    }
-  }
-  if (filters.excludeDomain && filters.excludeDomain.length > 0) {
-    for (const domVal of filters.excludeDomain) {
-      const normalizedDom = domVal.trim().toLowerCase();
-      whereParts.push(
-        `NOT ((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
-      );
-      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
-    }
-  }
-  if (filters.before !== undefined) {
-    whereParts.push(`${dateExpression()} < ?`);
-    params.push(filters.before);
-  }
-  if (filters.after !== undefined) {
-    whereParts.push(`${dateExpression()} >= ?`);
-    params.push(filters.after);
-  }
+  appendStructuredFilterPredicates(whereParts, params, filters);
   if (filters.unread) {
     if (includeUnreadArticleId && !filters.read) {
       whereParts.push('(a.read = 0 OR a.id = ?)');
@@ -271,6 +323,9 @@ export function appendSearchFilterClauses(
   }
   if (filters.read) whereParts.push('a.read = 1');
   if (filters.saved) whereParts.push('a.saved = 1');
+  if (filters.excludeHidden) {
+    whereParts.push('a.hidden = 0');
+  }
   if (constrainToVisibleStream) {
     if (
       !filters.feed &&
@@ -280,19 +335,23 @@ export function appendSearchFilterClauses(
     ) {
       whereParts.push('f.enabled = 1');
     }
-    // Hidden articles are discoverable through an explicit state filter, and
-    // saved bookmarks remain findable under is:saved even if previously hidden.
-    if (filters.excludeHidden) {
-      whereParts.push('a.hidden = 0');
-    } else if (!filters.hidden && !filters.rejected && !filters.saved) {
-      whereParts.push('a.hidden = 0');
+    // Hidden/rejected articles are discoverable through an explicit state filter,
+    // saved bookmarks remain findable under is:saved even if previously hidden,
+    // and read stories hidden solely via automatic hide_on_open remain searchable
+    // in default keyword and is:read queries.
+    if (!filters.hidden && !filters.rejected && !filters.saved) {
+      whereParts.push('a.rejected = 0', 'a.thumbs_down = 0');
+      if (!filters.excludeHidden) {
+        whereParts.push(
+          `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+        );
+      }
     }
-  } else if (filters.excludeHidden) {
-    whereParts.push('a.hidden = 0');
   }
   if (filters.hidden) whereParts.push('a.hidden = 1');
-  if (filters.rejected)
+  if (filters.rejected) {
     whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+  }
 
   return { searchJoin, whereParts, params, hasPositiveFts };
 }
@@ -330,7 +389,7 @@ function limitValue(limit: number | undefined): number {
 const BASE_ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
   a.categories, a.published_at, a.fetched_at, a.read, a.saved,
-  a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
+  a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.read_at, a.saved_at, a.hidden_at, a.rejected_at, a.state_version,
   a.heuristic_score, a.combined_score,
   f.title AS feed_title, f.url AS feed_url, f.category AS feed_category,
@@ -383,6 +442,7 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     saved: Number(row.saved),
     hidden: Number(row.hidden),
     thumbsUp: Number(row.thumbs_up),
+    boosted: Number(row.boosted || 0),
     thumbsDown: Number(row.thumbs_down),
     rejected: Number(row.rejected || row.thumbs_down),
     readAt: (row.read_at as number | null) ?? null,
@@ -411,55 +471,295 @@ export type SearchMatchCounts = {
   totalCount: number;
 };
 
-export function resolveSearchSort(
-  parsed: ParsedSearchQuery,
-  requestedSort?: SearchSort,
-): SearchSort {
-  if (
-    requestedSort !== undefined &&
-    requestedSort !== 'recent' &&
-    requestedSort !== 'relevance'
+export type BatchCountOptions = {
+  includeTotal?: boolean;
+  includeReadOnlyTotal?: boolean;
+};
+
+export type BuiltBatchCountQuery = {
+  sql: string;
+  params: Array<string | number>;
+};
+
+const MAX_QUERIES_PER_BATCH = 400;
+
+function isReadOnlyParsedQuery(parsed: ParsedSearchQuery): boolean {
+  return Boolean(parsed.filters.read && !parsed.filters.unread);
+}
+
+export function buildBatchCountQuery(
+  queries: ParsedSearchQuery[],
+  options: BatchCountOptions = {},
+): BuiltBatchCountQuery {
+  if (queries.length === 0) {
+    return { sql: 'SELECT 1 WHERE 0', params: [] };
+  }
+
+  const includeTotal = options.includeTotal ?? true;
+  const includeReadOnlyTotal = Boolean(options.includeReadOnlyTotal);
+  const needAnyTotal =
+    includeTotal ||
+    (includeReadOnlyTotal && queries.some((q) => isReadOnlyParsedQuery(q)));
+
+  const positiveFtsMap = new Map<string, string>();
+  const negatedFtsMap = new Map<string, string>();
+  const cteDefs: string[] = [];
+  const cteParams: Array<string | number> = [];
+
+  for (const parsed of queries) {
+    if (!parsed.text) continue;
+    const standaloneNegation = resolveStandaloneNegation(parsed);
+    if (standaloneNegation) {
+      if (!negatedFtsMap.has(standaloneNegation)) {
+        const cteName = `fts_neg_${negatedFtsMap.size}`;
+        negatedFtsMap.set(standaloneNegation, cteName);
+        cteDefs.push(
+          `${cteName}(article_id) AS MATERIALIZED (SELECT article_id FROM article_search WHERE article_search MATCH ?)`,
+        );
+        cteParams.push(standaloneNegation);
+      }
+    } else if (!positiveFtsMap.has(parsed.text)) {
+      const cteName = `fts_pos_${positiveFtsMap.size}`;
+      positiveFtsMap.set(parsed.text, cteName);
+      cteDefs.push(
+        `${cteName}(article_id) AS MATERIALIZED (SELECT article_id FROM article_search WHERE article_search MATCH ?)`,
+      );
+      cteParams.push(parsed.text);
+    }
+  }
+
+  const outerWhere: string[] = [];
+  const alwaysUnread = needAnyTotal
+    ? queries.every((q) => Boolean(q.filters.unread && !q.filters.read))
+    : true;
+  const alwaysVisible = queries.every(
+    (q) => !q.filters.hidden && !q.filters.rejected && !q.filters.saved,
+  );
+  const alwaysNotRejected = needAnyTotal
+    ? false
+    : queries.every((q) => !q.filters.rejected);
+  const alwaysEnabledFeed = queries.every(
+    (q) =>
+      !q.filters.feed &&
+      !q.filters.saved &&
+      !q.filters.hidden &&
+      !q.filters.rejected,
+  );
+
+  if (alwaysUnread) outerWhere.push('a.read = 0');
+  if (alwaysVisible) {
+    outerWhere.push(
+      alwaysUnread
+        ? 'a.hidden = 0'
+        : `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+    );
+  }
+  if (alwaysNotRejected) {
+    outerWhere.push('a.rejected = 0', 'a.thumbs_down = 0');
+  }
+  if (alwaysEnabledFeed) outerWhere.push('f.enabled = 1');
+
+  const withPrefix = cteDefs.length > 0 ? `WITH ${cteDefs.join(', ')}\n` : '';
+  const whereClause =
+    outerWhere.length > 0 ? `\nWHERE ${outerWhere.join(' AND ')}` : '';
+  const exprParams: Array<string | number> = [];
+
+  if (!needAnyTotal) {
+    const selectCols = queries.map((parsed, index) => {
+      const { filters } = parsed;
+      if (filters.read) {
+        return `0 AS u_${index}`;
+      }
+      const conds: string[] = [];
+      if (parsed.text) {
+        const standaloneNegation = resolveStandaloneNegation(parsed);
+        if (standaloneNegation) {
+          conds.push(
+            `a.id NOT IN (SELECT article_id FROM ${negatedFtsMap.get(standaloneNegation)!})`,
+          );
+        } else {
+          conds.push(
+            `a.id IN (SELECT article_id FROM ${positiveFtsMap.get(parsed.text)!})`,
+          );
+        }
+      }
+      appendStructuredFilterPredicates(conds, exprParams, filters);
+      if (!alwaysUnread) conds.push('a.read = 0');
+      if (filters.saved) conds.push('a.saved = 1');
+      if (!filters.feed && !filters.saved && !alwaysEnabledFeed) {
+        conds.push('f.enabled = 1');
+      }
+      if (filters.hidden) {
+        conds.push('a.hidden = 1');
+      } else if (
+        filters.excludeHidden ||
+        (!filters.rejected && !filters.saved && !alwaysVisible)
+      ) {
+        conds.push('a.hidden = 0');
+      }
+      if (filters.rejected) {
+        conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+      } else if (!alwaysNotRejected) {
+        conds.push('a.rejected = 0 AND a.thumbs_down = 0');
+      }
+
+      const sumExpr =
+        conds.length > 0
+          ? `CASE WHEN ${conds.join(' AND ')} THEN 1 ELSE 0 END`
+          : '1';
+      return `COALESCE(SUM(${sumExpr}), 0) AS u_${index}`;
+    });
+
+    return {
+      sql: `${withPrefix}SELECT ${selectCols.join(', ')}\nFROM articles a\nJOIN feeds f ON f.id = a.feed_id${whereClause}`,
+      params: [...cteParams, ...exprParams],
+    };
+  }
+
+  const innerFlags: string[] = [
+    'a.read AS read_flag',
+    'a.hidden AS hidden_flag',
+    'a.rejected AS rejected_flag',
+    'a.thumbs_down AS thumbs_down_flag',
+    'f.enabled AS feed_enabled',
+  ];
+  const innerMatchCols = queries.map((parsed, index) => {
+    const { filters } = parsed;
+    const conds: string[] = [];
+    if (parsed.text) {
+      const standaloneNegation = resolveStandaloneNegation(parsed);
+      if (standaloneNegation) {
+        conds.push(
+          `a.id NOT IN (SELECT article_id FROM ${negatedFtsMap.get(standaloneNegation)!})`,
+        );
+      } else {
+        conds.push(
+          `a.id IN (SELECT article_id FROM ${positiveFtsMap.get(parsed.text)!})`,
+        );
+      }
+    }
+    appendStructuredFilterPredicates(conds, exprParams, filters);
+    if (filters.unread && !alwaysUnread) conds.push('a.read = 0');
+    if (filters.read) conds.push('a.read = 1');
+    if (filters.saved) conds.push('a.saved = 1');
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !filters.hidden &&
+      !filters.rejected &&
+      !alwaysEnabledFeed
+    ) {
+      conds.push('f.enabled = 1');
+    }
+    if (filters.excludeHidden) {
+      conds.push('a.hidden = 0');
+    } else if (
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved &&
+      !alwaysVisible
+    ) {
+      conds.push(
+        alwaysUnread
+          ? 'a.hidden = 0'
+          : `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+      );
+    }
+    if (filters.hidden) conds.push('a.hidden = 1');
+    if (filters.rejected) conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+
+    const matchExpr =
+      conds.length > 0
+        ? `CASE WHEN ${conds.join(' AND ')} THEN 1 ELSE 0 END`
+        : '1';
+    return `${matchExpr} AS m_${index}`;
+  });
+
+  const outerSelectCols = queries.flatMap((parsed, index) => {
+    const { filters } = parsed;
+    const shouldEmitTotal =
+      includeTotal || (includeReadOnlyTotal && isReadOnlyParsedQuery(parsed));
+    const totalCol = shouldEmitTotal
+      ? `COALESCE(SUM(m_${index}), 0) AS t_${index}`
+      : `0 AS t_${index}`;
+    if (filters.read) {
+      return [totalCol, `0 AS u_${index}`];
+    }
+    const unreadExtra: string[] = [`m_${index} = 1`];
+    if (!filters.unread && !alwaysUnread) unreadExtra.push('read_flag = 0');
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !alwaysEnabledFeed &&
+      (filters.hidden || filters.rejected)
+    ) {
+      unreadExtra.push('feed_enabled = 1');
+    }
+    if (!filters.rejected && !alwaysNotRejected) {
+      unreadExtra.push('rejected_flag = 0 AND thumbs_down_flag = 0');
+    }
+    if (
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved &&
+      !filters.excludeHidden
+    ) {
+      unreadExtra.push('hidden_flag = 0');
+    }
+    const unreadCol = `COALESCE(SUM(CASE WHEN ${unreadExtra.join(' AND ')} THEN 1 ELSE 0 END), 0) AS u_${index}`;
+    return [totalCol, unreadCol];
+  });
+
+  return {
+    sql: `${withPrefix}SELECT ${outerSelectCols.join(', ')}\nFROM (\n  SELECT ${[...innerFlags, ...innerMatchCols].join(', ')}\n  FROM articles a\n  JOIN feeds f ON f.id = a.feed_id${whereClause}\n) matched`,
+    params: [...cteParams, ...exprParams],
+  };
+}
+
+export function countSearchMatchesBatch(
+  queries: ParsedSearchQuery[],
+  options: BatchCountOptions = {},
+): SearchMatchCounts[] {
+  if (queries.length === 0) return [];
+  const includeTotal = options.includeTotal ?? true;
+  const includeReadOnlyTotal = Boolean(options.includeReadOnlyTotal);
+  const db = getDb();
+  const results: SearchMatchCounts[] = [];
+
+  for (
+    let offset = 0;
+    offset < queries.length;
+    offset += MAX_QUERIES_PER_BATCH
   ) {
-    throw new SearchQueryError('sort must be recent or relevance');
+    const chunk = queries.slice(offset, offset + MAX_QUERIES_PER_BATCH);
+    const built = buildBatchCountQuery(chunk, {
+      includeTotal,
+      includeReadOnlyTotal,
+    });
+    const row = db.prepare(built.sql).get(...built.params) as
+      Record<string, number | null> | undefined;
+    for (let index = 0; index < chunk.length; index += 1) {
+      const wantTotal =
+        includeTotal ||
+        (includeReadOnlyTotal && isReadOnlyParsedQuery(chunk[index]));
+      results.push({
+        unreadCount: Number(row?.[`u_${index}`] ?? 0),
+        totalCount: wantTotal ? Number(row?.[`t_${index}`] ?? 0) : 0,
+      });
+    }
   }
-  const parts = buildQueryParts(parsed);
-  if (!parts.hasPositiveFts) {
-    return 'recent';
-  }
-  return requestedSort ?? 'relevance';
+
+  return results;
 }
 
 export function countSearchMatches(rawQuery: string): SearchMatchCounts {
   const parsed = parseSearchQuery(rawQuery);
-  const parts = buildQueryParts(parsed);
-  const unreadConditions: string[] = ['a.read = 0'];
-
-  if (!parsed.filters.feed) {
-    unreadConditions.push('f.enabled = 1');
-  }
-  if (!parsed.filters.hidden && !parsed.filters.rejected) {
-    unreadConditions.push('a.hidden = 0');
-  }
-  if (!parsed.filters.rejected) {
-    unreadConditions.push(
-      'COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0',
-    );
-  }
-
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-              COUNT(CASE WHEN ${unreadConditions.join(' AND ')} THEN 1 END) AS unread
-       ${parts.from}
-       WHERE ${parts.where}`,
-    )
-    .get(...parts.params) as { total: number; unread: number } | undefined;
-
-  return {
-    unreadCount: Number(row?.unread ?? 0),
-    totalCount: Number(row?.total ?? 0),
-  };
+  return (
+    countSearchMatchesBatch([parsed], { includeTotal: true })[0] ?? {
+      unreadCount: 0,
+      totalCount: 0,
+    }
+  );
 }
 
 export function searchArticles(
@@ -473,46 +773,35 @@ export function searchArticles(
   const rawQuery = options.query || '';
   const parsed = parseSearchQuery(rawQuery);
   const parts = buildQueryParts(parsed);
-  if (
-    options.sort !== undefined &&
-    options.sort !== 'recent' &&
-    options.sort !== 'relevance'
-  ) {
-    throw new SearchQueryError('sort must be recent or relevance');
-  }
-  const sort: SearchSort = parts.hasPositiveFts
-    ? options.sort || 'relevance'
-    : 'recent';
+  const sort = resolveSearchSort(parsed, options.sort);
   const limit = limitValue(options.limit);
-  const expression = dateExpression();
-  const cursorParts: string[] = [];
-  const cursorParams: Array<string | number> = [];
+  const expression = sortDateExpression(parsed);
+  const decodedCursor = options.cursor
+    ? decodeCursor(options.cursor, sort)
+    : null;
+  const snapshotAt = decodedCursor?.snapshotAt ?? Date.now();
 
-  if (options.cursor) {
-    const cursor = decodeCursor(options.cursor, sort);
-    if (sort === 'recent' || !parts.hasPositiveFts) {
-      cursorParts.push(
-        `(${expression} < ? OR (${expression} = ? AND a.id < ?))`,
-      );
-      cursorParams.push(cursor.timestamp, cursor.timestamp, cursor.id);
-    } else {
-      cursorParts.push(
-        `(bm25(article_search) > ? OR (bm25(article_search) = ? AND ${expression} < ?) OR (bm25(article_search) = ? AND ${expression} = ? AND a.id < ?))`,
-      );
-      cursorParams.push(
-        cursor.rank as number,
-        cursor.rank as number,
-        cursor.timestamp,
-        cursor.rank as number,
-        cursor.timestamp,
-        cursor.id,
-      );
-    }
-  }
-
-  const cursorWhere = cursorParts.length
-    ? ` AND ${cursorParts.join(' AND ')}`
+  const recentCursorWhere = decodedCursor
+    ? ` AND (${expression} < ? OR (${expression} = ? AND a.id < ?))`
     : '';
+  const recentCursorParams = decodedCursor
+    ? [decodedCursor.timestamp, decodedCursor.timestamp, decodedCursor.id]
+    : [];
+
+  const relevanceCursorWhere = decodedCursor
+    ? 'WHERE (relevance < ? OR (relevance = ? AND effective_date < ?) OR (relevance = ? AND effective_date = ? AND id < ?))'
+    : '';
+  const relevanceCursorParams = decodedCursor
+    ? [
+        decodedCursor.rank as number,
+        decodedCursor.rank as number,
+        decodedCursor.timestamp,
+        decodedCursor.rank as number,
+        decodedCursor.timestamp,
+        decodedCursor.id,
+      ]
+    : [];
+
   const db = getDb();
   const totalRow = options.cursor
     ? null
@@ -522,17 +811,25 @@ export function searchArticles(
 
   // Defer highlight() and snippet() evaluation until after LIMIT so FTS5 only
   // formats the paginated page rather than every matched row entering ORDER BY.
-  const rows = parts.hasPositiveFts
-    ? (db
+  let rows: Record<string, unknown>[];
+  if (parts.hasPositiveFts) {
+    if (sort === 'relevance') {
+      const scoreExpr = hybridRelevanceExpression('a');
+      rows = db
         .prepare(
-          `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
+          `WITH scored AS MATERIALIZED (
+             SELECT article_search.rowid AS search_rowid,
                     a.id,
-                    bm25(article_search) AS relevance,
+                    ${scoreExpr} AS relevance,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
-             ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, a.id DESC
+             WHERE ${parts.where}
+           ),
+           matched AS (
+             SELECT search_rowid, id, relevance, effective_date
+             FROM scored
+             ${relevanceCursorWhere}
+             ORDER BY relevance DESC, effective_date DESC, id DESC
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
@@ -542,48 +839,122 @@ export function searchArticles(
                   snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
                   highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
                   highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
-                  m.relevance AS relevance
+                  m.relevance AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
-           JOIN article_search ON article_search.rowid = m.article_rowid
+           JOIN article_search ON article_search.rowid = m.search_rowid
            WHERE article_search MATCH ?
-           ORDER BY ${sort === 'relevance' ? 'm.relevance ASC, ' : ''}m.effective_date DESC, a.id DESC`,
+           ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
         )
         .all(
           ...parts.params,
-          ...cursorParams,
+          ...relevanceCursorParams,
           limit + 1,
           parsed.text,
-        ) as Record<string, unknown>[])
-    : (db
+        ) as Record<string, unknown>[];
+    } else {
+      rows = db
         .prepare(
           `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
+             SELECT article_search.rowid AS search_rowid,
                     a.id,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
+             WHERE ${parts.where}${recentCursorWhere}
              ORDER BY effective_date DESC, a.id DESC
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
-                  NULL AS title_highlight,
-                  NULL AS author_highlight,
-                  NULL AS summary_highlight,
-                  NULL AS content_highlight,
-                  NULL AS feed_title_highlight,
-                  NULL AS category_highlight,
-                  ${sort === 'relevance' ? '0.0' : 'NULL'} AS relevance
+                  highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
+                  highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
+                  snippet(article_search, 3, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS summary_highlight,
+                  snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
+                  highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
+                  highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
+                  NULL AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
-           JOIN articles a ON a.rowid = m.article_rowid
+           JOIN articles a ON a.id = m.id
            JOIN feeds f ON f.id = a.feed_id
+           JOIN article_search ON article_search.rowid = m.search_rowid
+           WHERE article_search MATCH ?
            ORDER BY m.effective_date DESC, a.id DESC`,
         )
-        .all(...parts.params, ...cursorParams, limit + 1) as Record<
-        string,
-        unknown
-      >[]);
+        .all(
+          ...parts.params,
+          ...recentCursorParams,
+          limit + 1,
+          parsed.text,
+        ) as Record<string, unknown>[];
+    }
+  } else if (sort === 'relevance') {
+    const scoreExpr = rankingScoreExpression('a', snapshotAt);
+    rows = db
+      .prepare(
+        `WITH scored AS MATERIALIZED (
+           SELECT a.id,
+                  ${scoreExpr} AS relevance,
+                  ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where}
+         ),
+         matched AS (
+           SELECT id, relevance, effective_date
+           FROM scored
+           ${relevanceCursorWhere}
+           ORDER BY relevance DESC, effective_date DESC, id DESC
+           LIMIT ?
+         )
+         SELECT ${BASE_ARTICLE_COLUMNS},
+                NULL AS title_highlight,
+                NULL AS author_highlight,
+                NULL AS summary_highlight,
+                NULL AS content_highlight,
+                NULL AS feed_title_highlight,
+                NULL AS category_highlight,
+                m.relevance AS relevance,
+                m.effective_date AS effective_date
+         FROM matched m
+         JOIN articles a ON a.id = m.id
+         JOIN feeds f ON f.id = a.feed_id
+         ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
+      )
+      .all(...parts.params, ...relevanceCursorParams, limit + 1) as Record<
+      string,
+      unknown
+    >[];
+  } else {
+    rows = db
+      .prepare(
+        `WITH matched AS (
+           SELECT a.id,
+                  ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where}${recentCursorWhere}
+           ORDER BY effective_date DESC, a.id DESC
+           LIMIT ?
+         )
+         SELECT ${BASE_ARTICLE_COLUMNS},
+                NULL AS title_highlight,
+                NULL AS author_highlight,
+                NULL AS summary_highlight,
+                NULL AS content_highlight,
+                NULL AS feed_title_highlight,
+                NULL AS category_highlight,
+                NULL AS relevance,
+                m.effective_date AS effective_date
+         FROM matched m
+         JOIN articles a ON a.id = m.id
+         JOIN feeds f ON f.id = a.feed_id
+         ORDER BY m.effective_date DESC, a.id DESC`,
+      )
+      .all(...parts.params, ...recentCursorParams, limit + 1) as Record<
+      string,
+      unknown
+    >[];
+  }
 
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
@@ -595,8 +966,11 @@ export function searchArticles(
       ? encodeCursor({
           sort,
           rank: sort === 'relevance' ? Number(last.relevance ?? 0) : undefined,
-          timestamp: Number(last.published_at ?? last.fetched_at ?? 0),
+          timestamp: Number(
+            last.effective_date ?? last.published_at ?? last.fetched_at ?? 0,
+          ),
           id: String(last.id),
+          snapshotAt: sort === 'relevance' ? snapshotAt : undefined,
         })
       : null;
 
@@ -613,43 +987,49 @@ export function searchArticles(
 
 export function findSearchNeighbors(
   articleId: string,
-  options: { query?: string; sort?: string | null } = {},
+  options: {
+    query?: string;
+    sort?: string | null;
+    db?: Database.Database;
+  } = {},
 ): { previous: string | null; next: string | null } {
   try {
     const rawQuery = options.query || '';
     const parsed = parseSearchQuery(rawQuery);
     const parts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
-        ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
-      return { previous: null, next: null };
-    }
+    const sort = resolveSearchSort(
+      parsed,
+      rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined,
+    );
 
-    const expression = dateExpression();
-    const db = getDb();
-    const row = parts.hasPositiveFts
+    const expression = sortDateExpression(parsed);
+    const db = options.db ?? getDb();
+    const scoreExpr =
+      sort === 'relevance'
+        ? parts.hasPositiveFts
+          ? hybridRelevanceExpression('a')
+          : rankingScoreExpression('a', Date.now())
+        : null;
+    const orderClause =
+      sort === 'relevance'
+        ? 'relevance DESC, effective_date DESC, id DESC'
+        : 'effective_date DESC, id DESC';
+
+    const row = scoreExpr
       ? (db
           .prepare(
-            `WITH matched AS (
+            `WITH matched AS MATERIALIZED (
                SELECT a.id,
-                      bm25(article_search) AS relevance,
+                      ${scoreExpr} AS relevance,
                       ${expression} AS effective_date
                ${parts.from}
                WHERE ${parts.where}
              ),
              ordered AS (
                SELECT id,
-                      LAG(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS previous_id,
-                      LEAD(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS next_id
+                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
+                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
                FROM matched
              )
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,
@@ -666,8 +1046,8 @@ export function findSearchNeighbors(
              ),
              ordered AS (
                SELECT id,
-                      LAG(id) OVER (ORDER BY effective_date DESC, id DESC) AS previous_id,
-                      LEAD(id) OVER (ORDER BY effective_date DESC, id DESC) AS next_id
+                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
+                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
                FROM matched
              )
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,

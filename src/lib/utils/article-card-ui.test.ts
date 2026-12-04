@@ -387,6 +387,90 @@ describe('article-card-ui utilities', () => {
           isBoostReview: true,
         }),
       ).toBeNull();
+
+      expect(canSwipeCardLeft({ canHide: false })).toBe(false);
+      expect(clampCardSwipeOffset(-90, { canHide: false })).toBe(0);
+      expect(clampCardSwipeOffset(100, { canHide: false })).toBe(80);
+      expect(
+        resolveCardSwipeAction({
+          dx: -160,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: true,
+          canDislike: false,
+        }),
+      ).toBe('hide');
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -80,
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          canHide: true,
+          canDislike: false,
+        })?.label,
+      ).toBe('Hide');
+    });
+
+    it('resolves unhide/restore actions and Restore indicator on right swipes of hidden or rejected cards while disabling left swipes', () => {
+      expect(
+        resolveCardSwipeAction({
+          dx: SWIPE_ACTION_THRESHOLD + 1,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+        }),
+      ).toBe('unhide');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: SWIPE_ACTION_THRESHOLD + 1,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+          isRejectedCard: true,
+        }),
+      ).toBe('restore');
+
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_ACTION_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          isHiddenCard: true,
+        }),
+      ).toBeNull();
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: SWIPE_ACTION_THRESHOLD,
+          isHiddenCard: true,
+        }),
+      ).toEqual({
+        direction: 'right',
+        label: 'Restore',
+        background: 'var(--color-success-500)',
+        willUnsave: false,
+        opacity: 0.8,
+      });
+
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -80,
+          isHiddenCard: true,
+        }),
+      ).toBeNull();
     });
   });
 });

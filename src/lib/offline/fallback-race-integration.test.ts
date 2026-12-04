@@ -1,0 +1,1786 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import * as devalue from 'devalue';
+import { parseHTML } from 'linkedom';
+import { compile, compileModule, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+
+const harness = vi.hoisted(() => {
+  const stores = new Map<string, Map<string, unknown>>();
+  const meta = new Map<string, string | number>();
+  const routes: Array<{
+    match: (ctx: { request: Request; url: URL }) => boolean;
+    handler: unknown;
+    method?: string;
+  }> = [];
+  const swListeners = new Map<string, Array<(event: unknown) => void>>();
+  let failOutboxReads = false;
+  let failClearStores = false;
+  let delayGetAllArticles: (() => Promise<void>) | null = null;
+
+  for (const name of ['articles', 'digests', 'outbox']) {
+    stores.set(name, new Map());
+  }
+
+  const keyFor = (_store: string, record: unknown) => {
+    const value = record as { key?: string; id?: string };
+    return value.key ?? value.id ?? '';
+  };
+
+  const navMocks = {
+    goto: vi.fn(async () => undefined),
+    invalidate: vi.fn(async () => undefined),
+    refreshAll: vi.fn(async () => undefined),
+  };
+
+  const toastMocks = {
+    toasts: [] as Array<{ id: string; message: string; type: string }>,
+    addToast: vi.fn((message: string, type = 'info') => {
+      const id = `toast-${toastMocks.toasts.length + 1}`;
+      toastMocks.toasts.push({ id, message, type });
+      return id;
+    }),
+    getToasts: vi.fn(() => toastMocks.toasts),
+    removeToast: vi.fn((id: string) => {
+      toastMocks.toasts = toastMocks.toasts.filter((item) => item.id !== id);
+    }),
+    pauseToast: vi.fn(),
+    resumeToast: vi.fn(),
+  };
+
+  const selfGlobal = Object.assign(globalThis, {
+    __WB_MANIFEST: [],
+    location: new URL('https://reader.example.com/saved'),
+    clients: {
+      matchAll: vi.fn(async () => []),
+    },
+    addEventListener: vi.fn(
+      (type: string, listener: (event: unknown) => void) => {
+        const group = swListeners.get(type) ?? [];
+        group.push(listener);
+        swListeners.set(type, group);
+      },
+    ),
+  });
+  Object.defineProperty(globalThis, 'self', {
+    value: selfGlobal,
+    configurable: true,
+    writable: true,
+  });
+
+  return {
+    stores,
+    meta,
+    routes,
+    swListeners,
+    navMocks,
+    toastMocks,
+    setFailOutboxReads(value: boolean) {
+      failOutboxReads = value;
+    },
+    setFailClearStores(value: boolean) {
+      failClearStores = value;
+    },
+    setDelayGetAllArticles(fn: (() => Promise<void>) | null) {
+      delayGetAllArticles = fn;
+    },
+    reset() {
+      for (const records of stores.values()) records.clear();
+      meta.clear();
+      failOutboxReads = false;
+      failClearStores = false;
+      delayGetAllArticles = null;
+      navMocks.goto.mockClear();
+      navMocks.invalidate.mockClear();
+      navMocks.refreshAll.mockClear();
+      toastMocks.toasts = [];
+      toastMocks.addToast.mockClear();
+      toastMocks.getToasts.mockClear();
+      toastMocks.removeToast.mockClear();
+    },
+    dbMock: {
+      normalizeOfflineScope: (scope: string) => scope.trim(),
+      scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+      async getAllRecords(name: string) {
+        if (name === 'outbox' && failOutboxReads) {
+          throw new Error('IndexedDB outbox read failed');
+        }
+        if (name === 'articles' && delayGetAllArticles) {
+          await delayGetAllArticles();
+        }
+        return [...(stores.get(name)?.values() ?? [])];
+      },
+      async getMetaValue(key: string) {
+        return meta.get(key);
+      },
+      async putMetaValue(key: string, value: string | number) {
+        meta.set(key, value);
+      },
+      async clearOfflineStores() {
+        if (failClearStores) {
+          throw new Error('IndexedDB clear transaction aborted');
+        }
+        for (const records of stores.values()) records.clear();
+        meta.clear();
+      },
+      async putRecords(name: string, records: unknown[]) {
+        const store = stores.get(name)!;
+        for (const record of records) store.set(keyFor(name, record), record);
+      },
+      async replaceRecords(
+        name: string,
+        records: unknown[],
+        removed: string[],
+      ) {
+        const store = stores.get(name)!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) store.set(keyFor(name, record), record);
+      },
+      async settleOutboxReplay(updated: unknown[], removedIds: string[]) {
+        const store = stores.get('outbox')!;
+        for (const id of removedIds) store.delete(id);
+        for (const record of updated)
+          store.set(keyFor('outbox', record), record);
+      },
+    },
+  };
+});
+
+vi.mock('./db', () => harness.dbMock);
+vi.mock('$app/navigation', () => harness.navMocks);
+vi.mock('#lib/stores/toast.svelte.ts', () => harness.toastMocks);
+vi.mock('@vite-pwa/workbox-swkit/core', () => ({
+  clientsClaim: vi.fn(),
+  setCacheNameDetails: vi.fn(),
+}));
+vi.mock('@vite-pwa/workbox-swkit/cacheable-response', () => ({
+  CacheableResponsePlugin: class {},
+}));
+vi.mock('@vite-pwa/workbox-swkit/expiration', () => ({
+  ExpirationPlugin: class {},
+}));
+vi.mock('@vite-pwa/workbox-swkit/precaching', () => ({
+  cleanupOutdatedCaches: vi.fn(),
+  getCacheKeyForURL: vi.fn(() => null),
+  matchPrecache: vi.fn(async () => new Response('offline shell')),
+  precacheAndRoute: vi.fn(),
+}));
+vi.mock('@vite-pwa/workbox-swkit/strategies', () => ({
+  CacheFirst: class {
+    options: Record<string, unknown>;
+    constructor(options: Record<string, unknown>) {
+      this.options = options;
+    }
+  },
+}));
+vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
+  registerRoute: vi.fn(
+    (
+      match: (ctx: { request: Request; url: URL }) => boolean,
+      handler: unknown,
+      method?: string,
+    ) => {
+      harness.routes.push({ match, handler, method });
+    },
+  ),
+}));
+
+import * as categoryModule from '#lib/category.ts';
+import * as articleCardModule from '#lib/client/article-card.ts';
+import * as authModule from '#lib/client/auth.ts';
+import * as csrfModule from '#lib/client/csrf.ts';
+import * as liveArticlesModule from '#lib/client/live-articles.ts';
+import * as triageModule from '#lib/client/triage.ts';
+import * as feedsModule from '#lib/feeds.ts';
+import * as offlineIndexModule from '#lib/offline/index.ts';
+import * as offlineTypesModule from '#lib/offline/types.ts';
+import * as readerQueueModule from '#lib/reader-queue.ts';
+import * as searchQueryModule from '#lib/search-query.ts';
+import * as articleCardUiModule from '#lib/utils/article-card-ui.ts';
+import * as articleLinksModule from '#lib/utils/article-links.ts';
+import * as disclosureMenuModule from '#lib/utils/disclosure-menu.ts';
+import * as focusModule from '#lib/utils/focus.ts';
+import * as formatModule from '#lib/utils/format.ts';
+import * as keyboardShortcutsModule from '#lib/utils/keyboard-shortcuts.ts';
+import * as sidebarStateModule from '#lib/utils/sidebar-state.ts';
+import * as toggleButtonModule from '#lib/utils/toggle-button.ts';
+
+type BuildOfflineSvelteKitDataResponse = (
+  url: URL,
+  options?: {
+    scope?: string;
+    layoutSummary?: offlineTypesModule.CachedLayoutFeedSummary | null;
+  },
+) => Response | null;
+
+const swModulePath: string = '../../sw';
+const { buildOfflineSvelteKitDataResponse } = (await import(swModulePath)) as {
+  buildOfflineSvelteKitDataResponse: BuildOfflineSvelteKitDataResponse;
+};
+
+declare global {
+  var __fallbackRaceBridge: Record<string, unknown> | undefined;
+}
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>();
+
+  get length(): number {
+    return this.map.size;
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null;
+  }
+
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
+
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+}
+
+function createDomEnvironment() {
+  const dom = parseHTML(
+    '<!doctype html><html><head></head><body><main><div id="app"></div></main></body></html>',
+  );
+  let activeEl: Element | null = dom.document.body;
+
+  const nodeProto = dom.Node.prototype;
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const getterCache = new Map<object, (() => Node | null) | null>();
+    const resolveSubclassGetter = (
+      proto: object | null,
+    ): (() => Node | null) | null => {
+      let current = proto;
+      while (current && current !== nodeProto) {
+        const desc = Object.getOwnPropertyDescriptor(current, prop);
+        if (desc?.get) return desc.get;
+        current = Object.getPrototypeOf(current);
+      }
+      return null;
+    };
+
+    Object.defineProperty(nodeProto, prop, {
+      get(this: Node) {
+        const proto = Object.getPrototypeOf(this) as object | null;
+        if (!proto) return null;
+        let getter = getterCache.get(proto);
+        if (getter === undefined) {
+          getter = resolveSubclassGetter(proto);
+          getterCache.set(proto, getter);
+        }
+        return getter ? getter.call(this) : null;
+      },
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(dom.document, 'activeElement', {
+    get() {
+      return activeEl;
+    },
+    configurable: true,
+  });
+
+  const setActiveElement = (element: Element | null) => {
+    activeEl = element;
+  };
+
+  dom.HTMLElement.prototype.focus = function (this: HTMLElement) {
+    if (!this.isConnected || this.hasAttribute('disabled')) return;
+    setActiveElement(this);
+  };
+  dom.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (activeEl === this) setActiveElement(dom.document.body);
+  };
+
+  const eventTargetProto = Object.getPrototypeOf(dom.Node.prototype) as {
+    addEventListener: typeof EventTarget.prototype.addEventListener;
+    removeEventListener: typeof EventTarget.prototype.removeEventListener;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const boundListeners = new WeakMap<
+    object,
+    Map<string, WeakMap<EventListener, EventListener>>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byType = boundListeners.get(this);
+    if (!byType) {
+      byType = new Map();
+      boundListeners.set(this, byType);
+    }
+    let byFn = byType.get(type);
+    if (!byFn) {
+      byFn = new WeakMap();
+      byType.set(type, byFn);
+    }
+    let bound = byFn.get(listener);
+    if (!bound) {
+      bound = listener.bind(this);
+      byFn.set(listener, bound);
+    }
+    return origAdd.call(this, type, bound, options);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origRemove.call(this, type, listener, options);
+    }
+    const bound =
+      boundListeners.get(this)?.get(type)?.get(listener) ?? listener;
+    return origRemove.call(this, type, bound, options);
+  };
+
+  if (
+    typeof (dom.Element.prototype as unknown as { animate?: unknown })
+      .animate !== 'function'
+  ) {
+    (dom.Element.prototype as unknown as { animate: unknown }).animate = () => {
+      const anim = {
+        onfinish: null as null | (() => void),
+        cancel() {},
+        finish() {
+          anim.onfinish?.();
+        },
+      };
+      queueMicrotask(() => anim.onfinish?.());
+      return anim;
+    };
+  }
+
+  return dom;
+}
+
+const repoRoot = process.cwd();
+let tempDir = '';
+let svelteClient: typeof import('svelte');
+let appStateClient: {
+  page: {
+    data: Record<string, unknown>;
+    url: URL;
+  };
+  setPageState: (next: {
+    data?: Record<string, unknown>;
+    url?: string | URL;
+  }) => void;
+};
+let SavedHostComponent: Parameters<typeof import('svelte').mount>[0];
+let InboxHostComponent: Parameters<typeof import('svelte').mount>[0];
+let HomeHostComponent: Parameters<typeof import('svelte').mount>[0];
+
+type HostHandle<T> = {
+  setData: (next: T) => void;
+};
+
+describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integration', () => {
+  let dom: ReturnType<typeof parseHTML>;
+  let localStorageMock: MemoryStorage;
+  let sessionStorageMock: MemoryStorage;
+  let navigatorMock: {
+    onLine: boolean;
+    serviceWorker: {
+      controller: { postMessage: ReturnType<typeof vi.fn> };
+      addEventListener: ReturnType<typeof vi.fn>;
+      removeEventListener: ReturnType<typeof vi.fn>;
+      ready: Promise<unknown>;
+    };
+  };
+  let swMessages: Array<{ type?: string; scope?: string; data: unknown }>;
+  const mounted: Array<Record<string, unknown>> = [];
+
+  function installDomGlobals() {
+    localStorageMock = new MemoryStorage();
+    sessionStorageMock = new MemoryStorage();
+    swMessages = [];
+    navigatorMock = {
+      onLine: true,
+      serviceWorker: {
+        controller: {
+          postMessage: vi.fn((data: unknown) => {
+            swMessages.push({
+              type: (data as { type?: string })?.type,
+              scope: (data as { scope?: string })?.scope,
+              data,
+            });
+          }),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        ready: Promise.resolve({
+          active: { postMessage: vi.fn() },
+        }),
+      },
+    };
+
+    class StubIntersectionObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+
+    class StubMediaElement {}
+
+    Object.defineProperties(dom.window, {
+      location: {
+        value: new URL('https://reader.example.com/saved'),
+        configurable: true,
+        writable: true,
+      },
+      localStorage: {
+        value: localStorageMock,
+        configurable: true,
+        writable: true,
+      },
+      sessionStorage: {
+        value: sessionStorageMock,
+        configurable: true,
+        writable: true,
+      },
+      navigator: {
+        value: navigatorMock,
+        configurable: true,
+        writable: true,
+      },
+      matchMedia: {
+        value: () => ({
+          matches: false,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
+        configurable: true,
+        writable: true,
+      },
+      requestAnimationFrame: {
+        value: (cb: FrameRequestCallback) =>
+          setTimeout(() => cb(Date.now()), 0),
+        configurable: true,
+        writable: true,
+      },
+      cancelAnimationFrame: {
+        value: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+        configurable: true,
+        writable: true,
+      },
+    });
+
+    Object.defineProperty(dom.document, 'visibilityState', {
+      value: 'visible',
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(dom.document, 'cookie', {
+      value: 'feed-me-maybe-csrf=csrf-token-v1',
+      configurable: true,
+      writable: true,
+    });
+
+    const globalsToStub: Record<string, unknown> = {
+      window: dom.window,
+      document: dom.document,
+      navigator: navigatorMock,
+      localStorage: localStorageMock,
+      sessionStorage: sessionStorageMock,
+      IntersectionObserver: StubIntersectionObserver,
+      HTMLElement: dom.HTMLElement,
+      HTMLButtonElement: dom.HTMLButtonElement ?? dom.HTMLElement,
+      HTMLHeadingElement: dom.HTMLHeadingElement ?? dom.HTMLElement,
+      HTMLInputElement: dom.HTMLInputElement ?? dom.HTMLElement,
+      HTMLDetailsElement: dom.HTMLElement,
+      HTMLMediaElement: StubMediaElement,
+      Element: dom.Element,
+      Node: dom.Node,
+      Text: dom.Text,
+      Comment: dom.Comment,
+      DocumentFragment: dom.DocumentFragment,
+      Event: dom.Event,
+      CustomEvent: dom.CustomEvent,
+      KeyboardEvent: dom.KeyboardEvent ?? dom.Event,
+      MouseEvent: dom.MouseEvent ?? dom.Event,
+      MutationObserver: dom.MutationObserver,
+      requestAnimationFrame: dom.window.requestAnimationFrame,
+      cancelAnimationFrame: dom.window.cancelAnimationFrame,
+    };
+
+    for (const [key, value] of Object.entries(globalsToStub)) {
+      vi.stubGlobal(key, value);
+    }
+
+    const origDispatch = dom.window.dispatchEvent.bind(dom.window);
+    vi.stubGlobal('dispatchEvent', origDispatch);
+  }
+
+  beforeAll(async () => {
+    dom = createDomEnvironment();
+    installDomGlobals();
+
+    globalThis.__fallbackRaceBridge = {
+      navigation: harness.navMocks,
+      toast: harness.toastMocks,
+      feeds: { ...feedsModule, syncFeeds: vi.fn(async () => true) },
+      category: categoryModule,
+      articleCard: articleCardModule,
+      auth: authModule,
+      csrf: csrfModule,
+      liveArticles: liveArticlesModule,
+      triage: triageModule,
+      offlineIndex: offlineIndexModule,
+      offlineTypes: offlineTypesModule,
+      readerQueue: readerQueueModule,
+      searchQuery: searchQueryModule,
+      articleCardUi: articleCardUiModule,
+      articleLinks: articleLinksModule,
+      disclosureMenu: disclosureMenuModule,
+      focus: focusModule,
+      format: formatModule,
+      keyboardShortcuts: keyboardShortcutsModule,
+      sidebarState: sidebarStateModule,
+      toggleButton: toggleButtonModule,
+    };
+
+    const svelteUrls = {
+      client: pathToFileURL(
+        path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
+      ).href,
+      internalClient: pathToFileURL(
+        path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
+      ).href,
+      initOps: pathToFileURL(
+        path.join(
+          repoRoot,
+          'node_modules/svelte/src/internal/init-operations.js',
+        ),
+      ).href,
+      disclose: pathToFileURL(
+        path.join(
+          repoRoot,
+          'node_modules/svelte/src/internal/disclose-version.js',
+        ),
+      ).href,
+      reactivity: pathToFileURL(
+        path.join(
+          repoRoot,
+          'node_modules/svelte/src/reactivity/index-client.js',
+        ),
+      ).href,
+    };
+
+    svelteClient = (await import(svelteUrls.client)) as typeof import('svelte');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fallback-race-int-'));
+
+    const rewriteSvelteRuntimeImports = (code: string) =>
+      code
+        .replace(
+          /from\s+['"]svelte\/internal\/init-operations['"]/g,
+          `from ${JSON.stringify(svelteUrls.initOps)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/init-operations['"]/g,
+          `import ${JSON.stringify(svelteUrls.initOps)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
+          `import ${JSON.stringify(svelteUrls.disclose)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/internal\/client['"]/g,
+          `from ${JSON.stringify(svelteUrls.internalClient)}`,
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteUrls.client)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/reactivity['"]/g,
+          `from ${JSON.stringify(svelteUrls.reactivity)}`,
+        );
+
+    // Compile reactive $app/state client module using Svelte 5 runes
+    const appStateCompiled = compileModule(
+      `
+      let currentData = $state({
+        sessionId: 'live-session',
+        userId: 'admin',
+        feeds: [],
+        totalFeeds: 1,
+        pausedFeeds: 0,
+        feedCategories: ['Tech', 'News'],
+      });
+      let currentUrl = $state(new URL('https://reader.example.com/saved'));
+
+      export const page = {
+        get data() {
+          return currentData;
+        },
+        get url() {
+          return currentUrl;
+        },
+      };
+
+      export function setPageState(next) {
+        if (next.data !== undefined) currentData = next.data;
+        if (next.url !== undefined) {
+          currentUrl = next.url instanceof URL ? next.url : new URL(String(next.url));
+        }
+      }
+      `,
+      { filename: 'app-state.svelte.js', generate: 'client' },
+    );
+    const appStatePath = path.join(tempDir, 'app-state.mjs');
+    fs.writeFileSync(
+      appStatePath,
+      rewriteSvelteRuntimeImports(appStateCompiled.js.code),
+      'utf8',
+    );
+    const appStateUrl = pathToFileURL(appStatePath).href;
+    appStateClient = (await import(appStateUrl)) as typeof appStateClient;
+
+    const writeBridgeModule = (fileName: string, bridgeKey: string) => {
+      const modObj = globalThis.__fallbackRaceBridge![bridgeKey] as Record<
+        string,
+        unknown
+      >;
+      const lines = Object.keys(modObj).map((key) =>
+        typeof modObj[key] === 'function'
+          ? `export const ${key} = (...args) => globalThis.__fallbackRaceBridge[${JSON.stringify(bridgeKey)}][${JSON.stringify(key)}](...args);`
+          : `export const ${key} = globalThis.__fallbackRaceBridge[${JSON.stringify(bridgeKey)}][${JSON.stringify(key)}];`,
+      );
+      const target = path.join(tempDir, fileName);
+      fs.writeFileSync(target, lines.join('\n'), 'utf8');
+      return pathToFileURL(target).href;
+    };
+
+    const transitionsPath = path.join(tempDir, 'transitions.mjs');
+    fs.writeFileSync(
+      transitionsPath,
+      'export const fade = () => ({ duration: 0 });\nexport const fly = () => ({ duration: 0 });\n',
+      'utf8',
+    );
+
+    const moduleMap: Record<string, string> = {
+      'svelte/transition': pathToFileURL(transitionsPath).href,
+      '$app/state': appStateUrl,
+      '$app/navigation': writeBridgeModule('navigation.mjs', 'navigation'),
+      '#lib/stores/toast.svelte.ts': writeBridgeModule('toast.mjs', 'toast'),
+      '#lib/feeds.ts': writeBridgeModule('feeds.mjs', 'feeds'),
+      '#lib/category.ts': writeBridgeModule('category.mjs', 'category'),
+      '#lib/client/article-card.ts': writeBridgeModule(
+        'article-card.mjs',
+        'articleCard',
+      ),
+      '#lib/client/auth.ts': writeBridgeModule('auth.mjs', 'auth'),
+      '#lib/client/csrf.ts': writeBridgeModule('csrf.mjs', 'csrf'),
+      '#lib/client/live-articles.ts': writeBridgeModule(
+        'live-articles.mjs',
+        'liveArticles',
+      ),
+      '#lib/client/triage.ts': writeBridgeModule('triage.mjs', 'triage'),
+      '#lib/offline/index.ts': writeBridgeModule(
+        'offline-index.mjs',
+        'offlineIndex',
+      ),
+      '#lib/offline/types.ts': writeBridgeModule(
+        'offline-types.mjs',
+        'offlineTypes',
+      ),
+      '#lib/reader-queue.ts': writeBridgeModule(
+        'reader-queue.mjs',
+        'readerQueue',
+      ),
+      '#lib/search-query.ts': writeBridgeModule(
+        'search-query.mjs',
+        'searchQuery',
+      ),
+      '#lib/utils/article-card-ui.ts': writeBridgeModule(
+        'article-card-ui.mjs',
+        'articleCardUi',
+      ),
+      '#lib/utils/article-links.ts': writeBridgeModule(
+        'article-links.mjs',
+        'articleLinks',
+      ),
+      '#lib/utils/disclosure-menu.ts': writeBridgeModule(
+        'disclosure-menu.mjs',
+        'disclosureMenu',
+      ),
+      '#lib/utils/focus.ts': writeBridgeModule('focus.mjs', 'focus'),
+      '#lib/utils/format.ts': writeBridgeModule('format.mjs', 'format'),
+      '#lib/utils/keyboard-shortcuts.ts': writeBridgeModule(
+        'keyboard-shortcuts.mjs',
+        'keyboardShortcuts',
+      ),
+      '#lib/utils/sidebar-state.ts': writeBridgeModule(
+        'sidebar-state.mjs',
+        'sidebarState',
+      ),
+      '#lib/utils/toggle-button.ts': writeBridgeModule(
+        'toggle-button.mjs',
+        'toggleButton',
+      ),
+    };
+
+    const compileSvelteComponent = async (
+      relPath: string,
+      outName: string,
+    ): Promise<string> => {
+      const absPath = path.join(repoRoot, relPath);
+      const raw = fs.readFileSync(absPath, 'utf8');
+      const pre = await preprocess(raw, vitePreprocess(), {
+        filename: absPath,
+      });
+      const compiled = compile(pre.code, {
+        filename: absPath,
+        generate: 'client',
+      });
+      let code = rewriteSvelteRuntimeImports(compiled.js.code);
+      for (const [specifier, resolvedUrl] of Object.entries(moduleMap)) {
+        const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        code = code.replace(
+          new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
+          `from ${JSON.stringify(resolvedUrl)}`,
+        );
+      }
+      const outPath = path.join(tempDir, outName);
+      fs.writeFileSync(outPath, code, 'utf8');
+      return pathToFileURL(outPath).href;
+    };
+
+    moduleMap['#lib/components/StreamHeader.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/StreamHeader.svelte',
+        'StreamHeader.mjs',
+      );
+    moduleMap['#lib/components/FeedToolbar.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/FeedToolbar.svelte',
+        'FeedToolbar.mjs',
+      );
+    moduleMap['#lib/components/PullToRefresh.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/PullToRefresh.svelte',
+        'PullToRefresh.mjs',
+      );
+    moduleMap['#lib/components/ToggleButton.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/ToggleButton.svelte',
+        'ToggleButton.mjs',
+      );
+    moduleMap['#lib/components/PaginationControl.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/PaginationControl.svelte',
+        'PaginationControl.mjs',
+      );
+    moduleMap['#lib/components/ArticleList.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/ArticleList.svelte',
+        'ArticleList.mjs',
+      );
+
+    const savedPageUrl = await compileSvelteComponent(
+      'src/routes/saved/+page.svelte',
+      'SavedPage.mjs',
+    );
+    const inboxPageUrl = await compileSvelteComponent(
+      'src/routes/inbox/+page.svelte',
+      'InboxPage.mjs',
+    );
+    const homePageUrl = await compileSvelteComponent(
+      'src/routes/+page.svelte',
+      'HomePage.mjs',
+    );
+
+    const compileHost = async (targetUrl: string, outName: string) => {
+      const hostSource = `
+        <script>
+          import TargetPage from ${JSON.stringify(targetUrl)};
+          let { initialData } = $props();
+          let currentData = $state(initialData);
+          export function setData(next) {
+            currentData = next;
+          }
+        </script>
+        <TargetPage data={currentData} />
+      `;
+      const compiled = compile(hostSource, {
+        filename: outName,
+        generate: 'client',
+      });
+      const outPath = path.join(tempDir, outName);
+      fs.writeFileSync(
+        outPath,
+        rewriteSvelteRuntimeImports(compiled.js.code),
+        'utf8',
+      );
+      const imported = (await import(pathToFileURL(outPath).href)) as {
+        default: Parameters<typeof import('svelte').mount>[0];
+      };
+      return imported.default;
+    };
+
+    SavedHostComponent = await compileHost(savedPageUrl, 'SavedHost.mjs');
+    InboxHostComponent = await compileHost(inboxPageUrl, 'InboxHost.mjs');
+    HomeHostComponent = await compileHost(homePageUrl, 'HomeHost.mjs');
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    delete globalThis.__fallbackRaceBridge;
+  });
+
+  beforeEach(() => {
+    harness.reset();
+    installDomGlobals();
+    const root = dom.document.getElementById('app');
+    if (root) root.innerHTML = '';
+    appStateClient.setPageState({
+      data: {
+        sessionId: 'live-session',
+        userId: 'admin',
+        feeds: [
+          {
+            id: 'feed-tech',
+            title: 'Tech Feed',
+            category: 'Tech',
+            unread_count: 2,
+          },
+          {
+            id: 'feed-news',
+            title: 'News Feed',
+            category: 'News',
+            unread_count: 1,
+          },
+        ],
+        totalFeeds: 2,
+        pausedFeeds: 0,
+        feedCategories: ['News', 'Tech'],
+      },
+      url: 'https://reader.example.com/saved',
+    });
+    svelteClient.flushSync();
+  });
+
+  afterEach(async () => {
+    for (const instance of mounted.splice(0)) {
+      await svelteClient.unmount(instance);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  async function settleUi(): Promise<void> {
+    svelteClient.flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    svelteClient.flushSync();
+  }
+
+  async function decodeSyntheticFallback(url: string, scope = 'admin') {
+    const layoutSummary =
+      await offlineIndexModule.getCachedLayoutFeedSummary(scope);
+    const response = buildOfflineSvelteKitDataResponse(new URL(url), {
+      scope,
+      layoutSummary,
+    });
+    expect(response).not.toBeNull();
+    const json = (await response!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    const layoutData =
+      json.nodes[0]?.type === 'data' && json.nodes[0].data
+        ? (devalue.unflatten(json.nodes[0].data) as Record<string, unknown>)
+        : null;
+    const pageData =
+      json.nodes[1]?.type === 'data' && json.nodes[1].data
+        ? (devalue.unflatten(json.nodes[1].data) as Record<string, unknown>)
+        : null;
+    return { layoutData, pageData };
+  }
+
+  function renderedArticleIds(): string[] {
+    return Array.from(
+      dom.document.querySelectorAll<HTMLElement>('[data-article-id]'),
+    )
+      .map((node) => node.getAttribute('data-article-id') || '')
+      .filter(Boolean);
+  }
+
+  it('keeps the live /saved snapshot and protected offline bookmarks (including 401 auth-blocked saves) when an older synthetic fallback response settles after live hydration', async () => {
+    await offlineIndexModule.cacheArticles('admin', [
+      {
+        id: 'protected-bookmark-1',
+        url: 'https://example.com/protected-bookmark-1',
+        title: 'Protected Offline Bookmark',
+        feed_id: 'feed-tech',
+        feed_title: 'Tech Feed',
+        saved: false,
+        published_at: 1_700_000_009_000,
+      },
+      {
+        id: 'auth-blocked-bookmark-2',
+        url: 'https://example.com/auth-blocked-bookmark-2',
+        title: 'Auth Blocked Bookmark',
+        feed_id: 'feed-news',
+        feed_title: 'News Feed',
+        saved: false,
+        published_at: 1_700_000_009_200,
+      },
+    ]);
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'protected-bookmark-1',
+      type: 'save',
+      queuedAt: 1_700_000_009_500,
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'auth-blocked-bookmark-2',
+      type: 'save',
+      queuedAt: 1_700_000_009_600,
+      blockedStatus: 401,
+      lastError: 'Session expired',
+    });
+
+    const target = dom.document.getElementById('app')!;
+    const initialLiveSaved = {
+      articles: [
+        {
+          id: 'server-saved-1',
+          url: 'https://example.com/server-saved-1',
+          title: 'Server Saved Story',
+          feed_id: 'feed-tech',
+          feed_title: 'Tech Feed',
+          saved: true,
+          published_at: 1_700_000_008_000,
+        },
+      ],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      snapshotAt: 1_700_000_010_000,
+    };
+
+    const host = svelteClient.mount(SavedHostComponent, {
+      target,
+      props: { initialData: initialLiveSaved },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(host);
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining([
+        'protected-bookmark-1',
+        'auth-blocked-bookmark-2',
+        'server-saved-1',
+      ]),
+    );
+    expect(dom.document.body.textContent).toContain('3 saved articles');
+
+    // Now an older synthetic fallback response from the service worker settles late
+    const staleFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=11',
+    );
+    expect(staleFallback.pageData).toMatchObject({
+      offlineFallback: true,
+      snapshotAt: 0,
+      articles: [],
+    });
+
+    appStateClient.setPageState({
+      data: staleFallback.layoutData!,
+      url: 'https://reader.example.com/saved',
+    });
+    host.setData(staleFallback.pageData!);
+    await settleUi();
+
+    // Live snapshot AND both protected bookmarks must remain rendered with accurate count
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining([
+        'protected-bookmark-1',
+        'auth-blocked-bookmark-2',
+        'server-saved-1',
+      ]),
+    );
+    expect(dom.document.body.textContent).toContain('3 saved articles');
+
+    const cachedSaved =
+      await offlineIndexModule.getCachedSavedArticles('admin');
+    expect(cachedSaved.map((item) => item.id)).toEqual(
+      expect.arrayContaining([
+        'protected-bookmark-1',
+        'auth-blocked-bookmark-2',
+        'server-saved-1',
+      ]),
+    );
+  });
+
+  it('retains recovered IndexedDB entries across stale synthetic fallback responses on /saved, /inbox, and / while still honoring offline category transitions and cancelling slow fallback reads on live arrival', async () => {
+    const target = dom.document.getElementById('app')!;
+
+    // 1. Mount /saved in page-only synthetic fallback (x-sveltekit-invalidated=01) while navigator.onLine === true and layoutData is live, then hydrate IndexedDB live via cacheOfflineSnapshot + protected bookmark
+    navigatorMock.onLine = true;
+    const initialFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=01',
+    );
+    expect(initialFallback.layoutData).toBeNull();
+    appStateClient.setPageState({
+      data: {
+        sessionId: 'live-session',
+        userId: 'admin',
+        feeds: [
+          {
+            id: 'feed-tech',
+            title: 'Tech Feed',
+            category: 'Tech',
+            unread_count: 2,
+          },
+          {
+            id: 'feed-news',
+            title: 'News Feed',
+            category: 'News',
+            unread_count: 1,
+          },
+        ],
+        totalFeeds: 2,
+        pausedFeeds: 0,
+        feedCategories: ['News', 'Tech'],
+      },
+      url: 'https://reader.example.com/saved',
+    });
+
+    const savedHost = svelteClient.mount(SavedHostComponent, {
+      target,
+      props: { initialData: initialFallback.pageData! },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(savedHost);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual([]);
+
+    // Live IndexedDB hydration arrives (e.g. background snapshot + protected save)
+    await offlineIndexModule.cacheOfflineSnapshot('admin', {
+      snapshotAt: 1_700_000_020_000,
+      articles: [
+        {
+          id: 'hydrated-tech-unread',
+          url: 'https://example.com/tech-unread',
+          title: 'Hydrated Tech Unread',
+          feed_id: 'feed-tech',
+          feed_category: 'Tech',
+          read: false,
+          saved: false,
+          offline_rank_score: 20,
+        },
+        {
+          id: 'hydrated-news-unread',
+          url: 'https://example.com/news-unread',
+          title: 'Hydrated News Unread',
+          feed_id: 'feed-news',
+          feed_category: 'News',
+          read: false,
+          saved: false,
+          offline_rank_score: 15,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'hydrated-saved-1',
+          url: 'https://example.com/hydrated-saved-1',
+          title: 'Hydrated Saved Story',
+          feed_id: 'feed-tech',
+          saved: true,
+        },
+      ],
+    });
+    await offlineIndexModule.cacheArticles('admin', [
+      {
+        id: 'protected-offline-save',
+        url: 'https://example.com/protected-offline-save',
+        title: 'Protected Offline Save',
+        feed_id: 'feed-news',
+        saved: false,
+      },
+    ]);
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'protected-offline-save',
+      type: 'save',
+      queuedAt: 1_700_000_021_000,
+    });
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining(['hydrated-saved-1', 'protected-offline-save']),
+    );
+    expect(dom.document.body.textContent).toContain('2 saved articles');
+
+    // Older synthetic fallback response settles late with a fresh empty array
+    const lateSavedFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=11',
+    );
+    savedHost.setData(lateSavedFallback.pageData!);
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining(['hydrated-saved-1', 'protected-offline-save']),
+    );
+    expect(dom.document.body.textContent).toContain('2 saved articles');
+
+    await svelteClient.unmount(savedHost);
+    mounted.pop();
+    target.innerHTML = '';
+
+    // 2. /inbox: retains recovered Tech entries when stale same-view fallback settles, and updates when user switches category to News
+    const techInboxFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=11',
+    );
+    appStateClient.setPageState({
+      data: techInboxFallback.layoutData!,
+      url: 'https://reader.example.com/inbox?category=Tech',
+    });
+    const inboxHost = svelteClient.mount(InboxHostComponent, {
+      target,
+      props: { initialData: techInboxFallback.pageData! },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(inboxHost);
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(['hydrated-tech-unread']);
+    expect(dom.document.body.textContent).toContain('1 unread story.');
+
+    // Same-view stale fallback arrives on /inbox?category=Tech -> must keep recovered entry
+    const staleTechFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=11',
+    );
+    inboxHost.setData(staleTechFallback.pageData!);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(['hydrated-tech-unread']);
+
+    // Intentional offline category transition (/inbox?category=News) -> hydrates News shelf
+    navigatorMock.onLine = false;
+    const newsInboxFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/inbox/__data.json?category=News&x-sveltekit-invalidated=11',
+    );
+    appStateClient.setPageState({
+      data: newsInboxFallback.layoutData!,
+      url: 'https://reader.example.com/inbox?category=News',
+    });
+    inboxHost.setData(newsInboxFallback.pageData!);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(['hydrated-news-unread']);
+
+    // Out-of-order synthetic fallback from the earlier Tech category settles late while viewing News -> must be ignored!
+    const outOfOrderTechFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=01',
+    );
+    inboxHost.setData(outOfOrderTechFallback.pageData!);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(['hydrated-news-unread']);
+
+    await svelteClient.unmount(inboxHost);
+    mounted.pop();
+    target.innerHTML = '';
+
+    // 3. Home (/): slow IndexedDB fallback read started before a live snapshot arrives must not overwrite the live snapshot
+    let releaseIdbRead!: () => void;
+    harness.setDelayGetAllArticles(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseIdbRead = resolve;
+        }),
+    );
+
+    const homeFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+    );
+    appStateClient.setPageState({
+      data: homeFallback.layoutData!,
+      url: 'https://reader.example.com/',
+    });
+    const homeHost = svelteClient.mount(HomeHostComponent, {
+      target,
+      props: { initialData: homeFallback.pageData! },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(homeHost);
+    svelteClient.flushSync();
+
+    // Live response arrives BEFORE slow IndexedDB fallback read finishes
+    navigatorMock.onLine = true;
+    appStateClient.setPageState({
+      data: {
+        sessionId: 'live-session',
+        userId: 'admin',
+        feeds: [],
+        totalFeeds: 2,
+        pausedFeeds: 0,
+        feedCategories: ['News', 'Tech'],
+      },
+      url: 'https://reader.example.com/',
+    });
+    homeHost.setData({
+      category: '',
+      sort: 'ranked',
+      articles: [
+        {
+          id: 'fresh-live-home-1',
+          url: 'https://example.com/fresh-live-home-1',
+          title: 'Fresh Live Home Story',
+        },
+      ],
+      initialHasMore: false,
+      page: 1,
+      snapshotAt: 1_700_000_099_000,
+    });
+    svelteClient.flushSync();
+
+    // Now let the slow fallback IndexedDB read settle AND deliver a late synthetic fallback
+    harness.setDelayGetAllArticles(null);
+    releaseIdbRead();
+    await settleUi();
+
+    const lateHomeFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+    );
+    homeHost.setData(lateHomeFallback.pageData!);
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(['fresh-live-home-1']);
+  });
+
+  it('enforces #149/#146 strict FIFO auth-blocked barrier on reconnect, recovers after re-authentication and CSRF rotation, and preserves recovered/live /saved bookmarks against late synthetic fallbacks', async () => {
+    await offlineIndexModule.cacheArticles('admin', [
+      {
+        id: 'fifo-1-save',
+        url: 'https://example.com/fifo-1-save',
+        title: 'First Queued Bookmark',
+        feed_id: 'feed-tech',
+        saved: false,
+      },
+      {
+        id: 'fifo-25-save',
+        url: 'https://example.com/fifo-25-save',
+        title: 'Bookmark Behind 401 Barrier',
+        feed_id: 'feed-news',
+        saved: false,
+      },
+    ]);
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'fifo-1-save',
+      type: 'save',
+      queuedAt: 1_000,
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'fifo-2-read',
+      type: 'read',
+      queuedAt: 2_000,
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'fifo-25-save',
+      type: 'save',
+      queuedAt: 2_500,
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'fifo-3-like',
+      type: 'thumbs_up',
+      queuedAt: 3_000,
+    });
+
+    // Mount /saved in synthetic fallback before reconnect so we verify protected bookmark retention across 403 CSRF rotation, 401 barrier, reauth drain, and post-reconnect stale fallback
+    const target = dom.document.getElementById('app')!;
+    const reconnectSavedFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=01',
+    );
+    const savedHost = svelteClient.mount(SavedHostComponent, {
+      target,
+      props: { initialData: reconnectSavedFallback.pageData! },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(savedHost);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining(['fifo-1-save', 'fifo-25-save']),
+    );
+
+    let authValid = false;
+    let rotateCsrfOnFirstSave = true;
+    const seenCsrfTokensOnSave: Array<string | null> = [];
+    const interactionOrder: string[] = [];
+    let offlineSnapshotFetches = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/api/offline/articles')) {
+        offlineSnapshotFetches += 1;
+        return Response.json({
+          snapshotAt: 1_700_000_300_000,
+          articles: [
+            {
+              id: 'reconnected-unread-1',
+              url: 'https://example.com/reconnected-unread-1',
+              title: 'Reconnected Unread Story',
+              read: false,
+            },
+          ],
+          savedArticles: [
+            {
+              id: 'fifo-1-save',
+              url: 'https://example.com/fifo-1-save',
+              title: 'First Queued Bookmark',
+              saved: true,
+            },
+            {
+              id: 'fifo-25-save',
+              url: 'https://example.com/fifo-25-save',
+              title: 'Bookmark Behind 401 Barrier',
+              saved: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/interactions') {
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          type: string;
+        };
+        if (body.articleId === 'fifo-1-save') {
+          seenCsrfTokensOnSave.push(headers.get('x-csrf-token'));
+          if (rotateCsrfOnFirstSave) {
+            rotateCsrfOnFirstSave = false;
+            dom.document.cookie = 'feed-me-maybe-csrf=csrf-token-v2';
+            return new Response('Invalid CSRF token', { status: 403 });
+          }
+        }
+        interactionOrder.push(`${body.articleId}:${body.type}`);
+        if (!authValid && body.articleId === 'fifo-2-read') {
+          return new Response(JSON.stringify({ error: 'Session expired' }), {
+            status: 401,
+          });
+        }
+        return Response.json({ success: true });
+      }
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const replayResults: offlineTypesModule.OfflineReplayResult[] = [];
+    const stopFirstSync = offlineIndexModule.installOfflineSync('admin', {
+      fetchImpl: fetchMock,
+      onReplay: (result) => {
+        replayResults.push(result);
+        if (offlineIndexModule.isOfflineQueueDrained(result)) {
+          void harness.navMocks.refreshAll();
+        }
+      },
+    });
+
+    await vi.waitFor(() => expect(replayResults.length).toBe(1));
+    stopFirstSync();
+    await settleUi();
+
+    // fifo-1-save rotated CSRF 403 -> 200 inside installOfflineSync, fifo-2-read hit 401 -> fifo-25-save & fifo-3-like MUST NOT be sent past the 401 barrier!
+    expect(seenCsrfTokensOnSave).toEqual(['csrf-token-v1', 'csrf-token-v2']);
+    expect(interactionOrder).toEqual(['fifo-1-save:save', 'fifo-2-read:read']);
+    expect(replayResults[0]).toMatchObject({
+      state: 'blocked',
+      synced: 1,
+      blocked: 1,
+      remaining: 3,
+    });
+    expect(offlineIndexModule.isOfflineQueueDrained(replayResults[0])).toBe(
+      false,
+    );
+    expect(offlineSnapshotFetches).toBe(0);
+    expect(harness.navMocks.refreshAll).not.toHaveBeenCalled();
+    expect(renderedArticleIds()).toContain('fifo-25-save');
+    expect(
+      await offlineIndexModule.getOfflineSyncStatus('admin'),
+    ).toMatchObject({
+      state: 'blocked',
+      needsSignIn: true,
+      pendingCount: 2,
+    });
+
+    // Even if an earlier pending mutation is queued while an item is 401-blocked, the entire queue stays paused
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'fifo-4-unread',
+      type: 'unread',
+      queuedAt: 4_000,
+    });
+    const prematureReplay = await offlineIndexModule.replayOfflineMutations(
+      'admin',
+      {
+        fetchImpl: fetchMock,
+        retryUnauthorized: false,
+      },
+    );
+    expect(prematureReplay).toMatchObject({
+      state: 'blocked',
+      needsSignIn: true,
+      blocked: 1,
+      synced: 0,
+      remaining: 4,
+      nextAttemptAt: null,
+    });
+    expect(interactionOrder).toEqual(['fifo-1-save:save', 'fifo-2-read:read']);
+
+    // Re-authenticate: installOfflineSync resumes 401-blocked item, replays fifo-2-read, fifo-25-save, fifo-3-like, and fifo-4-unread in strict FIFO order, refreshes snapshot, and triggers refreshAll()
+    authValid = true;
+    const stopReauthedSync = offlineIndexModule.installOfflineSync('admin', {
+      fetchImpl: fetchMock,
+      onReplay: (result) => {
+        replayResults.push(result);
+        if (offlineIndexModule.isOfflineQueueDrained(result)) {
+          void harness.navMocks.refreshAll();
+        }
+      },
+    });
+
+    await vi.waitFor(() =>
+      expect(replayResults.at(-1)).toMatchObject({
+        state: 'idle',
+        needsSignIn: false,
+        synced: 4,
+        blocked: 0,
+        remaining: 0,
+      }),
+    );
+    await vi.waitFor(() => expect(offlineSnapshotFetches).toBe(1));
+    expect(interactionOrder).toEqual([
+      'fifo-1-save:save',
+      'fifo-2-read:read',
+      'fifo-2-read:read',
+      'fifo-25-save:save',
+      'fifo-3-like:thumbs_up',
+      'fifo-4-unread:unread',
+    ]);
+    expect(harness.navMocks.refreshAll).toHaveBeenCalledTimes(1);
+    stopReauthedSync();
+    await settleUi();
+
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining(['fifo-1-save', 'fifo-25-save']),
+    );
+
+    // Deliver a late synthetic /saved fallback after reconnect snapshot hydration -> recovered bookmarks remain intact!
+    const latePostReconnectFallback = await decodeSyntheticFallback(
+      'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=01',
+    );
+    savedHost.setData(latePostReconnectFallback.pageData!);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(
+      expect.arrayContaining(['fifo-1-save', 'fifo-25-save']),
+    );
+  });
+
+  it('covers #146/#249 logout safety: blocks offline logout, warns on failed outbox read, isolates private caches vs immutable chunks, rejects pre-logout in-flight refreshes, and exits shell on post-200 cleanup error', async () => {
+    await offlineIndexModule.cacheOfflineSnapshot('admin', {
+      snapshotAt: 1_700_000_400_000,
+      articles: [
+        {
+          id: 'private-unread-1',
+          url: 'https://example.com/private-unread-1',
+          title: 'Private Unread',
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'private-saved-1',
+          url: 'https://example.com/private-saved-1',
+          title: 'Private Saved',
+          saved: true,
+        },
+      ],
+      digests: [
+        {
+          id: 'digest-1',
+          payload: {
+            headline: 'Private Digest',
+            totalArticles: 1,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+          },
+        },
+      ],
+    });
+    await offlineIndexModule.cacheLayoutFeedSummary('admin', {
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+    });
+
+    // Mount /saved so we also verify DOM clearing and scroll-storage suppression on logout
+    const target = dom.document.getElementById('app')!;
+    const savedHost = svelteClient.mount(SavedHostComponent, {
+      target,
+      props: {
+        initialData: {
+          articles: [
+            {
+              id: 'private-saved-1',
+              url: 'https://example.com/private-saved-1',
+              title: 'Private Saved',
+              saved: true,
+            },
+          ],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          snapshotAt: 1_700_000_400_000,
+        },
+      },
+    }) as HostHandle<Record<string, unknown>>;
+    mounted.push(savedHost);
+    await settleUi();
+    expect(renderedArticleIds()).toEqual(['private-saved-1']);
+
+    localStorageMock.setItem('feed-me-maybe:reading-progress', '{"p":1}');
+    localStorageMock.setItem('theme', 'noir');
+    localStorageMock.setItem('feed-me-maybe:reader-scale', 'lg');
+    sessionStorageMock.setItem('feed-me-maybe:reader-queue', '{"ids":["1"]}');
+    sessionStorageMock.setItem(
+      'feed-me-maybe:article-list-scroll:/saved',
+      '{"scrollTop":240,"page":1}',
+    );
+
+    const existingCaches = new Set([
+      'feed-me-maybe-article-images-v1',
+      'feed-me-maybe-immutable-chunks-v1',
+    ]);
+    vi.stubGlobal('caches', {
+      keys: vi.fn(async () => [...existingCaches]),
+      delete: vi.fn(async (name: string) => existingCaches.delete(name)),
+    });
+
+    // 1. Offline logout is blocked so queued/cached state is never lost, and login shell helper isolates /login
+    expect(authModule.isSignedInShellActive('live-session', '/saved')).toBe(
+      true,
+    );
+    expect(authModule.isSignedInShellActive('live-session', '/login')).toBe(
+      false,
+    );
+    expect(authModule.isSignedInShellActive(undefined, '/saved')).toBe(false);
+
+    navigatorMock.onLine = false;
+    const exitShell = vi.fn();
+    const onAborted = vi.fn();
+    const offlineLogoutResult = await authModule.performLogout({
+      scope: 'admin',
+      onAborted,
+      exitShell,
+    });
+    expect(offlineLogoutResult).toBe(false);
+    expect(onAborted).toHaveBeenCalledTimes(1);
+    expect(exitShell).not.toHaveBeenCalled();
+    expect(
+      (await offlineIndexModule.getCachedSavedArticles('admin')).map(
+        (a) => a.id,
+      ),
+    ).toEqual(['private-saved-1']);
+
+    // 2. Online logout when IndexedDB outbox read fails MUST still warn (unsyncedCount === null) instead of assuming 0 unsynced actions
+    navigatorMock.onLine = true;
+    harness.setFailOutboxReads(true);
+    const confirmOnReadError = vi.fn(() => false);
+    const readFailedLogout = await authModule.performLogout({
+      scope: 'admin',
+      onAborted,
+      confirmUnsynced: confirmOnReadError,
+      exitShell,
+    });
+    expect(readFailedLogout).toBe(false);
+    expect(confirmOnReadError).toHaveBeenCalledWith(null);
+    expect(onAborted).toHaveBeenCalledTimes(2);
+    expect(exitShell).not.toHaveBeenCalled();
+    harness.setFailOutboxReads(false);
+
+    // 3. Server 500 on /api/logout aborts without clearing private data and calls onAborted to re-arm sync
+    const failedServerLogout = await authModule.performLogout({
+      scope: 'admin',
+      onAborted,
+      exitShell,
+      fetchImpl: async () => new Response('Server Error', { status: 500 }),
+    });
+    expect(failedServerLogout).toBe(false);
+    expect(onAborted).toHaveBeenCalledTimes(3);
+    expect(
+      (await offlineIndexModule.getCachedSavedArticles('admin')).map(
+        (a) => a.id,
+      ),
+    ).toEqual(['private-saved-1']);
+
+    // 4. Start an in-flight /api/offline/articles refresh BEFORE successful logout
+    let resolveInFlightRefresh!: (res: Response) => void;
+    const inFlightRefreshPromise =
+      offlineIndexModule.refreshOfflineArticleBodies(
+        'admin',
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveInFlightRefresh = resolve;
+          }),
+      );
+
+    // Successful logout (including rotated CSRF 403 -> 200 retry)
+    let logoutCalls = 0;
+    const onServerLoggedOut = vi.fn();
+    const logoutFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      logoutCalls += 1;
+      const headers = new Headers(init?.headers);
+      if (logoutCalls === 1) {
+        expect(headers.get('x-csrf-token')).toBe('csrf-token-v1');
+        dom.document.cookie = 'feed-me-maybe-csrf=csrf-token-rotated';
+        return new Response('CSRF rotated', { status: 403 });
+      }
+      expect(headers.get('x-csrf-token')).toBe('csrf-token-rotated');
+      return Response.json({ success: true });
+    });
+
+    const completedLogout = await authModule.performLogout({
+      scope: 'admin',
+      onServerLoggedOut,
+      exitShell,
+      fetchImpl: logoutFetch,
+    });
+    await settleUi();
+
+    expect(completedLogout).toBe(true);
+    expect(logoutCalls).toBe(2);
+    expect(onServerLoggedOut).toHaveBeenCalledTimes(1);
+    expect(exitShell).toHaveBeenCalledTimes(1);
+    expect(renderedArticleIds()).toEqual([]);
+
+    // Private IndexedDB, private Web Storage, and private image cache cleared; UI prefs and #249 immutable chunk cache preserved!
+    expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
+    expect(await offlineIndexModule.getCachedDigests('admin')).toEqual([]);
+    expect(harness.meta.get('active-scope')).toBe('');
+    expect(
+      localStorageMock.getItem('feed-me-maybe:reading-progress'),
+    ).toBeNull();
+    expect(localStorageMock.getItem('theme')).toBe('noir');
+    expect(localStorageMock.getItem('feed-me-maybe:reader-scale')).toBe('lg');
+    expect(sessionStorageMock.getItem('feed-me-maybe:reader-queue')).toBeNull();
+    expect(
+      sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/saved'),
+    ).toBeNull();
+    expect([...existingCaches]).toEqual(['feed-me-maybe-immutable-chunks-v1']);
+    expect(swMessages).toContainEqual(
+      expect.objectContaining({ type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA' }),
+    );
+
+    // Pre-logout in-flight /api/offline/articles settles AFTER logout -> must be discarded!
+    resolveInFlightRefresh(
+      Response.json({
+        snapshotAt: 1_700_000_500_000,
+        articles: [
+          {
+            id: 'zombie-post-logout',
+            url: 'https://example.com/zombie',
+            title: 'Zombie Post Logout',
+          },
+        ],
+        savedArticles: [],
+      }),
+    );
+    expect(await inFlightRefreshPromise).toBe(false);
+    expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
+    expect(harness.meta.get('active-scope')).toBe('');
+
+    // Delayed async callbacks invoked AFTER sign-out completes must also be fenced by active-scope === ''
+    await offlineIndexModule.cacheOfflineSnapshot('admin', {
+      snapshotAt: 1_700_000_600_000,
+      articles: [
+        {
+          id: 'delayed-post-logout-article',
+          url: 'https://example.com/delayed',
+          title: 'Delayed Post Logout',
+        },
+      ],
+      savedArticles: [],
+    });
+    await offlineIndexModule.enqueueOfflineMutation('admin', {
+      articleId: 'delayed-post-logout-article',
+      type: 'save',
+    });
+    expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
+    expect(await offlineIndexModule.getOfflineMutations('admin')).toEqual([]);
+    expect(harness.meta.get('active-scope')).toBe('');
+
+    // 5. Even if IndexedDB clearOfflineStores AND caches.keys() throw AFTER server 200 logout, fallback private cache + Web Storage cleanup still runs, SW message listener deletes private caches while preserving #249 immutable chunks, and performLogout exits the authenticated shell
+    existingCaches.add('feed-me-maybe-article-images-v1');
+    vi.stubGlobal('caches', {
+      keys: vi.fn(async () => {
+        throw new Error('Cache keys unavailable');
+      }),
+      delete: vi.fn(async (name: string) => existingCaches.delete(name)),
+    });
+    localStorageMock.setItem('feed-me-maybe:reading-progress', '{"p":2}');
+    harness.meta.set('active-scope', 'admin');
+    harness.setFailClearStores(true);
+    const exitAfterCleanupError = vi.fn();
+    const cleanupErrorLogout = await authModule.performLogout({
+      scope: 'admin',
+      exitShell: exitAfterCleanupError,
+      fetchImpl: async () => Response.json({ success: true }),
+    });
+    expect(cleanupErrorLogout).toBe(true);
+    expect(harness.meta.get('active-scope')).toBe('');
+    expect(
+      localStorageMock.getItem('feed-me-maybe:reading-progress'),
+    ).toBeNull();
+    expect([...existingCaches]).toEqual(['feed-me-maybe-immutable-chunks-v1']);
+    expect(exitAfterCleanupError).toHaveBeenCalledTimes(1);
+    expect(harness.toastMocks.addToast).toHaveBeenCalledWith(
+      'Signed out, though some local offline data could not be cleared.',
+      'warning',
+    );
+
+    // Also verify the service worker FEED_ME_MAYBE_CLEAR_PRIVATE_DATA message handler directly when caches.keys() rejects
+    existingCaches.add('feed-me-maybe-article-images-v1');
+    const swMessageListeners = harness.swListeners.get('message') ?? [];
+    expect(swMessageListeners.length).toBeGreaterThan(0);
+    const waitPromises: Promise<unknown>[] = [];
+    for (const listener of swMessageListeners) {
+      listener({
+        data: { type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA' },
+        waitUntil: (promise: Promise<unknown>) => {
+          waitPromises.push(promise);
+        },
+      });
+    }
+    await Promise.all(waitPromises);
+    expect([...existingCaches]).toEqual(['feed-me-maybe-immutable-chunks-v1']);
+  });
+});

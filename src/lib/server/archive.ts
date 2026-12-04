@@ -173,6 +173,32 @@ export function classifyPublisherFetchException(
   error: unknown,
 ): PublisherFetchFailure {
   const cause = error instanceof Error ? error.cause : undefined;
+  const publisherFetchErr =
+    error instanceof PublisherFetchError
+      ? error
+      : cause instanceof PublisherFetchError
+        ? cause
+        : undefined;
+  if (publisherFetchErr) {
+    return {
+      error: publisherFetchErr.message || 'Publisher request failed',
+      retryable: publisherFetchErr.retryable,
+      permanent: !publisherFetchErr.retryable,
+      ...(publisherFetchErr.httpStatus !== undefined
+        ? { httpStatus: publisherFetchErr.httpStatus }
+        : {}),
+      ...(publisherFetchErr.retryAt !== undefined
+        ? { retryAt: publisherFetchErr.retryAt }
+        : {}),
+      ...(publisherFetchErr.ssrfBlocked ? { ssrfBlocked: true } : {}),
+      reason: publisherFetchErr.ssrfBlocked
+        ? 'blocked_fetch'
+        : publisherFetchErr.httpStatus !== undefined
+          ? 'http_error'
+          : 'network_error',
+      cause: error,
+    };
+  }
   const safeFetchErr =
     error instanceof SafeFetchError
       ? error
@@ -1407,7 +1433,7 @@ function extractFromDocumentWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
-): { title: string; content: string } | null {
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1443,6 +1469,7 @@ function extractFromDocumentWithCssSelector(
     return {
       title: resolveTitle(),
       content,
+      selectorMatched: true,
     };
   } catch {
     return null;
@@ -1480,7 +1507,7 @@ export function extractWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   removeSelector?: string | null,
-): { title: string; content: string } | null {
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;

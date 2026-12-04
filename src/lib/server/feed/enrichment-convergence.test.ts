@@ -858,13 +858,13 @@ describe(
       });
       expect(wakeSpy).toHaveBeenCalledTimes(3);
 
-      applyArticleState({ articleIds: ['rec-state-boost'], action: 'boost' });
+      recordInteraction('rec-interaction-unhide', 'unhide');
       expect(wakeSpy).toHaveBeenCalledTimes(4);
 
-      undoArticleState({ operationId: hideOp.operationId });
+      applyArticleState({ articleIds: ['rec-state-boost'], action: 'boost' });
       expect(wakeSpy).toHaveBeenCalledTimes(5);
 
-      recordInteraction('rec-interaction-unhide', 'unhide');
+      undoArticleState({ operationId: hideOp.operationId });
       expect(wakeSpy).toHaveBeenCalledTimes(6);
 
       recordInteraction('rec-interaction-boost', 'boost');

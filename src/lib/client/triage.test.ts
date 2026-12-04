@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   enqueueOfflineMutation: vi.fn(),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -20,9 +21,17 @@ vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
 }));
 
 import {
+  applyTriageActionToArticle,
+  deriveInitialReaderHideReason,
+  getCardTriageActions,
+  isOpenHiddenReaderState,
+  canRestoreReaderArticle,
+  resolveReaderInteraction,
+  resolveReaderToggleRead,
   executeArticleTriage,
   shareArticleLink,
   toOfflineMutationType,
@@ -73,6 +82,31 @@ describe('shared client triage helper', () => {
     );
   });
 
+  it('persists cacheSnapshot to IndexedDB when saving an article offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    const snapshot = {
+      id: 'a-save',
+      url: 'https://example.com/a-save',
+      title: 'Saved Offline',
+      saved: true,
+    };
+
+    const result = await executeArticleTriage({
+      articleId: 'a-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
+
+    expect(result).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-save',
+      type: 'save',
+    });
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+  });
+
   it('executes online state mutation, updates cache, invalidates counts, and supports undo', async () => {
     const onUndo = vi.fn();
     mocks.fetchWithCsrf
@@ -95,6 +129,11 @@ describe('shared client triage helper', () => {
 
     expect(result.mode).toBe('online');
     expect(result.operationId).toBe('op-1');
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'unread',
+    );
     expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
       'user-1',
       'a-1',
@@ -130,29 +169,45 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
 
-  it('toasts once and redirects with sanitized returnTo on online 401 triage and undo responses', async () => {
-    vi.stubGlobal('window', {
-      location: { pathname: '/saved', search: '?page=2', hash: '' },
-    });
+  it('queues online 401 mutations in outbox with blockedStatus 401 and notifies layout status', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
     mocks.fetchWithCsrf.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
     );
 
-    await expect(
-      executeArticleTriage({
-        articleId: 'a-401',
-        action: 'save',
-        scope: 'user-1',
-      }),
-    ).rejects.toMatchObject({ name: 'UnauthorizedError' });
+    const snapshot = {
+      id: 'a-401',
+      url: 'https://example.com/a-401',
+      title: 'Expired session save',
+      saved: true,
+    };
+    const result = await executeArticleTriage({
+      articleId: 'a-401',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
 
-    expect(mocks.addToast).toHaveBeenCalledTimes(1);
-    expect(mocks.goto).toHaveBeenCalledWith(
-      '/login?returnTo=%2Fsaved%3Fpage%3D2',
-      { replace: true },
+    expect(result).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-401',
+      type: 'save',
+      blockedStatus: 401,
+    });
+    expect(dispatchEvent).toHaveBeenCalledOnce();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('Sign in'),
+      'warning',
     );
+    vi.unstubAllGlobals();
+  });
 
-    vi.clearAllMocks();
+  it('toasts once and redirects with sanitized returnTo on online 401 undo responses', async () => {
+    vi.stubGlobal('window', {
+      location: { pathname: '/saved', search: '?page=2', hash: '' },
+    });
     const onUndo = vi.fn();
     mocks.fetchWithCsrf
       .mockResolvedValueOnce(
@@ -186,5 +241,93 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+  it('keeps Hide and thumbs_up for open-hidden reader stories while switching to Restore on explicit Hide', () => {
+    const initialReason = deriveInitialReaderHideReason({
+      hidden: true,
+      thumbs_down: false,
+      hide_reason: 'hide_on_open',
+    });
+    expect(initialReason).toBe('hide_on_open');
+
+    const openHiddenState = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: initialReason,
+      read: true,
+    };
+
+    expect(isOpenHiddenReaderState(openHiddenState)).toBe(true);
+    expect(canRestoreReaderArticle(openHiddenState)).toBe(false);
+
+    // Pressing Like on an open-hidden story sends thumbs_up (not boost) and keeps hidden = true
+    const liked = resolveReaderInteraction(openHiddenState, 'thumbs_up');
+    expect(liked).toEqual({
+      action: 'thumbs_up',
+      optimistic: {
+        ...openHiddenState,
+        liked: true,
+        disliked: false,
+      },
+      queueDismissal: 'unchanged',
+    });
+
+    // Pressing Hide on an open-hidden story sends hide and switches to manual_hide (Restore)
+    const explicitlyHidden = resolveReaderInteraction(openHiddenState, 'hide');
+    expect(explicitlyHidden).toEqual({
+      action: 'hide',
+      optimistic: {
+        ...openHiddenState,
+        hidden: true,
+        explicitlyHidden: true,
+        hideReason: 'manual_hide',
+      },
+      queueDismissal: 'dismiss',
+    });
+    expect(canRestoreReaderArticle(explicitlyHidden.optimistic)).toBe(true);
+
+    // Marking an open-hidden story unread clears read and hidden
+    const unreadOpen = resolveReaderToggleRead(openHiddenState);
+    expect(unreadOpen).toEqual({
+      action: 'unread',
+      optimistic: {
+        ...openHiddenState,
+        read: false,
+        hidden: false,
+        hideReason: null,
+      },
+    });
+
+    // On /history (historyOnly), pure hide_on_open cards offer Hide (not Restore),
+    // while explicit is:hidden search cards continue offering Restore.
+    const openHiddenCard = {
+      read: true,
+      read_at: 12345,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+    expect(
+      getCardTriageActions(openHiddenCard, { historyOnly: true }),
+    ).toMatchObject({
+      canHide: true,
+      canRestore: false,
+      canDislike: true,
+    });
+    expect(getCardTriageActions(openHiddenCard)).toMatchObject({
+      canHide: false,
+      canRestore: true,
+      canDislike: true,
+    });
+    expect(applyTriageActionToArticle(openHiddenCard, 'unread')).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: false,
+      hide_on_open: false,
+    });
   });
 });

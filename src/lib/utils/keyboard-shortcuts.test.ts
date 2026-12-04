@@ -244,6 +244,7 @@ describe('keyboard-shortcuts utilities', () => {
     const routes = {
       a: '/',
       u: '/inbox',
+      h: '/history',
       b: '/saved',
       d: '/digest',
       f: '/feeds',
@@ -325,6 +326,11 @@ describe('keyboard-shortcuts utilities', () => {
       expect(second.preventDefault).toHaveBeenCalledOnce();
       expect(second.defaultPrevented).toBe(true);
       expect(tracker.isPending()).toBe(false);
+
+      tracker.handleKeydown(createKeyEvent('g'));
+      const historyKey = createKeyEvent('h');
+      expect(tracker.handleKeydown(historyKey)).toBe('/history');
+      expect(historyKey.preventDefault).toHaveBeenCalledOnce();
     });
 
     it('expires pending g chords after 1000ms without preventing downstream single-key handlers', () => {
@@ -419,6 +425,23 @@ describe('keyboard-shortcuts utilities', () => {
 
       expect(onChordNavigate).not.toHaveBeenCalled();
       expect(onGlobalShortcut).not.toHaveBeenCalled();
+      expect(onViewShortcut).not.toHaveBeenCalled();
+    });
+
+    it('dispatches bound g h chord navigation to /history without triggering view h action', () => {
+      const onChordNavigate = vi.fn();
+      const onViewShortcut = vi.fn(() => true);
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: { ...routes, h: '/history' },
+        onChordNavigate,
+      });
+      dispatcher.registerViewHandler({ onShortcut: onViewShortcut });
+
+      expect(dispatcher.handleKeydown(createKeyEvent('g'))).toBe(true);
+      const historyKey = createKeyEvent('h');
+      expect(dispatcher.handleKeydown(historyKey)).toBe(true);
+      expect(historyKey.preventDefault).toHaveBeenCalledOnce();
+      expect(onChordNavigate).toHaveBeenCalledWith('/history');
       expect(onViewShortcut).not.toHaveBeenCalled();
     });
 

@@ -1531,6 +1531,95 @@ describe('Feed Fetcher', () => {
     expect(res.retryAt).toBeLessThanOrEqual(after + 30 * 86_400_000);
   });
 
+  it('unwraps entity-only Atom HTML titles and bodies once, leaves text and JSON Feed entries unaltered, and escapes angle brackets in capped summaries', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { formatContent } = await import('#lib/utils/format.ts');
+    const longTail = 'word '.repeat(120);
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target.endsWith('/atom.xml')) {
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <title type="html">&amp;lt;em&amp;gt;Systems&amp;lt;/em&amp;gt; &amp;amp;amp; Types</title>
+            <entry>
+              <id>atom-double-html</id>
+              <title type="html">&amp;lt;b&amp;gt;Guide:&amp;lt;/b&amp;gt; &amp;lt;code&amp;gt;Vec&amp;amp;lt;String&amp;amp;gt;&amp;lt;/code&amp;gt;</title>
+              <link href="https://example.com/a1"/>
+              <summary type="html">&lt;p&gt;Use &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; and &lt;code&gt;&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;&lt;/code&gt; safely ${longTail}&lt;/p&gt;</summary>
+              <content type="html">&amp;lt;p&amp;gt;Unwrapped &amp;lt;code&amp;gt;Result&amp;amp;lt;T, E&amp;amp;gt;&amp;lt;/code&amp;gt; body.&amp;lt;/p&amp;gt;</content>
+            </entry>
+            <entry>
+              <id>atom-generic-html</id>
+              <title type="html">Understanding Vec&amp;lt;String&amp;gt; when a &amp;lt; b</title>
+              <link href="https://example.com/a2"/>
+              <summary>Short summary</summary>
+            </entry>
+            <entry>
+              <id>atom-plain-text</id>
+              <title type="text">&amp;lt;em&amp;gt;Literal Entity Title&amp;lt;/em&amp;gt;</title>
+              <link href="https://example.com/a3"/>
+              <summary type="text">Vec&lt;String&gt; stays literal</summary>
+            </entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          version: 'https://jsonfeed.org/version/1.1',
+          title: 'Typed JSON Feed',
+          items: [
+            {
+              id: 'json-1',
+              url: 'https://example.com/j1',
+              title: '<em>Literal JSON Title</em> & Vec<String>',
+              content_text: `Check Vec<String> & <script>example()</script> ${longTail}`,
+            },
+          ],
+        }),
+        { headers: { 'content-type': 'application/feed+json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const atomRes = await fetchFeed('https://example.com/atom.xml');
+    expect(atomRes.success).toBe(true);
+    expect(atomRes.title).toBe('Systems & Types');
+    expect(atomRes.items[0].title).toBe('Guide: Vec<String>');
+    expect(atomRes.items[0].summary).toContain('Vec&lt;String&gt;');
+    expect(atomRes.items[0].summary).toContain(
+      '&lt;script&gt;init()&lt;/script&gt;',
+    );
+    expect(atomRes.items[0].content).toBe(
+      '<p>Unwrapped <code>Result&lt;T, E&gt;</code> body.</p>',
+    );
+    expect(formatContent(atomRes.items[0].summary)).toContain(
+      'Vec&lt;String&gt;',
+    );
+    expect(formatContent(atomRes.items[0].summary)).toContain(
+      '&lt;script&gt;init()&lt;/script&gt;',
+    );
+    expect(atomRes.items[1].title).toBe('Understanding Vec<String> when a < b');
+    expect(atomRes.items[2].title).toBe(
+      '&lt;em&gt;Literal Entity Title&lt;/em&gt;',
+    );
+    expect(atomRes.items[2].summary).toBe('Vec&lt;String&gt; stays literal');
+
+    const jsonRes = await fetchFeed('https://example.com/feed.json');
+    expect(jsonRes.success).toBe(true);
+    expect(jsonRes.items[0].title).toBe(
+      '<em>Literal JSON Title</em> & Vec<String>',
+    );
+    expect(jsonRes.items[0].content).toContain(
+      'Vec&lt;String&gt; &amp; &lt;script&gt;example()&lt;/script&gt;',
+    );
+    expect(formatContent(jsonRes.items[0].summary)).toContain(
+      'Vec&lt;String&gt;',
+    );
+  });
+
   it('advertises application/json in Accept headers and follows content-negotiated alternate links while ignoring empty hrefs', async () => {
     const fetchMock = vi.fn(
       async (input: string | URL, init?: RequestInit): Promise<Response> => {
@@ -2306,5 +2395,165 @@ describe('Feed Fetcher', () => {
       commentsUrl: 'https://news.ycombinator.com/item?id=999',
     });
     expect(rssResult.items[1]?.commentsUrl).toBeUndefined();
+  });
+  it('sets subscriptionUrl to finalUrl only on pure 301 or 308 chains and keeps original URL on temporary or mixed chains', async () => {
+    const rssXml =
+      '<rss version="2.0"><channel><title>Migrated Feed</title><item><guid>g1</guid><title>Post</title><link>https://canonical.example/post</link></item></channel></rss>';
+
+    // Pure 301 -> 308 -> 200 updates subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://mid.example/rss' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 308,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssXml, {
+            status: 200,
+            headers: {
+              'content-type': 'application/rss+xml',
+              etag: '"canon-etag"',
+            },
+          }),
+        ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const permanent = await fetchFeed('https://old.example/rss');
+    expect(permanent).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://canonical.example/feed.xml',
+      permanentRedirect: true,
+      httpStatus: 200,
+      etag: '"canon-etag"',
+    });
+
+    // Pure 301 -> 304 Not Modified still exposes migrated subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 304,
+            headers: { etag: '"canon-304"' },
+          }),
+        ),
+    );
+    const permNotModified = await fetchFeed('https://old.example/rss', {
+      etag: '"old"',
+    });
+    expect(permNotModified).toMatchObject({
+      success: true,
+      notModified: true,
+      subscriptionUrl: 'https://canonical.example/feed.xml',
+      permanentRedirect: true,
+      httpStatus: 304,
+      etag: '"canon-304"',
+    });
+
+    // Mixed 301 -> 302 -> 200 keeps original subscriptionUrl
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://canonical.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn-edge.example/temp-feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssXml, {
+            status: 200,
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+    const mixed = await fetchFeed('https://old.example/rss');
+    expect(mixed).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://old.example/rss',
+      permanentRedirect: false,
+      httpStatus: 200,
+    });
+
+    // HTML discovery where alternate candidate 301s to canonical feed vs 301->307 to CDN
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://site.example/') {
+          return new Response(
+            '<!doctype html><html><head>' +
+              '<link rel="alternate" type="application/rss+xml" title="Perm" href="/rss-alias">' +
+              '<link rel="alternate" type="application/rss+xml" title="Mixed" href="/rss-cdn">' +
+              '</head></html>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (target === 'https://site.example/rss-alias') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://site.example/canonical.xml' },
+          });
+        }
+        if (target === 'https://site.example/canonical.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://site.example/rss-cdn') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://site.example/rss-mid' },
+          });
+        }
+        if (target === 'https://site.example/rss-mid') {
+          return new Response(null, {
+            status: 307,
+            headers: { location: 'https://cdn.example/edge.xml' },
+          });
+        }
+        if (target === 'https://cdn.example/edge.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+    const discovered = await fetchFeed('https://site.example/', {
+      discover: true,
+    });
+    expect(discovered.success).toBe(true);
+    expect(discovered.subscriptionUrl).toBe(
+      'https://site.example/canonical.xml',
+    );
+    expect(discovered.discoveredFeeds?.map((c) => c.url)).toEqual([
+      'https://site.example/canonical.xml',
+      'https://site.example/rss-cdn',
+    ]);
   });
 });

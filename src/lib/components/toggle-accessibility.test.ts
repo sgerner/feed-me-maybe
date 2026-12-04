@@ -33,6 +33,7 @@ vi.mock('$app/navigation', () => ({
 
 import ArticleList from '#lib/components/ArticleList.svelte';
 import ReaderPage from '../../routes/articles/[id]/+page.svelte';
+import DigestPage from '../../routes/digest/+page.svelte';
 import FeedDetailPage from '../../routes/feeds/[id]/+page.svelte';
 import SearchPage from '../../routes/search/+page.svelte';
 
@@ -130,11 +131,23 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(likedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     const dislikeBtn = standardDoc.querySelector(
-      'button[aria-label="Dislike and hide Compiler Passes"]',
+      'button[aria-label="Dislike and hide Quantum Kernel Notes"]',
     );
     expect(dislikeBtn).not.toBeNull();
     expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
     expect(dislikeBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    expect(
+      standardDoc.querySelector(
+        'button[aria-label="Dislike and hide Compiler Passes"]',
+      ),
+    ).toBeNull();
+    const restoreBtn = standardDoc.querySelector(
+      'button[aria-label="Restore Compiler Passes"]',
+    );
+    expect(restoreBtn).not.toBeNull();
+    expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(restoreBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     // Standard card overflow menu retains mobile Hide + Share + constant-prefix Mark as read/unread
     expect(
@@ -181,6 +194,29 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         'button[aria-label="Hide Quantum Kernel Notes"]',
       ),
     ).toBeNull();
+
+    // History-only stream cards preserve constant visible prefixes and toggle semantics
+    const historyStreamDoc = renderDom(ArticleList, {
+      articles: [
+        {
+          ...sampleArticles[1],
+          read_at: Date.now() - 60_000,
+        },
+      ],
+      historyOnly: true,
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(historyStreamDoc);
+    expect(
+      historyStreamDoc
+        .querySelector('button[aria-label="Save Compiler Passes"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(
+      historyStreamDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Mark as unread Compiler Passes"]',
+      ),
+    ).not.toBeNull();
 
     // Boost-review cards
     const boostDoc = renderDom(ArticleList, {
@@ -632,5 +668,180 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(
       showHiddenToggle?.querySelector('span.hidden.lg\\:inline')?.textContent,
     ).toBe('Show hidden');
+  });
+
+  it('exposes constant Save, Read, and Like ToggleButton labels on /digest triage groups and omits aria-pressed on Hide and Dislike', () => {
+    mockPage.url = new URL(
+      'http://localhost/digest?category=Work&signature=snap-1',
+    );
+    mockPage.data = {
+      ...mockPage.data,
+      feedCategories: ['Work'],
+      feeds: [{ id: 'f-work', title: 'Work Feed', category: 'Work' }],
+    };
+
+    const firstArticle = {
+      id: 'dig-1',
+      feed_id: 'f-work',
+      feed_title: 'Work Feed',
+      feed_category: 'Work',
+      url: 'https://example.com/dig-1',
+      title: 'Fresh Briefing Signal',
+      saved: 0,
+      read: 0,
+      hidden: 0,
+      thumbs_up: 0,
+      thumbs_down: 0,
+      published_at: 1_700_000_000_000,
+      fetched_at: 1_700_000_000_000,
+    };
+    const secondArticle = {
+      id: 'dig-2',
+      feed_id: 'f-work',
+      feed_title: 'Work Feed',
+      feed_category: 'Work',
+      url: 'https://example.com/dig-2',
+      title: 'Saved Briefing Signal',
+      saved: 1,
+      read: 1,
+      hidden: 0,
+      thumbs_up: 1,
+      thumbs_down: 0,
+      published_at: 1_700_000_000_000,
+      fetched_at: 1_700_000_000_000,
+    };
+
+    const digestDoc = renderDom(DigestPage, {
+      data: {
+        generatedAt: 1_700_000_100_000,
+        windowDays: 7,
+        windowStart: 1_699_395_300_000,
+        windowEnd: 1_700_000_100_000,
+        limit: 60,
+        category: 'Work',
+        feedId: null,
+        signature: 'snap-1',
+        isHistorical: true,
+        cacheHit: true,
+        aiEnabled: false,
+        aiGenerated: false,
+        synthesisStatus: 'heuristic',
+        totalFeeds: 1,
+        totalArticles: 2,
+        unreadArticles: 1,
+        savedArticles: 1,
+        deduplicatedArticles: 2,
+        headline: 'Work Briefing',
+        summary: 'Summary of Work stories.',
+        takeaways: [],
+        briefing: {
+          headline: 'Work Briefing',
+          summary: 'Summary of Work stories.',
+          topSignal: [
+            {
+              article: firstArticle,
+              reason: 'Top signal reason',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['dig-1'],
+            },
+            {
+              article: secondArticle,
+              reason: 'Second signal reason',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['dig-2'],
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+        topStories: [],
+        missedStories: [],
+        themes: [],
+        activeFeeds: [{ feedId: 'f-work', title: 'Work Feed', count: 2 }],
+        inclusionCounts: {
+          eligibleArticles: 2,
+          read: 1,
+          unread: 1,
+          visibleUnread: 1,
+          saved: 1,
+          hiddenRead: 0,
+          excludedHiddenUnread: 0,
+          excludedThumbsDown: 0,
+          excludedRejected: 0,
+          deduplicatedArticles: 2,
+          duplicateArticles: 0,
+        },
+        allArticles: [firstArticle, secondArticle],
+        history: [],
+      },
+    });
+
+    for (const group of digestDoc.querySelectorAll(
+      '[role="group"][aria-label^="Triage actions for "]',
+    )) {
+      for (const btn of group.querySelectorAll('button')) {
+        const ariaLabel = btn.getAttribute('aria-label') ?? '';
+        const visibleText = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+        expect(
+          hasExactVisibleLabelPrefix(ariaLabel, visibleText),
+          `Expected "${ariaLabel}" to start with "${visibleText}"`,
+        ).toBe(true);
+      }
+    }
+
+    const resetScopeBtn = digestDoc.querySelector(
+      'button[aria-label="All feeds — reset briefing scope"]',
+    );
+    expect(resetScopeBtn?.textContent?.trim()).toBe('All feeds');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Save Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Save Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(digestDoc.querySelector('[aria-label^="Unsave "]')).toBeNull();
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Read Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Read Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Like Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Like Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Hide Fresh Briefing Signal"]')
+        ?.hasAttribute('aria-pressed'),
+    ).toBe(false);
+    expect(
+      digestDoc
+        .querySelector(
+          'button[aria-label="Dislike and hide Saved Briefing Signal"]',
+        )
+        ?.hasAttribute('aria-pressed'),
+    ).toBe(false);
   });
 });

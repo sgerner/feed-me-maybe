@@ -9,9 +9,21 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
+const { fetchFeedMock } = vi.hoisted(() => ({
+  fetchFeedMock: vi.fn(),
+}));
+
 vi.mock('#lib/server/webhooks.ts', () => ({
   dispatchWebhookEvent: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    fetchFeed: fetchFeedMock,
+  };
+});
 vi.mock('#lib/server/poller.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
   return {
@@ -557,7 +569,8 @@ describe('article state foundation', () => {
       read: true,
     });
 
-    // Newer server mutation in the same domain blocks older offline replay with 409
+    // Newer server mutation in the matching domain blocks older offline replay with 409,
+    // while independent state domains do not falsely block each other.
     const serverTime = Date.now();
     applyArticleState({
       articleIds: ['state-a'],
@@ -572,6 +585,29 @@ describe('article state foundation', () => {
       }),
     ).toThrow(ArticleStateError);
     expect(getArticleState('state-a')?.saved).toBe(false);
+
+    // Cross-domain offline hide still succeeds after unsave, and subsequent unhide blocks stale hide
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'hide',
+      idempotencyKey: 'offline:cross-group-hide',
+      queuedAt: serverTime - 5000,
+    });
+    expect(getArticleState('state-a')?.hidden).toBe(true);
+    const unhideTime = Date.now();
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unhide',
+    });
+    expect(() =>
+      applyArticleState({
+        articleIds: ['state-a'],
+        action: 'hide',
+        idempotencyKey: 'offline:stale-hide',
+        queuedAt: unhideTime - 5000,
+      }),
+    ).toThrow(ArticleStateError);
+    expect(getArticleState('state-a')?.hidden).toBe(false);
 
     // Recovery kind=all excludes visible items and honors cursor pagination
     const now = Date.now();
@@ -1340,6 +1376,378 @@ describe('article state foundation', () => {
     );
   });
 
+  it('replays offline save with HTTP 200 after hide_on_open open and preference_model auto-hide, and resolves clearFeedArticles and manual 409 conflict retries in one request', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { buildInteractionRequest, requeueBlockedMutations } =
+      await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    const db = getDb();
+    const baseNow = Date.now();
+    const offlineQueuedAt = baseNow - 60_000;
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(baseNow);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-clear-test',
+      'https://example.com/clear-test.xml',
+      'Clear Test Feed',
+      baseNow,
+      baseNow,
+    );
+
+    const insertArticle = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const [id, feedId] of [
+      ['save-after-open', 'feed-state'],
+      ['save-after-pref-hide', 'feed-state'],
+      ['save-after-clear', 'feed-clear-test'],
+      ['conflict-retry-art', 'feed-state'],
+    ] as const) {
+      insertArticle.run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        'Noisy Author',
+        JSON.stringify(['spam_cat_a', 'spam_cat_b', 'spam_cat_c']),
+        baseNow - 120_000,
+        baseNow - 120_000,
+        baseNow - 120_000,
+      );
+    }
+
+    // 1. Open with hide_on_open=true sets read_at and hidden_at after offlineQueuedAt
+    recordInteraction('save-after-open', 'open');
+    expect(getArticleState('save-after-open')).toMatchObject({
+      read: true,
+      hidden: true,
+      saved: false,
+    });
+
+    // 2. Preference model auto-hide sets hidden_at after offlineQueuedAt
+    const insertPref = db.prepare(
+      'INSERT OR REPLACE INTO user_preference_memory (id, type, label, polarity, strength, evidence_count, last_reinforced, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const [idx, [fType, label]] of [
+      ['topic', 'topic:spam_cat_a'],
+      ['topic', 'topic:spam_cat_b'],
+      ['topic', 'topic:spam_cat_c'],
+    ].entries()) {
+      insertPref.run(
+        `pref-neg-${idx}`,
+        fType,
+        label,
+        'negative',
+        1.0,
+        5,
+        baseNow,
+        baseNow,
+      );
+    }
+    applyPreferenceModelToArticle('save-after-pref-hide');
+    expect(getArticleState('save-after-pref-hide')).toMatchObject({
+      hidden: true,
+      saved: false,
+    });
+
+    // Replay passive-hide offline save mutations through POST /api/interactions -> 200 OK
+    for (const [idx, articleId] of [
+      'save-after-open',
+      'save-after-pref-hide',
+    ].entries()) {
+      const reqInit = buildInteractionRequest({
+        id: `mut-save-${idx}`,
+        idempotencyKey: `idem-save-${idx}`,
+        scope: 'admin',
+        articleId,
+        type: 'save',
+        dedupeKey: mutationDedupeKey(articleId, 'save'),
+        sequence: idx + 1,
+        queuedAt: offlineQueuedAt,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt,
+        state: 'pending',
+      });
+      const res = await postInteraction({
+        request: new Request('http://localhost/api/interactions', reqInit),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+      const savedRow = db
+        .prepare('SELECT saved FROM articles WHERE id = ?')
+        .get(articleId) as { saved: number };
+      expect(savedRow.saved).toBe(1);
+    }
+
+    // 3. Explicit clearFeedArticles flags stale save with 409 and resolves in one Retry request
+    clearFeedArticles('feed-clear-test');
+    const clearedRow = db
+      .prepare('SELECT read, hidden, cleared_at FROM articles WHERE id = ?')
+      .get('save-after-clear') as {
+      read: number;
+      hidden: number;
+      cleared_at: number | null;
+    };
+    expect(clearedRow.read).toBe(1);
+    expect(clearedRow.hidden).toBe(1);
+    expect(clearedRow.cleared_at).not.toBeNull();
+
+    const staleClearedSave = {
+      id: 'mut-save-clear',
+      idempotencyKey: 'idem-save-clear',
+      scope: 'admin',
+      articleId: 'save-after-clear',
+      type: 'save' as const,
+      dedupeKey: mutationDedupeKey('save-after-clear', 'save'),
+      sequence: 3,
+      queuedAt: offlineQueuedAt,
+      attempts: 0,
+      nextAttemptAt: offlineQueuedAt,
+      state: 'pending' as const,
+    };
+    const clearedConflictRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(staleClearedSave),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(clearedConflictRes.status).toBe(409);
+
+    const [requeuedCleared] = requeueBlockedMutations(
+      [
+        {
+          ...staleClearedSave,
+          state: 'conflict',
+          blockedStatus: 409,
+          lastError: 'Article state changed more recently on the server',
+        },
+      ],
+      Date.now() + 10,
+    );
+    const clearedRetryRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(requeuedCleared),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(clearedRetryRes.status).toBe(200);
+    expect(getArticleState('save-after-clear')?.saved).toBe(true);
+
+    // Genuine same-group conflict (server explicit save -> unsave newer than queuedAt) returns 409,
+    // and clicking Retry refreshes queuedAt and resolves in a single request.
+    applyArticleState({
+      articleIds: ['conflict-retry-art'],
+      action: 'save',
+    });
+    applyArticleState({
+      articleIds: ['conflict-retry-art'],
+      action: 'unsave',
+    });
+
+    const staleConflictSave = {
+      id: 'mut-conflict-1',
+      idempotencyKey: 'idem-conflict-1',
+      scope: 'admin',
+      articleId: 'conflict-retry-art',
+      type: 'save' as const,
+      dedupeKey: mutationDedupeKey('conflict-retry-art', 'save'),
+      sequence: 10,
+      queuedAt: offlineQueuedAt,
+      attempts: 0,
+      nextAttemptAt: offlineQueuedAt,
+      state: 'pending' as const,
+    };
+    const firstConflictRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(staleConflictSave),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(firstConflictRes.status).toBe(409);
+
+    const retryNow = Date.now() + 10;
+    const [requeued] = requeueBlockedMutations(
+      [
+        {
+          ...staleConflictSave,
+          state: 'conflict',
+          blockedStatus: 409,
+          lastError: 'Article state changed more recently on the server',
+        },
+      ],
+      retryNow,
+    );
+    expect(requeued.queuedAt).toBe(retryNow);
+    expect(requeued.idempotencyKey).not.toBe(staleConflictSave.idempotencyKey);
+
+    const retryRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(requeued),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(retryRes.status).toBe(200);
+    expect(getArticleState('conflict-retry-art')?.saved).toBe(true);
+  });
+
+  it('exposes monotonic serverStateAt watermark and regenerates deterministic IDs for post-restore saves via ingestFeed', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getServerStateWatermark } =
+      await import('./article-state');
+    const { generateArticleId, ingestFeed } = await import('./feed/ingester');
+    const { GET: getOfflineSnapshot } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = getDb();
+
+    const initialWatermark = getServerStateWatermark();
+    applyArticleState({ articleIds: ['state-a'], action: 'read' });
+    const backupWatermark = getServerStateWatermark();
+    expect(backupWatermark).toBeGreaterThanOrEqual(initialWatermark);
+    expect(backupWatermark).toBeGreaterThan(0);
+
+    // Take a disposable SQLite backup before post-backup saves and ingestions
+    const backupPath = path.join(
+      os.tmpdir(),
+      `fmm-restore-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`,
+    );
+    try {
+      await db.backup(backupPath);
+
+      // Perform post-backup online save on pre-backup article + ingest post-backup articles
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      applyArticleState({ articleIds: ['state-a'], action: 'save' });
+      const expectedRegenId = generateArticleId(
+        'feed-state',
+        'https://example.com/post-regen',
+        'Post Backup Regenerated',
+        'guid-post-regen',
+      );
+      fetchFeedMock.mockResolvedValueOnce({
+        success: true,
+        title: 'State Feed',
+        items: [
+          {
+            guid: 'guid-post-regen',
+            title: 'Post Backup Regenerated',
+            url: 'https://example.com/post-regen',
+            content: '<p>Full post-backup HTML body 1</p>',
+            categories: [],
+          },
+          {
+            guid: 'guid-post-aged',
+            title: 'Post Backup Aged Out',
+            url: 'https://example.com/post-aged',
+            content: '<p>Full post-backup HTML body 2</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({
+        feedId: 'feed-state',
+        force: true,
+      });
+      applyArticleState({ articleIds: [expectedRegenId], action: 'save' });
+
+      const preRestoreRes = await getOfflineSnapshot({
+        locals: { sessionId: 'sess' },
+      } as never);
+      const preRestoreSnapshot = (await preRestoreRes.json()) as {
+        serverStateAt: number;
+        savedArticles: Array<{ id: string }>;
+      };
+      expect(preRestoreSnapshot.serverStateAt).toBeGreaterThan(backupWatermark);
+      expect(preRestoreSnapshot.savedArticles.map((a) => a.id)).toEqual(
+        expect.arrayContaining(['state-a', expectedRegenId]),
+      );
+
+      // Simulate restoring the earlier SQLite snapshot into the test DB
+      const backupDb = new Database(backupPath, { readonly: true });
+      try {
+        db.exec('PRAGMA foreign_keys = OFF');
+        for (const table of [
+          'article_state_history',
+          'user_interactions',
+          'articles',
+          'feeds',
+        ]) {
+          db.exec(`DELETE FROM ${table}`);
+          const rows = backupDb
+            .prepare(`SELECT * FROM ${table}`)
+            .all() as Array<Record<string, unknown>>;
+          if (rows.length > 0) {
+            const cols = Object.keys(rows[0]);
+            const stmt = db.prepare(
+              `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+            );
+            for (const row of rows) {
+              stmt.run(...cols.map((c) => row[c]));
+            }
+          }
+        }
+        db.exec('PRAGMA foreign_keys = ON');
+      } finally {
+        backupDb.close();
+      }
+
+      const postRestoreRes = await getOfflineSnapshot({
+        locals: { sessionId: 'sess' },
+      } as never);
+      const postRestoreSnapshot = (await postRestoreRes.json()) as {
+        serverStateAt: number;
+        savedArticles: Array<{ id: string }>;
+      };
+      expect(postRestoreSnapshot.serverStateAt).toBe(backupWatermark);
+      expect(postRestoreSnapshot.serverStateAt).toBeLessThan(
+        preRestoreSnapshot.serverStateAt,
+      );
+      expect(postRestoreSnapshot.savedArticles).toEqual([]);
+
+      // Subsequent feed poll re-ingests the non-aged-out post-backup item with the exact same ID
+      fetchFeedMock.mockResolvedValueOnce({
+        success: true,
+        title: 'State Feed',
+        items: [
+          {
+            guid: 'guid-post-regen',
+            title: 'Post Backup Regenerated',
+            url: 'https://example.com/post-regen',
+            content: '<p>Short RSS summary</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({
+        feedId: 'feed-state',
+        force: true,
+      });
+      const regeneratedRow = db
+        .prepare('SELECT id, saved FROM articles WHERE id = ?')
+        .get(expectedRegenId) as { id: string; saved: number } | undefined;
+      expect(regeneratedRow).toEqual({ id: expectedRegenId, saved: 0 });
+    } finally {
+      fs.rmSync(backupPath, { force: true });
+    }
+  });
+
   it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState, undoArticleState } =
@@ -1474,7 +1882,11 @@ describe('article state foundation', () => {
     expect(executedSql.length).toBeLessThan(80);
     expect(
       (
-        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+        db
+          .prepare(
+            'SELECT COUNT(*) AS c FROM ranking_refresh_queue WHERE article_id IN (SELECT value FROM json_each(?))',
+          )
+          .get(JSON.stringify(readIds)) as {
           c: number;
         }
       ).c,
@@ -1574,7 +1986,7 @@ describe('article state foundation', () => {
       await import('./article-state');
     const { recordInteraction } = await import('./interactions');
     const { applyPreferenceModelToArticle } = await import('./preferences');
-    const { getDb } = await import('./db');
+    const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = Date.now();
 
@@ -1664,6 +2076,97 @@ describe('article state foundation', () => {
     });
     expect(manualConflictUndo.restoredArticleIds).toEqual([]);
     expect(manualConflictUndo.conflicts).toEqual(['undo-manual-conflict']);
+  });
+
+  it('clears pure hide_on_open hides on unread and state_change read:false, supports undo without negative preference deltas, and preserves manual/model/rejected hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      "UPDATE articles SET author = 'Ada Reader' WHERE id = 'state-a'",
+    ).run();
+
+    // Open state-a so it is marked read=1 and hidden=1 via hide_on_open
+    recordInteraction('state-a', 'open');
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    // Default recovery view ('actionable') continues to exclude pure hide_on_open items
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.map((a) => a.id),
+    ).not.toContain('state-a');
+
+    // Marking unread clears pure hide_on_open in a single action
+    const unreadMutation = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unread',
+    });
+    expect(unreadMutation.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Undoing that unread restores read=true, hidden=true and pure hide_on_open reason without negative preference memory
+    const undone = undoArticleState({
+      operationId: unreadMutation.operationId,
+    });
+    expect(undone.restoredArticleIds).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      listRecoveryArticles({ reason: 'hide_on_open' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('state-a');
+
+    // Quoted NOT inside negated phrase in listRecoveryArticles stays valid FTS
+    expect(() =>
+      listRecoveryArticles({ reason: 'hide_on_open', q: '-"do NOT merge"' }),
+    ).not.toThrow();
+
+    // state_change { read: false } also clears pure hide_on_open
+    const stateChangeUnread = applyArticleState(['state-a'], { read: false });
+    expect(stateChangeUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Opened-then-manually-hidden story preserves hidden = true on unread
+    recordInteraction('state-b', 'open');
+    applyArticleState({ articleIds: ['state-b'], action: 'hide' });
+    const manualUnread = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unread',
+    });
+    expect(manualUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: true,
+    });
   });
 
   it('scopes feed selector counts to active reason and search operators, keeps recovery constrained to hidden/rejected items, and paginates 65 preference_model restores cleanly', async () => {
@@ -3038,6 +3541,7 @@ describe('article state foundation', () => {
 
     for (const type of offlineActions) {
       const id = `auto-hide-${type}`;
+      const wasHidden = getArticleState(id)?.hidden;
       const res = await replayOffline(id, type, autoQueuedAt, `auto-${type}`);
       expect(res.status).toBe(200);
       const body = (await res.json()) as { operationId: string };
@@ -3047,7 +3551,7 @@ describe('article state foundation', () => {
         expect(hasExplicitHide(id)).toBe(true);
         const undone = undoArticleState({ operationId: body.operationId });
         expect(undone.restoredArticleIds).toEqual([id]);
-        expect(getArticleState(id)?.hidden).toBe(true);
+        expect(getArticleState(id)?.hidden).toBe(wasHidden);
         expect(hasExplicitHide(id)).toBe(false);
       }
     }
@@ -3240,4 +3744,160 @@ describe('article state foundation', () => {
       expect(res.status).toBe(409);
     }
   }, 15_000);
+  it('retracts preference_model rows on restore, unhide, unreject, and boost without synthesizing negative deltas on undo, and unhides siblings when rejections are undone', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    for (const action of ['restore', 'unhide', 'unreject', 'boost'] as const) {
+      const id = `auto-retract-${action}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, author, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Auto Retract ${action}`,
+        `Author ${action}`,
+        now - 1000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `i-${id}`,
+        id,
+        'hide',
+        now - 1000,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+
+      const op = applyArticleState({
+        articleIds: [id],
+        action,
+      });
+      expect(getArticleState(id)?.hidden).toBe(false);
+
+      const retractedRow = db
+        .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+        .get(`i-${id}`) as { metadata: string };
+      const retractedMeta = JSON.parse(retractedRow.metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(retractedMeta.auto).toBe(true);
+      expect(retractedMeta.reason).toBe('preference_model');
+      expect(retractedMeta.undone_at).toEqual(expect.any(Number));
+
+      // Undoing restore/unhide/unreject/boost restores the auto-hide without synthesizing negative preference deltas
+      const undone = undoArticleState({ operationId: op.operationId });
+      expect(undone.restoredArticleIds).toEqual([id]);
+      expect(getArticleState(id)?.hidden).toBe(true);
+
+      const afterUndoRow = db
+        .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+        .get(`i-${id}`) as { metadata: string };
+      const afterUndoMeta = JSON.parse(afterUndoRow.metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(afterUndoMeta).toEqual({
+        auto: true,
+        reason: 'preference_model',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative' AND label = ?",
+          )
+          .get(`author:author_${action}`),
+      ).toEqual({ count: 0 });
+    }
+
+    // Rejecting 3 matching articles auto-hides unread sibling; undoing 3rd rejection unhides sibling and updates heuristic_score
+    for (const id of ['undo-rej-1', 'undo-rej-2', 'undo-rej-3', 'undo-sib']) {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 'Obituary notice.', '["Obituaries"]', 50, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: Undo Sibling ${id}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    const firstReject = applyArticleState({
+      articleIds: ['undo-rej-1'],
+      action: 'reject',
+    });
+    const secondReject = applyArticleState({
+      articleIds: ['undo-rej-2'],
+      action: 'reject',
+    });
+    const thirdReject = applyArticleState({
+      articleIds: ['undo-rej-3'],
+      action: 'reject',
+    });
+
+    const hiddenSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(hiddenSibling.hidden).toBe(1);
+    expect(hiddenSibling.heuristic_score).toBe(25);
+
+    // Add a 4th rejection, then undo it so sibling remains auto-hidden but refreshes its heuristic_score
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES ('undo-rej-4', 'feed-state', 'https://example.com/undo-rej-4', 'Obituary: Undo Sibling 4', 'Obituary notice.', '["Obituaries"]', 50, ?, ?, ?)`,
+    ).run(now, now, now);
+    const fourthReject = applyArticleState({
+      articleIds: ['undo-rej-4'],
+      action: 'reject',
+    });
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 99 WHERE id = 'undo-sib'",
+    ).run();
+    undoArticleState({ operationId: fourthReject.operationId });
+    const stillHiddenSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(stillHiddenSibling.hidden).toBe(1);
+    expect(stillHiddenSibling.heuristic_score).toBe(25);
+
+    // Undoing 3rd rejection drops evidence below 2.5 -> unhides sibling, refreshes score, and queues refresh
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 99 WHERE id = 'undo-sib'",
+    ).run();
+    undoArticleState({ operationId: thirdReject.operationId });
+    const recoveredSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(recoveredSibling.hidden).toBe(0);
+    expect(recoveredSibling.heuristic_score).toBe(25);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'undo-sib'",
+        )
+        .get(),
+    ).toEqual({ article_id: 'undo-sib' });
+
+    undoArticleState({ operationId: secondReject.operationId });
+    undoArticleState({ operationId: firstReject.operationId });
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('undo-sib'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
+  });
 });

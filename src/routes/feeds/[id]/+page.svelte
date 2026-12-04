@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -24,7 +24,10 @@
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
+  import {
+    getCachedArticles,
+    syncOfflineFeedAction,
+  } from '#lib/offline/index.ts';
   import {
     createFocusGuard,
     guardAriaDisabledClick,
@@ -33,6 +36,8 @@
   import {
     completeFeedStateMutation,
     emitFeedStateMutation,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type FeedArticle = {
@@ -63,6 +68,9 @@
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
+    poll_suspended_reason?: string | null;
+    last_http_status?: number | null;
+    redirected_from_url?: string | null;
     saved_count?: number;
     last_fetch_status?: string | null;
     last_error?: string | null;
@@ -239,7 +247,12 @@
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
     }
-    if (lower.includes('url')) {
+    if (
+      lower.includes('url') ||
+      lower.includes('redirect') ||
+      lower.includes('already subscribed') ||
+      lower.includes('source type')
+    ) {
       return 'url';
     }
     return null;
@@ -251,25 +264,36 @@
     syncing = false;
   }
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   const savedBookmarkCount = $derived(
     Math.max(0, Math.floor(Number(feed.saved_count || 0))),
   );
   const availableCategories = $derived.by(() => {
+    const shellCats = shellFeedState?.getFeedCategories();
     const raw: unknown[] = Array.isArray(pageData.feedCategories)
       ? pageData.feedCategories
-      : Array.isArray(pageStore.data?.feedCategories)
-        ? (pageStore.data.feedCategories as unknown[])
-        : [];
+      : Array.isArray(shellCats) && shellCats.length > 0
+        ? (shellCats as unknown[])
+        : Array.isArray(pageStore.data?.feedCategories)
+          ? (pageStore.data.feedCategories as unknown[])
+          : [];
     return Array.from(
       new Set(
         raw
-          .map((value: unknown) => String(value).trim())
+          .map((value: unknown) => normalizeCategory(String(value)))
           .filter((value: string) => value.length > 0),
       ),
     ).sort((left: string, right: string) => left.localeCompare(right));
   });
   const offlineScope = $derived(
-    String(pageData.userId || pageStore.data?.userId || 'admin'),
+    String(
+      pageData.userId ||
+        shellFeedState?.getUserId() ||
+        pageStore.data?.userId ||
+        'admin',
+    ),
   );
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
@@ -351,8 +375,61 @@
   });
 
   $effect(() => {
-    const incomingFeed = pageData.feed;
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    const targetFeedId = pageData.feedId;
+    const unreadOnly = currentUnreadOnly;
+    const sort = currentSort;
+    const scope = offlineScope;
+    let cancelled = false;
+    void getCachedArticles(scope, {
+      visibleOnly: true,
+      feedId: targetFeedId,
+      unreadOnly,
+      sort,
+      limit: 150,
+    })
+      .then((cached) => {
+        if (cancelled || loadedArticles.length > 0) return;
+        articles = cached.map((item) => ({
+          ...item,
+          read: item.read ?? undefined,
+          saved: item.saved ?? undefined,
+          hidden: item.hidden ?? undefined,
+        }));
+        if (!feed.title && cached[0]?.feed_title) {
+          feed = {
+            ...feed,
+            title: cached[0].feed_title,
+            url: feed.url || cached[0].feed_url || '',
+            category: feed.category ?? cached[0].feed_category ?? null,
+          };
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const rawIncomingFeed = pageData.feed;
     const incomingFeedId = pageData.feedId;
+    const offlineFallbackFeed =
+      !rawIncomingFeed.title &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false
+        ? shellFeedState?.getFeeds().find((item) => item.id === incomingFeedId)
+        : undefined;
+    const incomingFeed: FeedData = offlineFallbackFeed
+      ? {
+          ...rawIncomingFeed,
+          title: offlineFallbackFeed.title ?? rawIncomingFeed.title,
+          url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
+          category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
+          enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+        }
+      : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
     const feedSwitched = incomingFeedId !== previousFeedId;
     lastSyncedFeedId = incomingFeedId;
@@ -482,10 +559,7 @@
     saveErrorField = null;
     const wasEnabled = Boolean(feed.enabled);
     const previousUrl = String(feed.url ?? '');
-    let savedTitle: string;
-    let savedCategory: string;
-    let savedEnabled: boolean;
-    let savedOpenMode: string | null;
+    let mutationId: number;
     try {
       const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
@@ -576,10 +650,10 @@
         throw new Error('Failed to save settings');
       }
 
-      savedTitle = String(data.feed.title || '');
-      savedCategory = normalizeCategory(data.feed.category);
-      savedEnabled = !!data.feed.enabled;
-      savedOpenMode = data.feed.open_mode ?? null;
+      const savedTitle = String(data.feed.title || '');
+      const savedCategory = normalizeCategory(data.feed.category);
+      const savedEnabled = !!data.feed.enabled;
+      const savedOpenMode = data.feed.open_mode ?? null;
 
       if (!unmounted) {
         urlCandidates = [];
@@ -611,6 +685,13 @@
           syncStatusAnnouncement = '';
         }
       }
+      mutationId = emitFeedStateMutation({
+        type: 'update_feed',
+        feedId: pageData.feedId,
+        title: savedTitle,
+        category: savedCategory,
+        enabled: savedEnabled,
+      });
       await syncOfflineFeedAction(
         offlineScope,
         [pageData.feedId],
@@ -639,13 +720,6 @@
       }
     }
 
-    const mutationId = emitFeedStateMutation({
-      type: 'update_feed',
-      feedId: pageData.feedId,
-      title: savedTitle,
-      category: savedCategory,
-      enabled: savedEnabled,
-    });
     let refreshSucceeded = false;
     try {
       await refreshAll();
@@ -853,13 +927,39 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
               >Disabled</span
+            >
+          {:else if feed.poll_suspended_reason === 'gone_410'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;"
+              >Retired (410)</span
+            >
+          {:else if feed.poll_suspended_reason === 'auth_redirect'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Reauth needed</span
+            >
+          {:else if feed.poll_suspended_reason}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Auto-paused</span
+            >
+          {/if}
+          {#if feed.redirected_from_url}
+            <span
+              class="inline-flex max-w-full items-center gap-1 truncate px-2 py-0.5 text-[10px] font-medium"
+              style="background: color-mix(in oklch, var(--color-surface-400) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              title="Migrated from {feed.redirected_from_url}"
+              >Migrated from {feed.redirected_from_url}</span
             >
           {/if}
           {#if feed.use_proxy}
@@ -886,7 +986,6 @@
           {/if}
         </div>
       {/if}
-
       {#if feed.error_count > 0 || feed.last_fetch_status === 'error'}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
@@ -1215,6 +1314,14 @@
                     <span class="mt-1 block break-all text-xs text-surface-300">
                       {candidate.url}
                     </span>
+                    {#if candidate.redirectedFromUrl}
+                      <span
+                        class="mt-1 block truncate text-xs text-surface-400"
+                        title="Redirected from {candidate.redirectedFromUrl}"
+                      >
+                        Redirected from {candidate.redirectedFromUrl}
+                      </span>
+                    {/if}
                   </span>
                 </label>
               {/each}

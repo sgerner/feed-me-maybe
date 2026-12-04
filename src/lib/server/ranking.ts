@@ -13,18 +13,26 @@ export function effectiveScoreExpression(alias = 'a'): string {
   return `COALESCE(NULLIF(${alias}.combined_score, 0), ${alias}.heuristic_score, 0)`;
 }
 
-function articleAgeDaysExpression(alias = 'a'): string {
-  return `(MAX(0.0, (strftime('%s', 'now') * 1000 - COALESCE(${alias}.published_at, ${alias}.fetched_at)) / 86400000.0))`;
+function nowMillisExpression(nowMs?: number): string {
+  return nowMs !== undefined && Number.isFinite(nowMs)
+    ? String(Math.trunc(nowMs))
+    : "strftime('%s', 'now') * 1000";
 }
 
-export function rankingScoreExpression(alias = 'a'): string {
+function articleAgeDaysExpression(alias = 'a', nowMs?: number): string {
+  const nowExpr = nowMillisExpression(nowMs);
+  return `(MAX(0.0, (${nowExpr} - COALESCE(${alias}.published_at, ${alias}.fetched_at)) / 86400000.0))`;
+}
+
+export function rankingScoreExpression(alias = 'a', nowMs?: number): string {
+  const nowExpr = nowMillisExpression(nowMs);
   const effective = effectiveScoreExpression(alias);
-  const ageDays = articleAgeDaysExpression(alias);
+  const ageDays = articleAgeDaysExpression(alias, nowMs);
   const recentBoost = `CASE
     WHEN ${alias}.published_at IS NULL THEN 0
-    WHEN ${alias}.published_at >= strftime('%s', 'now') * 1000 - 86400000 THEN 8
-    WHEN ${alias}.published_at >= strftime('%s', 'now') * 1000 - 259200000 THEN 4
-    WHEN ${alias}.published_at >= strftime('%s', 'now') * 1000 - 604800000 THEN 2
+    WHEN ${alias}.published_at >= ${nowExpr} - 86400000 THEN 8
+    WHEN ${alias}.published_at >= ${nowExpr} - 259200000 THEN 4
+    WHEN ${alias}.published_at >= ${nowExpr} - 604800000 THEN 2
     ELSE 0
   END`;
   const agePenalty = `MIN(${ageDays} / 45.0, 10.0)`;
@@ -43,7 +51,7 @@ export function parseArticleSort(
 
 const ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url, a.categories,
-  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.heuristic_score, a.combined_score,
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;

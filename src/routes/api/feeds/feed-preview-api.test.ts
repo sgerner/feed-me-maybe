@@ -8,7 +8,13 @@ import {
   it,
   vi,
 } from 'vitest';
+import { stringifySetCookie } from 'cookie';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+vi.mock('$app/env', () => ({
+  building: true,
+  dev: true,
+}));
 
 vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
   const actual =
@@ -893,6 +899,236 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     ]);
   });
 
+  it('enforces the hooks.server CSRF contract with bounded single-retry recovery across #265 preview, multi-stream subscription, and OPML import requests', async () => {
+    const { handle } = await import('../../../hooks.server');
+    const { POST: importOpmlPost } = await import('../opml/import/+server');
+    const { fetchWithCsrf } = await import('#lib/client/csrf.ts');
+    const { createSession, getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const session = createSession();
+    const jar = new Map<string, string>([[getSessionCookieName(), session.id]]);
+    let documentCookie = '';
+    const syncDocumentCookieFromSetCookies = (setCookies: string[]) => {
+      for (const raw of setCookies) {
+        const firstSegment = raw.split(';')[0] ?? '';
+        const eqIndex = firstSegment.indexOf('=');
+        if (eqIndex <= 0) continue;
+        const name = firstSegment.slice(0, eqIndex).trim();
+        const value = firstSegment.slice(eqIndex + 1).trim();
+        if (raw.includes('Max-Age=0')) {
+          jar.delete(name);
+        } else {
+          jar.set(name, value);
+        }
+      }
+      documentCookie = [...jar.entries()]
+        .filter(([name]) => name !== getSessionCookieName())
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    };
+
+    const cookiesAdapter = {
+      get: (name: string) => jar.get(name),
+      set: (name: string, value: string, options?: Record<string, unknown>) => {
+        if (options?.maxAge === 0) jar.delete(name);
+        else jar.set(name, value);
+      },
+      delete: (name: string) => {
+        jar.delete(name);
+      },
+      serialize: (
+        name: string,
+        value: string,
+        options: Record<string, unknown> = {},
+      ) =>
+        stringifySetCookie({
+          name,
+          value,
+          httpOnly: true,
+          path: '/',
+          sameSite: 'lax',
+          ...options,
+        } as Parameters<typeof stringifySetCookie>[0]),
+    };
+
+    let networkCalls = 0;
+    let forceForbidden = false;
+    let rotateEveryForbiddenCounter = 0;
+
+    vi.stubGlobal('document', {
+      get cookie() {
+        return documentCookie;
+      },
+      set cookie(value: string) {
+        documentCookie = value;
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        networkCalls += 1;
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        const url = new URL(urlStr, 'http://localhost');
+        const request = new Request(url, init);
+
+        if (forceForbidden) {
+          rotateEveryForbiddenCounter += 1;
+          const rotated = `forced-csrf-${rotateEveryForbiddenCounter}`;
+          const res = new Response(
+            JSON.stringify({ error: 'CSRF validation failed' }),
+            {
+              status: 403,
+              headers: {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
+                'Set-Cookie': `feed-me-maybe-csrf=${rotated}; Path=/; SameSite=Strict`,
+              },
+            },
+          );
+          syncDocumentCookieFromSetCookies(res.headers.getSetCookie());
+          return res;
+        }
+
+        const event = {
+          cookies: cookiesAdapter,
+          locals: {} as App.Locals,
+          request,
+          url,
+        };
+        const response = await handle({
+          event: event as unknown as Parameters<typeof handle>[0]['event'],
+          resolve: async (resolvedEvent) => {
+            if (resolvedEvent.url.pathname === '/api/feeds/preview') {
+              return previewFeedPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof previewFeedPost
+                >[0],
+              );
+            }
+            if (resolvedEvent.url.pathname === '/api/feeds') {
+              return createFeedPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof createFeedPost
+                >[0],
+              );
+            }
+            if (resolvedEvent.url.pathname === '/api/opml/import') {
+              return importOpmlPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof importOpmlPost
+                >[0],
+              );
+            }
+            return new Response('Not found', { status: 404 });
+          },
+        });
+        syncDocumentCookieFromSetCookies(response.headers.getSetCookie());
+        return response;
+      },
+    );
+
+    try {
+      const streamA = {
+        success: true,
+        subscriptionUrl: 'https://csrf-pub.example.com/a.xml',
+        title: 'Stream A',
+        format: 'rss' as const,
+        items: [],
+      };
+      const streamB = {
+        success: true,
+        subscriptionUrl: 'https://csrf-pub.example.com/b.atom',
+        title: 'Stream B',
+        format: 'atom' as const,
+        items: [],
+      };
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        ...streamA,
+        discoveredFeeds: [
+          {
+            url: streamA.subscriptionUrl,
+            mimeType: 'application/rss+xml',
+            format: 'rss',
+            fetchResult: streamA,
+          },
+          {
+            url: streamB.subscriptionUrl,
+            mimeType: 'application/atom+xml',
+            format: 'atom',
+            fetchResult: streamB,
+          },
+        ],
+      });
+
+      // 1. Missing/expired CSRF cookie on POST /api/feeds/preview -> 403 rotates cookie -> 1 retry -> 200
+      const previewRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(previewRes.status).toBe(200);
+      expect(networkCalls).toBe(2); // Initial 403 + 1 retry
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 2. Multi-stream POST /api/feeds uses refreshed CSRF cookie on first try and reuses preview cache (0 extra fetchFeed calls)
+      networkCalls = 0;
+      const createRes = await fetchWithCsrf('/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls: [streamA.subscriptionUrl, streamB.subscriptionUrl],
+          category: 'Security',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      expect(networkCalls).toBe(1);
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 2b. POST /api/opml/import with expired CSRF cookie recovers in 1 retry
+      jar.delete('feed-me-maybe-csrf');
+      documentCookie = 'feed-me-maybe-csrf=stale-opml-csrf';
+      networkCalls = 0;
+      const opmlRes = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opml: '<?xml version="1.0"?><opml version="2.0"><body><outline text="OPML Feed" xmlUrl="https://opml.example.com/rss.xml"/></body></opml>',
+        }),
+      });
+      expect(opmlRes.status).toBe(200);
+      expect(networkCalls).toBe(2);
+
+      // 3. Persistent 403 responses are strictly bounded to 1 retry (2 network calls max)
+      networkCalls = 0;
+      forceForbidden = true;
+      const boundedRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(boundedRes.status).toBe(403);
+      expect(networkCalls).toBe(2);
+      forceForbidden = false;
+
+      // 4. Expired/revoked session on POST /api/feeds/preview returns 401 with session-clearing Set-Cookie and 0 retries
+      jar.set(getSessionCookieName(), 'expired-session-token');
+      networkCalls = 0;
+      const unauthRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(networkCalls).toBe(1);
+      expect(jar.has(getSessionCookieName())).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('preserves lazy sanitization getters in consolidated preview cache and protects distinct stream link titles across polls', async () => {
     const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
     vi.useFakeTimers();
@@ -1248,5 +1484,196 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         proxyBaseUrl: 'https://proxy.example.workers.dev',
       },
     ]);
+  });
+  it('preserves redirected_from_url and last_http_status across preview + confirm on 301/308 redirects and returns 409 with feedId on duplicate confirmation', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'cp-1',
+          url: 'https://canonical-preview.example.com/1',
+          title: 'Moved Post',
+          publishedAt: new Date(nowMs - DAY_MS),
+          categories: [],
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://legacy-preview.example.com/rss',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates[0]?.url).toBe(
+      'https://canonical-preview.example.com/feed.xml',
+    );
+    expect(previewBody.candidates[0]?.redirectedFromUrl).toBe(
+      'https://legacy-preview.example.com/rss',
+    );
+
+    const confirmRes = await sendCreate({
+      url: 'https://canonical-preview.example.com/feed.xml',
+    });
+    expect(confirmRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    const confirmed = (await confirmRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+        last_http_status: number | null;
+      };
+    };
+    expect(confirmed.feed).toMatchObject({
+      url: 'https://canonical-preview.example.com/feed.xml',
+      redirected_from_url: 'https://legacy-preview.example.com/rss',
+      last_http_status: 200,
+    });
+
+    // Previewing a second 308 alias for the now-subscribed canonical URL marks alreadySubscribed and 409s with feedId on confirm
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [],
+    });
+    const dupPreview = await sendPreview({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupPreview.status).toBe(200);
+    const dupPreviewBody = (await dupPreview.json()) as FeedPreviewResponse;
+    expect(dupPreviewBody.candidates[0]?.alreadySubscribed).toBe(true);
+
+    const dupConfirm = await sendCreate({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupConfirm.status).toBe(409);
+    expect(await dupConfirm.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: confirmed.feed.id,
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
+  });
+
+  it('tracks redirectedFromUrl for HTML-discovered multi-stream candidates that 301/308 redirect and returns 409 with feedId on multi-URL alias collision', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const essaysResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss' as const,
+      items: [],
+    };
+    const notesResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: false,
+      subscriptionUrl: 'https://pub-home.example.com/notes.atom',
+      title: 'Notes Stream',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...essaysResult,
+      discoveredFeeds: [
+        {
+          url: 'https://cdn-pub.example.com/essays.xml',
+          redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+          linkTitle: 'Essays',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: essaysResult,
+        },
+        {
+          url: 'https://pub-home.example.com/notes.atom',
+          linkTitle: 'Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: notesResult,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://pub-home.example.com',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates).toHaveLength(2);
+    expect(previewBody.candidates[0]).toMatchObject({
+      url: 'https://cdn-pub.example.com/essays.xml',
+      redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+    });
+    expect(previewBody.candidates[1]?.redirectedFromUrl).toBeUndefined();
+
+    const batchConfirm = await sendCreate({
+      urls: [
+        'https://cdn-pub.example.com/essays.xml',
+        'https://pub-home.example.com/notes.atom',
+      ],
+    });
+    expect(batchConfirm.status).toBe(201);
+    const batchBody = (await batchConfirm.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+      }>;
+    };
+    expect(batchBody.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://cdn-pub.example.com/essays.xml',
+        redirected_from_url: 'https://pub-home.example.com/old-essays.xml',
+      }),
+      expect.objectContaining({
+        url: 'https://pub-home.example.com/notes.atom',
+        redirected_from_url: null,
+      }),
+    ]);
+
+    // Submitting a multi-URL batch where an uncached alias resolves to an existing stream returns 409 with feedId
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss',
+      items: [],
+    });
+    const aliasBatch = await sendCreate({
+      urls: ['https://legacy-essays.example.com/rss.xml'],
+    });
+    expect(aliasBatch.status).toBe(409);
+    expect(await aliasBatch.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: batchBody.feeds[0]?.id,
+    });
   });
 });
