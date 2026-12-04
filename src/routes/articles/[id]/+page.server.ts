@@ -185,6 +185,50 @@ function shouldExtractImmediatelyInAppMode(
   return shouldExtractArticleFullText(article);
 }
 
+function shouldSkipArchiveMirrorLookup(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): boolean {
+  if (hasStoredFullArticleText(article)) {
+    return true;
+  }
+  if (!hasNonEmptyArticleBody(article.content)) {
+    return false;
+  }
+
+  const settings = normalizeCrawlSettings({
+    cssSelector:
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector
+        : '',
+    useProxy: Boolean(article.feed_use_proxy),
+  });
+  const settledArchiveJobs = db
+    .prepare(
+      `
+        SELECT payload, result FROM jobs
+        WHERE type = ?
+          AND status = 'completed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+      `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    payload: string | null;
+    result: string | null;
+  }>;
+
+  return settledArchiveJobs.some((job) => {
+    if (!doesCrawlPayloadMatchSettings(job.payload, settings)) {
+      return false;
+    }
+    const result = parseJobResultRecord(job.result);
+    return result.source === 'archive';
+  });
+}
+
 export const load: PageServerLoad = async ({
   params,
   locals,
@@ -297,7 +341,10 @@ export const load: PageServerLoad = async ({
   }
 
   let archiveFailed = false;
-  if (effectiveMode === 'archive' && !hasStoredFullArticleText(article)) {
+  if (
+    effectiveMode === 'archive' &&
+    !shouldSkipArchiveMirrorLookup(db, article, params.id)
+  ) {
     const targetUrl =
       String(article.external_url || '').trim() || String(article.url || '');
     const cssSelector =

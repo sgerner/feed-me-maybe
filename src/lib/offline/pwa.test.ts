@@ -1568,5 +1568,74 @@ describe('offline PWA contract', () => {
         );
       }
     });
+
+    it.each(['archive', 'iframe', 'proxy'] as const)(
+      'renders sanitized cached prose, strips untrusted frames/scripts, supports #fragment focus, and queues read once for offline /articles/<id>?mode=%s entry points',
+      async (openMode) => {
+        const env = await bootOfflinePage({
+          pathname: `/articles/art-offline-${openMode}`,
+          search: `?mode=${openMode}&from=%2Finbox`,
+          hash: '#fn1',
+          articles: [
+            {
+              id: `art-offline-${openMode}`,
+              url: `https://publisher.example.com/stories/${openMode}`,
+              title: `Offline ${openMode.toUpperCase()} Story`,
+              summary: 'Short feed teaser.',
+              content: [
+                '<p>Archived full text cached for offline reading <a id="cite-1" href="#fn1">[1]</a>.</p>',
+                '<iframe src="https://evil.example/frame"></iframe>',
+                '<script>window.__pwned = true;</script>',
+                '<p><a name="fn1"></a><span id="note-text">Footnote detail preserved offline.</span></p>',
+              ].join(''),
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+        });
+
+        expect(env.heading.textContent).toBe(
+          `Offline ${openMode.toUpperCase()} Story`,
+        );
+        const body = env.results.querySelector('.article-body') as HTMLElement;
+        expect(body).not.toBeNull();
+        expect(body.textContent).toContain(
+          'Archived full text cached for offline reading',
+        );
+        expect(body.textContent).toContain(
+          'Footnote detail preserved offline.',
+        );
+        expect(body.querySelector('iframe')).toBeNull();
+        expect(body.querySelector('script')).toBeNull();
+
+        // Initial #fn1 hash resolved through legacy <a name="fn1"></a> to sibling #user-content-note-text
+        expect(env.scrolledIds).toEqual(['user-content-note-text']);
+        expect(env.document.activeElement?.id).toBe('user-content-note-text');
+        expect(env.document.activeElement?.getAttribute('tabindex')).toBe('-1');
+
+        // Auto-queued 'read' once upon offline entry
+        expect(
+          Array.from(env.outboxStore.values()).map((item) => item.type),
+        ).toEqual(['read']);
+
+        // Offline triage works from archive/iframe/proxy fallback reader
+        const saveBtn = env.results.querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement;
+        saveBtn.focus();
+        saveBtn.click();
+        await env.flush();
+
+        expect(
+          env.results.querySelector('button[data-action="save"]')?.textContent,
+        ).toBe('Unsave');
+        expect(
+          Array.from(env.outboxStore.values())
+            .map((item) => item.type)
+            .sort(),
+        ).toEqual(['read', 'save']);
+      },
+    );
   });
 });

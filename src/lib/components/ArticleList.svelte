@@ -318,49 +318,49 @@
     return '';
   }
 
+  async function openArticleViaCachedReader(article: Article): Promise<void> {
+    if (!openCachedArticle) {
+      addToast('Could not open article offline', 'error');
+      return;
+    }
+    const nextReadArticle = article.read ? article : { ...article, read: true };
+    await openCachedArticle(nextReadArticle);
+    try {
+      if (!article.read) {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: article.id,
+          type: 'read',
+        });
+        if (isUnreadOnlyView) {
+          const wasPresent = articles.some(
+            (item: Article) => item.id === article.id,
+          );
+          articles = articles.filter((item: Article) => item.id !== article.id);
+          if (wasPresent) {
+            if (liveOnlyArticleIds.has(article.id)) {
+              onLiveArticleVisibilityChanged?.(article.id, false);
+            } else {
+              onSnapshotCountDelta?.(-1);
+            }
+          }
+        } else {
+          articles = articles.map((item: Article) =>
+            item.id === article.id ? { ...item, read: true } : item,
+          );
+        }
+      }
+    } catch {
+      addToast('Could not queue this article as read', 'error');
+    }
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
     if (navigator.onLine === false) {
-      if (openCachedArticle) {
-        const nextReadArticle = article.read
-          ? article
-          : { ...article, read: true };
-        await openCachedArticle(nextReadArticle);
-        try {
-          if (!article.read) {
-            await enqueueOfflineMutation(offlineScope(), {
-              articleId: article.id,
-              type: 'read',
-            });
-            if (isUnreadOnlyView) {
-              const wasPresent = articles.some(
-                (item: Article) => item.id === article.id,
-              );
-              articles = articles.filter(
-                (item: Article) => item.id !== article.id,
-              );
-              if (wasPresent) {
-                if (liveOnlyArticleIds.has(article.id)) {
-                  onLiveArticleVisibilityChanged?.(article.id, false);
-                } else {
-                  onSnapshotCountDelta?.(-1);
-                }
-              }
-            } else {
-              articles = articles.map((item: Article) =>
-                item.id === article.id ? { ...item, read: true } : item,
-              );
-            }
-          }
-        } catch {
-          addToast('Could not queue this article as read', 'error');
-        }
-      } else {
-        addToast('Could not open article offline', 'error');
-      }
+      await openArticleViaCachedReader(article);
       return;
     }
 
@@ -464,13 +464,7 @@
         );
       } catch (err) {
         console.error('Failed to navigate to article', err);
-        if (openCachedArticle) {
-          await openCachedArticle(
-            article.read ? article : { ...article, read: true },
-          );
-        } else {
-          addToast('Could not open article offline', 'error');
-        }
+        await openArticleViaCachedReader(article);
       } finally {
         if (openingArticle?.id === article.id) {
           openingArticle = null;

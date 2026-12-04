@@ -2134,4 +2134,208 @@ describe('synchronous feed resume reconciliation', () => {
       interactive: true,
     });
   });
+
+  it('normalizes crawl settings on batch resume, skips automatic crawl for saved full-text bookmarks, and preserves hide_on_open AI metadata and scores', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    const shortSummary = 'Short feed teaser.';
+    const savedFullProse =
+      'Saved full-text article body already stored locally with rich analysis and benchmarks. '.repeat(
+        20,
+      );
+    const hiddenOpenProse =
+      'Hidden on open article that already completed enrichment and personalized scoring before pause. '.repeat(
+        10,
+      );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, use_proxy, created_at, updated_at)
+       VALUES ('resume-settings-feed', 'https://settings.example/rss', 'Settings Resume Feed', 1, 1, '  .article-main  ', 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, jev_score, jev_processed_at, ranking_refreshed_at, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+         ('res-art-teaser', 'resume-settings-feed', 'https://settings.example/1', 'Unread Teaser Story', ?, ?, 0, 0, 0, 0.72, ?, ?, 76, ?, ?, ?),
+         ('res-art-saved-full', 'resume-settings-feed', 'https://settings.example/2', 'Saved Full Body Story', ?, ?, 0, 1, 0, 0.85, ?, ?, 88, ?, ?, ?),
+         ('res-art-hidden-open', 'resume-settings-feed', 'https://settings.example/3', 'Hidden On Open Story', ?, ?, 1, 0, 1, 0.81, ?, ?, 83, ?, ?, ?),
+         ('res-art-hidden-open-missing', 'resume-settings-feed', 'https://settings.example/4', 'Hidden On Open Unanalyzed Story', ?, ?, 1, 0, 1, 0.79, ?, ?, 80, ?, ?, ?)`,
+    ).run(
+      shortSummary,
+      `<p>${shortSummary}</p>`,
+      now - 5_000,
+      now - 5_000,
+      now - 1_000,
+      now - 5_000,
+      now - 5_000,
+      shortSummary,
+      `<p>${savedFullProse}</p>`,
+      now - 5_000,
+      now - 5_000,
+      now - 2_000,
+      now - 5_000,
+      now - 5_000,
+      shortSummary,
+      `<p>${hiddenOpenProse}</p>`,
+      now - 5_000,
+      now - 5_000,
+      now - 3_000,
+      now - 5_000,
+      now - 5_000,
+      shortSummary,
+      `<p>${hiddenOpenProse}</p>`,
+      now - 5_000,
+      now - 5_000,
+      now - 3_500,
+      now - 5_000,
+      now - 5_000,
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, metadata, timestamp)
+       VALUES
+         ('ui-open-ready', 'res-art-hidden-open', 'open', '{}', ?),
+         ('ui-hide-ready', 'res-art-hidden-open', 'hide', '{"auto":true,"reason":"hide_on_open"}', ?),
+         ('ui-open-missing', 'res-art-hidden-open-missing', 'open', '{}', ?),
+         ('ui-hide-missing', 'res-art-hidden-open-missing', 'hide', '{"auto":true,"reason":"hide_on_open"}', ?)`,
+    ).run(now - 4_500, now - 4_500, now - 4_200, now - 4_200);
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES
+         ('am-hidden-open', 'res-art-hidden-open', 'Preserved hide_on_open AI summary', 0.84, 0.8, 0.7, 'ready', ?, ?),
+         ('am-hidden-open-missing', 'res-art-hidden-open-missing', '', 0.5, 0.5, 0.5, 'pending', NULL, ?)`,
+    ).run(now - 4_000, now - 4_000, now - 4_100);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES
+         ('job-archive-upgrade-missing', 'article_crawl', 'completed', '{"articleId":"res-art-hidden-open-missing","feedId":"resume-settings-feed"}', '{"upgraded":true,"source":"archive"}', 1, 3, ?, ?),
+         ('job-ai-queued-before-pause', 'ai_process', 'queued', '{"articleId":"res-art-hidden-open-missing","feedId":"resume-settings-feed"}', '{}', 0, 3, ?, ?)`,
+    ).run(now - 4_150, now - 4_150, now - 4_100, now - 4_100);
+
+    // Pause then resume the feed
+    const disableRes = await batchPost(
+      feedBatchEvent({ feedIds: ['resume-settings-feed'], action: 'disable' }),
+    );
+    expect(disableRes.status).toBe(200);
+
+    const enableRes = await batchPost(
+      feedBatchEvent({ feedIds: ['resume-settings-feed'], action: 'enable' }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    // 1. Unread teaser queues article_crawl with normalized cssSelector + useProxy
+    const teaserCrawlPayload = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'res-art-teaser'",
+      )
+      .pluck()
+      .get() as string | undefined;
+    expect(teaserCrawlPayload).toBeDefined();
+    expect(JSON.parse(teaserCrawlPayload!)).toMatchObject({
+      articleId: 'res-art-teaser',
+      feedId: 'resume-settings-feed',
+      cssSelector: '.article-main',
+      useProxy: true,
+    });
+
+    // 2. Unread saved full-text bookmark skips automatic article_crawl on resume while still recovering missing ai_process
+    const savedCrawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'res-art-saved-full'",
+      )
+      .pluck()
+      .get() as number;
+    expect(savedCrawlCount).toBe(0);
+    const savedAiCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'res-art-saved-full'",
+      )
+      .pluck()
+      .get() as number;
+    expect(savedAiCount).toBe(1);
+
+    // 3. Ready hide_on_open article preserves AI metadata and cached scores with zero churn,
+    //    while unanalyzed hide_on_open article recovers missing ai_process via AI backfill without crawl churn
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('res-art-hidden-open'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved hide_on_open AI summary',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, jev_score, combined_score FROM articles WHERE id = ?',
+        )
+        .get('res-art-hidden-open'),
+    ).toEqual({
+      hidden: 1,
+      jev_score: 0.81,
+      combined_score: 83,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE json_extract(payload, '$.articleId') = 'res-art-hidden-open'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .pluck()
+        .get('res-art-hidden-open'),
+    ).toBe(0);
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'processing') AND json_extract(payload, '$.articleId') = 'res-art-hidden-open-missing'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    enqueueAiBackfill({ now: now + 100 });
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing') AND json_extract(payload, '$.articleId') = 'res-art-hidden-open-missing'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status IN ('queued', 'processing') AND json_extract(payload, '$.articleId') = 'res-art-hidden-open-missing'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE json_extract(payload, '$.articleId') = 'res-art-hidden-open'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });

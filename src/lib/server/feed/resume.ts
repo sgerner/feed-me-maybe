@@ -441,9 +441,20 @@ export function reconcileResumedFeeds(
     }
 
     if (row.allow_enrichment === 1) {
+      const hasSavedFullBody =
+        row.saved === 1 &&
+        (() => {
+          const contentLen = stripHtml(row.content || '').length;
+          const summaryLen = stripHtml(row.summary || '').length;
+          return (
+            contentLen > summaryLen &&
+            contentLen >= MIN_CRAWLED_PLAIN_TEXT_CHARS
+          );
+        })();
       if (
         row.read === 0 &&
         !isHidden &&
+        !hasSavedFullBody &&
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0
       ) {

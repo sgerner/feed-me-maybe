@@ -341,4 +341,64 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
         ?.getAttribute('aria-current'),
     ).toBe('page');
   });
+
+  it.each(['app', 'archive', 'iframe', 'proxy'] as const)(
+    'honors server-resolved data.effectiveMode=%s when ?mode= query param is omitted',
+    (serverEffectiveMode) => {
+      mockPage.url = new URL('http://localhost/articles/art-1?from=%2Fsaved');
+      const { body } = render(ReaderPage, {
+        props: {
+          data: {
+            article: {
+              id: 'art-1',
+              url: 'https://example.com/post',
+              title: 'Server Effective Mode Fallback Test',
+              content: '<p>Stored full body text</p>',
+              archive_url: 'https://archive.is/snap-1',
+              saved: true,
+              read: true,
+              thumbs_up: false,
+              thumbs_down: false,
+              hidden: false,
+              explicitly_hidden: false,
+            },
+            effectiveMode: serverEffectiveMode,
+            archiveFailed: false,
+          },
+        },
+      });
+
+      const { document } = parseHTML(
+        `<!doctype html><html><body>${body}</body></html>`,
+      );
+
+      if (serverEffectiveMode === 'iframe' || serverEffectiveMode === 'proxy') {
+        const iframe = document.querySelector('iframe');
+        expect(iframe).not.toBeNull();
+        expect(iframe?.getAttribute('src')).toBe(
+          serverEffectiveMode === 'proxy'
+            ? '/api/proxy?url=https%3A%2F%2Fexample.com%2Fpost'
+            : 'https://example.com/post',
+        );
+        const container = document.querySelector('[data-embedded-container]');
+        expect(container?.getAttribute('class')).toContain(
+          'top-[env(safe-area-inset-top)]',
+        );
+      } else {
+        expect(document.querySelector('iframe')).toBeNull();
+        const sourceLink = document.querySelector(
+          `#reader-more-actions a[aria-label="${
+            serverEffectiveMode === 'archive'
+              ? 'Source (archived)'
+              : 'Source (original)'
+          }"]`,
+        );
+        expect(sourceLink?.getAttribute('href')).toBe(
+          serverEffectiveMode === 'archive'
+            ? 'https://archive.is/snap-1'
+            : 'https://example.com/post',
+        );
+      }
+    },
+  );
 });

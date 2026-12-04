@@ -154,6 +154,7 @@
     data: {
       article: ArticleData;
       effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
+      openMode?: string;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
@@ -161,6 +162,11 @@
   }>();
 
   const article = $derived(pageData.article);
+  let offlineEscapeOverride = $state<{
+    href: string;
+    articleId: string;
+    mode: 'app' | 'archive';
+  } | null>(null);
   const requestedMode = $derived.by<
     'app' | 'iframe' | 'proxy' | 'archive' | null
   >(() => {
@@ -173,6 +179,13 @@
       : null;
   });
   const mode = $derived.by(() => {
+    if (
+      offlineEscapeOverride &&
+      offlineEscapeOverride.href === page.url.href &&
+      offlineEscapeOverride.articleId === article.id
+    ) {
+      return offlineEscapeOverride.mode;
+    }
     if (requestedMode) {
       return requestedMode;
     }
@@ -183,6 +196,14 @@
       pageData.effectiveMode === 'archive'
     ) {
       return pageData.effectiveMode;
+    }
+    if (
+      pageData.openMode === 'app' ||
+      pageData.openMode === 'iframe' ||
+      pageData.openMode === 'proxy' ||
+      pageData.openMode === 'archive'
+    ) {
+      return pageData.openMode;
     }
     if (
       article.feed_open_mode === 'app' ||
@@ -1694,7 +1715,7 @@
     }
 
     const current = normalizeArticleImageUrl(
-      image.currentSrc,
+      image.currentSrc ?? '',
       primaryExternalHref,
     );
     const prev = untrack(() => mediaPictureSources);
@@ -2841,6 +2862,51 @@
     });
   }
 
+  function handleModeSwitchClick(
+    event: MouseEvent,
+    targetMode: 'app' | 'proxy' | 'archive',
+    fromMoreMenu = false,
+  ): void {
+    if (fromMoreMenu) {
+      closeReaderMore();
+    }
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      (targetMode !== 'app' && targetMode !== 'archive')
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    const targetArticleId = article.id;
+    offlineEscapeOverride = {
+      href: page.url.href,
+      articleId: targetArticleId,
+      mode: targetMode,
+    };
+
+    void getCachedArticles(offlineScope())
+      .then((cached) => {
+        if (article.id !== targetArticleId) return;
+        const matched = cached.find((item) => item.id === targetArticleId);
+        if (!matched?.content) return;
+        const currentPlainLen = stripHtmlToText(
+          fetchedContent ?? article.content,
+        ).length;
+        if (stripHtmlToText(matched.content).length > currentPlainLen) {
+          fetchedContent = matched.content;
+        }
+      })
+      .catch(() => undefined);
+  }
+
   async function toggleRead() {
     if (pendingAction) return;
     const targetArticleId = article.id;
@@ -3165,6 +3231,7 @@
             <a
               href={readerModeHref(option.mode)}
               data-sveltekit-replacestate
+              onclick={(event) => handleModeSwitchClick(event, option.mode)}
               aria-label={`${option.label} mode`}
               title={`Switch to ${option.label} mode`}
               class="action-btn min-h-11 rounded-full px-2.5 no-underline"
@@ -4710,7 +4777,8 @@
               <a
                 href={readerModeHref(option.mode)}
                 data-sveltekit-replacestate
-                onclick={() => closeReaderMore()}
+                onclick={(event) =>
+                  handleModeSwitchClick(event, option.mode, true)}
                 aria-current={isCurrentMode ? 'page' : undefined}
                 aria-label={`${option.label} mode`}
                 title={`Switch to ${option.label} mode`}
