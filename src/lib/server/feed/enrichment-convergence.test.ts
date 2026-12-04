@@ -809,7 +809,7 @@ describe(
         'Recovered Interaction Unhide',
         'Teaser 6.',
         '<p>Teaser 6.</p>',
-        1,
+        0,
         0,
         0,
         now,
@@ -836,11 +836,6 @@ describe(
         idempotencyKey: 'hide-rec-5',
       });
 
-      db.prepare(
-        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
-       VALUES ('auto-hide-6', 'rec-interaction-unhide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
-      ).run(now);
-
       wakeSpy.mockClear();
 
       applyArticleState({ articleIds: ['rec-state-unhide'], action: 'unhide' });
@@ -863,6 +858,14 @@ describe(
 
       undoArticleState({ operationId: hideOp.operationId });
       expect(wakeSpy).toHaveBeenCalledTimes(5);
+
+      db.prepare(
+        'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+      ).run(now, 'rec-interaction-unhide');
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('auto-hide-6', 'rec-interaction-unhide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+      ).run(now);
 
       recordInteraction('rec-interaction-unhide', 'unhide');
       expect(wakeSpy).toHaveBeenCalledTimes(6);

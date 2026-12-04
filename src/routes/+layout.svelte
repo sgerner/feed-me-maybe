@@ -2787,14 +2787,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden ||
+                (cachedArticle?.hidden &&
+                  cachedArticle?.hide_reason !== 'hide_on_open') ||
                   cachedArticle?.rejected ||
                   cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden ||
+            {(cachedArticle.hidden &&
+              cachedArticle.hide_reason !== 'hide_on_open') ||
             cachedArticle.rejected ||
             cachedArticle.thumbs_down
               ? 'Restore'

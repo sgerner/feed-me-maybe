@@ -1,3 +1,7 @@
+import {
+  buildPureHideOnOpenWhereClause,
+  hasPureHideOnOpen,
+} from '#lib/server/history.ts';
 import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
 import crypto from 'node:crypto';
@@ -26,7 +30,10 @@ import {
   canAnalyzeExistingArticle,
   hasInteractiveCrawlUpgrade,
 } from '#lib/server/ai/eligibility.ts';
-import { clearPersistedPromptSnapshots } from '#lib/server/ai/prompt-snapshots.ts';
+import {
+  clearPersistedPromptSnapshots,
+  markTrackedReadyRowsWithChangedPromptsStale,
+} from '#lib/server/ai/prompt-snapshots.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -111,55 +118,59 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    const retryNow = Date.now();
+    markTrackedReadyRowsWithChangedPromptsStale(db, retryNow);
+
     const candidates = db
       .prepare(
-        `SELECT article_id, feed_id FROM (
-           SELECT am.article_id, a.feed_id,
-                  COALESCE(am.processed_at, am.created_at) AS failed_at
-           FROM article_ai_metadata am
-           JOIN articles a ON a.id = am.article_id
-           JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('pending', 'failed', 'skipped')
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
-           UNION
-           SELECT a.id AS article_id, a.feed_id,
-                  COALESCE(j.completed_at, j.created_at) AS failed_at
-           FROM jobs j
-           JOIN articles a ON a.id = CASE
-             WHEN json_valid(j.payload) = 1
-             THEN json_extract(j.payload, '$.articleId')
-           END
-           JOIN feeds f ON f.id = a.feed_id
-           WHERE j.type = 'ai_process' AND j.status = 'failed'
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+        `WITH retry_evidence(article_id, changed_at) AS (
+           SELECT article_id, COALESCE(processed_at, created_at)
+           FROM article_ai_metadata
+           WHERE analysis_status IN ('pending', 'failed', 'skipped', 'ready')
+           UNION ALL
+           SELECT json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.articleId'),
+                  COALESCE(completed_at, created_at)
+           FROM jobs
+           WHERE type = 'ai_process' AND status = 'failed'
          )
-         WHERE NOT EXISTS (
-           SELECT 1 FROM jobs ai
-           WHERE ai.type = 'ai_process'
-             AND ai.status IN ('queued', 'processing')
-             AND CASE WHEN json_valid(ai.payload) = 1
-                      THEN json_extract(ai.payload, '$.articleId') END = article_id
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs crawl
-           WHERE crawl.type = 'article_crawl'
-             AND crawl.status IN ('queued', 'processing')
-             AND CASE WHEN json_valid(crawl.payload) = 1
-                      THEN json_extract(crawl.payload, '$.articleId') END = article_id
-         )
-         GROUP BY article_id, feed_id
-         ORDER BY MAX(failed_at) DESC
+         SELECT a.id AS article_id, a.feed_id, a.hidden, a.saved, am.analysis_status
+         FROM retry_evidence e
+         JOIN articles a ON a.id = e.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+         WHERE f.enabled = 1 AND a.cleared_at IS NULL
+           AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0
+           AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1 OR ${buildPureHideOnOpenWhereClause('a')})
+           AND (
+             am.analysis_status IS NULL OR am.analysis_status <> 'ready'
+             OR ((COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1) AND (
+               am.processed_at IS NULL OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl' AND c.status = 'completed'
+                   AND json_extract(CASE WHEN json_valid(c.payload) THEN c.payload ELSE '{}' END, '$.articleId') = +a.id
+                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.upgraded') = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             ))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs active
+             WHERE active.type IN ('ai_process', 'article_crawl')
+               AND active.status IN ('queued', 'processing')
+               AND json_extract(CASE WHEN json_valid(active.payload) THEN active.payload ELSE '{}' END, '$.articleId') = +a.id
+           )
+         GROUP BY a.id
+         ORDER BY MAX(e.changed_at) DESC
          LIMIT 50`,
       )
-      .all() as Array<{ article_id: string; feed_id: string }>;
+      .all() as Array<{
+      article_id: string;
+      feed_id: string;
+      hidden: number | null;
+      saved: number | null;
+      analysis_status: string | null;
+    }>;
 
-    const retryNow = Date.now();
     getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     const clearFailedAiJobs = db.prepare(
@@ -168,27 +179,37 @@ export const POST: RequestHandler = async ({ request, locals }) => {
          AND CASE WHEN json_valid(payload) = 1
                   THEN json_extract(payload, '$.articleId') END = ?`,
     );
-    const resetFailedMetadata = db.prepare(
-      `UPDATE article_ai_metadata
-       SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-       WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
-    );
     for (const article of candidates) {
-      const interactive = hasInteractiveCrawlUpgrade(article.article_id, db);
+      const interactive =
+        hasInteractiveCrawlUpgrade(article.article_id, db) ||
+        (Boolean(article.hidden) && hasPureHideOnOpen(article.article_id));
       if (!canAnalyzeExistingArticle(article.article_id, { interactive, db })) {
         continue;
       }
       clearFailedAiJobs.run(article.article_id);
+      const isHiddenUnsaved = Boolean(article.hidden) && !article.saved;
       if (
         !enqueueAiProcess(article.article_id, {
           feedId: article.feed_id,
           now: retryNow,
-          ...(interactive ? { interactive: true } : {}),
+          ...(interactive && isHiddenUnsaved ? { interactive: true } : {}),
         })
       ) {
         continue;
       }
-      resetFailedMetadata.run(article.article_id);
+      if (article.analysis_status === 'ready') {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        ).run(article.article_id);
+      } else {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped', 'pending')`,
+        ).run(article.article_id);
+      }
       queued += 1;
       if (queued >= 25) break;
     }
@@ -753,7 +774,33 @@ export const GET: RequestHandler = async ({ locals }) => {
        END
        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
        WHERE j.type = 'ai_process' AND j.status = 'failed'
-         AND (am.analysis_status IS NULL OR am.analysis_status IN ('failed', 'skipped'))`,
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active_ai
+           WHERE active_ai.type = 'ai_process'
+             AND active_ai.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active_ai.payload) = 1
+                      THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
+         )
+         AND (
+           am.analysis_status IS NULL
+           OR am.analysis_status IN ('failed', 'skipped')
+           OR (
+             am.analysis_status = 'ready'
+             AND (
+               am.processed_at IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl'
+                   AND c.status = 'completed'
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             )
+           )
+         )`,
     )
     .get() as { count: number };
   const aiJobCounts = {
