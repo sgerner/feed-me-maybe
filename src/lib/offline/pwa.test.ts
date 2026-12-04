@@ -119,6 +119,7 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain("path === '/history'");
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
@@ -266,6 +267,29 @@ describe('offline PWA contract', () => {
     expect(results.textContent).toContain('Calm AI summary kept offline.');
     expect(results.textContent).toContain('AI Lead Story');
     expect(results.textContent).not.toContain('Fallback Story');
+  });
+
+  it('caches briefings per window/scope slot and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('id: `briefing-${nextDays}`');
+    expect(digestPage).not.toContain(
+      'id: `briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(digestPage).toContain(
+      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    );
+    expect(digestPage).toContain('summary: article.summary ?? null');
+    expect(layoutPage).toContain(
+      'summary: matched.summary || article.summary || null',
+    );
   });
 
   it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
@@ -474,6 +498,7 @@ describe('offline PWA contract', () => {
       onLine?: boolean;
       scope?: string | null;
       articles?: Array<Record<string, unknown>>;
+      digests?: Array<Record<string, unknown>>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -584,6 +609,19 @@ describe('offline PWA contract', () => {
         articleStore.set(record.key, record);
       }
       const digestStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.digests ?? []) {
+        const scope = String(raw.scope ?? options.scope ?? 'admin');
+        const id = String(raw.id);
+        const record = {
+          key: `${scope}\u0000${id}`,
+          scope,
+          cacheVersion: 'v1',
+          cachedAt: 1000,
+          updatedAt: 1000,
+          ...raw,
+        };
+        digestStore.set(record.key, record);
+      }
       const outboxStore = new Map<string, Record<string, unknown>>();
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
@@ -1543,6 +1581,73 @@ describe('offline PWA contract', () => {
           /^offline-idempotency-\d+-[a-z0-9]+$/,
         );
       }
+    });
+
+    it('prefers live briefings on /digest while serving saved historical snapshots on /digest?signature=... in static/offline.js', async () => {
+      const sharedDigests = [
+        {
+          id: 'briefing-snap-sig-old-ai',
+          updatedAt: 9_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-old-ai',
+            isHistorical: true,
+            aiEnabled: true,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            headline: 'Superseded AI Snapshot',
+            summary: 'Historical snapshot summary.',
+            topStories: [
+              { article: { id: 'snap-1', title: 'Saved Snapshot Lead' } },
+              { article: { id: 'snap-2', title: 'Saved Snapshot Second' } },
+            ],
+          },
+        },
+        {
+          id: 'briefing-7',
+          updatedAt: 5_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-live-heur',
+            isHistorical: false,
+            aiEnabled: false,
+            aiGenerated: false,
+            synthesisStatus: 'heuristic',
+            headline: 'Current Live Heuristic Briefing',
+            summary: 'Current live summary.',
+            topStories: [{ article: { id: 'live-1', title: 'Current Lead' } }],
+          },
+        },
+      ];
+
+      const liveDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '',
+        digests: sharedDigests,
+      });
+      expect(
+        liveDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Current Live Heuristic Briefing');
+      expect(liveDigestEnv.results.textContent).toContain('Current Lead');
+      expect(liveDigestEnv.results.textContent).not.toContain(
+        'Saved Snapshot Lead',
+      );
+
+      const snapshotDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?days=7&signature=sig-old-ai',
+        digests: sharedDigests,
+      });
+      expect(
+        snapshotDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Superseded AI Snapshot');
+      const renderedTitles = Array.from(
+        snapshotDigestEnv.results.querySelectorAll('li a'),
+      ).map((a) => a.textContent);
+      expect(renderedTitles).toEqual([
+        'Saved Snapshot Lead',
+        'Saved Snapshot Second',
+      ]);
     });
   });
 });
