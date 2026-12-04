@@ -1360,6 +1360,283 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
+  it('separates AI prompt vs ranking changes, ignores summary churn over full bodies, and skips read items while updating FTS5 and heuristic scores', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { updateHeuristicScore } = await import('#lib/server/preferences.ts');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const origJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-ingester-jev-key';
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('ingester-ai-cfg', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('feed-eq-gate', 'https://example.com/eq.xml', 'rss', now, now);
+
+      const prefix1650 =
+        'Compiler optimization pass benchmark details. '.repeat(37);
+      expect(prefix1650.length).toBeGreaterThan(1600);
+      expect(prefix1650.length).toBeLessThan(2000);
+
+      // 1. Crawled article receiving live aggregator score/comment churn in summary
+      // 2. Unread article whose content expands in chars 1601..2200 while keeping 1600-char prefix identical
+      // 3. Unread article receiving title-case + tail edit past 2200 chars
+      // 4. Read article receiving a substantive headline and lead rewrite
+      const body2400 = `${prefix1650}${'Extended ranking window text. '.repeat(30)}`;
+      expect(body2400.length).toBeGreaterThan(2200);
+
+      const insertArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-eq-gate', ?, ?, ?, ?, ?, ?, 55, 0.85, 79, ?, ?, ?)`,
+      );
+      const insertMeta = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 0.9, 0.8, 0.8, 'ready', ?, ?)`,
+      );
+
+      insertArt.run(
+        'art-crawled-churn',
+        'g-churn',
+        'https://example.com/churn',
+        'Crawled HN Story',
+        'Points: 12 | Comments: 4',
+        `<article><p>${body2400}</p></article>`,
+        0,
+        now,
+        now,
+        now,
+      );
+      insertMeta.run(
+        'm-churn',
+        'art-crawled-churn',
+        'AI summary churn',
+        now,
+        now,
+      );
+
+      insertArt.run(
+        'art-rank-only',
+        'g-rank',
+        'https://example.com/rank',
+        'Long Prefix Story',
+        'Stable summary',
+        `<p>${prefix1650}</p>`,
+        0,
+        now,
+        now,
+        now,
+      );
+      insertMeta.run('m-rank', 'art-rank-only', 'AI summary rank', now, now);
+
+      insertArt.run(
+        'art-case-tail',
+        'g-case',
+        'https://example.com/case',
+        'Original Headline Case',
+        'Stable summary',
+        `<p>${body2400} Old tail</p>`,
+        0,
+        now,
+        now,
+        now,
+      );
+      insertMeta.run('m-case', 'art-case-tail', 'AI summary case', now, now);
+
+      insertArt.run(
+        'art-read-rewrite',
+        'g-read',
+        'https://example.com/read',
+        'Old Read Headline',
+        'Old stub',
+        '<p>Old stub</p>',
+        1,
+        now,
+        now,
+        now,
+      );
+      insertMeta.run('m-read', 'art-read-rewrite', 'AI summary read', now, now);
+
+      vi.mocked(updateHeuristicScore).mockClear();
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          attachLazySanitizedBodies(
+            {
+              guid: 'g-churn',
+              url: 'https://example.com/churn',
+              title: 'Crawled HN Story',
+              categories: [],
+            },
+            {
+              rawSummary: 'Points: 342 | Comments: 189',
+              summaryBase: 'https://example.com/churn',
+              rawContent: 'Points: 342 | Comments: 189',
+              contentBase: 'https://example.com/churn',
+            },
+          ),
+          attachLazySanitizedBodies(
+            {
+              guid: 'g-rank',
+              url: 'https://example.com/rank',
+              title: 'Long Prefix Story',
+              categories: [],
+            },
+            {
+              rawSummary: 'Stable summary',
+              summaryBase: 'https://example.com/rank',
+              rawContent: `<article><p>${prefix1650} Newly added paragraph inside 2200-char ranking excerpt with over 80 extra characters of detail.</p></article>`,
+              contentBase: 'https://example.com/rank',
+            },
+          ),
+          attachLazySanitizedBodies(
+            {
+              guid: 'g-case',
+              url: 'https://example.com/case',
+              title: 'original headline case',
+              categories: [],
+            },
+            {
+              rawSummary: 'Stable summary',
+              summaryBase: 'https://example.com/case',
+              rawContent: `<div class="wrapper"><p>${body2400} Brand new tail past 2200 chars with more than sixty extra characters appended at the end.</p></div>`,
+              contentBase: 'https://example.com/case',
+            },
+          ),
+          attachLazySanitizedBodies(
+            {
+              guid: 'g-read',
+              url: 'https://example.com/read',
+              title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
+              categories: [],
+            },
+            {
+              rawSummary: 'Substantially rewritten lead summary',
+              summaryBase: 'https://example.com/read',
+              rawContent:
+                '<p>Substantially rewritten full article body on an already-read item that exceeds the previous stub length.</p>',
+              contentBase: 'https://example.com/read',
+            },
+          ),
+        ],
+      });
+
+      const res = await ingestFeed({ feedId: 'feed-eq-gate' });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(0);
+
+      // 1. Crawled item updated visible summary, preserved ready AI + jev_score, queued 0 jobs
+      expect(
+        db
+          .prepare('SELECT summary, jev_score FROM articles WHERE id = ?')
+          .get('art-crawled-churn'),
+      ).toEqual({
+        summary: 'Points: 342 | Comments: 189',
+        jev_score: 0.85,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-crawled-churn'),
+      ).toBe('ready');
+
+      // 2. 1601..2200 expansion kept ready AI (0 ai_process jobs) but reset jev_score and queued jev_process
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-rank-only'),
+      ).toBe('ready');
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-rank-only'),
+      ).toBeNull();
+
+      // 3. Title-case + >2200-char tail edit updated stored fields, kept ready AI + jev_score
+      expect(
+        db
+          .prepare('SELECT title, jev_score FROM articles WHERE id = ?')
+          .get('art-case-tail'),
+      ).toEqual({
+        title: 'original headline case',
+        jev_score: 0.85,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-case-tail'),
+      ).toBe('ready');
+
+      // 4. Read item updated stored text + FTS5 + heuristic score, skipped AI and ranking resets
+      expect(
+        db
+          .prepare('SELECT title, jev_score FROM articles WHERE id = ?')
+          .get('art-read-rewrite'),
+      ).toEqual({
+        title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
+        jev_score: 0.85,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-read-rewrite'),
+      ).toBe('ready');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Ftssearchabletoken'",
+          )
+          .all(),
+      ).toEqual([{ article_id: 'art-read-rewrite' }]);
+      expect(updateHeuristicScore).toHaveBeenCalledWith('art-read-rewrite');
+
+      // Verify exact queued jobs: ZERO ai_process jobs, and ONLY art-rank-only in jev_process
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['art-rank-only']);
+    } finally {
+      if (origJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = origJevKey;
+    }
+  });
+
   it('handles JSON "null" and non-string originalUrl in Reddit source_metadata and maps SafeFetchError permanentFailure without errorCode', async () => {
     const reddit = await import('#lib/server/sources/reddit.ts');
     const { SafeFetchError } = await import('#lib/server/network.ts');
@@ -2010,6 +2287,437 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
+  });
+
+  it('does not let a canceled fetch settling after a newer fetch starts clear active fetching status or commit stale items/errors', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { cancelActiveFetchLogsForFeeds, getFeedHealth } =
+      await import('#lib/server/feed-management.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Scenario A: Pause -> resume on the same URL; canceled run 1 settles with 200 OK items while run 2 is actively fetching
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-race-active', 'https://example.com/race-active.xml', now, now);
+
+    let resolveRun1!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    let resolveRun2!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRun2 = resolve;
+          }),
+      );
+
+    const run1Promise = ingestFeed({ feedId: 'feed-race-active' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(1));
+
+    const run1Log = db
+      .prepare(
+        'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY rowid ASC',
+      )
+      .get('feed-race-active') as { id: string; status: string };
+    expect(run1Log.status).toBe('fetching');
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-active'),
+    ).toEqual({ last_fetch_status: 'fetching', last_fetch_at: null });
+
+    // Pause mid-fetch and cancel active logs -> reconciles back to 'never'
+    db.prepare('UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?').run(
+      now + 10,
+      'feed-race-active',
+    );
+    expect(
+      cancelActiveFetchLogsForFeeds(['feed-race-active'], now + 10, db),
+    ).toBe(1);
+    expect(
+      db
+        .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-race-active'),
+    ).toBe('never');
+
+    // Re-enable on the exact same URL and start newer fetch run 2
+    db.prepare('UPDATE feeds SET enabled = 1, updated_at = ? WHERE id = ?').run(
+      now + 20,
+      'feed-race-active',
+    );
+    const run2Promise = ingestFeed({ feedId: 'feed-race-active' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(2));
+    expect(getFeedHealth('feed-race-active')?.status).toBe('fetching');
+
+    // Settle canceled run 1 with items AFTER run 2 has started
+    resolveRun1({
+      success: true,
+      title: 'Stale Run 1 Feed Title',
+      items: [
+        {
+          title: 'Stale Run 1 Article',
+          url: 'https://example.com/stale-1',
+          guid: 'stale-1',
+          content: '<p>Stale</p>',
+          categories: [],
+        },
+      ],
+    });
+    const run1Outcome = await run1Promise;
+    expect(run1Outcome).toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+      articlesNew: 0,
+    });
+
+    // Run 2's active 'fetching' status must remain intact and zero stale articles may be committed
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-active'),
+    ).toEqual({ last_fetch_status: 'fetching', last_fetch_at: null });
+    expect(getFeedHealth('feed-race-active')?.status).toBe('fetching');
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-race-active'),
+    ).toBe(0);
+
+    // Finish run 2 cleanly
+    resolveRun2({
+      success: true,
+      title: 'Fresh Run 2 Feed Title',
+      items: [
+        {
+          title: 'Fresh Run 2 Article',
+          url: 'https://example.com/fresh-2',
+          guid: 'fresh-2',
+          content: '<p>Fresh</p>',
+          categories: [],
+        },
+      ],
+    });
+    const run2Outcome = await run2Promise;
+    expect(run2Outcome).toMatchObject({
+      success: true,
+      articlesNew: 1,
+      status: 'completed',
+    });
+    expect(
+      db
+        .prepare('SELECT title FROM articles WHERE feed_id = ?')
+        .all('feed-race-active'),
+    ).toEqual([{ title: 'Fresh Run 2 Article' }]);
+    expect(
+      db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY rowid ASC',
+        )
+        .all('feed-race-active'),
+    ).toEqual([{ status: 'canceled' }, { status: 'success' }]);
+
+    // Scenario B: URL edit mid-fetch on a previously healthy feed; canceled run 1 rejects while run 2 is actively fetching
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, last_fetch_status, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 'success', ?, ?, ?)",
+    ).run(
+      'feed-race-url',
+      'https://old.example.com/rss.xml',
+      now - 60_000,
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at) VALUES ('url-prior-ok', 'feed-race-url', 'success', ?, ?, ?)",
+    ).run(now - 60_000, now - 60_000, now - 60_000);
+
+    let rejectUrlRun1!: (error: Error) => void;
+    let resolveUrlRun2!: (value: Awaited<ReturnType<typeof fetchFeed>>) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectUrlRun1 = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUrlRun2 = resolve;
+          }),
+      );
+
+    const urlRun1Promise = ingestFeed({ feedId: 'feed-race-url' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(3));
+
+    db.prepare(
+      "UPDATE feeds SET url = ?, last_fetch_status = 'never', last_fetch_at = NULL, error_count = 0, last_error = NULL, updated_at = ? WHERE id = ?",
+    ).run('https://new.example.com/rss.xml', now + 30, 'feed-race-url');
+    cancelActiveFetchLogsForFeeds(['feed-race-url'], now + 30, db);
+
+    const urlRun2Promise = ingestFeed({ feedId: 'feed-race-url' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(4));
+
+    rejectUrlRun1(new Error('Old upstream socket reset'));
+    const urlRun1Outcome = await urlRun1Promise;
+    expect(urlRun1Outcome).toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-url'),
+    ).toEqual({
+      last_fetch_status: 'fetching',
+      error_count: 0,
+      last_error: null,
+    });
+
+    resolveUrlRun2({ success: true, items: [] });
+    await expect(urlRun2Promise).resolves.toMatchObject({
+      success: true,
+      status: 'completed',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-url'),
+    ).toEqual({ last_fetch_status: 'success', error_count: 0 });
+  });
+
+  it('does not let a canceled fetch settling after a newer fetch completes overwrite the newer success or error status', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { cancelActiveFetchLogsForFeeds } =
+      await import('#lib/server/feed-management.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Case 1: Newer run completes 'success' before canceled run 1 settles with HTTP 503 failure
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-race-settled-ok',
+      'https://example.com/settled-ok.xml',
+      now,
+      now,
+    );
+
+    let resolveLateFailRun1!: (
+      value: Awaited<ReturnType<typeof fetchFeed>>,
+    ) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLateFailRun1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            title: 'Settled Run 2 Story',
+            url: 'https://example.com/settled-2',
+            guid: 'settled-2',
+            content: '<p>Body</p>',
+            categories: [],
+          },
+        ],
+      });
+
+    const lateFailRun1 = ingestFeed({ feedId: 'feed-race-settled-ok' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(1));
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-race-settled-ok',
+    );
+    cancelActiveFetchLogsForFeeds(['feed-race-settled-ok'], now + 5, db);
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'feed-race-settled-ok',
+    );
+
+    const completedRun2 = await ingestFeed({ feedId: 'feed-race-settled-ok' });
+    expect(completedRun2).toMatchObject({ success: true, articlesNew: 1 });
+    const snapshotAfterRun2 = db
+      .prepare(
+        'SELECT last_fetch_status, last_fetch_at, error_count, last_error FROM feeds WHERE id = ?',
+      )
+      .get('feed-race-settled-ok') as {
+      last_fetch_status: string;
+      last_fetch_at: number | null;
+      error_count: number;
+      last_error: string;
+    };
+    expect(snapshotAfterRun2.last_fetch_status).toBe('success');
+    expect(snapshotAfterRun2.last_fetch_at).not.toBeNull();
+
+    resolveLateFailRun1({
+      success: false,
+      httpStatus: 503,
+      error: 'Stale 503 from canceled run 1',
+      items: [],
+    });
+    await expect(lateFailRun1).resolves.toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-settled-ok'),
+    ).toEqual(snapshotAfterRun2);
+
+    // Case 2: Newer run completes 'error' before canceled run 1 settles with 304 Not Modified
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-race-settled-err',
+      'https://example.com/settled-err.xml',
+      now,
+      now,
+    );
+
+    let resolveLate304Run1!: (
+      value: Awaited<ReturnType<typeof fetchFeed>>,
+    ) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLate304Run1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 502,
+        error: 'Newer run 502 Bad Gateway',
+        items: [],
+      });
+
+    const late304Run1 = ingestFeed({ feedId: 'feed-race-settled-err' });
+    await vi.waitFor(() => expect(fetchFeed).toHaveBeenCalledTimes(3));
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-race-settled-err',
+    );
+    cancelActiveFetchLogsForFeeds(['feed-race-settled-err'], now + 5, db);
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'feed-race-settled-err',
+    );
+
+    const erroredRun2 = await ingestFeed({ feedId: 'feed-race-settled-err' });
+    expect(erroredRun2.success).toBe(false);
+
+    resolveLate304Run1({
+      success: true,
+      notModified: true,
+      items: [],
+    });
+    await expect(late304Run1).resolves.toMatchObject({
+      success: true,
+      skipped: true,
+      reason: 'fetch_canceled',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-race-settled-err'),
+    ).toEqual({
+      last_fetch_status: 'error',
+      error_count: 1,
+      last_error: 'Newer run 502 Bad Gateway',
+    });
+  });
+
+  it('reconciles prior status on cancellation, preserves latest success log across pruning, and tie-breaks same-millisecond logs by rowid', async () => {
+    const {
+      cancelActiveFetchLogsForFeeds,
+      getFeedHealth,
+      getLatestFeedFetchLog,
+    } = await import('#lib/server/feed-management.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-prior-ok', 'https://ok.example/rss', 1, 0, 'fetching', ?, ?, ?),
+              ('feed-prior-err', 'https://err.example/rss', 1, 2, 'fetching', ?, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, now, fortyDaysAgo, fortyDaysAgo, now);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('zzz-old-success', 'feed-prior-ok', 'success', ?, ?, ?),
+              ('aaa-same-ms-canceled', 'feed-prior-ok', 'fetching', ?, NULL, ?),
+              ('err-active-log', 'feed-prior-err', 'fetching', ?, NULL, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+    );
+
+    expect(
+      cancelActiveFetchLogsForFeeds(
+        ['feed-prior-ok', 'feed-prior-err'],
+        fortyDaysAgo + 50,
+        db,
+      ),
+    ).toBe(2);
+
+    expect(
+      db
+        .prepare(
+          'SELECT id, last_fetch_status FROM feeds WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('feed-prior-err', 'feed-prior-ok'),
+    ).toEqual([
+      { id: 'feed-prior-err', last_fetch_status: 'error' },
+      { id: 'feed-prior-ok', last_fetch_status: 'success' },
+    ]);
+
+    // Same created_at tie-breaks by rowid DESC rather than lexical UUID order
+    expect(getLatestFeedFetchLog('feed-prior-ok')?.id).toBe(
+      'aaa-same-ms-canceled',
+    );
+
+    // Pruning >30d logs retains BOTH newest log ('aaa-same-ms-canceled') and newest success ('zzz-old-success')
+    pruneOperationalHistory(now);
+    expect(getFeedHealth('feed-prior-ok', now)?.lastSuccessAt).toBe(
+      fortyDaysAgo,
+    );
   });
 
   it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {

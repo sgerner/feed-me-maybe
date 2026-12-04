@@ -178,6 +178,7 @@ async function runPollCycle(
   const worker = await runDueJobs({
     ...(explicitWorkerNow !== undefined ? { now: explicitWorkerNow } : {}),
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
+    allowWakeBudgetExtension: true,
     onPark: () => {
       if (pollStarted) scheduleNextPoll();
     },

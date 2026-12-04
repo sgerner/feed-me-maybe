@@ -209,7 +209,10 @@ function getFeedbackTargets(
            AND NOT EXISTS (
              SELECT 1 FROM article_ai_metadata am_pending
              WHERE am_pending.article_id = a.id
-               AND am_pending.analysis_status = 'pending'
+               AND (
+                 am_pending.analysis_status = 'pending'
+                 OR (am_pending.analysis_status = 'ready' AND am_pending.processed_at IS NULL)
+               )
                AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
                AND (
                  length(strip_html(COALESCE(a.summary, ''))) > 0
@@ -237,24 +240,33 @@ function getFeedbackTargets(
                AND NOT EXISTS (
                  SELECT 1 FROM article_ai_metadata am_done
                  WHERE am_done.article_id = a.id
-                   AND am_done.analysis_status IN ('ready', 'failed', 'skipped')
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM jobs ai_done
-                 WHERE ai_done.type = 'ai_process'
-                   AND CASE WHEN json_valid(ai_done.payload) = 1
-                            THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
                    AND (
-                     ai_done.status = 'failed'
-                     OR (
-                       ai_done.status = 'completed'
-                       AND COALESCE(
-                         CASE WHEN json_valid(ai_done.result) = 1
-                              THEN json_extract(ai_done.result, '$.skipped') END,
-                         0
-                       ) != 1
-                     )
+                     (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                     OR am_done.analysis_status IN ('failed', 'skipped')
                    )
+               )
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM article_ai_metadata am_tracked
+                   WHERE am_tracked.article_id = a.id
+                 )
+                 OR NOT EXISTS (
+                   SELECT 1 FROM jobs ai_done
+                   WHERE ai_done.type = 'ai_process'
+                     AND CASE WHEN json_valid(ai_done.payload) = 1
+                              THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                     AND (
+                       ai_done.status = 'failed'
+                       OR (
+                         ai_done.status = 'completed'
+                         AND COALESCE(
+                           CASE WHEN json_valid(ai_done.result) = 1
+                                THEN json_extract(ai_done.result, '$.skipped') END,
+                           0
+                         ) != 1
+                       )
+                     )
+                 )
                )
              )
            )
@@ -456,8 +468,15 @@ export function refreshRankingAfterProfileMutations(
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
-export function refreshRankingAfterProfileMutation(articleId: string): void {
-  refreshRankingAfterProfileMutations([articleId]);
+export function refreshRankingAfterProfileMutation(
+  articleId: string,
+  options: { wakePoller?: boolean } = {},
+): {
+  revision: number;
+  refreshedArticleIds: string[];
+  enabledArticleIds: string[];
+} {
+  return refreshRankingAfterProfileMutations([articleId], options);
 }
 
 function refreshCohortTargets(input: {
@@ -693,6 +712,8 @@ export async function flushRankingRefreshQueue(
 ): Promise<number> {
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
@@ -821,24 +842,33 @@ export async function flushRankingRefreshQueue(
                    AND NOT EXISTS (
                      SELECT 1 FROM article_ai_metadata am_done
                      WHERE am_done.article_id = a.id
-                       AND am_done.analysis_status IN ('ready', 'failed', 'skipped')
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM jobs ai_done
-                     WHERE ai_done.type = 'ai_process'
-                       AND CASE WHEN json_valid(ai_done.payload) = 1
-                                THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
                        AND (
-                         ai_done.status = 'failed'
-                         OR (
-                           ai_done.status = 'completed'
-                           AND COALESCE(
-                             CASE WHEN json_valid(ai_done.result) = 1
-                                  THEN json_extract(ai_done.result, '$.skipped') END,
-                             0
-                           ) != 1
-                         )
+                         (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                         OR am_done.analysis_status IN ('failed', 'skipped')
                        )
+                   )
+                   AND (
+                     EXISTS (
+                       SELECT 1 FROM article_ai_metadata am_tracked
+                       WHERE am_tracked.article_id = a.id
+                     )
+                     OR NOT EXISTS (
+                       SELECT 1 FROM jobs ai_done
+                       WHERE ai_done.type = 'ai_process'
+                         AND CASE WHEN json_valid(ai_done.payload) = 1
+                                  THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                         AND (
+                           ai_done.status = 'failed'
+                           OR (
+                             ai_done.status = 'completed'
+                             AND COALESCE(
+                               CASE WHEN json_valid(ai_done.result) = 1
+                                    THEN json_extract(ai_done.result, '$.skipped') END,
+                               0
+                             ) != 1
+                           )
+                         )
+                     )
                    )
                  )
                ))

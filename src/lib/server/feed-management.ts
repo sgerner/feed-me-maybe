@@ -279,16 +279,56 @@ function buildFeedHealthFromRow(
   };
 }
 
+export function reconcileFeedFetchStatus(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = [
+    ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (uniqueIds.length === 0) return 0;
+  const serializedFeedIds = JSON.stringify(uniqueIds);
+  return db
+    .prepare(
+      `
+        UPDATE feeds
+        SET last_fetch_status = CASE
+              WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+              ELSE COALESCE(
+                (
+                  SELECT l.status FROM feed_fetch_logs l
+                  WHERE l.feed_id = feeds.id
+                    AND l.status IN ('success', 'error')
+                  ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
+                  LIMIT 1
+                ),
+                CASE WHEN last_fetch_at IS NOT NULL THEN 'success' ELSE 'never' END
+              )
+            END,
+            updated_at = ?
+        WHERE id IN (SELECT value FROM json_each(?))
+          AND last_fetch_status IN ('pending', 'fetching')
+          AND NOT EXISTS (
+            SELECT 1 FROM feed_fetch_logs l
+            WHERE l.feed_id = feeds.id
+              AND l.status IN ('pending', 'fetching')
+          )
+      `,
+    )
+    .run(now, serializedFeedIds).changes;
+}
+
 export function cancelActiveFetchLogsForFeeds(
   feedIds: string[],
   now = Date.now(),
   db = getDb(),
 ): number {
-  const uniqueFeedIds = [
+  const uniqueIds = [
     ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
   ];
-  if (uniqueFeedIds.length === 0) return 0;
-  const serializedFeedIds = JSON.stringify(uniqueFeedIds);
+  if (uniqueIds.length === 0) return 0;
+  const serializedFeedIds = JSON.stringify(uniqueIds);
   const canceled = db
     .prepare(
       `
@@ -300,22 +340,7 @@ export function cancelActiveFetchLogsForFeeds(
       `,
     )
     .run(now, serializedFeedIds).changes;
-  db.prepare(
-    `
-      UPDATE feeds
-      SET last_fetch_status = CASE
-            WHEN COALESCE(error_count, 0) > 0 THEN 'error'
-            WHEN EXISTS (
-              SELECT 1 FROM feed_fetch_logs l
-              WHERE l.feed_id = feeds.id AND l.status = 'success'
-            ) OR last_fetch_at IS NOT NULL THEN 'success'
-            ELSE 'never'
-          END,
-          updated_at = ?
-      WHERE id IN (SELECT value FROM json_each(?))
-        AND last_fetch_status = 'fetching'
-    `,
-  ).run(now, serializedFeedIds);
+  reconcileFeedFetchStatus(uniqueIds, now, db);
   return canceled;
 }
 

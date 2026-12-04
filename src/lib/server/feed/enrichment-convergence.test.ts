@@ -1003,11 +1003,9 @@ describe(
          VALUES ('pos-seed-db', 'pref-train-guard', 'https://train-guard.example/pos', 'DB Engine', 'Database storage', '["databases"]', 1, 0.9, ?, ?, ?, ?, ?)`,
       ).run(seedScoredAt, seedScoredAt, now - 5, now, now);
       recordInteraction('pos-seed-db', 'boost');
-      db.prepare('UPDATE articles SET jev_score = 0.9, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?').run(
-        Date.now() + 10,
-        Date.now() + 10,
-        'pos-seed-db',
-      );
+      db.prepare(
+        'UPDATE articles SET jev_score = 0.9, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+      ).run(Date.now() + 10, Date.now() + 10, 'pos-seed-db');
       db.prepare('DELETE FROM ranking_refresh_queue').run();
       db.prepare('DELETE FROM jobs').run();
       systemOneCalls.length = 0;
