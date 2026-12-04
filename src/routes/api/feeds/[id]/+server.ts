@@ -26,7 +26,9 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
+  stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -66,7 +68,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?',
+      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, poll_suspended_reason, redirected_from_url, error_count FROM feeds WHERE id = ?',
     )
     .get(params.id) as
     | {
@@ -81,6 +83,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
+        error_count: number | null;
       }
     | undefined;
   if (!existing) {
@@ -98,8 +101,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let customTitleUpdateIndex = -1;
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
+  let nextFetchFullText = Boolean(existing.fetch_full_text);
   let useProxyChanged = false;
+  let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
+  let cssSelectorChanged = false;
   let reEnabled = false;
   let resumedSuspended = false;
   let pollIntervalChanged = false;
@@ -179,12 +185,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    nextFetchFullText = body.fetch_full_text;
+    fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
+  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
@@ -199,6 +208,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    nextCssSelector = validation.normalized;
+    cssSelectorChanged =
+      validation.normalized !== (existing.css_selector ?? '').trim();
     updates.push('css_selector = ?');
     values.push(validation.normalized);
   }
@@ -522,6 +534,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   values.push(now);
   values.push(params.id);
 
+  let crawlsQueued = 0;
   try {
     const changed = db
       .transaction(() => {
@@ -563,14 +576,44 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-        } else if (reEnabled && nextEnabled) {
-          reconcileResumedFeeds([params.id], { now, db });
-        } else if (
-          (useProxyChanged || resumedSuspended) &&
-          nextEnabled &&
-          (!validatedUrlResult || validatedUrlResult.items.length === 0)
-        ) {
-          enqueueFeedFetch(params.id, { force: true, now });
+        } else {
+          if (reEnabled && nextEnabled) {
+            reconcileResumedFeeds([params.id], { now, db });
+          } else if (
+            (useProxyChanged || resumedSuspended) &&
+            nextEnabled &&
+            (!validatedUrlResult || validatedUrlResult.items.length === 0)
+          ) {
+            enqueueFeedFetch(params.id, {
+              force: Boolean(existing.error_count || resumedSuspended),
+              now,
+            });
+          }
+          if (
+            nextEnabled &&
+            nextFetchFullText &&
+            (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
+          ) {
+            if (cssSelectorChanged || useProxyChanged) {
+              stampLegacyCrawlJobSettingsForFeed(
+                params.id,
+                {
+                  cssSelector: existing.css_selector,
+                  useProxy: existing.use_proxy,
+                },
+                db,
+              );
+            }
+            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
+              now,
+              clearTombstones: Boolean(
+                fullTextEnabledNow || cssSelectorChanged,
+              ),
+              reextractCrawledWithSelector: Boolean(
+                cssSelectorChanged && nextCssSelector,
+              ),
+            });
+          }
         }
         return result.changes;
       })
@@ -609,7 +652,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (
-    (urlChanged || useProxyChanged || reEnabled || resumedSuspended) &&
+    (urlChanged ||
+      useProxyChanged ||
+      reEnabled ||
+      resumedSuspended ||
+      fullTextEnabledNow ||
+      fullTextDisabledNow ||
+      (nextFetchFullText && cssSelectorChanged) ||
+      crawlsQueued > 0) &&
     nextEnabled
   ) {
     wakePoller();

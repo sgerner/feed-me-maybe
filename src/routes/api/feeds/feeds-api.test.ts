@@ -502,84 +502,80 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     },
   );
 
-  it('returns HTTP 409 with zero duplicate articles when subscribing to a 301/308 alias of an existing feed, and records redirected_from_url on uncontested permanent redirects', async () => {
+  it('persists fetch_full_text and normalized css_selector on POST /api/feeds and validates invalid selectors', async () => {
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
 
-    // First: subscribe via 301 alias -> uncontested canonical URL
+    const badSelectorRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: true,
+          css_selector: 'div[unclosed',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(badSelectorRes.status).toBe(400);
+    expect(await badSelectorRes.json()).toMatchObject({
+      field: 'css_selector',
+    });
+
     vi.mocked(fetchFeed).mockResolvedValueOnce({
       success: true,
-      httpStatus: 200,
-      permanentRedirect: true,
-      subscriptionUrl: 'https://canonical-blog.example/feed.xml',
-      title: 'Canonical Blog',
+      subscriptionUrl: 'https://example.com/fulltext.xml',
+      title: 'Full Text Feed',
       format: 'rss',
       items: [
         {
-          guid: 'post-1',
-          url: 'https://canonical-blog.example/post-1',
-          title: 'Canonical Story',
+          guid: 'ft-teaser-1',
+          url: 'https://example.com/posts/ft-1',
+          title: 'Truncated Post',
+          summary: 'Teaser text.',
+          content: '<p>Teaser text.</p>',
+          bodyOrigin: 'summary',
           categories: [],
         },
       ],
     });
 
-    const firstRes = await POST({
+    const okRes = await POST({
       locals: { sessionId: 'sess-1' },
       request: new Request('http://localhost/api/feeds', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ url: 'https://old-alias.example/rss' }),
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: true,
+          css_selector: '  article .entry-content  ',
+        }),
       }),
     } as Parameters<typeof POST>[0]);
-    expect(firstRes.status).toBe(201);
-    const firstBody = (await firstRes.json()) as {
-      feed: {
-        id: string;
-        url: string;
-        redirected_from_url: string | null;
-        last_http_status: number | null;
-      };
+    expect(okRes.status).toBe(201);
+    const created = (await okRes.json()) as {
+      feed: { id: string; fetch_full_text: number; css_selector: string };
     };
-    expect(firstBody.feed).toMatchObject({
-      url: 'https://canonical-blog.example/feed.xml',
-      redirected_from_url: 'https://old-alias.example/rss',
-      last_http_status: 200,
-    });
-    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
-
-    // Second: subscribe via another 308 alias or website URL that discovers the same canonical URL -> HTTP 409
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: true,
-      httpStatus: 200,
-      permanentRedirect: true,
-      subscriptionUrl: 'https://CANONICAL-BLOG.example:443/feed.xml#frag',
-      title: 'Canonical Blog',
-      format: 'rss',
-      items: [
-        {
-          guid: 'post-1',
-          url: 'https://canonical-blog.example/post-1',
-          title: 'Canonical Story',
-          categories: [],
-        },
-      ],
+    expect(created.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .entry-content',
     });
 
-    const dupRes = await POST({
-      locals: { sessionId: 'sess-1' },
-      request: new Request('http://localhost/api/feeds', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ url: 'https://another-alias.example/feed' }),
-      }),
-    } as Parameters<typeof POST>[0]);
-    expect(dupRes.status).toBe(409);
-    const dupBody = (await dupRes.json()) as { error: string; feedId: string };
-    expect(dupBody.feedId).toBe(firstBody.feed.id);
-    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
-    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
+    const crawlJob = db
+      .prepare(
+        `SELECT status,
+                json_extract(payload, '$.cssSelector') AS css_selector
+         FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.feedId') = ?`,
+      )
+      .get(created.feed.id);
+    expect(crawlJob).toEqual({
+      status: 'queued',
+      css_selector: 'article .entry-content',
+    });
   });
 
   it('normalizes bare domains and r/ or u/ shorthands in POST /api/feeds while rejecting non-http schemes and private hosts', async () => {
@@ -858,5 +854,84 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       vi.unstubAllGlobals();
       dnsSpy.mockRestore();
     }
+  });
+  it('returns HTTP 409 with zero duplicate articles when subscribing to a 301/308 alias of an existing feed, and records redirected_from_url on uncontested permanent redirects', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    // First: subscribe via 301 alias -> uncontested canonical URL
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-blog.example/feed.xml',
+      title: 'Canonical Blog',
+      format: 'rss',
+      items: [
+        {
+          guid: 'post-1',
+          url: 'https://canonical-blog.example/post-1',
+          title: 'Canonical Story',
+          categories: [],
+        },
+      ],
+    });
+
+    const firstRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://old-alias.example/rss' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(firstRes.status).toBe(201);
+    const firstBody = (await firstRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+        last_http_status: number | null;
+      };
+    };
+    expect(firstBody.feed).toMatchObject({
+      url: 'https://canonical-blog.example/feed.xml',
+      redirected_from_url: 'https://old-alias.example/rss',
+      last_http_status: 200,
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
+
+    // Second: subscribe via another 308 alias or website URL that discovers the same canonical URL -> HTTP 409
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://CANONICAL-BLOG.example:443/feed.xml#frag',
+      title: 'Canonical Blog',
+      format: 'rss',
+      items: [
+        {
+          guid: 'post-1',
+          url: 'https://canonical-blog.example/post-1',
+          title: 'Canonical Story',
+          categories: [],
+        },
+      ],
+    });
+
+    const dupRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://another-alias.example/feed' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(dupRes.status).toBe(409);
+    const dupBody = (await dupRes.json()) as { error: string; feedId: string };
+    expect(dupBody.feedId).toBe(firstBody.feed.id);
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
   });
 });

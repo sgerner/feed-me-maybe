@@ -1,4 +1,5 @@
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
   areEquivalentRedditTargetUrls,
@@ -17,12 +18,12 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import {
   decodeHtmlEntities,
-  formatContent,
-  sanitizeHtml,
-} from '#lib/utils/format.ts';
+  stripHtml,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
+import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
 
 export { isRedditUrl };
 
@@ -357,7 +358,7 @@ function attachRedditLazyBodies(
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return stripHtml(text).slice(0, 500).trim();
+  return truncateSummary(text);
 }
 
 const NON_GENERIC_DANGEROUS_TAGS = new Set<string>([
@@ -666,18 +667,28 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       ? permalink
       : undefined;
 
+  const externalUrl =
+    candidateExternalUrl &&
+    !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
+      ? candidateExternalUrl
+      : undefined;
+
+  const bodyOrigin: ArticleBodyOrigin =
+    hasUsableBody && !externalUrl
+      ? 'full'
+      : hasUsableBody || Boolean(title)
+        ? 'summary'
+        : 'empty';
+
   return attachRedditLazyBodies(
     {
       guid: resolveRedditFullname(post, normalizedKind, isComment),
       url: permalink,
       title,
       author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
+      bodyOrigin,
       imageUrl: extractBestRedditImage(post),
-      externalUrl:
-        candidateExternalUrl &&
-        !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
-          ? candidateExternalUrl
-          : undefined,
+      externalUrl,
       commentsUrl,
       categories,
       publishedAt: post.created_utc

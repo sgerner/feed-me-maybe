@@ -75,6 +75,9 @@ describe('Drizzle schema parity with runtime migrations', () => {
       expect(listIndexes(drizzleDb)).toEqual(runtimeIndexes);
       expect(runtimeIndexes).toEqual(
         expect.arrayContaining([
+          'idx_articles_url',
+          'idx_articles_normalized_title',
+          'idx_article_ai_metadata_status_recency',
           'idx_articles_recovery_uncleared_order',
           'idx_articles_feed_recovery_uncleared_order',
           'idx_user_interactions_visibility_active',

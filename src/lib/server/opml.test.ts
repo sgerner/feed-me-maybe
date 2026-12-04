@@ -889,250 +889,59 @@ describe('parseOpml', () => {
     ]);
   });
 
-  it('matches migrated feeds via redirected_from_url, clears suspension state on re-enable, and redacts URL credentials in OPML export and import errors', async () => {
-    const { redactUrlCredentials } = await import('./opml');
+  it('surfaces warnings when active OPML outlines have invalid CSS selectors and backfills unread stubs when OPML enables full text (#166)', () => {
     const db = getDb();
     const now = Date.now();
 
-    // 1. Pre-redirect OPML URL matches migrated feed via redirected_from_url without creating a duplicate row
     db.prepare(
-      `INSERT INTO feeds (
-        id, url, redirected_from_url, title, category, enabled,
-        poll_suspended_reason, last_http_status, error_count, last_error, last_fetch_status,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 'gone_410', 410, 3, 'HTTP 410 Gone', 'error', ?, ?)`,
-    ).run(
-      'migrated-feed-1',
-      'https://new-canonical.example/feed.xml',
-      'https://legacy-source.example/rss.xml',
-      'Canonical Title',
-      'OldFolder',
-      now,
-      now,
-    );
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('existing-opml-stub-feed', 'https://opml-backfill.example/rss', 'OPML Backfill', 1, 0, '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('opml-unread-stub', 'existing-opml-stub-feed', 'https://opml-backfill.example/1', 'Unread Stub', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now);
 
-    const preRedirectOpml = `<?xml version="1.0" encoding="UTF-8"?>
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
-    <outline text="MigratedFolder">
-      <outline text="Updated Via Legacy URL" xmlUrl="https://legacy-source.example/rss.xml" fmmEnabled="true" />
-    </outline>
+    <outline text="OPML Backfill" xmlUrl="https://opml-backfill.example/rss" fmmFetchFullText="true" fmmCssSelector="article .entry-content" />
+    <outline text="Broken Selector Feed" xmlUrl="https://broken-selector.example/rss" crawler="true" scraper_rules="div[" />
   </body>
 </opml>`;
 
-    const countBefore = Number(
-      db.prepare('SELECT COUNT(*) FROM feeds').pluck().get(),
-    );
-    expect(importOpml(preRedirectOpml)).toEqual({
-      imported: 1,
-      added: 0,
-      updated: 1,
-      unchanged: 0,
-      errors: [],
-      updatedFeeds: [
-        {
-          id: 'migrated-feed-1',
-          enabled: true,
-          title: 'Updated Via Legacy URL',
-          category: 'MigratedFolder',
-          openMode: null,
-        },
-      ],
-    });
-    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(
-      countBefore,
-    );
+    const result = importOpml(xml);
+    expect(result.imported).toBe(2);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings?.[0]).toContain('Broken Selector Feed');
+
+    // Broken selector outline still imported with fetch_full_text=1 and fallback css_selector=''
     expect(
       db
         .prepare(
-          `SELECT id, url, redirected_from_url, title, category, enabled,
-                  poll_suspended_reason, last_http_status, error_count, last_error
-           FROM feeds WHERE id = 'migrated-feed-1'`,
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
         )
-        .get(),
-    ).toEqual({
-      id: 'migrated-feed-1',
-      url: 'https://new-canonical.example/feed.xml',
-      redirected_from_url: 'https://legacy-source.example/rss.xml',
-      title: 'Updated Via Legacy URL',
-      category: 'MigratedFolder',
-      enabled: 1,
-      poll_suspended_reason: null,
-      last_http_status: null,
-      error_count: 0,
-      last_error: null,
-    });
+        .get('https://broken-selector.example/rss'),
+    ).toEqual({ fetch_full_text: 1, css_selector: '' });
+
+    // Existing feed had its unread stub queued for full-text crawl with the imported selector
     expect(
       db
         .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.cssSelector') AS css_selector
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'existing-opml-stub-feed'`,
         )
-        .pluck()
-        .get(),
-    ).toBe(1);
-
-    // 2. Explicit fmmEnabled="true" clears suspension on an enabled=1 suspended feed, whereas flat OPML without fmmEnabled preserves suspension
-    db.prepare(
-      "DELETE FROM jobs WHERE json_extract(payload, '$.feedId') = 'migrated-feed-1'",
-    ).run();
-    db.prepare(
-      `UPDATE feeds
-       SET enabled = 1,
-           poll_suspended_reason = 'error_limit',
-           last_http_status = 503,
-           error_count = 10,
-           last_error = 'HTTP 503',
-           last_fetch_status = 'error'
-       WHERE id = 'migrated-feed-1'`,
-    ).run();
-    const flatOpml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="2.0">
-  <body>
-    <outline text="MigratedFolder">
-      <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" />
-    </outline>
-  </body>
-</opml>`;
-    expect(importOpml(flatOpml)).toEqual({
-      imported: 0,
-      added: 0,
-      updated: 0,
-      unchanged: 1,
-      errors: [],
-      updatedFeeds: [],
-    });
-    expect(
-      db
-        .prepare(
-          "SELECT poll_suspended_reason FROM feeds WHERE id = 'migrated-feed-1'",
-        )
-        .pluck()
-        .get(),
-    ).toBe('error_limit');
-
-    const explicitResumeOpml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="2.0">
-  <body>
-    <outline text="MigratedFolder">
-      <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" />
-    </outline>
-  </body>
-</opml>`;
-    expect(importOpml(explicitResumeOpml)).toEqual({
-      imported: 1,
-      added: 0,
-      updated: 1,
-      unchanged: 0,
-      errors: [],
-      updatedFeeds: [
-        {
-          id: 'migrated-feed-1',
-          enabled: true,
-          title: 'Updated Via Legacy URL',
-          category: 'MigratedFolder',
-          openMode: null,
-        },
-      ],
-    });
-    expect(
-      db
-        .prepare(
-          `SELECT enabled, poll_suspended_reason, last_http_status, error_count, last_error
-           FROM feeds WHERE id = 'migrated-feed-1'`,
-        )
-        .get(),
-    ).toEqual({
-      enabled: 1,
-      poll_suspended_reason: null,
-      last_http_status: null,
-      error_count: 0,
-      last_error: null,
-    });
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(1);
-
-    // 3. Duplicate outlines in the same OPML toggling false -> true -> false cancel queued work without leaving a resumed fetch
-    db.prepare(
-      "DELETE FROM jobs WHERE json_extract(payload, '$.feedId') = 'migrated-feed-1'",
-    ).run();
-    db.prepare(
-      "UPDATE feeds SET enabled = 0 WHERE id = 'migrated-feed-1'",
-    ).run();
-    const toggleBackOpml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="2.0">
-  <body>
-    <outline text="MigratedFolder">
-      <outline text="Enable First" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" />
-      <outline text="Disable Again" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="false" />
-    </outline>
-  </body>
-</opml>`;
-    expect(importOpml(toggleBackOpml)).toEqual({
-      imported: 1,
-      added: 0,
-      updated: 1,
-      unchanged: 0,
-      errors: [],
-      updatedFeeds: [
-        {
-          id: 'migrated-feed-1',
-          enabled: false,
-          title: 'Disable Again',
-          category: 'MigratedFolder',
-          openMode: null,
-        },
-      ],
-    });
-    expect(
-      db
-        .prepare("SELECT enabled FROM feeds WHERE id = 'migrated-feed-1'")
-        .pluck()
-        .get(),
-    ).toBe(0);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
-
-    // 4. Embedded URL credentials are redacted in redactUrlCredentials, exportOpml, and importOpml error strings
-    const credPair = ['member', 's3cr3t-tok'].join(':');
-    const credFeedUrl = `https://${credPair}@private-opml.example/feed.xml`;
-    const credSiteUrl = `https://${credPair}@private-opml.example/`;
-
-    expect(redactUrlCredentials(credFeedUrl)).toBe(
-      'https://private-opml.example/feed.xml',
-    );
-
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, site_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run('cred-export-feed', credFeedUrl, '', credSiteUrl, now, now);
-
-    const exported = exportOpml();
-    expect(exported).toContain(
-      'xmlUrl="https://private-opml.example/feed.xml"',
-    );
-    expect(exported).toContain('htmlUrl="https://private-opml.example/"');
-    expect(exported).not.toContain('member');
-    expect(exported).not.toContain('s3cr3t-tok');
-
-    const badCredImport = importOpml(
-      `<opml version="2.0"><body><outline text="Cred" xmlUrl="${credFeedUrl}" /></body></opml>`,
-    );
-    expect(badCredImport.imported).toBe(0);
-    expect(badCredImport.errors).toEqual([
-      'Error importing https://private-opml.example/feed.xml: URLs with embedded credentials are not supported',
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'opml-unread-stub',
+        css_selector: 'article .entry-content',
+      },
     ]);
-    expect(badCredImport.errors.join(' ')).not.toContain('s3cr3t-tok');
   });
 
   it('preserves renamed categories on flat external OPML re-imports while normalizing non-ASCII whitespace and honoring explicit category="" and full FMM ungrouped backups', () => {
@@ -2491,5 +2300,250 @@ describe('parseOpml', () => {
     } finally {
       db.exec('DROP TRIGGER IF EXISTS fail_single_outline_savepoint;');
     }
+  });
+  it('matches migrated feeds via redirected_from_url, clears suspension state on re-enable, and redacts URL credentials in OPML export and import errors', async () => {
+    const { redactUrlCredentials } = await import('./opml');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Pre-redirect OPML URL matches migrated feed via redirected_from_url without creating a duplicate row
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, redirected_from_url, title, category, enabled,
+        poll_suspended_reason, last_http_status, error_count, last_error, last_fetch_status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 0, 'gone_410', 410, 3, 'HTTP 410 Gone', 'error', ?, ?)`,
+    ).run(
+      'migrated-feed-1',
+      'https://new-canonical.example/feed.xml',
+      'https://legacy-source.example/rss.xml',
+      'Canonical Title',
+      'OldFolder',
+      now,
+      now,
+    );
+
+    const preRedirectOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="MigratedFolder">
+      <outline text="Updated Via Legacy URL" xmlUrl="https://legacy-source.example/rss.xml" fmmEnabled="true" />
+    </outline>
+  </body>
+</opml>`;
+
+    const countBefore = Number(
+      db.prepare('SELECT COUNT(*) FROM feeds').pluck().get(),
+    );
+    expect(importOpml(preRedirectOpml)).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'migrated-feed-1',
+          enabled: true,
+          title: 'Updated Via Legacy URL',
+          category: 'MigratedFolder',
+          openMode: null,
+        },
+      ],
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(
+      countBefore,
+    );
+    expect(
+      db
+        .prepare(
+          `SELECT id, url, redirected_from_url, title, category, enabled,
+                  poll_suspended_reason, last_http_status, error_count, last_error
+           FROM feeds WHERE id = 'migrated-feed-1'`,
+        )
+        .get(),
+    ).toEqual({
+      id: 'migrated-feed-1',
+      url: 'https://new-canonical.example/feed.xml',
+      redirected_from_url: 'https://legacy-source.example/rss.xml',
+      title: 'Updated Via Legacy URL',
+      category: 'MigratedFolder',
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      error_count: 0,
+      last_error: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 2. Explicit fmmEnabled="true" clears suspension on an enabled=1 suspended feed, whereas flat OPML without fmmEnabled preserves suspension
+    db.prepare(
+      "DELETE FROM jobs WHERE json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+    ).run();
+    db.prepare(
+      `UPDATE feeds
+       SET enabled = 1,
+           poll_suspended_reason = 'error_limit',
+           last_http_status = 503,
+           error_count = 10,
+           last_error = 'HTTP 503',
+           last_fetch_status = 'error'
+       WHERE id = 'migrated-feed-1'`,
+    ).run();
+    const flatOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="MigratedFolder">
+      <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" />
+    </outline>
+  </body>
+</opml>`;
+    expect(importOpml(flatOpml)).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT poll_suspended_reason FROM feeds WHERE id = 'migrated-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('error_limit');
+
+    const explicitResumeOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="MigratedFolder">
+      <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" />
+    </outline>
+  </body>
+</opml>`;
+    expect(importOpml(explicitResumeOpml)).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'migrated-feed-1',
+          enabled: true,
+          title: 'Updated Via Legacy URL',
+          category: 'MigratedFolder',
+          openMode: null,
+        },
+      ],
+    });
+    expect(
+      db
+        .prepare(
+          `SELECT enabled, poll_suspended_reason, last_http_status, error_count, last_error
+           FROM feeds WHERE id = 'migrated-feed-1'`,
+        )
+        .get(),
+    ).toEqual({
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      error_count: 0,
+      last_error: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 3. Duplicate outlines in the same OPML toggling false -> true -> false cancel queued work without leaving a resumed fetch
+    db.prepare(
+      "DELETE FROM jobs WHERE json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+    ).run();
+    db.prepare(
+      "UPDATE feeds SET enabled = 0 WHERE id = 'migrated-feed-1'",
+    ).run();
+    const toggleBackOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="MigratedFolder">
+      <outline text="Enable First" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" />
+      <outline text="Disable Again" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="false" />
+    </outline>
+  </body>
+</opml>`;
+    expect(importOpml(toggleBackOpml)).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'migrated-feed-1',
+          enabled: false,
+          title: 'Disable Again',
+          category: 'MigratedFolder',
+          openMode: null,
+        },
+      ],
+    });
+    expect(
+      db
+        .prepare("SELECT enabled FROM feeds WHERE id = 'migrated-feed-1'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.feedId') = 'migrated-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 4. Embedded URL credentials are redacted in redactUrlCredentials, exportOpml, and importOpml error strings
+    const credPair = ['member', 's3cr3t-tok'].join(':');
+    const credFeedUrl = `https://${credPair}@private-opml.example/feed.xml`;
+    const credSiteUrl = `https://${credPair}@private-opml.example/`;
+
+    expect(redactUrlCredentials(credFeedUrl)).toBe(
+      'https://private-opml.example/feed.xml',
+    );
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, site_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('cred-export-feed', credFeedUrl, '', credSiteUrl, now, now);
+
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://private-opml.example/feed.xml"',
+    );
+    expect(exported).toContain('htmlUrl="https://private-opml.example/"');
+    expect(exported).not.toContain('member');
+    expect(exported).not.toContain('s3cr3t-tok');
+
+    const badCredImport = importOpml(
+      `<opml version="2.0"><body><outline text="Cred" xmlUrl="${credFeedUrl}" /></body></opml>`,
+    );
+    expect(badCredImport.imported).toBe(0);
+    expect(badCredImport.errors).toEqual([
+      'Error importing https://private-opml.example/feed.xml: URLs with embedded credentials are not supported',
+    ]);
+    expect(badCredImport.errors.join(' ')).not.toContain('s3cr3t-tok');
   });
 });

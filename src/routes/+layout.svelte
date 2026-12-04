@@ -62,6 +62,8 @@
     resolveAutoExpandedSidebarTargets,
     setBrowseSourcesOpen,
     setSidebarUnreadOnly,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
     SIDEBAR_STATE_CHANGE_EVENT,
     toggleSidebarCategoryOpen,
     withPreservedArticleSort,
@@ -70,15 +72,20 @@
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
+    isReadOnlySearchQuery,
+    resolveEffectiveSearchSort,
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import type { LayoutProps } from './$types';
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cancelScheduledOfflineArticleBodyRefresh,
     clearOfflinePrivateData,
     dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
@@ -90,6 +97,7 @@
     installOfflineSync,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     retryBlockedOfflineMutations,
+    scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
 
   let sidebarOpen = $state(false);
@@ -137,6 +145,9 @@
   let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
     [],
   );
+  let lastLiveUserId = $state('admin');
+  let lastLiveTotalFeeds = $state(0);
+  let lastLivePausedFeeds = $state(0);
   type PendingShellFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -175,6 +186,9 @@
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
       lastLiveSavedSearches = [];
+      lastLiveUserId = 'admin';
+      lastLiveTotalFeeds = 0;
+      lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
       return;
@@ -201,6 +215,11 @@
         : undefined;
       lastLivePinnedSearches = pinnedSearches;
       lastLiveSavedSearches = shellSavedSearches;
+      lastLiveUserId = String(data.userId || 'admin');
+      lastLivePausedFeeds = Number(data.pausedFeeds ?? 0);
+      lastLiveTotalFeeds = Number(
+        data.totalFeeds ?? shellFeeds.length + lastLivePausedFeeds,
+      );
     }
   });
   const sidebarFilteredSources = $derived(
@@ -223,7 +242,30 @@
       .filter((category) => category.length > 0);
   });
   const sessionId = $derived(data.sessionId);
-  const userId = $derived(String(data.userId || 'admin'));
+  const userId = $derived(
+    data.sessionId === 'offline'
+      ? lastLiveUserId
+      : String(data.userId || 'admin'),
+  );
+  const shellPausedFeeds = $derived(
+    data.sessionId === 'offline'
+      ? lastLivePausedFeeds
+      : Number(data.pausedFeeds ?? 0),
+  );
+  const shellTotalFeeds = $derived(
+    data.sessionId === 'offline'
+      ? Math.max(lastLiveTotalFeeds, shellFeeds.length + shellPausedFeeds)
+      : Number(data.totalFeeds ?? shellFeeds.length + shellPausedFeeds),
+  );
+
+  setContext<ShellFeedStateContext>(SHELL_FEED_STATE_CONTEXT_KEY, {
+    getFeeds: () => shellFeeds,
+    getFeedCategories: () => modalCategories,
+    getSavedSearches: () => shellSavedSearches,
+    getUserId: () => userId,
+    getTotalFeeds: () => shellTotalFeeds,
+    getPausedFeeds: () => shellPausedFeeds,
+  });
   const signInHref = $derived(
     buildLoginHref(`${page.url.pathname}${page.url.search}${page.url.hash}`),
   );
@@ -312,7 +354,7 @@
       page.url.searchParams,
       shellFeeds,
     );
-    const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}:${targets.expandCategory || ''}`;
+    const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}&feedId=${(page.url.searchParams.get('feedId') ?? '').trim()}:${targets.expandCategory || ''}`;
     if (routeKey === lastAutoExpandedRouteKey) return;
     lastAutoExpandedRouteKey = routeKey;
 
@@ -405,6 +447,10 @@
       if (matched) {
         cachedArticle = {
           ...matched,
+          author: matched.author || article.author || null,
+          summary: matched.summary || article.summary || null,
+          feed_id: matched.feed_id || article.feed_id || null,
+          feed_title: matched.feed_title || article.feed_title || null,
           read: Boolean(article.read || matched.read),
         };
       }
@@ -867,6 +913,7 @@
     a: { type: 'route', href: '/' },
     u: { type: 'route', href: '/inbox' },
     b: { type: 'route', href: '/saved' },
+    h: { type: 'route', href: '/history' },
     d: { type: 'route', href: '/digest' },
     f: { type: 'route', href: '/feeds' },
     s: { type: 'route', href: '/settings' },
@@ -974,6 +1021,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
     { href: '/feeds', label: 'Feeds' },
   ];
@@ -1012,9 +1060,13 @@
     query: string;
     sort: 'relevance' | 'recent';
   }): string {
+    const normalizedQuery = buildPinnedSearchQuery(search.query);
     const params = new SvelteURLSearchParams();
-    params.set('q', buildPinnedSearchQuery(search.query));
-    params.set('sort', search.sort);
+    params.set('q', normalizedQuery);
+    params.set(
+      'sort',
+      resolveEffectiveSearchSort(normalizedQuery, search.sort),
+    );
     return `/search?${params.toString()}`;
   }
 
@@ -1032,8 +1084,9 @@
   ): boolean {
     const path = page.url.pathname;
     if (
-      (href === '/' || href === '/inbox') &&
-      page.url.searchParams.has('category')
+      (href === '/' || href === '/inbox' || href === '/digest') &&
+      (page.url.searchParams.has('category') ||
+        (href === '/digest' && page.url.searchParams.has('feedId')))
     )
       return false;
     if (
@@ -1181,16 +1234,71 @@
       scheduleReconnect();
     }
 
+    let hasConnectedOnce = false;
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         reconnectAttempt = 0;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
           void refreshOfflineStatus(userId);
+        }
+        if (isReconnect) {
+          scheduleOfflineArticleBodyRefresh(userId);
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:sse-reconnected'),
+          );
+          if (cachedReader?.open && cachedArticle?.id) {
+            const targetId = cachedArticle.id;
+            void fetchWithCsrf('/api/offline/articles', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: [targetId] }),
+            })
+              .then((res) =>
+                res.ok
+                  ? (res.json() as Promise<{
+                      articles?: Array<{
+                        id?: string;
+                        content?: string | null;
+                        body_origin?: string | null;
+                        image_url?: string | null;
+                      }>;
+                    }>)
+                  : null,
+              )
+              .then((payload) => {
+                const found = Array.isArray(payload?.articles)
+                  ? payload.articles.find((entry) => entry?.id === targetId)
+                  : null;
+                if (
+                  found &&
+                  cachedReader?.open &&
+                  cachedArticle?.id === targetId &&
+                  typeof found.content === 'string' &&
+                  found.content
+                ) {
+                  cachedArticle = {
+                    ...cachedArticle,
+                    content: found.content,
+                    body_origin:
+                      typeof found.body_origin === 'string'
+                        ? found.body_origin
+                        : cachedArticle.body_origin,
+                    ...(found.image_url && !cachedArticle.image_url
+                      ? { image_url: found.image_url }
+                      : {}),
+                  };
+                }
+              })
+              .catch(() => {});
+          }
         }
       };
 
@@ -1223,6 +1331,39 @@
         }
       });
 
+      eventSource.addEventListener('article_updated', (event) => {
+        try {
+          const detail = parseArticleUpdatedPayload(JSON.parse(event.data));
+          if (!detail) return;
+
+          if (
+            cachedReader?.open &&
+            cachedArticle?.id === detail.articleId &&
+            detail.upgraded &&
+            detail.content
+          ) {
+            cachedArticle = {
+              ...cachedArticle,
+              content: detail.content,
+              body_origin: detail.bodyOrigin ?? 'crawled',
+              ...(detail.imageUrl && !cachedArticle.image_url
+                ? { image_url: detail.imageUrl }
+                : {}),
+            };
+          }
+
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:article-updated', { detail }),
+          );
+
+          if (detail.upgraded) {
+            scheduleOfflineArticleBodyRefresh(userId);
+          }
+        } catch (err) {
+          console.error('[sse] Error handling article_updated event:', err);
+        }
+      });
+
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
@@ -1239,7 +1380,10 @@
       }
     };
     const handleOnline = () => connect();
-    const handleOffline = closeConnection;
+    const handleOffline = () => {
+      cancelScheduledOfflineArticleBodyRefresh();
+      closeConnection();
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
@@ -1248,6 +1392,7 @@
 
     return () => {
       disposed = true;
+      cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -1312,6 +1457,19 @@
       stroke-linecap="round"
       stroke-linejoin="round"
       ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
+    >
+  {:else if href === '/history'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      ><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg
     >
   {:else if href === '/digest'}
     <svg
@@ -1479,6 +1637,12 @@
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
                   {@const isActive = activePinnedSearchId === savedSearch.id}
+                  {@const isReadOnlySearch = isReadOnlySearchQuery(
+                    savedSearch.query,
+                  )}
+                  {@const badgeCount = isReadOnlySearch
+                    ? savedSearch.totalCount
+                    : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -1509,15 +1673,24 @@
                     <span class="min-w-0 flex-1 truncate"
                       >{savedSearch.name}</span
                     >
-                    <span
-                      data-pinned-search-unread={savedSearch.id}
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount}<span class="sr-only">
-                        unread</span
-                      ></span
-                    >
+                    {#if badgeCount > 0}
+                      <span
+                        data-pinned-search-unread={isReadOnlySearch
+                          ? undefined
+                          : savedSearch.id}
+                        data-pinned-search-count={savedSearch.id}
+                        class={isReadOnlySearch
+                          ? 'rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200'
+                          : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
+                        >{badgeCount}<span class="sr-only">
+                          {isReadOnlySearch
+                            ? badgeCount === 1
+                              ? ' match'
+                              : ' matches'
+                            : ' unread'}</span
+                        ></span
+                      >
+                    {/if}
                   </a>
                 {/each}
               </div>
@@ -1662,8 +1835,9 @@
                               activeArticleSort,
                             )}
                             aria-current={page.url.pathname === '/' &&
-                            page.url.searchParams.get('category') ===
-                              group.category
+                            normalizeCategory(
+                              page.url.searchParams.get('category'),
+                            ) === group.category
                               ? 'page'
                               : undefined}>All {group.category}</a
                           >
@@ -1675,10 +1849,30 @@
                               activeArticleSort,
                             )}
                             aria-current={page.url.pathname === '/inbox' &&
-                            page.url.searchParams.get('category') ===
-                              group.category
+                            normalizeCategory(
+                              page.url.searchParams.get('category'),
+                            ) === group.category
                               ? 'page'
                               : undefined}>Unread {group.category}</a
+                          >
+                          <a
+                            class={'nav-item nav-item-subtle' +
+                              (page.url.pathname === '/digest' &&
+                              normalizeCategory(
+                                page.url.searchParams.get('category'),
+                              ) === group.category
+                                ? ' nav-item-active'
+                                : '')}
+                            href="/digest?category={encodeURIComponent(
+                              group.category,
+                            )}"
+                            data-sveltekit-preload-data
+                            aria-current={page.url.pathname === '/digest' &&
+                            normalizeCategory(
+                              page.url.searchParams.get('category'),
+                            ) === group.category
+                              ? 'page'
+                              : undefined}>{group.category} briefing</a
                           >
                           {#each group.feeds as feed (feed.id)}
                             {@render feedLink(feed)}
@@ -2143,16 +2337,25 @@
         >
       </form>
       {#if cachedArticle}
-        <h1 id="offline-article-title" class="mb-4 text-2xl font-semibold">
+        {@const offlineBody =
+          cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
+        {@const offlineByline = [cachedArticle.feed_title, cachedArticle.author]
+          .map((part) => part?.trim())
+          .filter(Boolean)
+          .join(' · ')}
+        <h1
+          id="offline-article-title"
+          class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
+        >
           {cachedArticle.title}
         </h1>
-        {#if cachedArticle.content || cachedArticle.summary}
+        {#if offlineByline}
+          <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+        {/if}
+        {#if offlineBody}
           <div class="prose-glass overflow-x-auto">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(
-              cachedArticle.content || cachedArticle.summary,
-              cachedArticle.url,
-            )}
+            {@html renderContent(offlineBody, cachedArticle.url)}
           </div>
         {:else}
           <p>This article’s text is unavailable offline.</p>

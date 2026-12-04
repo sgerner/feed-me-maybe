@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -15,6 +15,7 @@
     formatClearFeedResultToast,
     formatSavedBookmarkDeleteWarning,
     getFeedSyncAnnouncement,
+    retryFailedCrawls,
     syncFeed,
   } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
@@ -23,7 +24,10 @@
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
+  import {
+    getCachedArticles,
+    syncOfflineFeedAction,
+  } from '#lib/offline/index.ts';
   import {
     createFocusGuard,
     guardAriaDisabledClick,
@@ -32,6 +36,8 @@
   import {
     completeFeedStateMutation,
     emitFeedStateMutation,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type FeedArticle = {
@@ -80,6 +86,11 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      feedHealth?: {
+        crawlFailureCount?: number;
+        crawlPendingCount?: number;
+        lastCrawlError?: string;
+      } | null;
       feedId: string;
       page: number;
       totalPages: number;
@@ -174,10 +185,34 @@
   }
 
   let syncing = $state(false);
+  let retryingCrawls = $state(false);
+  let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
   let syncStatusAnnouncement = $state('');
   let activeSyncRunId = 0;
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
+
+  async function handleRetryCrawls() {
+    if (retryingCrawls) return;
+    const focusGuard = createFocusGuard(retryCrawlsButtonEl);
+    retryingCrawls = true;
+    try {
+      const queued = await retryFailedCrawls({ feedId: pageData.feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawls = false;
+      if (focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.restore([() => retryCrawlsButtonEl, () => refreshButtonEl]);
+      }
+    }
+  }
 
   const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
     ' ',
@@ -228,25 +263,36 @@
     syncing = false;
   }
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   const savedBookmarkCount = $derived(
     Math.max(0, Math.floor(Number(feed.saved_count || 0))),
   );
   const availableCategories = $derived.by(() => {
+    const shellCats = shellFeedState?.getFeedCategories();
     const raw: unknown[] = Array.isArray(pageData.feedCategories)
       ? pageData.feedCategories
-      : Array.isArray(pageStore.data?.feedCategories)
-        ? (pageStore.data.feedCategories as unknown[])
-        : [];
+      : Array.isArray(shellCats) && shellCats.length > 0
+        ? (shellCats as unknown[])
+        : Array.isArray(pageStore.data?.feedCategories)
+          ? (pageStore.data.feedCategories as unknown[])
+          : [];
     return Array.from(
       new Set(
         raw
-          .map((value: unknown) => String(value).trim())
+          .map((value: unknown) => normalizeCategory(String(value)))
           .filter((value: string) => value.length > 0),
       ),
     ).sort((left: string, right: string) => left.localeCompare(right));
   });
   const offlineScope = $derived(
-    String(pageData.userId || pageStore.data?.userId || 'admin'),
+    String(
+      pageData.userId ||
+        shellFeedState?.getUserId() ||
+        pageStore.data?.userId ||
+        'admin',
+    ),
   );
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
@@ -328,8 +374,61 @@
   });
 
   $effect(() => {
-    const incomingFeed = pageData.feed;
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    const targetFeedId = pageData.feedId;
+    const unreadOnly = currentUnreadOnly;
+    const sort = currentSort;
+    const scope = offlineScope;
+    let cancelled = false;
+    void getCachedArticles(scope, {
+      visibleOnly: true,
+      feedId: targetFeedId,
+      unreadOnly,
+      sort,
+      limit: 150,
+    })
+      .then((cached) => {
+        if (cancelled || loadedArticles.length > 0) return;
+        articles = cached.map((item) => ({
+          ...item,
+          read: item.read ?? undefined,
+          saved: item.saved ?? undefined,
+          hidden: item.hidden ?? undefined,
+        }));
+        if (!feed.title && cached[0]?.feed_title) {
+          feed = {
+            ...feed,
+            title: cached[0].feed_title,
+            url: feed.url || cached[0].feed_url || '',
+            category: feed.category ?? cached[0].feed_category ?? null,
+          };
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const rawIncomingFeed = pageData.feed;
     const incomingFeedId = pageData.feedId;
+    const offlineFallbackFeed =
+      !rawIncomingFeed.title &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false
+        ? shellFeedState?.getFeeds().find((item) => item.id === incomingFeedId)
+        : undefined;
+    const incomingFeed: FeedData = offlineFallbackFeed
+      ? {
+          ...rawIncomingFeed,
+          title: offlineFallbackFeed.title ?? rawIncomingFeed.title,
+          url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
+          category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
+          enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+        }
+      : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
     const feedSwitched = incomingFeedId !== previousFeedId;
     lastSyncedFeedId = incomingFeedId;
@@ -459,10 +558,7 @@
     saveErrorField = null;
     const wasEnabled = Boolean(feed.enabled);
     const previousUrl = String(feed.url ?? '');
-    let savedTitle: string;
-    let savedCategory: string;
-    let savedEnabled: boolean;
-    let savedOpenMode: string | null;
+    let mutationId: number;
     try {
       const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
@@ -553,10 +649,10 @@
         throw new Error('Failed to save settings');
       }
 
-      savedTitle = String(data.feed.title || '');
-      savedCategory = normalizeCategory(data.feed.category);
-      savedEnabled = !!data.feed.enabled;
-      savedOpenMode = data.feed.open_mode ?? null;
+      const savedTitle = String(data.feed.title || '');
+      const savedCategory = normalizeCategory(data.feed.category);
+      const savedEnabled = !!data.feed.enabled;
+      const savedOpenMode = data.feed.open_mode ?? null;
 
       if (!unmounted) {
         urlCandidates = [];
@@ -588,6 +684,13 @@
           syncStatusAnnouncement = '';
         }
       }
+      mutationId = emitFeedStateMutation({
+        type: 'update_feed',
+        feedId: pageData.feedId,
+        title: savedTitle,
+        category: savedCategory,
+        enabled: savedEnabled,
+      });
       await syncOfflineFeedAction(
         offlineScope,
         [pageData.feedId],
@@ -616,13 +719,6 @@
       }
     }
 
-    const mutationId = emitFeedStateMutation({
-      type: 'update_feed',
-      feedId: pageData.feedId,
-      title: savedTitle,
-      category: savedCategory,
-      enabled: savedEnabled,
-    });
     let refreshSucceeded = false;
     try {
       await refreshAll();
@@ -897,9 +993,44 @@
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
       {/if}
+
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+        <p class="mt-3 break-words text-xs text-warning-300">
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+            {pageData.feedHealth?.crawlFailureCount} failed full-text {pageData
+              .feedHealth?.crawlFailureCount === 1
+              ? 'crawl'
+              : 'crawls'}
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 && Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            <span aria-hidden="true"> · </span>
+          {/if}
+          {#if Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+            {pageData.feedHealth?.crawlPendingCount} full-text {pageData
+              .feedHealth?.crawlPendingCount === 1
+              ? 'crawl'
+              : 'crawls'} pending
+          {/if}
+          {#if pageData.feedHealth?.lastCrawlError}
+            <span class="block text-surface-300"
+              >{pageData.feedHealth.lastCrawlError}</span
+            >
+          {/if}
+        </p>
+      {/if}
     {/snippet}
 
     {#snippet actions()}
+      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+        <SpinnerButton
+          bind:buttonEl={retryCrawlsButtonEl}
+          baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
+          busy={retryingCrawls}
+          label="Retry failed crawls"
+          busyLabel="Retrying crawls…"
+          onclick={handleRetryCrawls}
+        />
+      {/if}
       <SpinnerButton
         bind:buttonEl={refreshButtonEl}
         baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"

@@ -1,13 +1,19 @@
 <script lang="ts">
+  import { getContext } from 'svelte';
   import { page } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheArticles,
     cacheSavedArticles,
+    getCachedArticles,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   let { data } = $props<{
     data: {
@@ -19,6 +25,9 @@
       snapshotAt: number;
     };
   }>();
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   let articles = $state<OfflineArticle[]>([]);
   let snapshotCountDelta = $state(0);
   let baseSavedCount = $state(0);
@@ -66,6 +75,29 @@
 
   $effect(() => {
     if (
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      loadedArticles.length > 0
+    ) {
+      return;
+    }
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
+    let cancelled = false;
+    void getCachedArticles(scope, { savedOnly: true })
+      .then((cached) => {
+        if (cancelled || loadedArticles.length > 0) return;
+        articles = cached;
+        baseSavedCount = cached.length;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    if (
       !page.data.sessionId ||
       page.data.sessionId === 'offline' ||
       navigator.onLine === false ||
@@ -73,7 +105,8 @@
     ) {
       return;
     }
-    const scope = String(page.data.userId || 'admin');
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
     const isFullSinglePage =
       data.page === 1 && !data.initialHasMore && data.totalPages <= 1;
     if (isFullSinglePage) {

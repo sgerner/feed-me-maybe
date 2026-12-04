@@ -27,6 +27,11 @@ import {
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
+  completeFeedStateMutation,
+  emitFeedStateMutation,
+  SHELL_FEED_STATE_CONTEXT_KEY,
+} from '#lib/utils/sidebar-state.ts';
+import {
   createToggleLabelInvariant,
   resolveToggleButtonContract,
 } from '#lib/utils/toggle-button.ts';
@@ -37,6 +42,7 @@ type FeedDetailMocks = {
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   syncFeed: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
+  getCachedArticles: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   pageStore: {
@@ -50,6 +56,8 @@ type FeedDetailMocks = {
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  completeFeedStateMutation: typeof completeFeedStateMutation;
+  emitFeedStateMutation: typeof emitFeedStateMutation;
   createToggleLabelInvariant: typeof createToggleLabelInvariant;
   resolveToggleButtonContract: typeof resolveToggleButtonContract;
 };
@@ -296,6 +304,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const categoryModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/category.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
@@ -316,6 +327,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
+        'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -325,6 +337,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const hasShortcutModifiers = (...args) => globalThis.__feedDetailTestMocks.hasShortcutModifiers(...args);',
         'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
+        `export const SHELL_FEED_STATE_CONTEXT_KEY = ${JSON.stringify(SHELL_FEED_STATE_CONTEXT_KEY)};`,
+        'export const completeFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.completeFeedStateMutation(...args);',
+        'export const emitFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.emitFeedStateMutation(...args);',
         'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
         'export const resolveToggleButtonContract = (...args) => globalThis.__feedDetailTestMocks.resolveToggleButtonContract(...args);',
       ].join('\n'),
@@ -384,6 +399,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/category\.ts['"]/g,
+          `from ${JSON.stringify(categoryModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/constants\/article-open-modes\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -409,6 +428,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         )
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/sidebar-state\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
@@ -515,6 +538,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       }),
       syncFeed: vi.fn().mockResolvedValue('completed'),
       cancelFeedSync: vi.fn(),
+      getCachedArticles: vi.fn().mockResolvedValue([]),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {
@@ -531,6 +555,8 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       hasShortcutModifiers,
       isEditableTarget,
       isModalTargetOrOpen,
+      completeFeedStateMutation,
+      emitFeedStateMutation,
       createToggleLabelInvariant,
       resolveToggleButtonContract,
     };
@@ -981,6 +1007,127 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });
 
+  it('hydrates cached feed articles and shell metadata when offline and emits normalized feed-state mutations on settings save', async () => {
+    const emitSpy = vi.fn().mockReturnValue(42);
+    const completeSpy = vi.fn();
+    mocks.emitFeedStateMutation = emitSpy;
+    mocks.completeFeedStateMutation = completeSpy;
+
+    // 1. Offline navigation to /feeds/[id] hydrates cached articles and shell title/category
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    mocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'offline-art-1',
+        url: 'https://alpha.example.com/1',
+        title: 'Cached Alpha Story',
+        feed_title: 'Alpha Offline Title',
+        feed_category: 'Systems',
+      },
+    ]);
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feed: { id: 'feed-1', error_count: 0, enabled: true, saved_count: 0 },
+          feedId: 'feed-1',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: true,
+          sort: 'newest',
+          showHiddenContent: false,
+          proxyAvailable: false,
+        },
+      },
+      context: new Map([
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-1',
+                title: 'Shell Feed Title',
+                category: 'Systems',
+                unread_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['\u00a0Systems\u3000', 'Security'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-user',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 0,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(mocks.getCachedArticles).toHaveBeenCalledWith('offline-user', {
+      visibleOnly: true,
+      feedId: 'feed-1',
+      unreadOnly: true,
+      sort: 'newest',
+      limit: 150,
+    });
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Shell Feed Title',
+    );
+    expect(
+      target.querySelector('[data-testid="article-list-stub"]')?.textContent,
+    ).toBe('1');
+
+    // 2. Reconnect and save settings with non-ASCII category whitespace -> normalizes category and emits feed-state mutation
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    urlInput.value = 'https://alpha.example.com/rss.xml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          title: 'Shell Feed Title',
+          url: 'https://alpha.example.com/rss.xml',
+          category: '\u00a0Platform\u3000',
+          enabled: 1,
+          error_count: 0,
+        },
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(emitSpy).toHaveBeenCalledWith({
+      type: 'update_feed',
+      feedId: 'feed-1',
+      title: 'Shell Feed Title',
+      category: 'Platform',
+      enabled: true,
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'offline-user',
+      ['feed-1'],
+      {
+        type: 'update',
+        enabled: true,
+        title: 'Shell Feed Title',
+        category: 'Platform',
+        openMode: null,
+      },
+      { resumed: false },
+    );
+    expect(completeSpy).toHaveBeenCalledWith(42, { refreshSucceeded: true });
+  });
   it('handles redirect loops and interrupted migrations through the normal Feed Settings edit path while keeping suspension distinct from disabled feeds', async () => {
     const target = mountFeedDetail({
       feed: {
