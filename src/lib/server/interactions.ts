@@ -10,6 +10,10 @@ import {
   type ArticleInteractionWebhookType,
 } from '#lib/server/interaction-helpers.ts';
 import {
+  hasPureHideOnOpen,
+  markHideOnOpenInteractionsUndone,
+} from '#lib/server/history.ts';
+import {
   retractActiveInteractions,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -244,11 +248,19 @@ export function recordInteraction(
             pendingWebhook = articleWebhookEventForAction(type);
           }
           break;
-        case 'unread':
-          db.prepare(
-            'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-          ).run(now, articleId);
+        case 'unread': {
+          if (hasPureHideOnOpen(articleId)) {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
+            ).run(now, articleId);
+            markHideOnOpenInteractionsUndone(articleId, now);
+          } else {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
+            ).run(now, articleId);
+          }
           break;
+        }
       }
 
       if (
