@@ -1068,6 +1068,29 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(imageAnchorResolved).toBe(imageAnchor);
     expect(imageAnchorResolved?.getAttribute('tabindex')).toBe('-1');
   });
+
+  it('drops interactive form, button, select, label, and textarea chrome while preserving open dialog callouts and escaped code literals', () => {
+    const sanitized = sanitizeHtml(
+      '<article>' +
+        '<p>Lead story paragraph.</p>' +
+        '<button type="button">Share article</button>' +
+        '<form><label>Subscribe</label><select><option>Weekly</option><option>Daily</option></select><textarea>Comment draft</textarea><input value="reader@example.com"></form>' +
+        '<dialog open><p>Open callout note.</p><button>Dismiss</button></dialog>' +
+        '<pre><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>' +
+        '</article>',
+    );
+
+    expect(sanitized).toContain('<p>Lead story paragraph.</p>');
+    expect(sanitized).toContain('<p>Open callout note.</p>');
+    expect(sanitized).not.toContain('Share article');
+    expect(sanitized).not.toContain('Subscribe');
+    expect(sanitized).not.toContain('Weekly');
+    expect(sanitized).not.toContain('Comment draft');
+    expect(sanitized).not.toContain('Dismiss');
+    expect(sanitized).toContain(
+      '<pre tabindex="0"><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>',
+    );
+  });
 });
 
 describe('shared HTML scanner and entity helpers', () => {

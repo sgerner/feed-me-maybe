@@ -198,6 +198,7 @@ async function activateOfflineUserInternal(
   if (previousScope !== undefined && previousScope !== scope) {
     clearGeneration += 1;
     activeGeneration = clearGeneration;
+    cancelScheduledOfflineArticleBodyRefresh();
     try {
       await clearOfflineStores();
     } finally {
@@ -232,8 +233,20 @@ export async function activateOfflineUser(
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
+  incomingBodyOrigin?: string | null,
+  previousBodyOrigin?: string | null,
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
+    if (incomingBodyOrigin === 'crawled') {
+      return incomingContent;
+    }
+    if (
+      previousBodyOrigin === 'crawled' &&
+      typeof previousContent === 'string' &&
+      previousContent.length > 0
+    ) {
+      return previousContent;
+    }
     if (
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
@@ -287,7 +300,12 @@ function mergeArticleWithPrevious(
     ...previous,
     ...incoming,
     ...extra,
-    content: preserveArticleContent(incoming.content, previous?.content),
+    content: preserveArticleContent(
+      incoming.content,
+      previous?.content,
+      incoming.body_origin,
+      previous?.body_origin,
+    ),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
@@ -330,6 +348,7 @@ function hasCachedArticleChanged(
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
+    (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
@@ -1554,9 +1573,14 @@ export async function reconcileCachedFeedUpdates(
 function triggerOfflineBodyRefreshIfOnline(
   userScope: string,
   fetchImpl?: typeof fetch,
+  expectedGeneration = clearGeneration,
 ): void {
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
+    void refreshOfflineArticleBodies(
+      userScope,
+      fetchImpl,
+      expectedGeneration,
+    ).catch(() => false);
   }
 }
 export type SyncOfflineFeedActionOptions = {
@@ -1575,7 +1599,7 @@ export async function syncOfflineFeedAction(
   await reconcileCachedFeeds(scope, feedIds, action, generation);
   if (generation !== clearGeneration) return;
   if (options.resumed && action.type === 'update' && action.enabled === true) {
-    triggerOfflineBodyRefreshIfOnline(scope, options.fetchImpl);
+    triggerOfflineBodyRefreshIfOnline(scope, options.fetchImpl, generation);
   }
 }
 
@@ -1601,6 +1625,7 @@ export async function syncOfflineFeedUpdates(
     const refreshPromise = refreshOfflineArticleBodies(
       scope,
       options.fetchImpl,
+      generation,
     ).catch(() => false);
     if (options.awaitBodyRefresh !== false) {
       await refreshPromise;
@@ -1622,12 +1647,16 @@ function isOfflineArticle(value: unknown): value is OfflineArticle {
 export async function refreshOfflineArticleBodies(
   userScope: string,
   fetchImpl: typeof fetch = fetch,
+  expectedGeneration = clearGeneration,
 ): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+  if (
+    expectedGeneration !== clearGeneration ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false)
+  ) {
     return false;
   }
 
-  const generation = clearGeneration;
+  const generation = expectedGeneration;
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
@@ -1672,6 +1701,92 @@ export async function refreshOfflineArticleBodies(
     generation,
   );
   return generation === clearGeneration;
+}
+
+const DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS = 600;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightBodyRefresh: Promise<boolean> | null = null;
+let pendingTrailingRefresh: {
+  userScope: string;
+  delayMs: number;
+  fetchImpl: typeof fetch;
+  generation: number;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingTrailingRefresh = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: {
+    delayMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+  expectedGeneration = clearGeneration,
+): void {
+  if (
+    expectedGeneration !== clearGeneration ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false)
+  ) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    Math.floor(options.delayMs ?? DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS),
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (inFlightBodyRefresh) {
+    pendingTrailingRefresh = {
+      userScope,
+      delayMs,
+      fetchImpl,
+      generation: expectedGeneration,
+    };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (
+      expectedGeneration !== clearGeneration ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
+      return;
+    }
+    const run = refreshOfflineArticleBodies(
+      userScope,
+      fetchImpl,
+      expectedGeneration,
+    )
+      .catch(() => false)
+      .finally(() => {
+        if (inFlightBodyRefresh === run) {
+          inFlightBodyRefresh = null;
+        }
+        const trailing = pendingTrailingRefresh;
+        pendingTrailingRefresh = null;
+        if (trailing && trailing.generation === clearGeneration) {
+          scheduleOfflineArticleBodyRefresh(
+            trailing.userScope,
+            {
+              delayMs: trailing.delayMs,
+              fetchImpl: trailing.fetchImpl,
+            },
+            trailing.generation,
+          );
+        }
+      });
+    inFlightBodyRefresh = run;
+  }, delayMs);
 }
 
 export async function applyMutationsToCachedArticles(
@@ -1723,8 +1838,10 @@ export async function applyMutationToCachedArticle(
 
 export async function clearOfflinePrivateData(): Promise<void> {
   clearGeneration += 1;
+  cancelScheduledOfflineArticleBodyRefresh();
   return serialize(async () => {
     clearGeneration += 1;
+    cancelScheduledOfflineArticleBodyRefresh();
     try {
       await clearOfflineStores();
     } finally {
