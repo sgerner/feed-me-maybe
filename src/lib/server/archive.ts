@@ -1,6 +1,11 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
+import { readRetryAt } from '#lib/server/feed/fetcher.ts';
+import {
   decodeHtmlEntities,
   findTagEnd,
   formatContent,
@@ -9,18 +14,32 @@ import {
   parseOpeningTagAttributes,
   sanitizeHtml as sanitizeContent,
   scanNamedOpeningTags,
-  skipHtmlProlog,
   stripDoctypeDeclarations,
   stripHtmlComments,
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
 import {
+  hasRootHtmlBackgroundColor,
+  isCloudflareChallenge,
+  isGarbageContent,
+  stripTags,
+} from './article-content-guards';
+import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
 } from './network';
+import {
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  isRetryablePublisherHttpStatus,
+  recordPublisherFailure,
+  type PublisherFetchFailure,
+  type PublisherFetchFailureReason,
+} from './publisher-fetch-context';
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -68,14 +87,79 @@ function buildHeaders(): HeadersInit {
   };
 }
 
+export {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  hasRootHtmlBackgroundColor,
+  isCloudflareChallenge,
+  isGarbageContent,
+  isRetryablePublisherHttpStatus,
+  type PublisherFetchFailure,
+  type PublisherFetchFailureReason,
+};
+
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+  removedSelectorMatched?: boolean;
+  retryable?: boolean;
+  retryAt?: number;
+  httpStatus?: number;
+  ssrfBlocked?: boolean;
+  error?: string;
+};
+
+type FetchPageResult =
+  | { ok: true; url: string; html: string }
+  | {
+      ok: false;
+      error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      ssrfBlocked?: boolean;
+      cause?: unknown;
+    };
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (typeof readRetryAt === 'function') {
+    return readRetryAt(value);
+  }
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(time) ? time : undefined;
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return isRetryablePublisherHttpStatus(status);
+}
+
+function isRetryableFetchError(error: unknown): boolean {
+  if (error instanceof SafeFetchError) {
+    return error.code === 'dns_failure';
+  }
+  return true;
+}
+
 async function fetchPage(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
-): Promise<{ url: string; html: string } | null> {
+): Promise<FetchPageResult> {
   if (deadline?.aborted) {
-    return null;
+    return {
+      ok: false,
+      error: 'Aborted',
+      retryable: true,
+    };
   }
   try {
     const { response, finalUrl } = await fetchSafe(
@@ -93,157 +177,64 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const retryable = isRetryableHttpStatus(response.status);
+      const retryAt = retryable
+        ? parseRetryAfterHeader(response.headers.get('retry-after'))
+        : undefined;
+      const error = `Publisher returned HTTP ${response.status}`;
+      recordPublisherFailure({
+        error,
+        retryable,
+        permanent: !retryable,
+        reason: 'http_error',
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
-      return null;
+      return {
+        ok: false,
+        error,
+        httpStatus: response.status,
+        retryable,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
-    return { url: finalUrl, html };
-  } catch {
-    return null;
+    return { ok: true, url: finalUrl, html };
+  } catch (err: unknown) {
+    const retryable = isRetryableFetchError(err);
+    const ssrfBlocked =
+      err instanceof SafeFetchError &&
+      (err.code === 'private_network' ||
+        err.code === 'invalid_url' ||
+        err.code === 'unsafe_redirect');
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const reason: PublisherFetchFailureReason = ssrfBlocked
+      ? 'blocked_fetch'
+      : err instanceof SafeFetchError && err.code === 'dns_failure'
+        ? 'dns_failure'
+        : isTimeout
+          ? 'timeout'
+          : 'network_error';
+    const error = err instanceof Error ? err.message : 'Network error';
+    recordPublisherFailure({
+      error,
+      retryable,
+      permanent: !retryable,
+      reason,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
+    });
+    return {
+      ok: false,
+      error,
+      retryable,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: err,
+    };
   }
-}
-
-const MAX_ROOT_HTML_TAG_LENGTH = 4096;
-
-function matchesBackgroundColorValue(
-  rawValue: string,
-  normalizedExpected: string,
-): boolean {
-  const value = rawValue.trim().toLowerCase();
-  if (!value.startsWith(normalizedExpected)) {
-    return false;
-  }
-  const remainder = value.slice(normalizedExpected.length).trim();
-  if (!remainder) {
-    return true;
-  }
-  return remainder.startsWith('!') && remainder.slice(1).trim() === 'important';
-}
-
-function styleHasBackgroundColor(
-  styleValue: string,
-  expectedColor: string,
-): boolean {
-  const normalizedExpected = expectedColor.trim().toLowerCase();
-  let quote: '"' | "'" | null = null;
-  let parenDepth = 0;
-  let declStart = 0;
-
-  for (let i = 0; i <= styleValue.length; i++) {
-    const ch = i < styleValue.length ? styleValue[i] : ';';
-    if (i < styleValue.length) {
-      if (ch === '\\' && i + 1 < styleValue.length) {
-        i++;
-        continue;
-      }
-      if (quote) {
-        if (ch === quote) {
-          quote = null;
-        }
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        continue;
-      }
-      if (ch === '(') {
-        parenDepth++;
-        continue;
-      }
-      if (ch === ')' && parenDepth > 0) {
-        parenDepth--;
-        continue;
-      }
-    }
-
-    if (ch === ';' && !quote && parenDepth === 0) {
-      const declaration = styleValue.slice(declStart, i);
-      declStart = i + 1;
-      const colonIndex = declaration.indexOf(':');
-      if (colonIndex === -1) {
-        continue;
-      }
-      const prop = declaration.slice(0, colonIndex).trim().toLowerCase();
-      if (prop !== 'background-color') {
-        continue;
-      }
-      if (
-        matchesBackgroundColorValue(
-          declaration.slice(colonIndex + 1),
-          normalizedExpected,
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-export function hasRootHtmlBackgroundColor(
-  html: string,
-  expectedColor: string,
-): boolean {
-  const tagStart = skipHtmlProlog(html);
-  if (
-    tagStart === -1 ||
-    !/^<html(?=[\s/>])/i.test(html.slice(tagStart, tagStart + 6))
-  ) {
-    return false;
-  }
-
-  const tagSlice = html.slice(tagStart, tagStart + MAX_ROOT_HTML_TAG_LENGTH);
-  const tagEnd = findTagEnd(tagSlice, 5);
-  if (tagEnd === -1 || tagEnd <= 5) {
-    return false;
-  }
-
-  const attrs = parseOpeningTagAttributes(tagSlice.slice(5, tagEnd));
-  return attrs.style !== undefined
-    ? styleHasBackgroundColor(attrs.style, expectedColor)
-    : false;
-}
-
-export function isCloudflareChallenge(html: string): boolean {
-  // Actual archive snapshots have <html style="background-color:#EEEEEE">
-  // Challenge pages have plain <html> with challenge text
-  if (hasRootHtmlBackgroundColor(html, '#EEEEEE')) {
-    return false;
-  }
-
-  const lower = html.toLowerCase();
-  const challengeIndicators = [
-    'one more step',
-    'security check',
-    'please complete',
-    'cf-browser-verification',
-    'challenge-form',
-    'turnstile',
-    'checking your browser',
-    'cf-challenge-running',
-    'cf-im-under-attack',
-    '__cf_chl_jschl_tk__',
-    'cdn-cgi/challenge-platform',
-    'cf-turnstile',
-    'just a moment',
-    'attention required',
-    'enable javascript and cookies to continue',
-    'ddos protection',
-    'ray id',
-    'cloudflare',
-    'verify you are a human',
-    "i'm not a robot",
-    'recaptcha',
-  ];
-
-  for (const indicator of challengeIndicators) {
-    if (lower.includes(indicator)) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 const JINA_WARNING_PREFIX = 'warning:';
@@ -386,38 +377,6 @@ function extractImageFromLower(
   } catch {
     return undefined;
   }
-}
-
-function stripTags(value: string): string {
-  let openIndex = value.indexOf('<');
-  if (openIndex === -1) {
-    return value;
-  }
-
-  let cursor = 0;
-  const parts: string[] = [];
-  while (openIndex !== -1) {
-    const closeIndex = findTagEnd(value, openIndex + 1, {
-      recoverUnclosedQuotes: true,
-    });
-    if (closeIndex === -1) {
-      break;
-    }
-    if (openIndex > cursor) {
-      parts.push(value.slice(cursor, openIndex));
-    }
-    parts.push(' ');
-    cursor = closeIndex + 1;
-    openIndex = value.indexOf('<', cursor);
-  }
-
-  if (cursor === 0) {
-    return value;
-  }
-  if (cursor < value.length) {
-    parts.push(value.slice(cursor));
-  }
-  return parts.join('');
 }
 
 function findNextOpenTag(
@@ -673,6 +632,62 @@ function splitTopLevelCommas(
   return { parts };
 }
 
+function isNonAsciiCssIdentCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00b7 ||
+    (cp >= 0x00c0 && cp <= 0x00d6) ||
+    (cp >= 0x00d8 && cp <= 0x00f6) ||
+    (cp >= 0x00f8 && cp <= 0x037d) ||
+    (cp >= 0x037f && cp <= 0x1fff) ||
+    (cp >= 0x200c && cp <= 0x200d) ||
+    (cp >= 0x203f && cp <= 0x2040) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd) ||
+    cp >= 0x10000
+  );
+}
+
+function isCssIdentStartCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    cp === 0x5f ||
+    isNonAsciiCssIdentCodePoint(cp)
+  );
+}
+
+function isCssIdentBodyCodePoint(cp: number, allowColon: boolean): boolean {
+  return (
+    isCssIdentStartCodePoint(cp) ||
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x2d ||
+    (allowColon && cp === 0x3a)
+  );
+}
+
+function consumeCssEscape(input: string, slashIndex: number): number | null {
+  if (slashIndex + 1 >= input.length) return null;
+  const next = input[slashIndex + 1];
+  if (/[\r\n\f]/.test(next)) return null;
+  if (/[0-9A-Fa-f]/.test(next)) {
+    let i = slashIndex + 2;
+    let digits = 1;
+    while (i < input.length && digits < 6 && /[0-9A-Fa-f]/.test(input[i])) {
+      i++;
+      digits++;
+    }
+    if (i < input.length && /\s/.test(input[i])) {
+      i++;
+    }
+    return i;
+  }
+  const codePoint = input.codePointAt(slashIndex + 1) ?? 0;
+  return slashIndex + 1 + (codePoint > 0xffff ? 2 : 1);
+}
+
 function consumeCssIdentifier(
   input: string,
   start: number,
@@ -682,34 +697,38 @@ function consumeCssIdentifier(
 
   let i = start;
   if (input[i] === '\\') {
-    if (i + 1 >= input.length) return null;
-    i += 2;
+    const escapedEnd = consumeCssEscape(input, i);
+    if (escapedEnd === null) return null;
+    i = escapedEnd;
   } else if (input[i] === '-') {
     if (i + 1 >= input.length) return null;
     const next = input[i + 1];
-    if (next === '\\') {
-      if (i + 2 >= input.length) return null;
-      i += 3;
-    } else if (/[A-Za-z_-]/.test(next)) {
+    if (next === '-') {
       i += 2;
+    } else if (next === '\\') {
+      const escapedEnd = consumeCssEscape(input, i + 1);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
     } else {
-      return null;
+      const cp = input.codePointAt(i + 1) ?? 0;
+      if (!isCssIdentStartCodePoint(cp)) return null;
+      i += 1 + (cp > 0xffff ? 2 : 1);
     }
-  } else if (/[A-Za-z_]/.test(input[i])) {
-    i++;
   } else {
-    return null;
+    const cp = input.codePointAt(i) ?? 0;
+    if (!isCssIdentStartCodePoint(cp)) return null;
+    i += cp > 0xffff ? 2 : 1;
   }
 
-  const bodyCharPattern = allowColon ? /[A-Za-z0-9_:-]/ : /[A-Za-z0-9_-]/;
   while (i < input.length) {
     if (input[i] === '\\') {
-      if (i + 1 >= input.length) return null;
-      i += 2;
-    } else if (bodyCharPattern.test(input[i])) {
-      i++;
+      const escapedEnd = consumeCssEscape(input, i);
+      if (escapedEnd === null) return null;
+      i = escapedEnd;
     } else {
-      break;
+      const cp = input.codePointAt(i) ?? 0;
+      if (!isCssIdentBodyCodePoint(cp, allowColon)) break;
+      i += cp > 0xffff ? 2 : 1;
     }
   }
 
@@ -935,10 +954,60 @@ const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
   '<div><article><p class="probe">ok</p></article></div>',
 ).document;
 
+function normalizeCssSelectorWhitespace(selector: string): string {
+  const trimmed = selector.trim();
+  if (!trimmed) return '';
+  let result = '';
+  let inPendingSpace = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      result += ch + trimmed[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (inPendingSpace) {
+        result += ' ';
+        inPendingSpace = false;
+      }
+      const closeQuote = findClosingCssQuote(trimmed, i);
+      if (closeQuote === -1) {
+        result += trimmed.slice(i);
+        break;
+      }
+      result += trimmed.slice(i, closeQuote + 1);
+      i = closeQuote;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      inPendingSpace = true;
+      continue;
+    }
+    if (inPendingSpace) {
+      result += ' ';
+      inPendingSpace = false;
+    }
+    result += ch;
+  }
+  return result;
+}
+
 function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
-  const normalized = selector.trim().replace(/\s+/g, ' ');
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/.test(selector)) {
+    return {
+      valid: false,
+      error: 'CSS selector contains invalid control characters',
+    };
+  }
+  const normalized = normalizeCssSelectorWhitespace(selector);
   if (!normalized) {
     return { valid: true, normalized: '' };
   }
@@ -949,7 +1018,7 @@ function normalizeCssSelectorSyntax(
     };
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(normalized)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return {
       valid: false,
       error: 'CSS selector contains invalid control characters',
@@ -1006,13 +1075,75 @@ function filterTopLevelMatches<T extends { parentNode: unknown }>(
   });
 }
 
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i;
+
+const PRUNED_SELECTOR_DESCENDANTS =
+  '[hidden], [aria-hidden="true"], dialog:not([open]), nav, [role="navigation"], button, select, label, form';
+
+function isPrunedSelectorElement(element: Element): boolean {
+  if (element.hasAttribute('hidden')) return true;
+  if (element.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  const styleAttr = element.getAttribute('style');
+  if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+    return true;
+  }
+  const tag = (element.localName || element.tagName || '').toLowerCase();
+  if (
+    tag === 'nav' ||
+    tag === 'button' ||
+    tag === 'select' ||
+    tag === 'label' ||
+    tag === 'form' ||
+    (tag === 'dialog' && !element.hasAttribute('open'))
+  ) {
+    return true;
+  }
+  const role = element.getAttribute('role')?.trim().toLowerCase();
+  return role === 'navigation';
+}
+
+function hasPrunedSelectorAncestor(element: Element): boolean {
+  let current = element.parentElement;
+  while (current) {
+    if (isPrunedSelectorElement(current)) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function serializePrunedSelectorMatch(element: Element): string {
+  if (isPrunedSelectorElement(element) || hasPrunedSelectorAncestor(element)) {
+    return '';
+  }
+  const clone = element.cloneNode(true) as Element;
+  for (const noisy of Array.from(
+    clone.querySelectorAll(PRUNED_SELECTOR_DESCENDANTS),
+  )) {
+    noisy.remove();
+  }
+  for (const styled of Array.from(clone.querySelectorAll('[style]'))) {
+    const styleAttr = styled.getAttribute('style');
+    if (styleAttr && INLINE_HIDDEN_STYLE_RE.test(styleAttr)) {
+      styled.remove();
+    }
+  }
+  return clone.outerHTML || clone.innerHTML || '';
+}
+
+function plainTextLength(html: string): number {
+  return stripTags(html).replace(/\s+/g, ' ').trim().length;
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
   originalUrl?: string,
-): { title: string; content: string } | null {
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1028,7 +1159,7 @@ function extractFromDocumentWithCssSelector(
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => serializePrunedSelectorMatch(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1036,16 +1167,48 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
     return {
       title: resolveTitle(),
       content,
+      selectorMatched: true,
     };
   } catch {
     return null;
+  }
+}
+
+function stripRemovedElements(
+  document: ParsedDocument,
+  removeSelector?: string | null,
+): number {
+  if (!removeSelector || !removeSelector.trim()) return 0;
+  const validation = validateCssSelector(removeSelector);
+  if (!validation.valid || !validation.normalized) return 0;
+
+  try {
+    const matches = Array.from(
+      document.querySelectorAll(validation.normalized),
+    );
+    const topLevel = filterTopLevelMatches(matches);
+    for (const element of topLevel) {
+      if (typeof element.remove === 'function') {
+        element.remove();
+      } else {
+        element.parentNode?.removeChild(element);
+      }
+    }
+    return topLevel.length;
+  } catch {
+    return 0;
   }
 }
 
@@ -1053,7 +1216,8 @@ export function extractWithCssSelector(
   html: string,
   pageUrl: string,
   cssSelector: string,
-): { title: string; content: string } | null {
+  removeSelector?: string | null,
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1065,6 +1229,7 @@ export function extractWithCssSelector(
       return null;
     }
     const { document } = parseHTML(domHtml);
+    stripRemovedElements(document, removeSelector);
     return extractFromDocumentWithCssSelector(
       document,
       pageUrl,
@@ -1098,21 +1263,65 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
+  removeSelector?: string | null,
+): Promise<PublisherArticleResult | null> {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
-
-  const domHtml = stripDoctypeDeclarations(page.html);
-  if (!domHtml.trim()) return null;
-
-  let document: ParsedDocument;
-  try {
-    ({ document } = parseHTML(domHtml));
-  } catch {
+  if (!page.ok) {
+    recordPublisherFailure({
+      error: page.error,
+      retryable: page.retryable,
+      permanent: !page.retryable,
+      ...(page.httpStatus !== undefined
+        ? { reason: 'http_error' as const, httpStatus: page.httpStatus }
+        : {}),
+      ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+      ...(page.ssrfBlocked
+        ? { reason: 'blocked_fetch' as const, ssrfBlocked: true }
+        : {}),
+      cause: page.cause,
+    });
+    if (page.retryable) {
+      return {
+        title: '',
+        content: '',
+        retryable: true,
+        error: page.error,
+        ...(page.httpStatus !== undefined
+          ? { httpStatus: page.httpStatus }
+          : {}),
+        ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+      };
+    }
+    return null;
+  }
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+      reason: 'challenge',
+    });
     return null;
   }
 
-  const cleanedHtml = stripHtmlComments(domHtml);
+  const cleanedHtml = stripHtmlComments(stripDoctypeDeclarations(page.html));
+  if (!cleanedHtml.trim()) return null;
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(cleanedHtml));
+  } catch (error) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+      cause: error,
+    });
+    return null;
+  }
+
+  const removedMatches = stripRemovedElements(document, removeSelector);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
@@ -1125,7 +1334,12 @@ export async function fetchPublisherArticle(
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+    return {
+      ...selectorParsed,
+      imageUrl,
+      selectorMatched: true,
+      ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),
+    };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1137,10 +1351,21 @@ export async function fetchPublisherArticle(
     !readabilityParsed.content.trim() ||
     isGarbageContent(readabilityParsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return {
+    ...readabilityParsed,
+    imageUrl,
+    selectorMatched: false,
+    ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),
+  };
 }
 
 function extractWithFallbackFromLower(
@@ -1162,36 +1387,6 @@ function extractWithFallbackFromLower(
   return { title, content, imageUrl };
 }
 
-export function isGarbageContent(content: string): boolean {
-  if (isCloudflareChallenge(content)) return true;
-  const text = stripTags(content).replace(/\s+/g, ' ').trim().toLowerCase();
-  if (!text) return true;
-  const garbageIndicators = [
-    'google search',
-    'google webcache',
-    'was not found on this server',
-    '404 not found',
-    'page not found',
-    'cache miss',
-    'access denied',
-    '403 forbidden',
-    'enable javascript and cookies to continue',
-    'please enable cookies',
-    'target url returned error',
-    'warning: target url returned error',
-  ];
-  for (const indicator of garbageIndicators) {
-    if (
-      text === indicator ||
-      (text.length < 600 &&
-        (text.startsWith(indicator + ' ') || text.includes(indicator)))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
@@ -1201,8 +1396,7 @@ function extractFromSnapshotPage(
   cssSelector?: string | null,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const domHtml = stripDoctypeDeclarations(html);
-  const cleanedHtml = stripHtmlComments(domHtml);
+  const cleanedHtml = stripHtmlComments(stripDoctypeDeclarations(html));
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const readabilityFallbackTitle = useHtmlTitleFallback
     ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
@@ -1211,7 +1405,9 @@ function extractFromSnapshotPage(
 
   let document: ParsedDocument | null;
   try {
-    ({ document } = domHtml.trim() ? parseHTML(domHtml) : { document: null });
+    ({ document } = cleanedHtml.trim()
+      ? parseHTML(cleanedHtml)
+      : { document: null });
   } catch {
     document = null;
   }
@@ -1289,7 +1485,7 @@ async function tryArchiveMirror(
     undefined,
     deadline,
   );
-  if (!searchPage || callbacks.cancelSignal.aborted) {
+  if (!searchPage.ok || callbacks.cancelSignal.aborted) {
     return null;
   }
 
@@ -1354,7 +1550,7 @@ async function tryArchiveMirror(
           snapshotDeadline,
         );
         if (
-          !snapshotPage ||
+          !snapshotPage.ok ||
           snapshotController.signal.aborted ||
           callbacks.cancelSignal.aborted
         ) {
@@ -1549,7 +1745,7 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with CSS selector or Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage) {
+  if (originalPage.ok) {
     return extractFromSnapshotPage(
       originalPage.html,
       originalPage.url,

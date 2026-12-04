@@ -957,6 +957,110 @@ export function parseSearchQuery(
   };
 }
 
+export function extractTextTermsFromTokens(tokens: string[]): string[] {
+  const terms: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const next = tokens[i + 1];
+      const stripped =
+        next.startsWith('-') && next.length > 1 ? next.slice(1) : next;
+      const op = isQuotedToken(stripped)
+        ? null
+        : stripped.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+      if (op && KNOWN_OPERATORS.has(op[1].toLowerCase())) {
+        i += 1;
+        continue;
+      }
+      terms.push(token);
+      continue;
+    }
+    const candidate =
+      token.startsWith('-') && token.length > 1 ? token.slice(1) : token;
+    const operator = isQuotedToken(candidate)
+      ? null
+      : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+    if (operator && KNOWN_OPERATORS.has(operator[1].toLowerCase())) {
+      continue;
+    }
+    terms.push(token);
+  }
+  return terms;
+}
+
+export function matchesOfflineTextQuery(
+  tokens: string[],
+  rawHaystack: string,
+): boolean {
+  const terms = extractTextTermsFromTokens(tokens);
+  if (terms.length === 0) return true;
+
+  const normalizedHaystack = foldSearchDiacritics(stripSearchHtml(rawHaystack))
+    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+  const haystackPadded = ` ${normalizedHaystack} `;
+
+  const offlinePhraseWords = (raw: string): string[] =>
+    extractPhraseWords(
+      foldSearchDiacritics(stripSearchHtml(unquoteSearchValue(raw))),
+    );
+
+  const phraseMatches = (raw: string): boolean => {
+    const words = offlinePhraseWords(raw);
+    if (words.length === 0) return false;
+    const target = words.join(' ');
+    return (
+      haystackPadded.includes(` ${target} `) ||
+      normalizedHaystack.includes(target)
+    );
+  };
+
+  const positiveGroups: string[][] = [];
+  const negatedPhrases: string[] = [];
+  let pendingOr = false;
+
+  for (let i = 0; i < terms.length; i += 1) {
+    const token = terms[i];
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const next = terms[i + 1];
+      if (next !== 'OR' && next !== 'NOT') {
+        i += 1;
+        if (offlinePhraseWords(next).length > 0) negatedPhrases.push(next);
+      }
+      pendingOr = false;
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1) {
+      const stripped = token.slice(1);
+      if (offlinePhraseWords(stripped).length > 0) {
+        negatedPhrases.push(stripped);
+      }
+      pendingOr = false;
+      continue;
+    }
+    if (token === 'OR') {
+      if (positiveGroups.length > 0) pendingOr = true;
+      continue;
+    }
+    if (offlinePhraseWords(token).length === 0) continue;
+    if (pendingOr && positiveGroups.length > 0) {
+      positiveGroups[positiveGroups.length - 1].push(token);
+    } else {
+      positiveGroups.push([token]);
+    }
+    pendingOr = false;
+  }
+
+  for (const neg of negatedPhrases) {
+    if (phraseMatches(neg)) return false;
+  }
+  for (const group of positiveGroups) {
+    if (!group.some(phraseMatches)) return false;
+  }
+  return true;
+}
+
 export function hasSearchFilters(filters: SearchFilters): boolean {
   return Object.values(filters).some((val) =>
     Array.isArray(val) ? val.length > 0 : val !== undefined,
@@ -1048,7 +1152,7 @@ export function hasSearchCriteria(
 }
 
 export function resolveSearchSort(
-  parsed: Pick<ParsedSearchQuery, 'text' | 'standaloneNegation'>,
+  parsed: Pick<ParsedSearchQuery, 'text' | 'filters'>,
   requestedSort?: SearchSort,
 ): SearchSort {
   if (
@@ -1058,7 +1162,7 @@ export function resolveSearchSort(
   ) {
     throw new SearchQueryError('sort must be recent or relevance');
   }
-  if (!hasPositiveSearchTerms(parsed)) {
+  if (!hasSearchCriteria(parsed)) {
     return 'recent';
   }
   return requestedSort ?? 'relevance';
@@ -1068,7 +1172,7 @@ export function resolveEffectiveSearchSort(
   rawQuery: string,
   requestedSort?: string | null,
 ): SearchSort {
-  if (!hasPositiveSearchTerms(rawQuery)) {
+  if (!hasSearchCriteria(rawQuery)) {
     return 'recent';
   }
   return requestedSort === 'recent' ? 'recent' : 'relevance';
@@ -1225,14 +1329,14 @@ export const stripUnquotedStateOperators = stripSearchStateFilters;
 
 export function splitPrimaryStateFilter(rawQuery: string): {
   textQuery: string;
-  primaryFilter: SearchStateFilter;
+  primaryFilter: SearchStateFilter | null;
 } {
   const trimmed = rawQuery.trim();
   const analyzed = analyzeQueryStateTokens(trimmed);
   if (analyzed.hasInvalidStateToken) {
     return {
       textQuery: trimmed,
-      primaryFilter: 'all',
+      primaryFilter: null,
     };
   }
   if (analyzed.effectiveState === 'excludeHidden') {
@@ -1331,9 +1435,12 @@ export function buildSearchQuery(
   if (activeFilter === null) {
     return trimmed;
   }
+  if (activeFilter === 'all') {
+    return stripSearchStateFilters(trimmed);
+  }
   const operator = operatorForStateFilter(activeFilter);
   if (!operator) {
-    return canonicalizeSearchQuery(trimmed);
+    return trimmed;
   }
   const analyzed = analyzeQueryStateTokens(trimmed);
   return [...analyzed.nonStateTokens, operator]
@@ -1361,7 +1468,7 @@ export function buildPinnedSearchHref(search: {
 }): string {
   const params = new URLSearchParams();
   params.set('q', buildPinnedSearchQuery(search.query));
-  params.set('sort', search.sort);
+  params.set('sort', resolveEffectiveSearchSort(search.query, search.sort));
   return `/search?${params.toString()}`;
 }
 
@@ -1446,16 +1553,16 @@ export function renameCategoryInSearchQuery(
   let changed = false;
   const rewritten = tokens.map((token) => {
     if (isQuotedToken(token)) return token;
-    const match = token.match(/^category\s*:(.*)$/i);
+    const match = token.match(/^(-?)category\s*:(.*)$/i);
     if (!match) return token;
-    const value = normalizeCategory(unquoteSearchValue(match[1]));
+    const value = normalizeCategory(unquoteSearchValue(match[2]));
     if (!value) return token;
     const matches = caseInsensitive
       ? normalizeCategoryKey(value) === fromNormalized
       : value === fromTrimmed;
     if (!matches) return token;
     changed = true;
-    return toToken;
+    return `${match[1]}${toToken}`;
   });
 
   return changed ? rewritten.join(' ').trim() : rawQuery;
@@ -1877,9 +1984,6 @@ export function setQueryStateFilter(
   rawQuery: string,
   nextState: SearchStateFilterValue,
 ): string {
-  if (nextState === 'all') {
-    return stripSearchStateFilters(rawQuery);
-  }
   return buildSearchQuery(rawQuery, nextState);
 }
 
@@ -2324,6 +2428,7 @@ export type CachedSearchableArticle = {
   hidden?: boolean | number | null;
   hide_on_open?: boolean | number | null;
   hidden_by_open?: boolean | number | null;
+  hide_reason?: string | null;
   thumbs_up?: boolean | number | null;
   thumbs_down?: boolean | number | null;
   rejected?: boolean | number | null;
@@ -2364,14 +2469,235 @@ function decodeHtmlEntities(value: string): string {
   });
 }
 
+function findSearchTagEnd(source: string, start: number): number {
+  let quote = 0;
+  for (let i = start; i < source.length; i += 1) {
+    const code = source.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+    } else if (code === 0x22 || code === 0x27) {
+      quote = code;
+    } else if (code === 0x3e) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function isSearchSelfClosingOpenTag(
+  source: string,
+  attrStart: number,
+  openEnd: number,
+): boolean {
+  let pos = openEnd - 1;
+  while (pos >= attrStart) {
+    const code = source.charCodeAt(pos);
+    if (
+      code !== 0x20 &&
+      code !== 0x09 &&
+      code !== 0x0a &&
+      code !== 0x0c &&
+      code !== 0x0d
+    ) {
+      break;
+    }
+    pos -= 1;
+  }
+  return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
+}
+
+function findSearchRawTextCloseEnd(
+  source: string,
+  start: number,
+  tagName: 'script' | 'style',
+): number {
+  const lower = source.toLowerCase();
+  const needle = `</${tagName}`;
+  let searchPos = start;
+  while (searchPos < source.length) {
+    const closeIdx = lower.indexOf(needle, searchPos);
+    if (closeIdx === -1) return -1;
+    const afterIdx = closeIdx + needle.length;
+    if (afterIdx >= source.length) return -1;
+    const afterCode = source.charCodeAt(afterIdx);
+    const isCont =
+      (afterCode >= 0x41 && afterCode <= 0x5a) ||
+      (afterCode >= 0x61 && afterCode <= 0x7a) ||
+      (afterCode >= 0x30 && afterCode <= 0x39) ||
+      afterCode === 0x2d ||
+      afterCode === 0x5f ||
+      afterCode === 0x3a;
+    if (!isCont) {
+      const gtIdx = source.indexOf('>', afterIdx);
+      return gtIdx === -1 ? -1 : gtIdx + 1;
+    }
+    searchPos = afterIdx;
+  }
+  return -1;
+}
+
+function unwrapSearchCdataLinear(value: string): string {
+  let cdataStart = value.indexOf('<![CDATA[');
+  if (cdataStart === -1) return value;
+
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cdataStart !== -1) {
+    if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
+    const contentStart = cdataStart + 9;
+    const cdataEnd = value.indexOf(']]>', contentStart);
+    if (cdataEnd === -1) {
+      parts.push(value.slice(contentStart));
+      cursor = value.length;
+      break;
+    }
+    parts.push(value.slice(contentStart, cdataEnd));
+    cursor = cdataEnd + 3;
+    cdataStart = value.indexOf('<![CDATA[', cursor);
+  }
+  if (cursor < value.length) parts.push(value.slice(cursor));
+  return parts.join('');
+}
+
+function stripRawSearchHtmlMarkup(rawValue: string): string {
+  const source = unwrapSearchCdataLinear(rawValue);
+  let firstLt = source.indexOf('<');
+  if (firstLt === -1) return source;
+
+  const chunks: string[] = [];
+  let textStart = 0;
+  let scanPos = firstLt;
+
+  while (scanPos < source.length) {
+    const lt = firstLt !== -1 ? firstLt : source.indexOf('<', scanPos);
+    firstLt = -1;
+    if (lt === -1 || lt + 1 >= source.length) break;
+
+    if (source.startsWith('<!--', lt)) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      if (source.charCodeAt(lt + 4) === 0x3e) {
+        textStart = lt + 5;
+        scanPos = textStart;
+        continue;
+      }
+      if (
+        source.charCodeAt(lt + 4) === 0x2d &&
+        source.charCodeAt(lt + 5) === 0x3e
+      ) {
+        textStart = lt + 6;
+        scanPos = textStart;
+        continue;
+      }
+      const commentEnd = source.indexOf('-->', lt + 4);
+      if (commentEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = commentEnd + 3;
+      scanPos = textStart;
+      continue;
+    }
+
+    if (source.charCodeAt(lt + 1) === 0x3f) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const piEnd = source.indexOf('?>', lt + 2);
+      if (piEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = piEnd + 2;
+      scanPos = textStart;
+      continue;
+    }
+
+    const head = source.slice(lt + 1, lt + 8).toLowerCase();
+    if (
+      head.startsWith('script') &&
+      (lt + 7 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 7)))
+    ) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const openEnd = findSearchTagEnd(source, lt + 7);
+      if (openEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      if (isSearchSelfClosingOpenTag(source, lt + 7, openEnd)) {
+        textStart = openEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+      const closeEnd = findSearchRawTextCloseEnd(source, openEnd + 1, 'script');
+      if (closeEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = closeEnd;
+      scanPos = textStart;
+      continue;
+    }
+
+    if (
+      head.startsWith('style') &&
+      (lt + 6 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 6)))
+    ) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const openEnd = findSearchTagEnd(source, lt + 6);
+      if (openEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      if (isSearchSelfClosingOpenTag(source, lt + 6, openEnd)) {
+        textStart = openEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+      const closeEnd = findSearchRawTextCloseEnd(source, openEnd + 1, 'style');
+      if (closeEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = closeEnd;
+      scanPos = textStart;
+      continue;
+    }
+
+    const c1 = source.charCodeAt(lt + 1);
+    const isStartOrDecl =
+      (c1 >= 0x41 && c1 <= 0x5a) || (c1 >= 0x61 && c1 <= 0x7a) || c1 === 0x21;
+    const c2 = source.charCodeAt(lt + 2);
+    const isCloseTag =
+      c1 === 0x2f && ((c2 >= 0x41 && c2 <= 0x5a) || (c2 >= 0x61 && c2 <= 0x7a));
+    if (isStartOrDecl || isCloseTag) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const tagEnd = findSearchTagEnd(source, isCloseTag ? lt + 3 : lt + 2);
+      if (tagEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = tagEnd + 1;
+      scanPos = textStart;
+      continue;
+    }
+
+    scanPos = lt + 1;
+  }
+
+  if (textStart < source.length) {
+    chunks.push(source.slice(textStart));
+  }
+  return chunks.length === 1 ? chunks[0] : chunks.join('');
+}
+
 function stripSearchHtml(value: string | null | undefined): string {
   if (!value) return '';
-  const withoutTags = decodeHtmlEntities(value)
-    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<\/?[a-z!][^>]*>/gi, ' ');
-  return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+  return decodeHtmlEntities(stripRawSearchHtmlMarkup(value))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function foldSearchDiacritics(value: string): string {
@@ -2460,9 +2786,9 @@ function matchesCategoryPredicate(
   needleRaw: string,
   resolvedFeedCategory: string,
 ): boolean {
-  const needle = needleRaw.trim().toLowerCase();
+  const needle = normalizeCategoryKey(needleRaw);
   if (!needle) return false;
-  const feedCatLower = resolvedFeedCategory.toLowerCase();
+  const feedCatLower = normalizeCategoryKey(resolvedFeedCategory);
   const itemCatsLower = (article.categories ?? '').toLowerCase();
   return feedCatLower === needle || itemCatsLower.includes(needle);
 }
@@ -2706,7 +3032,11 @@ function evaluateSingleArticleMatch(
   const isPureHideOnOpenRead =
     isRead &&
     article.cleared_at == null &&
-    Boolean(article.hide_on_open || article.hidden_by_open) &&
+    (Boolean(article.hide_on_open || article.hidden_by_open) ||
+      article.hide_reason === 'hide_on_open') &&
+    article.hide_reason !== 'manual_hide' &&
+    article.hide_reason !== 'preference_model' &&
+    article.hide_reason !== 'rejected' &&
     !isRejected;
 
   if (article.cleared_at != null && !isSaved) {
@@ -2728,7 +3058,7 @@ function evaluateSingleArticleMatch(
     }
 
     if (filters.excludeHidden) {
-      if (isHidden || isRejected) {
+      if (isHidden || (!filters.rejected && !filters.saved && isRejected)) {
         return { matched: false, score: 0, sortTimestamp: 0 };
       }
     } else if (!filters.hidden && !filters.rejected && !filters.saved) {
@@ -2775,12 +3105,12 @@ function evaluateSingleArticleMatch(
     fallbackFeed?.title ??
     ''
   ).trim();
-  const resolvedFeedCategory = (
+  const resolvedFeedCategory = normalizeCategory(
     article.feed_category ??
-    fallbackFeed?.category ??
-    (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
-    ''
-  ).trim();
+      fallbackFeed?.category ??
+      (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
+      '',
+  );
 
   if (
     filters.category &&
@@ -2912,10 +3242,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
   const rawQuery = options.query ?? '';
   const constrainToVisibleStream = options.constrainToVisibleStream !== false;
   const parsed = parseSearchQuery(rawQuery, { now: nowMs });
-  const sort =
-    options.sort === 'relevance' || options.sort === 'recent'
-      ? options.sort
-      : resolveSearchSort(parsed, options.sort);
+  const sort = resolveSearchSort(parsed, options.sort);
 
   const feedMap = new Map<string, SearchFeedMetadata>();
   for (const feed of options.feeds ?? []) {

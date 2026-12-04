@@ -130,19 +130,33 @@ const pageState = vi.hoisted(() => ({
 
 vi.mock('$app/navigation', () => navMocks);
 vi.mock('$app/state', () => pageState);
-vi.mock('#lib/client/csrf.ts', () => ({
-  FEED_DISCOVERY_TIMEOUT_MS: 30_000,
-  DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
-  fetchWithCsrf: csrfMocks.fetchWithCsrf,
-}));
-vi.mock('#lib/offline/index.ts', () => offlineMocks);
-vi.mock('#lib/feeds.ts', () => ({
-  importOpmlWithToasts: vi.fn(),
-  reconcileOpmlOfflineCache: vi.fn(async () => undefined),
-  openOpmlImportPicker: vi.fn(),
-  syncFeeds: vi.fn(async () => undefined),
-  syncFeed: vi.fn(async () => 'completed'),
-}));
+vi.mock('#lib/client/csrf.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/client/csrf.ts')>();
+  return {
+    ...actual,
+    FEED_DISCOVERY_TIMEOUT_MS: 30_000,
+    DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
+    fetchWithCsrf: csrfMocks.fetchWithCsrf,
+  };
+});
+vi.mock('#lib/offline/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/index.ts')>();
+  return {
+    ...actual,
+    ...offlineMocks,
+  };
+});
+vi.mock('#lib/feeds.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
+  return {
+    ...actual,
+    importOpmlWithToasts: vi.fn(),
+    reconcileOpmlOfflineCache: vi.fn(async () => undefined),
+    openOpmlImportPicker: vi.fn(),
+    syncFeeds: vi.fn(async () => undefined),
+    syncFeed: vi.fn(async () => 'completed'),
+  };
+});
 vi.mock('#lib/components/PWABanner.svelte', () => ({
   default: () => {},
 }));

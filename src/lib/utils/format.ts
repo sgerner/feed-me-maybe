@@ -66,17 +66,21 @@ const ALLOWED_TAGS = new Set<string>([
 const VOID_TAGS = new Set<string>(['br', 'col', 'hr', 'img', 'source']);
 
 const NON_TEXT_TAGS = new Set<string>([
-  'script',
-  'style',
-  'textarea',
-  'option',
-  'noscript',
-  'template',
-  'iframe',
-  'object',
+  'button',
   'embed',
-  'svg',
+  'form',
+  'iframe',
+  'label',
   'math',
+  'noscript',
+  'object',
+  'option',
+  'script',
+  'select',
+  'style',
+  'svg',
+  'template',
+  'textarea',
 ]);
 
 const GLOBAL_ATTRIBUTES = new Set<string>(['dir', 'id', 'lang', 'title']);
@@ -955,6 +959,12 @@ export function parseOpeningTagAttributes(
 }
 
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
+  if (
+    sanitizedHtml.indexOf('<a') === -1 &&
+    sanitizedHtml.indexOf('<A') === -1
+  ) {
+    return sanitizedHtml;
+  }
   if (!/<a\b/i.test(sanitizedHtml)) return sanitizedHtml;
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
@@ -1025,6 +1035,52 @@ function applySanitizedSrcset(
 
 export const MAX_OPEN_TAG_DEPTH = 256;
 
+const TAG_KIND_DISALLOWED = 0;
+const TAG_KIND_ALLOWED = 1;
+const TAG_KIND_VOID = 2;
+const TAG_KIND_NON_TEXT = 3;
+
+const TAG_ID_BY_NAME: Record<string, number | undefined> = Object.create(null);
+const TAG_NAME_BY_ID: string[] = [''];
+const TAG_OPEN_BARE_BY_ID: string[] = [''];
+const TAG_VOID_BARE_BY_ID: string[] = [''];
+const TAG_CLOSE_BY_ID: string[] = [''];
+const TAG_NEEDS_ATTR_DEFAULT = new Set<string>(['a', 'img', 'source', 'pre']);
+const TAG_CAN_FAST_BARE_BY_ID: boolean[] = [false];
+const SINGLE_CHAR_TAG_ID = new Uint8Array(128);
+
+const tagKindsList: number[] = [TAG_KIND_DISALLOWED];
+for (const name of ALLOWED_TAGS) {
+  const id = TAG_NAME_BY_ID.length;
+  TAG_ID_BY_NAME[name] = id;
+  TAG_NAME_BY_ID.push(name);
+  TAG_OPEN_BARE_BY_ID.push(`<${name}>`);
+  TAG_VOID_BARE_BY_ID.push(`<${name} />`);
+  TAG_CLOSE_BY_ID.push(`</${name}>`);
+  const isVoid = VOID_TAGS.has(name);
+  tagKindsList.push(isVoid ? TAG_KIND_VOID : TAG_KIND_ALLOWED);
+  TAG_CAN_FAST_BARE_BY_ID.push(!TAG_NEEDS_ATTR_DEFAULT.has(name));
+  if (name.length === 1) {
+    SINGLE_CHAR_TAG_ID[name.charCodeAt(0)] = id;
+  }
+}
+for (const name of NON_TEXT_TAGS) {
+  if (TAG_ID_BY_NAME[name] !== undefined) continue;
+  const id = TAG_NAME_BY_ID.length;
+  TAG_ID_BY_NAME[name] = id;
+  TAG_NAME_BY_ID.push(name);
+  TAG_OPEN_BARE_BY_ID.push('');
+  TAG_VOID_BARE_BY_ID.push('');
+  TAG_CLOSE_BY_ID.push('');
+  tagKindsList.push(TAG_KIND_NON_TEXT);
+  TAG_CAN_FAST_BARE_BY_ID.push(false);
+  if (name.length === 1) {
+    SINGLE_CHAR_TAG_ID[name.charCodeAt(0)] = id;
+  }
+}
+const TAG_KIND_BY_ID = Uint8Array.from(tagKindsList);
+const TAG_TABLE_SIZE = TAG_NAME_BY_ID.length;
+
 export function resolveHtmlUrl(
   value: string | undefined,
   baseUrl?: string,
@@ -1054,6 +1110,134 @@ export function resolveHtmlUrl(
   }
 }
 
+function emitSanitizedOpeningTag(
+  tagId: number,
+  isVoid: boolean,
+  rawAttrPart: string,
+  baseUrl: string | undefined,
+  alternateSameDocUrl: string | undefined,
+  resolveUrl: (value: string | undefined) => string | undefined,
+  out: string[],
+  openStack: number[],
+  openCounts: Int32Array,
+): void {
+  const tagName = TAG_NAME_BY_ID[tagId];
+  const attrs = parseOpeningTagAttributes(rawAttrPart);
+
+  if (tagName === 'a' && !attrs.id && attrs.name) {
+    attrs.id = attrs.name;
+  }
+
+  if ('id' in attrs) {
+    const normalizedId = normalizeUserContentId(attrs.id);
+    if (normalizedId) {
+      attrs.id = normalizedId;
+    } else {
+      delete attrs.id;
+    }
+  }
+
+  if ((tagName === 'td' || tagName === 'th') && 'headers' in attrs) {
+    if (attrs.headers.length > MAX_RAW_HEADERS_LENGTH) {
+      delete attrs.headers;
+    } else {
+      const trimmedHeaders = attrs.headers.trim();
+      const normalizedHeaders = trimmedHeaders
+        ? trimmedHeaders
+            .split(/\s+/, MAX_HEADER_TOKENS)
+            .map((token) => normalizeUserContentId(token))
+            .filter((token): token is string => Boolean(token))
+        : [];
+      if (normalizedHeaders.length > 0) {
+        attrs.headers = normalizedHeaders.join(' ');
+      } else {
+        delete attrs.headers;
+      }
+    }
+  }
+
+  if (tagName === 'a') {
+    const rawHref = attrs.href;
+    const isFragment =
+      extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
+      null;
+    if (isFragment) {
+      const normalizedFragment = normalizeFragmentHref(
+        rawHref,
+        baseUrl,
+        alternateSameDocUrl,
+      );
+      if (normalizedFragment) {
+        attrs.href = normalizedFragment;
+      } else {
+        delete attrs.href;
+      }
+      delete attrs.target;
+      delete attrs.rel;
+    } else {
+      const resolvedHref = resolveUrl(rawHref);
+      if (
+        resolvedHref &&
+        hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
+      ) {
+        attrs.href = resolvedHref;
+        attrs.target = '_blank';
+        attrs.rel = 'noopener noreferrer';
+      } else {
+        delete attrs.href;
+        delete attrs.target;
+        delete attrs.rel;
+      }
+    }
+  } else if (tagName === 'img') {
+    const rawSrc = !isPlaceholderSrc(attrs.src)
+      ? attrs.src
+      : attrs['data-src'] ||
+        attrs['data-lazy-src'] ||
+        attrs['data-original'] ||
+        attrs.src;
+    const resolvedSrc = resolveUrl(rawSrc);
+    if (
+      resolvedSrc &&
+      !isPlaceholderSrc(resolvedSrc) &&
+      hasAllowedScheme(resolvedSrc, ['http', 'https'])
+    ) {
+      attrs.src = resolvedSrc;
+    } else {
+      delete attrs.src;
+    }
+
+    applySanitizedSrcset(attrs, resolveUrl);
+  } else if (tagName === 'source') {
+    applySanitizedSrcset(attrs, resolveUrl);
+  } else if (tagName === 'pre') {
+    attrs.tabindex = attrs.tabindex?.trim() || '0';
+  }
+
+  const allowedForTag = ALLOWED_ATTRIBUTES[tagName];
+  const serializedAttrs: string[] = [];
+  for (const [attrName, attrValue] of Object.entries(attrs)) {
+    if (
+      !GLOBAL_ATTRIBUTES.has(attrName) &&
+      (!allowedForTag || !allowedForTag.has(attrName))
+    ) {
+      continue;
+    }
+    serializedAttrs.push(`${attrName}="${escapeHtmlAttribute(attrValue)}"`);
+  }
+
+  const attrSuffix = serializedAttrs.length
+    ? ` ${serializedAttrs.join(' ')}`
+    : '';
+  if (isVoid) {
+    out.push(`<${tagName}${attrSuffix} />`);
+  } else if (openStack.length < MAX_OPEN_TAG_DEPTH) {
+    out.push(`<${tagName}${attrSuffix}>`);
+    openStack.push(tagId);
+    openCounts[tagId] += 1;
+  }
+}
+
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
  * reaches a Svelte {@html} sink. Implemented without heavy Node/PostCSS CJS
@@ -1070,19 +1254,24 @@ export function sanitizeHtml(
     resolveHtmlUrl(value, baseUrl);
 
   // Strip declarations, comments, and processing instructions first.
-  const stripped = stripHtmlComments(stripDoctypeDeclarations(html))
-    .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
-    .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
+  let stripped = stripHtmlComments(stripDoctypeDeclarations(html));
+  if (stripped.indexOf('<?') !== -1) {
+    stripped = stripped.replace(/<\?[\s\S]*?(?:\?>|$)/g, '');
+  }
+  if (stripped.indexOf('<![CDATA[') !== -1) {
+    stripped = stripped.replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
+  }
 
+  const len = stripped.length;
   const out: string[] = [];
-  const openStack: string[] = [];
-  const openCounts = new Map<string, number>();
-  const nonTextStack: string[] = [];
-  const nonTextCounts = new Map<string, number>();
+  const openStack: number[] = [];
+  const openCounts = new Int32Array(TAG_TABLE_SIZE);
+  const nonTextStack: number[] = [];
+  const nonTextCounts = new Int32Array(TAG_TABLE_SIZE);
   let i = 0;
 
-  while (i < stripped.length) {
-    const lt = stripped.indexOf('<', i);
+  while (i < len) {
+    const lt = stripped.charCodeAt(i) === 0x3c ? i : stripped.indexOf('<', i);
     if (lt === -1) {
       if (nonTextStack.length === 0) {
         out.push(stripped.slice(i));
@@ -1094,10 +1283,43 @@ export function sanitizeHtml(
       out.push(stripped.slice(i, lt));
     }
 
-    const headMatch = stripped
-      .slice(lt)
-      .match(/^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])/);
-    if (!headMatch) {
+    let pos = lt + 1;
+    const isClosing = pos < len && stripped.charCodeAt(pos) === 0x2f; // '/'
+    if (isClosing) {
+      pos += 1;
+    }
+    const firstCode = pos < len ? stripped.charCodeAt(pos) : 0;
+    let hasUpper = firstCode >= 0x41 && firstCode <= 0x5a;
+    const hasAlphaStart = (firstCode >= 0x61 && firstCode <= 0x7a) || hasUpper;
+    let headValid = false;
+    const nameStart = pos;
+    let delimCode = 0;
+    if (hasAlphaStart) {
+      pos += 1;
+      while (pos < len) {
+        const c = stripped.charCodeAt(pos);
+        if (c >= 0x61 && c <= 0x7a) {
+          pos += 1;
+        } else if (c >= 0x41 && c <= 0x5a) {
+          hasUpper = true;
+          pos += 1;
+        } else if ((c >= 0x30 && c <= 0x39) || c === 0x3a || c === 0x2d) {
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+      if (pos < len) {
+        delimCode = stripped.charCodeAt(pos);
+        headValid =
+          delimCode === 0x3e ||
+          delimCode === 0x2f ||
+          (delimCode <= 0x7f
+            ? delimCode === 0x20 || (delimCode >= 0x09 && delimCode <= 0x0d)
+            : /\s/.test(stripped[pos]));
+      }
+    }
+    if (!headValid) {
       if (nonTextStack.length === 0) {
         out.push('&lt;');
       }
@@ -1105,61 +1327,80 @@ export function sanitizeHtml(
       continue;
     }
 
-    const isClosing = headMatch[1] === '/';
-    const tagName = headMatch[2].toLowerCase();
-    const attrStart = lt + headMatch[0].length;
-    const tagEnd = findTagEnd(stripped, attrStart);
+    let tagId: number;
+    if (pos === nameStart + 1) {
+      tagId = SINGLE_CHAR_TAG_ID[firstCode | 0x20];
+    } else {
+      const rawName = stripped.slice(nameStart, pos);
+      const lowerName = hasUpper ? toAsciiLowerCase(rawName) : rawName;
+      tagId = TAG_ID_BY_NAME[lowerName] ?? 0;
+    }
+    const tagKind = TAG_KIND_BY_ID[tagId];
+    const attrStart = pos;
+    const tagEnd = delimCode === 0x3e ? pos : findTagEnd(stripped, attrStart);
 
     if (tagEnd === -1) {
       // Unclosed tag at end of input: never emit raw '<'.
       if (
         nonTextStack.length === 0 &&
-        !NON_TEXT_TAGS.has(tagName) &&
-        ALLOWED_TAGS.has(tagName)
+        (tagKind === TAG_KIND_ALLOWED || tagKind === TAG_KIND_VOID)
       ) {
         out.push('&lt;');
       }
       break;
     }
 
-    const rawAttrPart = stripped.slice(attrStart, tagEnd);
-    const selfClosing = /\/\s*$/.test(rawAttrPart);
     i = tagEnd + 1;
 
-    if (NON_TEXT_TAGS.has(tagName)) {
+    if (tagKind === TAG_KIND_NON_TEXT) {
       if (isClosing) {
-        if ((nonTextCounts.get(tagName) ?? 0) > 0) {
+        if (nonTextCounts[tagId] > 0) {
           while (nonTextStack.length > 0) {
-            const closed = nonTextStack.pop()!;
-            nonTextCounts.set(closed, (nonTextCounts.get(closed) ?? 1) - 1);
-            if (closed === tagName) {
+            const closedId = nonTextStack.pop()!;
+            nonTextCounts[closedId] -= 1;
+            if (closedId === tagId) {
               break;
             }
           }
         }
-      } else if (!selfClosing) {
-        nonTextStack.push(tagName);
-        nonTextCounts.set(tagName, (nonTextCounts.get(tagName) ?? 0) + 1);
+      } else {
+        let selfClosing = false;
+        if (tagEnd > attrStart) {
+          let trimIdx = tagEnd - 1;
+          while (trimIdx >= attrStart) {
+            const ch = stripped.charCodeAt(trimIdx);
+            const isSpace =
+              ch <= 0x7f
+                ? ch === 0x20 || (ch >= 0x09 && ch <= 0x0d)
+                : /\s/.test(stripped[trimIdx]);
+            if (!isSpace) break;
+            trimIdx -= 1;
+          }
+          selfClosing =
+            trimIdx >= attrStart && stripped.charCodeAt(trimIdx) === 0x2f;
+        }
+        if (!selfClosing) {
+          nonTextStack.push(tagId);
+          nonTextCounts[tagId] += 1;
+        }
       }
       continue;
     }
 
-    if (nonTextStack.length > 0) {
+    if (nonTextStack.length > 0 || tagKind === TAG_KIND_DISALLOWED) {
       continue;
     }
 
-    if (!ALLOWED_TAGS.has(tagName)) {
-      continue;
-    }
+    const isVoid = tagKind === TAG_KIND_VOID;
 
     if (isClosing) {
-      if (VOID_TAGS.has(tagName)) continue;
-      if ((openCounts.get(tagName) ?? 0) > 0) {
+      if (isVoid) continue;
+      if (openCounts[tagId] > 0) {
         while (openStack.length > 0) {
-          const closed = openStack.pop()!;
-          openCounts.set(closed, (openCounts.get(closed) ?? 1) - 1);
-          out.push(`</${closed}>`);
-          if (closed === tagName) {
+          const closedId = openStack.pop()!;
+          openCounts[closedId] -= 1;
+          out.push(TAG_CLOSE_BY_ID[closedId]);
+          if (closedId === tagId) {
             break;
           }
         }
@@ -1167,128 +1408,36 @@ export function sanitizeHtml(
       continue;
     }
 
-    if (!VOID_TAGS.has(tagName) && openStack.length >= MAX_OPEN_TAG_DEPTH) {
+    if (!isVoid && openStack.length >= MAX_OPEN_TAG_DEPTH) {
       continue;
     }
 
-    const attrs = parseOpeningTagAttributes(rawAttrPart);
-
-    if (tagName === 'a' && !attrs.id && attrs.name) {
-      attrs.id = attrs.name;
-    }
-
-    if ('id' in attrs) {
-      const normalizedId = normalizeUserContentId(attrs.id);
-      if (normalizedId) {
-        attrs.id = normalizedId;
+    if (tagEnd === attrStart && TAG_CAN_FAST_BARE_BY_ID[tagId]) {
+      if (isVoid) {
+        out.push(TAG_VOID_BARE_BY_ID[tagId]);
       } else {
-        delete attrs.id;
+        out.push(TAG_OPEN_BARE_BY_ID[tagId]);
+        openStack.push(tagId);
+        openCounts[tagId] += 1;
       }
+      continue;
     }
 
-    if ((tagName === 'td' || tagName === 'th') && 'headers' in attrs) {
-      if (attrs.headers.length > MAX_RAW_HEADERS_LENGTH) {
-        delete attrs.headers;
-      } else {
-        const trimmedHeaders = attrs.headers.trim();
-        const normalizedHeaders = trimmedHeaders
-          ? trimmedHeaders
-              .split(/\s+/, MAX_HEADER_TOKENS)
-              .map((token) => normalizeUserContentId(token))
-              .filter((token): token is string => Boolean(token))
-          : [];
-        if (normalizedHeaders.length > 0) {
-          attrs.headers = normalizedHeaders.join(' ');
-        } else {
-          delete attrs.headers;
-        }
-      }
-    }
-
-    if (tagName === 'a') {
-      const rawHref = attrs.href;
-      const isFragment =
-        extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
-        null;
-      if (isFragment) {
-        const normalizedFragment = normalizeFragmentHref(
-          rawHref,
-          baseUrl,
-          alternateSameDocUrl,
-        );
-        if (normalizedFragment) {
-          attrs.href = normalizedFragment;
-        } else {
-          delete attrs.href;
-        }
-        delete attrs.target;
-        delete attrs.rel;
-      } else {
-        const resolvedHref = resolveUrl(rawHref);
-        if (
-          resolvedHref &&
-          hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
-        ) {
-          attrs.href = resolvedHref;
-          attrs.target = '_blank';
-          attrs.rel = 'noopener noreferrer';
-        } else {
-          delete attrs.href;
-          delete attrs.target;
-          delete attrs.rel;
-        }
-      }
-    } else if (tagName === 'img') {
-      const rawSrc = !isPlaceholderSrc(attrs.src)
-        ? attrs.src
-        : attrs['data-src'] ||
-          attrs['data-lazy-src'] ||
-          attrs['data-original'] ||
-          attrs.src;
-      const resolvedSrc = resolveUrl(rawSrc);
-      if (
-        resolvedSrc &&
-        !isPlaceholderSrc(resolvedSrc) &&
-        hasAllowedScheme(resolvedSrc, ['http', 'https'])
-      ) {
-        attrs.src = resolvedSrc;
-      } else {
-        delete attrs.src;
-      }
-
-      applySanitizedSrcset(attrs, resolveUrl);
-    } else if (tagName === 'source') {
-      applySanitizedSrcset(attrs, resolveUrl);
-    } else if (tagName === 'pre') {
-      attrs.tabindex = attrs.tabindex?.trim() || '0';
-    }
-
-    const allowedForTag = ALLOWED_ATTRIBUTES[tagName];
-    const serializedAttrs: string[] = [];
-    for (const [attrName, attrValue] of Object.entries(attrs)) {
-      if (
-        !GLOBAL_ATTRIBUTES.has(attrName) &&
-        (!allowedForTag || !allowedForTag.has(attrName))
-      ) {
-        continue;
-      }
-      serializedAttrs.push(`${attrName}="${escapeHtmlAttribute(attrValue)}"`);
-    }
-
-    const attrSuffix = serializedAttrs.length
-      ? ` ${serializedAttrs.join(' ')}`
-      : '';
-    if (VOID_TAGS.has(tagName)) {
-      out.push(`<${tagName}${attrSuffix} />`);
-    } else if (openStack.length < MAX_OPEN_TAG_DEPTH) {
-      out.push(`<${tagName}${attrSuffix}>`);
-      openStack.push(tagName);
-      openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);
-    }
+    emitSanitizedOpeningTag(
+      tagId,
+      isVoid,
+      tagEnd > attrStart ? stripped.slice(attrStart, tagEnd) : '',
+      baseUrl,
+      alternateSameDocUrl,
+      resolveUrl,
+      out,
+      openStack,
+      openCounts,
+    );
   }
 
   while (openStack.length > 0) {
-    out.push(`</${openStack.pop()!}>`);
+    out.push(TAG_CLOSE_BY_ID[openStack.pop()!]);
   }
 
   return addImageLinkAriaLabels(out.join(''));

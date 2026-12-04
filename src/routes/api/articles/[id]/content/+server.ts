@@ -2,13 +2,20 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
-  fetchArticlePublisherContent,
+  broadcastArticleUpdated,
+  fetchArticlePublisherOutcome,
   getArticleCrawlRow,
+  MAX_SSE_ARTICLE_CONTENT_CHARS,
   readReaderVisibleAiSummary,
 } from '#lib/server/feed/article-crawl.ts';
+import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
+import {
+  ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+  settleArticleCrawlJob,
+} from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-
+import { stripHtmlToText } from '#lib/utils/format.ts';
 export const POST: RequestHandler = async ({ locals, params, request }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
@@ -21,20 +28,86 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchArticlePublisherContent(article);
-  if (!result) {
+  const initialLength = Math.max(
+    stripHtmlToText(article.content).length,
+    stripHtmlToText(article.summary).length,
+  );
+  const hasCustomSelector = Boolean(article.feed_css_selector?.trim());
+
+  const { extracted, failure } = await fetchArticlePublisherOutcome(article);
+  if (!extracted || !extracted.content.trim()) {
+    const freshAfterEmpty = getArticleCrawlRow(params.id, db);
+    if (
+      freshAfterEmpty?.content &&
+      stripHtmlToText(freshAfterEmpty.content).length > initialLength
+    ) {
+      return Response.json({
+        content: freshAfterEmpty.content,
+        ai_summary: readReaderVisibleAiSummary(params.id, db),
+        ...(freshAfterEmpty.image_url
+          ? { imageUrl: freshAfterEmpty.image_url }
+          : {}),
+      });
+    }
+
+    if (failure?.retryable === true && failure.error) {
+      const failedAt = Date.now();
+      settleArticleCrawlJob(params.id, 'failed', {
+        feedId: article.feed_id,
+        recordIfMissing: true,
+        now: failedAt,
+        errorMessage: failure.error,
+        result: {
+          upgraded: false,
+          status: 'failed',
+          source: 'manual',
+          retryable: true,
+          permanent: false,
+          cooldownUntil: Math.max(
+            failedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+            failure.retryAt ?? 0,
+          ),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
+            : {}),
+          ...(failure.httpStatus !== undefined
+            ? { httpStatus: failure.httpStatus }
+            : {}),
+        },
+      });
+      return Response.json(
+        {
+          error: failure.error,
+          retryable: true,
+          ...(failure.httpStatus !== undefined
+            ? { httpStatus: failure.httpStatus }
+            : {}),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
+            : {}),
+        },
+        { status: 502 },
+      );
+    }
+
     return Response.json(
-      { error: 'The publisher did not return readable article text.' },
+      {
+        error:
+          failure?.error ||
+          (hasCustomSelector
+            ? 'Configured CSS selector did not return readable article text. Check the feed’s CSS selector rule.'
+            : 'The publisher did not return readable article text.'),
+      },
       { status: 422 },
     );
   }
 
   const outcome = applyArticleContentUpgrade(params.id, {
-    content: result.content,
-    imageUrl: result.imageUrl,
+    content: extracted.content,
+    imageUrl: extracted.imageUrl,
     source: 'manual',
-    expectedCurrentContent: article.content,
     allowFootnoteIdRepair: true,
+    selectorMatched: Boolean(extracted.selectorMatched),
     ...(force ? { force: true } : {}),
   });
 
@@ -48,6 +121,32 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     );
   }
   if (outcome.status === 'unchanged') {
+    if (
+      outcome.content &&
+      stripHtmlToText(outcome.content).length > initialLength
+    ) {
+      return Response.json({
+        content: outcome.content,
+        ai_summary: readReaderVisibleAiSummary(params.id, db),
+        ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+      });
+    }
+    const fresh = getArticleCrawlRow(params.id, db);
+    const origin = resolveArticleBodyOrigin({
+      bodyOrigin: fresh?.body_origin ?? article.body_origin,
+      summary: fresh?.summary ?? article.summary,
+      content: fresh?.content ?? article.content,
+    });
+    if (hasCustomSelector && (origin === 'empty' || origin === 'summary')) {
+      return Response.json(
+        {
+          error:
+            'Configured CSS selector did not return more text than the feed summary. Check the feed’s CSS selector rule.',
+          alreadyFullText: false,
+        },
+        { status: 422 },
+      );
+    }
     return Response.json(
       {
         error:
@@ -58,11 +157,23 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     );
   }
 
+  broadcastArticleUpdated({
+    articleId: params.id,
+    feedId: article.feed_id,
+    status: 'upgraded',
+    upgraded: true,
+    ...(outcome.content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+      ? { content: outcome.content }
+      : {}),
+    ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+    bodyOrigin: 'crawled',
+  });
   if (outcome.queuedWork) {
     wakePoller();
   }
   return Response.json({
     content: outcome.content,
     ai_summary: readReaderVisibleAiSummary(params.id, db),
+    ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
   });
 };

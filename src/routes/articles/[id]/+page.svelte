@@ -73,6 +73,10 @@
     resolveArticlePrimaryExternalUrl,
     resolveRedditThreadPermalink,
   } from '#lib/utils/article-links.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+  } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -96,10 +100,18 @@
   } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
+    invalidateReaderCounts,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    applyUpgradedReaderContent,
+    formatFullTextFetchError,
+    OFFLINE_FULL_TEXT_NOTICE,
+    type ArticleUpdatedEventDetail,
+    type ReaderCrawlStatus,
+  } from '#lib/client/reader-crawl.ts';
   import { page } from '$app/state';
   import RedditComments from '#lib/components/RedditComments.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -116,6 +128,7 @@
     resolveReaderReturnPath,
     serializeReaderQueue,
     shouldPrefetchReaderQueue,
+    streamOriginsMatch,
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
@@ -128,18 +141,23 @@
     comments_url?: string | null;
     title: string;
     author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     content?: string | null;
+    body_origin?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_css_selector?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
@@ -158,6 +176,8 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      markedReadOnOpen?: boolean;
+      crawlStatus?: ReaderCrawlStatus;
     };
   }>();
 
@@ -250,6 +270,7 @@
   let mediaPictureSources = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
@@ -268,9 +289,15 @@
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchedAiSummary = $state<string | null | undefined>(undefined);
+  let crawledImageUrl = $state<string | null>(null);
+  let crawlStatus = $state<ReaderCrawlStatus>(
+    untrack(() => pageData.crawlStatus ?? 'idle'),
+  );
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
-  let fullTextConfirmed = $state(false);
+  let fullTextConfirmed = $state(
+    untrack(() => article.body_origin === 'crawled'),
+  );
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
@@ -284,6 +311,7 @@
   let activeArticleId = '';
   let activeEmbeddedUrl = '';
   let iframeLoadTimeout: ReturnType<typeof setTimeout> | null = null;
+  let lastInvalidatedReadOpenId: string | null = null;
   let restoringScroll = false;
   let mainScrollEl: HTMLElement | null = null;
   let cachedHeadingElements: CachedHeadingEntry[] = [];
@@ -407,19 +435,26 @@
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null) ??
       (rawFrom === null ? validateStreamOrigin(referrerStream) : null),
   );
+  const readerHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(preservedFrom),
+  );
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
+  const heroImageUrl = $derived(crawledImageUrl ?? article.image_url ?? null);
+  const hasLoadedFullText = $derived(
+    Boolean(fetchedContent) ||
+      fullTextConfirmed ||
+      article.body_origin === 'crawled',
+  );
 
   const canToggleSummaryAndFullText = $derived.by(() => {
     const bodyText = stripHtmlToText(articleContent);
     const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
-      (Boolean(fetchedContent) ||
-        fullTextConfirmed ||
-        bodyText.length > summaryText.length)
+      (hasLoadedFullText || bodyText.length > summaryText.length)
     );
   });
 
@@ -481,9 +516,7 @@
   const speechToggleTitle = $derived(
     isSpeaking ? 'Pause reading aloud (p)' : 'Resume reading aloud (p)',
   );
-  const fetchFullTextInactive = $derived(
-    fetchingContent || Boolean(fetchedContent) || fullTextConfirmed,
-  );
+  const fetchFullTextInactive = $derived(fetchingContent || hasLoadedFullText);
 
   type TtsButtonRefSlot =
     'ttsToggle' | 'readAloud' | 'moreListen' | 'moreSpeechToggle' | 'moreStop';
@@ -711,7 +744,12 @@
           return;
         }
         const payload: unknown = await response.json();
-        if (!readerQueue || readerQueue.source !== snapshotQueue.source) return;
+        if (
+          !readerQueue ||
+          !streamOriginsMatch(readerQueue.source, snapshotQueue.source)
+        ) {
+          return;
+        }
         const updatedQueue = applyQueuePageResponse(
           readerQueue,
           payload,
@@ -751,6 +789,13 @@
     hidden = !!article.hidden;
     explicitlyHidden = Boolean(article.explicitly_hidden);
     read = !!article.read;
+    if (
+      pageData.markedReadOnOpen &&
+      lastInvalidatedReadOpenId !== nextArticleId
+    ) {
+      lastInvalidatedReadOpenId = nextArticleId;
+      invalidateReaderCounts();
+    }
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
@@ -763,9 +808,11 @@
       loadFullTextController = null;
       fetchedContent = null;
       fetchedAiSummary = undefined;
+      crawledImageUrl = null;
+      crawlStatus = pageData.crawlStatus ?? 'idle';
       fetchingContent = false;
       fetchContentError = '';
-      fullTextConfirmed = false;
+      fullTextConfirmed = article.body_origin === 'crawled';
       showSummaryInstead = false;
       heroImageBroken = false;
       cachedHeadingElements = [];
@@ -786,6 +833,11 @@
       stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
+      }
+    } else if (!fetchedContent && !fetchingContent) {
+      crawlStatus = pageData.crawlStatus ?? 'idle';
+      if (article.body_origin === 'crawled') {
+        fullTextConfirmed = true;
       }
     }
   });
@@ -818,14 +870,14 @@
   const showHero = $derived(
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
-      heroUrl: heroImageBroken ? null : article.image_url,
+      heroUrl: heroImageBroken ? null : heroImageUrl,
       content: activeBodyContent,
     }),
   );
   const articleImages = $derived(
     extractArticleImages({
       articleUrl: primaryExternalHref,
-      heroUrl: showHero ? article.image_url : null,
+      heroUrl: showHero ? heroImageUrl : null,
       content: activeBodyContent,
     }),
   );
@@ -855,6 +907,9 @@
     hidden: boolean;
     thumbsUp: boolean;
     thumbsDown: boolean;
+    rejected?: boolean;
+    readAt?: number | null;
+    explicitlyHidden?: boolean;
   };
 
   async function cacheReaderState(
@@ -869,7 +924,7 @@
       const existing = (await getCachedArticles(scope)).find(
         (item) => item.id === targetId,
       );
-      if (existing?.content) {
+      if (existing?.content && !hasLoadedFullText) {
         const existingPlainLen = stripHtmlToText(existing.content).length;
         const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
@@ -884,6 +939,25 @@
         }
       }
       if (article.id !== targetId) return;
+      const resolvedReadAt = state.read
+        ? (state.readAt ??
+          existing?.read_at ??
+          article.read_at ??
+          article.published_at ??
+          article.fetched_at ??
+          Date.now())
+        : null;
+      const resolvedExplicitlyHidden = Boolean(
+        state.explicitlyHidden ?? explicitlyHidden,
+      );
+      const resolvedRejected = Boolean(state.rejected ?? state.thumbsDown);
+      const isPureHideOnOpen =
+        state.hidden && !resolvedExplicitlyHidden && !resolvedRejected;
+      const isHistoryEligible =
+        state.read &&
+        !state.saved &&
+        !resolvedRejected &&
+        (!state.hidden || isPureHideOnOpen);
       await cacheArticles(scope, [
         {
           id: article.id,
@@ -892,24 +966,213 @@
           external_url: article.external_url,
           comments_url: article.comments_url,
           title: article.title,
+          author: article.author,
+          categories: article.categories,
           summary: article.summary ?? '',
           content: bestContent,
-          image_url: article.image_url,
+          body_origin: hasLoadedFullText
+            ? 'crawled'
+            : (article.body_origin ?? null),
+          image_url: heroImageUrl,
           published_at: article.published_at,
           fetched_at: article.fetched_at,
           feed_title: article.feed_title,
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
+          feed_category: article.feed_category,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: resolvedReadAt,
           saved: state.saved,
           hidden: state.hidden,
+          rejected: resolvedRejected,
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
+          hide_on_open: isPureHideOnOpen,
+          history_cached: isHistoryEligible,
         },
       ]);
     } catch {
       // IndexedDB is a convenience cache; it must not fail an online action.
+    }
+  }
+
+  async function applyLiveArticleUpdate(
+    detail: ArticleUpdatedEventDetail,
+  ): Promise<void> {
+    if (detail.articleId !== article.id) return;
+    if (detail.status === 'failed') {
+      if (!hasLoadedFullText) {
+        crawlStatus = 'failed';
+      }
+      return;
+    }
+    if (!detail.upgraded) {
+      if (crawlStatus === 'pending') {
+        crawlStatus = 'idle';
+      }
+      return;
+    }
+
+    let nextHtml = detail.content;
+    if (!nextHtml) {
+      try {
+        const res = await fetchWithCsrf('/api/offline/articles', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: [article.id] }),
+        });
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            articles?: Array<{
+              id?: string;
+              content?: string;
+              image_url?: string | null;
+              body_origin?: string | null;
+            }>;
+          };
+          const found = payload.articles?.find(
+            (entry) => entry.id === detail.articleId,
+          );
+          if (found?.content) {
+            nextHtml = found.content;
+          }
+          if (!detail.imageUrl && found?.image_url) {
+            detail = { ...detail, imageUrl: found.image_url };
+          }
+          if (!detail.bodyOrigin && found?.body_origin) {
+            detail = { ...detail, bodyOrigin: found.body_origin };
+          }
+        }
+      } catch {
+        return;
+      }
+    }
+    if (!nextHtml || detail.articleId !== article.id) return;
+
+    const upgrade = applyUpgradedReaderContent({
+      currentArticleId: article.id,
+      currentContent: articleContent,
+      summary: article.summary,
+      detail: {
+        ...detail,
+        status: 'upgraded',
+        upgraded: true,
+        content: nextHtml,
+      },
+    });
+    if (!upgrade.accepted || !upgrade.nextContent) {
+      crawlStatus = upgrade.nextCrawlStatus ?? 'idle';
+      return;
+    }
+
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const prevScrollTop = main?.scrollTop ?? 0;
+    let anchorBlockIndex = -1;
+    let anchorTopOffset = 0;
+    if (main && articleContentEl && prevScrollTop > 0) {
+      const mainRect = main.getBoundingClientRect();
+      const blocks = Array.from(articleContentEl.children);
+      for (let i = 0; i < blocks.length; i++) {
+        const rect = blocks[i].getBoundingClientRect();
+        if (rect.bottom > mainRect.top + 48) {
+          anchorBlockIndex = i;
+          anchorTopOffset = rect.top - mainRect.top;
+          break;
+        }
+      }
+    }
+
+    fetchedContent = upgrade.nextContent;
+    fetchedAiSummary = article.ai_summary ?? null;
+    if (upgrade.nextImageUrl && !article.image_url) {
+      crawledImageUrl = upgrade.nextImageUrl;
+      heroImageBroken = false;
+    }
+    fullTextConfirmed = true;
+    crawlStatus = upgrade.nextCrawlStatus ?? 'idle';
+    fetchContentError = '';
+
+    await tick();
+    if (main && prevScrollTop > 0 && articleContentEl) {
+      const blocks = Array.from(articleContentEl.children);
+      if (anchorBlockIndex >= 0 && anchorBlockIndex < blocks.length) {
+        const mainRect = main.getBoundingClientRect();
+        const nextRect = blocks[anchorBlockIndex].getBoundingClientRect();
+        const delta = nextRect.top - mainRect.top - anchorTopOffset;
+        if (Math.abs(delta) > 2) {
+          main.scrollTop = Math.max(0, main.scrollTop + delta);
+        }
+      } else {
+        const max = Math.max(0, main.scrollHeight - main.clientHeight);
+        main.scrollTop = Math.min(max, prevScrollTop);
+      }
+    }
+
+    void cacheReaderState(
+      {
+        read,
+        saved,
+        hidden,
+        thumbsUp: liked,
+        thumbsDown: disliked,
+      },
+      detail.articleId,
+    );
+  }
+
+  async function reconcileReaderAfterReconnect(): Promise<void> {
+    if (mode !== 'app') return;
+    const currentId = article.id;
+    try {
+      const res = await fetchWithCsrf('/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [currentId] }),
+      });
+      if (!res.ok || article.id !== currentId) return;
+      const payload = (await res.json()) as {
+        articles?: Array<{
+          id?: string;
+          content?: string | null;
+          image_url?: string | null;
+          body_origin?: string | null;
+          crawl_status?: 'idle' | 'pending' | 'failed' | null;
+        }>;
+      };
+      const found = payload.articles?.find((entry) => entry.id === currentId);
+      if (!found || article.id !== currentId) return;
+      if (
+        typeof found.content === 'string' &&
+        found.content &&
+        found.content !== articleContent &&
+        (found.body_origin === 'crawled' ||
+          stripHtmlToText(found.content).length >
+            stripHtmlToText(articleContent).length)
+      ) {
+        await applyLiveArticleUpdate({
+          articleId: currentId,
+          status: 'upgraded',
+          upgraded: true,
+          content: found.content,
+          imageUrl: found.image_url ?? null,
+          bodyOrigin: found.body_origin ?? null,
+        });
+        return;
+      }
+      if (
+        found.crawl_status === 'idle' ||
+        found.crawl_status === 'failed' ||
+        found.crawl_status === 'pending'
+      ) {
+        if (!hasLoadedFullText) {
+          crawlStatus = found.crawl_status;
+        } else if (crawlStatus === 'pending') {
+          crawlStatus = 'idle';
+        }
+      }
+    } catch {
+      // Ignore transient network errors during reconnect reconciliation.
     }
   }
 
@@ -955,6 +1218,14 @@
       }
     };
 
+    const onArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<ArticleUpdatedEventDetail>).detail;
+      if (!detail) return;
+      void applyLiveArticleUpdate(detail);
+    };
+    const onSseReconnected = () => {
+      void reconcileReaderAfterReconnect();
+    };
     const handlePageHide = () => {
       scrollCoalescer.cancel();
       readingProgressCache.flush();
@@ -970,6 +1241,8 @@
       passive: true,
     });
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('feed-me-maybe:article-updated', onArticleUpdated);
+    window.addEventListener('feed-me-maybe:sse-reconnected', onSseReconnected);
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -1007,6 +1280,14 @@
       mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
       mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener(
+        'feed-me-maybe:article-updated',
+        onArticleUpdated,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:sse-reconnected',
+        onSseReconnected,
+      );
       scrollCoalescer.cancel();
       readingProgressCache.flush();
       cachedHeadingElements = [];
@@ -1060,7 +1341,7 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
+      streamOriginsMatch(currentQueue.source, expectedSource) &&
       (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
     ) {
       return;
@@ -1110,6 +1391,9 @@
         hidden,
         thumbsUp: liked,
         thumbsDown: disliked,
+        rejected: Boolean(article.rejected || disliked),
+        readAt: read ? (article.read_at ?? null) : null,
+        explicitlyHidden,
       },
       currentId,
     );
@@ -2242,6 +2526,40 @@
   });
 
   $effect(() => {
+    const terms = readerHighlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive || terms.length === 0) {
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  });
+
+  $effect(() => {
     const container = readerArticleEl;
     if (!container) return;
 
@@ -2605,7 +2923,15 @@
     }
     if (key === 'd') {
       event.preventDefault();
-      if (!isEmbeddedMode) void loadFullText();
+      if (!isEmbeddedMode) {
+        void loadFullText({
+          force:
+            hasLoadedFullText ||
+            crawlStatus === 'failed' ||
+            Boolean(fetchContentError) ||
+            Boolean(article.feed_css_selector?.trim()),
+        });
+      }
       return true;
     }
     if (key === 'h' || key === 's' || key === 'm') {
@@ -2647,14 +2973,20 @@
       external_url: article.external_url,
       comments_url: article.comments_url,
       title: article.title,
+      author: article.author,
+      categories: article.categories,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
-      image_url: article.image_url,
+      body_origin: hasLoadedFullText
+        ? 'crawled'
+        : (article.body_origin ?? null),
+      image_url: heroImageUrl,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
       feed_title: article.feed_title,
       feed_url: article.feed_url,
       feed_site_url: article.feed_site_url,
+      feed_category: article.feed_category,
       feed_open_mode: article.feed_open_mode,
     };
     const visibleArticleIds =
@@ -2748,10 +3080,19 @@
             {
               ...targetArticleSnapshot,
               read: prevRead,
+              read_at: prevRead ? (article.read_at ?? Date.now()) : null,
               saved: prevSaved,
               hidden: prevHidden,
+              rejected: Boolean(prevDisliked),
               thumbs_up: prevLiked,
               thumbs_down: prevDisliked,
+              hide_on_open:
+                prevHidden && !prevExplicitlyHidden && !prevDisliked,
+              history_cached:
+                prevRead &&
+                !prevSaved &&
+                !prevDisliked &&
+                (!prevHidden || !prevExplicitlyHidden),
             },
           ]).catch(() => undefined);
           if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
@@ -2769,6 +3110,8 @@
               hidden: after.hidden,
               thumbsUp: after.thumbsUp,
               thumbsDown: after.thumbsDown,
+              rejected: after.thumbsDown,
+              readAt: after.read ? (article.read_at ?? Date.now()) : null,
             }
           : {
               read,
@@ -2776,6 +3119,8 @@
               hidden,
               thumbsUp: liked,
               thumbsDown: disliked,
+              rejected: disliked,
+              readAt: read ? (article.read_at ?? Date.now()) : null,
             };
         read = state.read;
         if (after) {
@@ -2795,16 +3140,20 @@
         ) {
           explicitlyHidden = false;
         }
-        void cacheReaderState(state, targetArticleId);
+        void cacheReaderState({ ...state, explicitlyHidden }, targetArticleId);
       } else if (result.mode === 'offline') {
         void cacheArticles(offlineScope(), [
           {
             ...targetArticleSnapshot,
             read,
+            read_at: read ? (article.read_at ?? Date.now()) : null,
             saved,
             hidden,
+            rejected: disliked,
             thumbs_up: liked,
             thumbs_down: disliked,
+            hide_on_open: false,
+            history_cached: read && !saved && !disliked && !hidden,
           },
         ]).catch(() => undefined);
       }
@@ -2911,9 +3260,14 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
+    const wasPureHideOnOpen = prevHidden && !explicitlyHidden && !disliked;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
     pendingAction = nextAction;
     read = !prevRead;
+    if (nextAction === 'unread' && wasPureHideOnOpen) {
+      hidden = false;
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -2922,14 +3276,18 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
               thumbsDown: disliked,
+              rejected: disliked,
+              readAt: prevRead ? (article.read_at ?? Date.now()) : null,
+              explicitlyHidden,
             },
             targetArticleId,
           );
@@ -2941,10 +3299,25 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
+        void cacheReaderState(
+          {
+            read: result.after.read,
+            saved: result.after.saved,
+            hidden: result.after.hidden,
+            thumbsUp: result.after.thumbsUp,
+            thumbsDown: result.after.thumbsDown,
+            rejected: result.after.thumbsDown,
+            readAt: result.after.read ? Date.now() : null,
+            explicitlyHidden,
+          },
+          targetArticleId,
+        );
       }
     } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -2970,15 +3343,25 @@
     action();
   }
 
-  async function loadFullText() {
+  async function loadFullText(options: { force?: boolean } = {}) {
     if (fetchingContent) return;
-    if (fetchedContent || fullTextConfirmed) {
+    const force = options.force === true;
+    if (!force && hasLoadedFullText) {
       showSummaryInstead = false;
       addToast('Full article text is already loaded', 'info');
       return;
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      fetchContentError = OFFLINE_FULL_TEXT_NOTICE;
+      return;
+    }
     const requestedId = article.id;
-    const focusGuard = createFocusGuard(fetchFullTextButtonEl);
+    const focusOrigin =
+      (typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null) ?? fetchFullTextButtonEl;
+    const focusGuard = createFocusGuard(focusOrigin);
     loadFullTextController?.abort();
     const controller = new AbortController();
     loadFullTextController = controller;
@@ -2987,11 +3370,21 @@
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
-        { method: 'POST', signal: controller.signal },
+        {
+          method: 'POST',
+          ...(force
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ force: true }),
+              }
+            : {}),
+          signal: controller.signal,
+        },
       );
       const result = (await response.json()) as {
         content?: string;
         ai_summary?: string | null;
+        imageUrl?: string;
         error?: string;
         alreadyFullText?: boolean;
       };
@@ -3003,6 +3396,7 @@
             result.error?.includes('more text than is already available'))
         ) {
           fullTextConfirmed = true;
+          crawlStatus = 'idle';
           fetchContentError = '';
           addToast('Full article text is already loaded', 'info');
         } else {
@@ -3013,7 +3407,12 @@
         if ('ai_summary' in result) {
           fetchedAiSummary = result.ai_summary ?? null;
         }
+        if (result.imageUrl && !article.image_url) {
+          crawledImageUrl = result.imageUrl;
+          heroImageBroken = false;
+        }
         fullTextConfirmed = true;
+        crawlStatus = 'idle';
         showSummaryInstead = false;
         void cacheReaderState(
           {
@@ -3022,16 +3421,16 @@
             hidden,
             thumbsUp: liked,
             thumbsDown: disliked,
+            rejected: disliked,
+            readAt: read ? (article.read_at ?? null) : null,
+            explicitlyHidden,
           },
           requestedId,
         );
       }
     } catch (error) {
       if (controller.signal.aborted || article.id !== requestedId) return;
-      fetchContentError =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not load full article text.';
+      fetchContentError = formatFullTextFetchError(error);
     } finally {
       if (loadFullTextController === controller) {
         loadFullTextController = null;
@@ -3048,7 +3447,9 @@
     ) {
       await tick();
       if (!isReaderDestroyed && article.id === requestedId) {
-        focusGuard.restore(() => fetchFullTextButtonEl);
+        focusGuard.restore(() =>
+          focusOrigin?.isConnected ? focusOrigin : fetchFullTextButtonEl,
+        );
       }
     }
   }
@@ -3331,26 +3732,74 @@
           aria-busy={fetchingContent}
           onclick={(event) =>
             runGuardedButtonClick(event, fetchFullTextInactive, () => {
-              void loadFullText();
+              void loadFullText({
+                force:
+                  crawlStatus === 'failed' ||
+                  Boolean(fetchContentError) ||
+                  Boolean(article.feed_css_selector?.trim()),
+              });
             })}
           onkeydown={(event) => {
             guardAriaDisabledKeydown(event, fetchFullTextInactive);
           }}
         >
           {fetchingContent
-            ? 'Fetching full text…'
-            : fetchedContent || fullTextConfirmed
+            ? hasLoadedFullText
+              ? 'Refreshing full text…'
+              : 'Fetching full text…'
+            : hasLoadedFullText
               ? 'Full text loaded'
-              : 'Fetch full text'}
+              : crawlStatus === 'failed' || fetchContentError
+                ? 'Retry full text'
+                : 'Fetch full text'}
         </button>
+        {#if hasLoadedFullText}
+          <button
+            type="button"
+            class="btn preset-outlined-surface-300-700 {fetchingContent
+              ? 'cursor-not-allowed opacity-65'
+              : ''}"
+            aria-disabled={fetchingContent}
+            aria-busy={fetchingContent}
+            onclick={(event) =>
+              runGuardedButtonClick(event, fetchingContent, () => {
+                void loadFullText({ force: true });
+              })}
+          >
+            {fetchingContent ? 'Refreshing full text…' : 'Refresh full text'}
+          </button>
+        {/if}
         {#if canToggleSummaryAndFullText}
           <button
             type="button"
-            class="btn btn-sm preset-outlined"
+            class="btn preset-outlined-surface-300-700"
             onclick={() => (showSummaryInstead = !showSummaryInstead)}
           >
             {showSummaryInstead ? 'Show full text' : 'Show feed summary'}
           </button>
+        {/if}
+        {#if mode === 'app' && crawlStatus === 'pending' && !hasLoadedFullText && !fetchingContent}
+          <p
+            role="status"
+            aria-live="polite"
+            class="flex w-full items-center gap-2 rounded-sm border px-3 py-2 text-xs"
+            style="color: var(--color-primary-200); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);"
+          >
+            <span
+              class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-primary-400 border-t-transparent"
+              aria-hidden="true"
+            ></span>
+            Loading full article text from publisher in the background…
+          </p>
+        {:else if mode === 'app' && crawlStatus === 'failed' && !hasLoadedFullText && !fetchContentError}
+          <p
+            role="status"
+            class="w-full rounded-sm border px-3 py-2 text-xs"
+            style="color: var(--color-warning-300, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-surface-100) 18%, transparent); background: color-mix(in oklch, var(--color-surface-800) 40%, transparent);"
+          >
+            Automatic full-text extraction was unavailable; showing feed
+            summary.
+          </p>
         {/if}
         {#if fetchContentError}
           <p role="alert" class="w-full text-sm text-error-300">
@@ -3377,7 +3826,7 @@
           aria-label="Open article image"
         >
           <img
-            src={article.image_url}
+            src={heroImageUrl}
             alt={articleImages[0]?.alt || `Illustration for ${article.title}`}
             class="h-64 w-full object-cover transition-transform duration-300 group-hover:scale-[1.01] md:h-80 cursor-zoom-in"
             decoding="async"
@@ -3422,7 +3871,9 @@
                     r="4"
                   /></svg
                 >
-                {article.author}
+                {#key `${article.id}:${article.author}`}
+                  <span bind:this={readerAuthorEl}>{article.author}</span>
+                {/key}
               </span>
             {/if}
             <span class="flex items-center gap-1">
@@ -3507,15 +3958,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            bind:this={articleTitleEl}
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={articleTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if visibleAiSummary}

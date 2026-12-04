@@ -246,6 +246,46 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         currentOrigin: 'http://localhost',
       }),
     ).not.toBeNull();
+
+    // Normalizes /search default sort=relevance across from and referrer URLs
+    const searchRelevanceRaw = serializeReaderQueue({
+      ids: ['s1', 's2', 's3'],
+      source: '/search?q=is%3Aunread&sort=relevance',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-1',
+        query: 'is:unread',
+        sort: 'relevance',
+      },
+    });
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread',
+        currentOrigin: 'http://localhost',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread&sort=recent',
+      }),
+    ).toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread&sort=recent',
+        currentOrigin: 'http://localhost',
+      }),
+    ).toBeNull();
   });
 
   it('prefetches and appends cross-page /api/articles queues past item 25 while deduplicating IDs', () => {
@@ -414,8 +454,23 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(searchUrl.pathname).toBe('/api/search');
     expect(searchUrl.searchParams.get('q')).toBe('is:unread');
     expect(searchUrl.searchParams.get('cursor')).toBe('cursor-1');
-    // Relevance is omitted so filter-only queries let the server choose recent
-    expect(searchUrl.searchParams.get('sort')).toBeNull();
+    expect(searchUrl.searchParams.get('sort')).toBe('relevance');
+
+    const recentSearchQueue: ReaderQueue = {
+      ...searchQueue,
+      source: '/search?q=is%3Aunread&sort=recent',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-recent',
+        query: 'is:unread',
+        sort: 'recent',
+      },
+    };
+    const recentSearchUrl = new URL(
+      buildQueueNextPageRequest(recentSearchQueue)!,
+      'http://localhost',
+    );
+    expect(recentSearchUrl.searchParams.get('sort')).toBe('recent');
 
     const updatedSearch = applyQueuePageResponse(searchQueue, {
       articles: [{ id: 's-2' }, { id: 's-3' }, { id: 's-4' }],
