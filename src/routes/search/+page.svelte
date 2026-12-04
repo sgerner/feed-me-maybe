@@ -25,7 +25,11 @@
     guardAriaDisabledClick,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
-  import { invalidateReaderCounts } from '#lib/client/triage.ts';
+  import {
+    invalidateReaderCounts,
+    matchesSearchStateFilters,
+    parseSearchStateFilters,
+  } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
     searchCachedArticles,
@@ -101,6 +105,7 @@
     rejected?: boolean | null;
     hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
   };
 
@@ -186,7 +191,9 @@
   let activeSearchSort = $state<SearchSort>('relevance');
   let preferredSort = $state<SearchSort>('relevance');
   let articles = $state<Article[]>([]);
-  let total = $state(0);
+  let baseTotal = $state(0);
+  let snapshotCountDelta = $state(0);
+  const total = $derived(applyMatchCountDelta(baseTotal, snapshotCountDelta));
   let nextCursor = $state<string | null>(null);
   let loading = $state(false);
   let loadingMore = $state(false);
@@ -398,10 +405,15 @@
         null,
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
-      rejected: Boolean(article.rejected),
-      hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
-      thumbs_down: Boolean(article.thumbsDown ?? article.thumbs_down),
+      boosted: Boolean(article.boosted),
+      thumbs_down: Boolean(
+        article.thumbsDown ?? article.thumbs_down ?? article.rejected,
+      ),
+      rejected: Boolean(
+        article.rejected ?? article.thumbsDown ?? article.thumbs_down,
+      ),
+      hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
     };
   }
 
@@ -422,6 +434,13 @@
   const activeSearchOrigin = $derived(
     buildSearchOriginUrl(activeSearchQuery, activeSearchSort),
   );
+
+  const activeSearchStateFilters = $derived(
+    parseSearchStateFilters(activeSearchQuery),
+  );
+  function matchesActiveSearchArticle(article: Article): boolean {
+    return matchesSearchStateFilters(article, activeSearchStateFilters);
+  }
 
   const searchQueuePagination = $derived<ReaderQueuePagination | null>(
     searched && !offlineResults
@@ -444,7 +463,7 @@
   });
 
   function handleSnapshotCountDelta(delta: number) {
-    total = applyMatchCountDelta(total, delta);
+    snapshotCountDelta += delta;
   }
 
   function buildSearchQuery(stripIncomplete = false): string {
@@ -600,7 +619,7 @@
       sort = result.sort;
       activeSearchQuery = searchQuery;
       activeSearchSort = result.sort;
-      total = result.total;
+      baseTotal = result.total;
       nextCursor = null;
       searched = true;
       offlineResults = true;
@@ -617,7 +636,7 @@
       if (sequence !== searchSequence) return;
       offlineResults = false;
       articles = [];
-      total = 0;
+      baseTotal = 0;
       nextCursor = null;
       if (offlineError instanceof SearchQueryError) {
         errorMessage = offlineError.message;
@@ -691,7 +710,8 @@
       );
       activeSearchQuery = searchQuery;
       activeSearchSort = sort;
-      total = payload.total ?? payload.totalArticles ?? articles.length;
+      baseTotal = payload.total ?? payload.totalArticles ?? articles.length;
+      snapshotCountDelta = 0;
       nextCursor = payload.nextCursor ?? null;
       searched = true;
       offlineResults = false;
@@ -716,7 +736,8 @@
         offlineResults = false;
         errorMessage = httpErrorMessage;
         articles = [];
-        total = 0;
+        baseTotal = 0;
+        snapshotCountDelta = 0;
         statusAnnouncement = '';
       }
     } finally {
@@ -1259,7 +1280,8 @@
       activeSearchQuery = '';
       activeSearchSort = urlSort;
       articles = [];
-      total = 0;
+      baseTotal = 0;
+      snapshotCountDelta = 0;
       nextCursor = null;
       searched = false;
       offlineResults = false;
@@ -2151,6 +2173,7 @@
         activeParsedFilters?.hidden ||
         activeParsedFilters?.rejected,
       )}
+      matchesArticleFilter={matchesActiveSearchArticle}
       onSnapshotCountDelta={handleSnapshotCountDelta}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
