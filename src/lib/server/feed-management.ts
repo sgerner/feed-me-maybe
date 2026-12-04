@@ -3,6 +3,7 @@ import {
   normalizeFeedSourceUrl,
 } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   fetchFeed,
   type FeedFormat,
@@ -799,6 +800,7 @@ export type DiscoveredFeedCandidate = {
   autoEnabledProxy: boolean;
   hasStreamTitle: boolean;
   fetchResult: FetchResult;
+  usedSensitiveAuthHeaders?: boolean;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
@@ -866,6 +868,9 @@ export async function discoverAndValidateFeedSource(input: {
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
   discover?: boolean;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
@@ -873,7 +878,19 @@ export async function discoverAndValidateFeedSource(input: {
     requestedUseProxy = false,
     allowProxyFallback = true,
     discover = true,
+    authorization,
+    cookie,
+    userAgent,
   } = input;
+  const hasSensitiveAuthHeaders = Boolean(authorization || cookie);
+  const effectiveProxyBaseUrl = hasSensitiveAuthHeaders
+    ? undefined
+    : proxyBaseUrl;
+  const authFetchOptions = {
+    ...(authorization ? { authorization } : {}),
+    ...(cookie ? { cookie } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
     AbortSignal.any([
@@ -883,22 +900,24 @@ export async function discoverAndValidateFeedSource(input: {
 
   if (isRedditUrl(url)) {
     const redditSource = normalizeRedditUrl(url);
-    let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+    let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
     let autoEnabledProxy = false;
     let validation = await fetchRedditSource(redditSource, {
-      proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (
       !validation.success &&
       !useProxy &&
       allowProxyFallback &&
-      proxyBaseUrl &&
+      effectiveProxyBaseUrl &&
       !overallDeadline.aborted
     ) {
       const proxied = await fetchRedditSource(redditSource, {
-        proxyBaseUrl,
+        proxyBaseUrl: effectiveProxyBaseUrl,
         deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
       });
       if (proxied.success) {
         validation = proxied;
@@ -935,24 +954,26 @@ export async function discoverAndValidateFeedSource(input: {
     };
   }
 
-  let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+  let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
   let autoEnabledProxy = false;
   const canFallbackToProxy = Boolean(
-    !useProxy && allowProxyFallback && proxyBaseUrl,
+    !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
   let result = await fetchFeed(url, {
     discover,
-    proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
     fallbackProxyBaseUrl:
-      discover && canFallbackToProxy ? proxyBaseUrl : undefined,
+      discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
     deadline:
       !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    ...authFetchOptions,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
       discover,
-      proxyBaseUrl,
+      proxyBaseUrl: effectiveProxyBaseUrl,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (proxied.success) {
       result = proxied;
@@ -961,10 +982,20 @@ export async function discoverAndValidateFeedSource(input: {
     }
   }
   if (!result.success || !result.subscriptionUrl) {
+    const crossOriginAuthRedirectTarget =
+      hasSensitiveAuthHeaders &&
+      result.permanentRedirect === true &&
+      result.subscriptionUrl &&
+      !isSameHttpOrigin(result.subscriptionUrl, url) &&
+      (result.httpStatus === 401 || result.httpStatus === 403)
+        ? normalizeFeedUrl(result.subscriptionUrl)
+        : null;
     return {
       ok: false,
       sourceType: 'rss',
-      error: result.error || 'This URL did not return a readable feed',
+      error: crossOriginAuthRedirectTarget
+        ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirectTarget}); enter that URL directly to authorize credentials for the new origin.`
+        : result.error || 'This URL did not return a readable feed',
       useProxy,
       fetchResult: result,
     };
@@ -1001,6 +1032,9 @@ export async function discoverAndValidateFeedSource(input: {
         autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
         hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
+        ...(entry.usedSensitiveAuthHeaders !== undefined
+          ? { usedSensitiveAuthHeaders: entry.usedSensitiveAuthHeaders }
+          : {}),
       });
     }
   } else {
@@ -1026,6 +1060,10 @@ export async function discoverAndValidateFeedSource(input: {
         autoEnabledProxy,
         hasStreamTitle: false,
         fetchResult: result,
+        usedSensitiveAuthHeaders: Boolean(
+          hasSensitiveAuthHeaders &&
+          isSameHttpOrigin(normalizedCandidateUrl, url),
+        ),
       },
     ];
   }

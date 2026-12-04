@@ -1779,7 +1779,289 @@ describe('parseOpml', () => {
     expect(wakePoller).not.toHaveBeenCalled();
   });
 
-  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials in imports, URL attributes, and exported fallback labels (#172)', async () => {
+  it('imports Basic Auth xmlUrl credentials and FreshRSS user-agent/cookie attributes encrypted, while exporting only fmmUserAgent and omitting all secrets', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const memberCreds = ['member%40site.test', 's3cr3t%3Apass'].join(':');
+    const ssrfCreds = ['admin', 'leak-me-not'].join(':');
+
+    const freshRssOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="Private Members Feed"
+      type="rss"
+      xmlUrl="https://${memberCreds}@private-opml.example/feed.xml"
+      frss:CURLOPT_USERAGENT="FreshRSS-Compat/1.2"
+      frss:CURLOPT_COOKIE="sid=cookie-secret-123; paid=1"
+    />
+    <outline
+      text="Private SSRF Attempt"
+      type="rss"
+      xmlUrl="http://${ssrfCreds}@127.0.0.1/internal.xml"
+    />
+  </body>
+</opml>`;
+
+    const importRes = importOpml(freshRssOpml);
+    expect(importRes).toMatchObject({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+    });
+    expect(importRes.errors).toHaveLength(1);
+    expect(importRes.errors[0]).not.toContain('leak-me-not');
+    expect(importRes.errors[0]).not.toContain('admin');
+
+    const stored = db
+      .prepare(
+        'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+      )
+      .get('https://private-opml.example/feed.xml') as {
+      url: string;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      user_agent: string;
+    };
+
+    expect(stored.url).toBe('https://private-opml.example/feed.xml');
+    expect(stored.auth_username).toBe('member@site.test');
+    expect(stored.auth_password.startsWith('v1:')).toBe(true);
+    expect(stored.auth_password).not.toContain('s3cr3t:pass');
+    expect(revealFeedSecret(stored.auth_password)).toBe('s3cr3t:pass');
+    expect(stored.cookie_header.startsWith('v1:')).toBe(true);
+    expect(stored.cookie_header).not.toContain('cookie-secret-123');
+    expect(revealFeedSecret(stored.cookie_header)).toBe(
+      'sid=cookie-secret-123; paid=1',
+    );
+    expect(stored.user_agent).toBe('FreshRSS-Compat/1.2');
+
+    // Export writes non-secret fmmUserAgent and omits all usernames, passwords, and cookies
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://private-opml.example/feed.xml"',
+    );
+    expect(exported).toContain('fmmUserAgent="FreshRSS-Compat/1.2"');
+    expect(exported).not.toContain('member@site.test');
+    expect(exported).not.toContain('member%40site.test');
+    expect(exported).not.toContain('s3cr3t');
+    expect(exported).not.toContain('cookie-secret-123');
+    expect(exported).not.toContain('CURLOPT_COOKIE');
+    expect(exported).not.toContain('v1:');
+
+    // Re-importing exported OPML preserves fmmUserAgent without secrets
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://private-opml.example/feed.xml',
+    );
+    expect(importOpml(exported).errors).toEqual([]);
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://private-opml.example/feed.xml'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'FreshRSS-Compat/1.2',
+    });
+  });
+
+  it('never leaks usernames, passwords, cookies, ciphertexts, or legacy URL credentials in GET /api/opml/export responses', async () => {
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
+    const { protectFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const now = Date.now();
+    const legacyUrlCreds = ['legacy-user', 'legacy-pass'].join(':');
+    const siteUrlCreds = ['site-user', 'site-pass'].join(':');
+    const redditUrlCreds = ['reddit-user', 'reddit-pass'].join(':');
+    const titleUrlCreds = ['title-user', 'title-pass'].join(':');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, site_url, category, source_type, source_metadata,
+        auth_username, auth_password, cookie_header, user_agent,
+        created_at, updated_at
+      ) VALUES
+        (?, ?, ?, ?, ?, 'rss', '{}', ?, ?, ?, ?, ?, ?),
+        (?, ?, ?, ?, ?, 'rss', '{}', ?, ?, ?, ?, ?, ?),
+        (?, ?, ?, ?, ?, 'reddit', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'opml-secret-rss',
+      `https://${legacyUrlCreds}@vault.example.com/feed.xml`,
+      'Vault Dispatch',
+      `https://${siteUrlCreds}@vault.example.com/home`,
+      'Private',
+      'explicit-vault-user',
+      protectFeedSecret('explicit-vault-password'),
+      protectFeedSecret('vault_session=ultra-secret-cookie'),
+      'VaultAgent/1.0',
+      now,
+      now,
+      'opml-secret-url-title',
+      'https://vault.example.com/raw-title-feed.xml',
+      `https://${titleUrlCreds}@vault.example.com/raw-title-feed.xml`,
+      'https://vault.example.com',
+      'Private',
+      'raw-title-user',
+      protectFeedSecret('raw-title-password'),
+      protectFeedSecret('raw_sid=raw-title-cookie'),
+      '',
+      now,
+      now,
+      'opml-secret-reddit',
+      'https://www.reddit.com/r/privatesub',
+      'r/privatesub',
+      'https://www.reddit.com/r/privatesub',
+      'Social',
+      JSON.stringify({
+        originalUrl: `https://${redditUrlCreds}@old.reddit.com/r/privatesub`,
+        redditKind: 'subreddit',
+        subreddit: 'privatesub',
+      }),
+      'reddit-api-user',
+      protectFeedSecret('reddit-api-pass'),
+      protectFeedSecret('reddit_session=secret-reddit-cookie'),
+      'RedditCustomUA/2.0',
+      now,
+      now,
+    );
+
+    const response = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-check' },
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+
+    expect(xml).toContain('xmlUrl="https://vault.example.com/feed.xml"');
+    expect(xml).toContain('htmlUrl="https://vault.example.com/home"');
+    expect(xml).toContain(
+      'text="https://vault.example.com/raw-title-feed.xml"',
+    );
+    expect(xml).toContain('xmlUrl="https://old.reddit.com/r/privatesub"');
+    expect(xml).toContain('fmmUserAgent="VaultAgent/1.0"');
+    expect(xml).toContain('fmmUserAgent="RedditCustomUA/2.0"');
+
+    for (const forbidden of [
+      'legacy-user',
+      'legacy-pass',
+      'site-user',
+      'site-pass',
+      'title-user',
+      'title-pass',
+      'raw-title-user',
+      'raw-title-password',
+      'raw-title-cookie',
+      'explicit-vault-user',
+      'explicit-vault-password',
+      'ultra-secret-cookie',
+      'reddit-user',
+      'reddit-pass',
+      'reddit-api-user',
+      'reddit-api-pass',
+      'secret-reddit-cookie',
+      'CURLOPT_COOKIE',
+      'v1:',
+    ]) {
+      expect(xml).not.toContain(forbidden);
+    }
+  });
+
+  it('redacts URL-shaped outline titles on import and parses remove-selector / Miniflux rewrite rules', () => {
+    const db = getDb();
+    const outlineTitleCreds = ['outline-user', 'outline-pass'].join(':');
+    const customTitleCreds = ['custom-user', 'custom-pass'].join(':');
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline
+      text="https://${outlineTitleCreds}@imported.example.com/feed.xml"
+      xmlUrl="https://${outlineTitleCreds}@imported.example.com/feed.xml"
+      fmmRemoveSelector=".promo, .newsletter"
+      rewrite_rules='add_dynamic_image|remove(".ad-banner, .paywall")|remove(.related-links)'
+    />
+    <outline
+      text="https://${customTitleCreds}@imported.example.com/custom.xml"
+      xmlUrl="https://${customTitleCreds}@imported.example.com/custom.xml"
+      fmmCustomTitle="true"
+    />
+  </body>
+</opml>`;
+
+    const parsed = parseOpml(opml);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+      fmmRemoveSelector: '.promo, .newsletter',
+      rewriteRules:
+        'add_dynamic_image|remove(".ad-banner, .paywall")|remove(.related-links)',
+    });
+
+    expect(parseMinifluxRemoveSelector(parsed[0]?.rewriteRules)).toBe(
+      '.ad-banner, .paywall, .related-links',
+    );
+    expect(
+      parseMinifluxRemoveSelector(
+        '"remove(.quoted-ignore)"|custom_remove(.not-a-rule)|remove("div:has(> script")',
+      ),
+    ).toBe('');
+
+    const res = importOpml(opml);
+    expect(res).toEqual({
+      imported: 2,
+      added: 2,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [],
+    });
+
+    // Re-importing the exact same credentialed OPML is a net no-op (unchanged: 2)
+    expect(importOpml(opml)).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      errors: [],
+      updatedFeeds: [],
+    });
+
+    const fallbackRow = db
+      .prepare('SELECT url, title, auth_username FROM feeds WHERE url = ?')
+      .get('https://imported.example.com/feed.xml');
+    expect(fallbackRow).toEqual({
+      url: 'https://imported.example.com/feed.xml',
+      title: '',
+      auth_username: 'outline-user',
+    });
+
+    const customRow = db
+      .prepare('SELECT url, title, auth_username FROM feeds WHERE url = ?')
+      .get('https://imported.example.com/custom.xml');
+    expect(customRow).toEqual({
+      url: 'https://imported.example.com/custom.xml',
+      title: 'https://imported.example.com/custom.xml',
+      auth_username: 'custom-user',
+    });
+
+    const reExported = exportOpml();
+    expect(reExported).toContain(
+      'text="https://imported.example.com/feed.xml"',
+    );
+    expect(reExported).toContain(
+      'text="https://imported.example.com/custom.xml"',
+    );
+    expect(reExported).not.toContain('outline-user');
+    expect(reExported).not.toContain('outline-pass');
+    expect(reExported).not.toContain('custom-user');
+    expect(reExported).not.toContain('custom-pass');
+  });
+
+  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and encrypts/redacts embedded credentials, URL attributes, and exported fallback labels (#172, #272)', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
     const publicCreds = ['reader', 'leak-me-not'].join(':');
     const privateCreds = ['admin', 'top-secret-pass'].join(':');
     const opmlWithRulesAndAuth = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1839,17 +2121,15 @@ describe('parseOpml', () => {
     ).toBe('https://[bad]/feed.xml');
 
     const summary = importOpml(opmlWithRulesAndAuth);
-    expect(summary).toEqual({
-      imported: 2,
-      added: 2,
-      updated: 0,
-      unchanged: 0,
-      errors: [
-        'Error importing https://example.com/private-rss.xml: URLs with embedded credentials are not supported',
-        'Error importing http://127.0.0.1/internal.xml: URLs with embedded credentials are not supported',
-      ],
-      updatedFeeds: [],
-    });
+    expect(summary.imported).toBe(3);
+    expect(summary.added).toBe(3);
+    expect(summary.updated).toBe(0);
+    expect(summary.unchanged).toBe(0);
+    expect(summary.updatedFeeds).toEqual([]);
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0]).toMatch(
+      /^Error importing http:\/\/127\.0\.0\.1\/internal\.xml:/,
+    );
 
     const serializedPayload = JSON.stringify(summary);
     expect(serializedPayload).not.toContain('leak-me-not');
@@ -1860,6 +2140,17 @@ describe('parseOpml', () => {
     const { GET: exportOpmlGet } =
       await import('../../routes/api/opml/export/+server');
     const db = getDb();
+    const publicCredRow = db
+      .prepare('SELECT auth_username, auth_password FROM feeds WHERE url = ?')
+      .get('https://example.com/private-rss.xml') as {
+      auth_username: string;
+      auth_password: string;
+    };
+    expect(publicCredRow.auth_username).toBe('reader');
+    expect(publicCredRow.auth_password.startsWith('v1:')).toBe(true);
+    expect(revealFeedSecret(publicCredRow.auth_password)).toBe('leak-me-not');
+
+    // Verify defense-in-depth redaction on exportOpml() if a legacy row contains embedded URL credentials
     const now = Date.now();
     const storedHttpLabelCreds = ['title-http-user', 'title-http-secret'].join(
       ':',
@@ -1981,6 +2272,9 @@ describe('parseOpml', () => {
       'text="https://old.reddit.com/r/rust/.rss" type="rss" xmlUrl="https://old.reddit.com/r/rust/.rss"',
     );
     for (const secretFragment of [
+      'leak-me-not',
+      'top-secret-pass',
+      'super-secret-cookie',
       'title-http-user',
       'title-http-secret',
       'title-scheme-user',
@@ -1999,8 +2293,292 @@ describe('parseOpml', () => {
       'null:label-secret',
       'reddit-user',
       'reddit-pass',
+      'CURLOPT_COOKIE',
+      'v1:',
     ]) {
       expect(exported).not.toContain(secretFragment);
+    }
+
+    // Export contract is completely decoupled from credential encryption (succeeds even without APP_SECRET)
+    const previousSecret = process.env.APP_SECRET;
+    try {
+      delete process.env.APP_SECRET;
+      expect(exportOpml()).toBe(exported);
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env.APP_SECRET;
+      } else {
+        process.env.APP_SECRET = previousSecret;
+      }
+    }
+
+    // Verify OPML import matching a cross-origin migrated feed via #222's redirected_from_url never binds old-origin credentials to the new origin
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, redirected_from_url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'migrated-cross-origin-feed',
+      'https://new-cdn.example.org/feed.xml',
+      'https://old-origin.example.com/feed.xml',
+      'Migrated Feed',
+      now,
+      now,
+    );
+    const staleCreds = ['stale-user', 'stale-pass'].join(':');
+    const crossOriginImport = importOpml(
+      `<opml version="2.0" xmlns:frss="https://freshrss.org/opml"><body><outline text="Migrated Feed Renamed" type="rss" xmlUrl="https://${staleCreds}@old-origin.example.com/feed.xml" frss:CURLOPT_COOKIE="sid=stale-cookie" frss:CURLOPT_USERAGENT="SafeUA/1.0"/></body></opml>`,
+    );
+    expect(crossOriginImport.updated).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT url, title, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('migrated-cross-origin-feed'),
+    ).toEqual({
+      url: 'https://new-cdn.example.org/feed.xml',
+      title: 'Migrated Feed Renamed',
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'SafeUA/1.0',
+    });
+  });
+
+  it('imports credential-bearing feeds end-to-end without exposing credentials in labels, API responses, fetch logs, error logs, or console output', async () => {
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
+    const { GET: listFeedsGet } =
+      await import('../../routes/api/feeds/+server');
+    const { ingestFeed } = await import('./feed/ingester');
+    const { recordAppError } = await import('./logging');
+    const { revealFeedSecret } = await import('./feed-auth');
+
+    const db = getDb();
+    const now = Date.now();
+
+    const newUser = 'opml-label-reader';
+    const newPass = 'opml-label-s3cr3t-99';
+    const newCreds = [newUser, newPass].join(':');
+    const newBasicToken = Buffer.from(newCreds, 'utf8').toString('base64');
+    const newCookieSecret = 'member_token=opml-cookie-s3cr3t-88';
+
+    const updateUser = 'opml-upd-user';
+    const updatePass = 'opml-upd-p@ss-77';
+    const encodedUpdateCreds = [
+      encodeURIComponent(updateUser),
+      encodeURIComponent(updatePass),
+    ].join(':');
+
+    const ssrfUser = 'opml-ssrf-user';
+    const ssrfPass = 'opml-ssrf-s3cr3t-66';
+    const ssrfCreds = [ssrfUser, ssrfPass].join(':');
+
+    // Pre-seed an existing feed with an error state to verify net credential update reconciliation + fallback scheme redaction
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, error_count, last_error, last_fetch_status, created_at, updated_at
+      ) VALUES (?, ?, '', 'Private', 1, 3, 'HTTP 401', 'error', ?, ?)`,
+    ).run(
+      'existing-cred-target',
+      'https://existing-vault.example/feed.xml',
+      now,
+      now,
+    );
+
+    const capturedConsole: string[] = [];
+    const captureArgs = (...args: unknown[]) => {
+      capturedConsole.push(
+        args
+          .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
+          .join(' '),
+      );
+    };
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(captureArgs);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(captureArgs);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(captureArgs);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(captureArgs);
+
+    try {
+      const opmlPayload = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="https://${newCreds}@new-vault.example/private.xml"
+      type="rss"
+      xmlUrl="https://${newCreds}@new-vault.example/private.xml"
+      frss:CURLOPT_COOKIE="${newCookieSecret}"
+      frss:CURLOPT_USERAGENT="VaultReader/2.0"
+    />
+    <outline
+      text="feed://${encodedUpdateCreds}@existing-vault.example/feed.xml"
+      type="rss"
+      xmlUrl="https://${encodedUpdateCreds}@existing-vault.example/feed.xml"
+    />
+    <outline
+      text="https://${ssrfCreds}@127.0.0.1/private-admin.xml"
+      type="rss"
+      xmlUrl="http://${ssrfCreds}@127.0.0.1/private-admin.xml"
+    />
+  </body>
+</opml>`;
+
+      const importResponse = await importOpmlPost({
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ opml: opmlPayload }),
+        }),
+        locals: { sessionId: 'sess-opml-noleak' },
+      } as Parameters<typeof importOpmlPost>[0]);
+
+      expect(importResponse.status).toBe(200);
+      const importBody = await importResponse.json();
+      expect(importBody).toMatchObject({
+        imported: 2,
+        added: 1,
+        updated: 1,
+        unchanged: 0,
+        updatedFeeds: [
+          {
+            id: 'existing-cred-target',
+            enabled: true,
+            title: null,
+            category: 'Private',
+            openMode: null,
+          },
+        ],
+      });
+      expect(importBody.errors).toHaveLength(1);
+
+      // Verify stored rows have empty fallback titles (no credentialed URL labels) and encrypted secrets
+      const addedRow = db
+        .prepare(
+          'SELECT id, url, title, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://new-vault.example/private.xml') as {
+        id: string;
+        url: string;
+        title: string;
+        auth_username: string;
+        auth_password: string;
+        cookie_header: string;
+        user_agent: string;
+      };
+      expect(addedRow.title).toBe('');
+      expect(addedRow.auth_username).toBe(newUser);
+      expect(revealFeedSecret(addedRow.auth_password)).toBe(newPass);
+      expect(revealFeedSecret(addedRow.cookie_header)).toBe(newCookieSecret);
+
+      const updatedRow = db
+        .prepare(
+          'SELECT title, auth_username, auth_password, error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('existing-cred-target') as {
+        title: string;
+        auth_username: string;
+        auth_password: string;
+        error_count: number;
+        last_error: string | null;
+        last_fetch_status: string;
+      };
+      expect(updatedRow.title).toBe('');
+      expect(updatedRow.auth_username).toBe(updateUser);
+      expect(revealFeedSecret(updatedRow.auth_password)).toBe(updatePass);
+      expect(updatedRow.error_count).toBe(0);
+      expect(updatedRow.last_error).toBeNull();
+      expect(updatedRow.last_fetch_status).toBe('never');
+
+      // Exercise feed ingestion failure + app_error_logs recording when upstream errors echo credentials
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi
+        .fn()
+        .mockRejectedValue(
+          new Error(
+            `Upstream rejected https://${newCreds}@new-vault.example/private.xml with Authorization: Basic ${newBasicToken} and cookie ${newCookieSecret}`,
+          ),
+        );
+      try {
+        const ingestResult = await ingestFeed({
+          feedId: addedRow.id,
+          force: true,
+        });
+        expect(ingestResult.success).toBe(false);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+
+      recordAppError({
+        source: 'opml-import-test',
+        error: new Error(
+          `Failed syncing https://${encodedUpdateCreds}@existing-vault.example/feed.xml with Authorization: Basic ${newBasicToken}`,
+        ),
+        details: {
+          feedUrl: `https://${newCreds}@new-vault.example/private.xml`,
+        },
+        path: `https://${ssrfCreds}@127.0.0.1/private-admin.xml`,
+      });
+
+      const feedsListRes = await listFeedsGet({
+        url: new URL('http://localhost/api/feeds'),
+        locals: { sessionId: 'sess-opml-noleak' },
+      } as Parameters<typeof listFeedsGet>[0]);
+      const feedsListText = await feedsListRes.text();
+
+      const fetchLogsText = JSON.stringify(
+        db
+          .prepare(
+            'SELECT status, error_message FROM feed_fetch_logs WHERE feed_id = ?',
+          )
+          .all(addedRow.id),
+      );
+      const feedErrorsText = JSON.stringify(
+        db.prepare('SELECT url, title, last_error FROM feeds').all(),
+      );
+      const appErrorLogsText = JSON.stringify(
+        db
+          .prepare('SELECT message, details, path, stack FROM app_error_logs')
+          .all(),
+      );
+      const exportedOpmlText = exportOpml();
+      const importSummaryText = JSON.stringify(importBody);
+      const consoleText = capturedConsole.join('\n');
+
+      // Passwords, cookies, Basic tokens, and SSRF credentials must never appear in any label, API payload, export, DB log, or console output
+      for (const secretValue of [
+        newPass,
+        newCookieSecret,
+        'opml-cookie-s3cr3t-88',
+        newBasicToken,
+        updatePass,
+        encodeURIComponent(updatePass),
+        ssrfUser,
+        ssrfPass,
+      ]) {
+        expect(importSummaryText).not.toContain(secretValue);
+        expect(feedsListText).not.toContain(secretValue);
+        expect(exportedOpmlText).not.toContain(secretValue);
+        expect(fetchLogsText).not.toContain(secretValue);
+        expect(feedErrorsText).not.toContain(secretValue);
+        expect(appErrorLogsText).not.toContain(secretValue);
+        expect(consoleText).not.toContain(secretValue);
+      }
+
+      // Usernames and v1: ciphertexts must also never appear in labels, OPML exports, import summaries, fetch logs, error logs, or console output
+      for (const userOrCipher of [newUser, updateUser, 'v1:']) {
+        expect(importSummaryText).not.toContain(userOrCipher);
+        expect(exportedOpmlText).not.toContain(userOrCipher);
+        expect(fetchLogsText).not.toContain(userOrCipher);
+        expect(feedErrorsText).not.toContain(userOrCipher);
+        expect(appErrorLogsText).not.toContain(userOrCipher);
+        expect(consoleText).not.toContain(userOrCipher);
+      }
+    } finally {
+      logSpy.mockRestore();
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
     }
   });
 
@@ -2537,14 +3115,11 @@ describe('parseOpml', () => {
     expect(exported).not.toContain('member');
     expect(exported).not.toContain('s3cr3t-tok');
 
-    const badCredImport = importOpml(
+    const credentialImport = importOpml(
       `<opml version="2.0"><body><outline text="Cred" xmlUrl="${credFeedUrl}" /></body></opml>`,
     );
-    expect(badCredImport.imported).toBe(0);
-    expect(badCredImport.errors).toEqual([
-      'Error importing https://private-opml.example/feed.xml: URLs with embedded credentials are not supported',
-    ]);
-    expect(badCredImport.errors.join(' ')).not.toContain('s3cr3t-tok');
+    expect(credentialImport.errors).toEqual([]);
+    expect(exportOpml()).not.toContain('s3cr3t-tok');
   });
   it('round-trips fmmRemoveSelector and imports Miniflux rewrite_rules remove(...) directives', () => {
     const db = getDb();
