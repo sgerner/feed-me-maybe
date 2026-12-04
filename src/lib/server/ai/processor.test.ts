@@ -1712,9 +1712,6 @@ describe('article enrichment', () => {
       await import('#lib/server/feed/ingester.ts');
     const db = testDb.db;
     const now = Date.now();
-    db.exec(
-      "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT ''",
-    );
 
     insertTestFeed(db, {
       id: 'feed-repoll-reconcile',
@@ -1730,7 +1727,7 @@ describe('article enrichment', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, jev_score, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-repoll-reconcile', ?, ?, ?, 'Protocol overview', ?, 'feed', 0.86, ?, ?, ?)`,
+       VALUES (?, 'feed-repoll-reconcile', ?, ?, ?, 'Protocol overview', ?, 'full', 0.86, ?, ?, ?)`,
     ).run(
       'art-ready-repoll',
       'guid-ready-repoll',
@@ -1748,7 +1745,7 @@ describe('article enrichment', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, jev_score, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-repoll-reconcile', ?, ?, ?, 'Protocol overview', ?, 'feed', 0.72, ?, ?, ?)`,
+       VALUES (?, 'feed-repoll-reconcile', ?, ?, ?, 'Protocol overview', ?, 'full', 0.72, ?, ?, ?)`,
     ).run(
       'art-unanalyzed-repoll',
       'guid-unanalyzed-repoll',

@@ -402,7 +402,7 @@ describe('articles/[id]/+page.server archive mode', () => {
     ).toEqual({ count: 0 });
   });
 
-  it('queues retryable Retry-After publisher failures in app mode and defers synchronous extraction during cooldown', async () => {
+  it('records retryable Retry-After publisher failures with cooldown in app mode and defers synchronous extraction during cooldown', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { ProviderHttpError } =
       await import('#lib/server/ai/provider-error.ts');
@@ -430,43 +430,53 @@ describe('articles/[id]/+page.server archive mode', () => {
       .spyOn(archiveMod, 'fetchPublisherArticle')
       .mockRejectedValueOnce(rateLimitError);
 
-    await load({
+    const firstLoad = (await load({
       params: { id: 'art-cooldown' },
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-cooldown?mode=app'),
-    } as never);
+    } as never)) as { crawlStatus: string };
 
     expect(publisherSpy).toHaveBeenCalledTimes(1);
-    const queuedCrawl = db
+    expect(firstLoad.crawlStatus).toBe('failed');
+    const settledCrawl = db
       .prepare(
-        `SELECT status, scheduled_at, payload, result
+        `SELECT status, payload, result
          FROM jobs
          WHERE type = 'article_crawl'
            AND json_extract(payload, '$.articleId') = 'art-cooldown'`,
       )
       .get() as {
       status: string;
-      scheduled_at: number;
       payload: string;
       result: string;
     };
-    expect(queuedCrawl.status).toBe('queued');
-    expect(queuedCrawl.scheduled_at).toBeGreaterThanOrEqual(retryAt);
-    expect(JSON.parse(queuedCrawl.payload)).toMatchObject({
+    expect(settledCrawl.status).toBe('failed');
+    expect(JSON.parse(settledCrawl.payload)).toMatchObject({
       articleId: 'art-cooldown',
-      interactive: true,
     });
-    expect(JSON.parse(queuedCrawl.result)).toMatchObject({
+    const settledResult = JSON.parse(settledCrawl.result) as {
+      retryable?: boolean;
+      permanent?: boolean;
+      retryAt?: number;
+      cooldownUntil?: number;
+    };
+    expect(settledResult).toMatchObject({
+      retryable: true,
+      permanent: false,
       retryAt: Math.round(retryAt),
     });
+    expect(settledResult.cooldownUntil).toBeGreaterThanOrEqual(
+      Math.round(retryAt),
+    );
 
-    // Reopening before Retry-After elapses defers to the queued job without hammering publisher
+    // Reopening before Retry-After elapses respects the active cooldown without hammering publisher
     publisherSpy.mockClear();
-    await load({
+    const secondLoad = (await load({
       params: { id: 'art-cooldown' },
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-cooldown?mode=app'),
-    } as never);
+    } as never)) as { crawlStatus: string };
+    expect(secondLoad.crawlStatus).toBe('failed');
     expect(publisherSpy).not.toHaveBeenCalled();
   });
 });

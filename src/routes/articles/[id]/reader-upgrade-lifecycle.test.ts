@@ -918,10 +918,12 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     } as never);
     expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
 
-    // Simulate #188's `articles.body_origin` column being present and verify upgrades persist `'crawled'`
-    db.exec(
-      "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT ''",
-    );
+    // `articles.body_origin` is present in schema (#188); verify upgrades persist `'crawled'`
+    expect(
+      db
+        .prepare("SELECT body_origin FROM articles WHERE id = 'art-settings'")
+        .get(),
+    ).toEqual({ body_origin: '' });
 
     // Updating feed css_selector invalidates old crawl tombstone settings and retries extraction
     db.prepare(

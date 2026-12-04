@@ -1,4 +1,6 @@
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { getDb } from '#lib/server/db/index.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import {
   hasArticleBodyOriginColumn,
@@ -10,7 +12,7 @@ import {
   shouldCrawlArticleBody,
 } from './body-origin.ts';
 
-describe('article body origin provenance', () => {
+describe('article body origin classification and selector crawl gating', () => {
   let testDb: TestDbHandle;
 
   beforeAll(() => {
@@ -23,6 +25,19 @@ describe('article body origin provenance', () => {
 
   afterAll(() => {
     testDb.cleanup();
+  });
+
+  it('classifies escaped generics, JSX snippets, and open dialogs as non-empty text via tag-first stripHtml', () => {
+    expect(
+      inferBodyOriginFromText('', '<pre><code>&lt;Button /&gt;</code></pre>'),
+    ).toBe('full');
+    expect(
+      inferBodyOriginFromText(
+        'Short intro',
+        '<p>Short intro and <code>Vec&lt;String&gt;</code> comparison notes.</p>',
+      ),
+    ).toBe('full');
+    expect(inferBodyOriginFromText('', '<div>   </div>')).toBe('empty');
   });
 
   it('treats rich-media markup as stored full bodies even when plain text is empty', () => {
@@ -45,16 +60,10 @@ describe('article body origin provenance', () => {
       true,
     );
     expect(inferBodyOriginFromText('', '<div>   </div>')).toBe('empty');
-    expect(
-      inferBodyOriginFromText('', '<pre><code>&lt;Button /&gt;</code></pre>'),
-    ).toBe('full');
-    expect(inferBodyOriginFromText('', '<p>Vec&lt;String&gt; note</p>')).toBe(
-      'summary',
-    );
     expect(shouldCrawlArticleBody('full', '', '.newsletter-cta')).toBe(true);
   });
 
-  it('distinguishes multi-block and >=480-char full bodies from <1200-char ellipsis teasers', () => {
+  it('distinguishes multi-block and full bodies from >=480-char truncated summary teasers', () => {
     const multiBlockHtml = `<p>${'First paragraph with substantive context. '.repeat(3)}</p><p>${'Second paragraph continuing the full post body. '.repeat(3)}</p>`;
     expect(inferBodyOriginFromText('Short intro.', multiBlockHtml)).toBe(
       'full',
@@ -66,9 +75,6 @@ describe('article body origin provenance', () => {
     const longEllipsisTeaser = `${'Extended publisher teaser paragraph over four hundred eighty characters that cuts off mid-thought'.repeat(6)}…`;
     expect(longEllipsisTeaser.length).toBeGreaterThanOrEqual(480);
     expect(longEllipsisTeaser.length).toBeLessThan(1200);
-    expect(inferBodyOriginFromText('', `<p>${longEllipsisTeaser}</p>`)).toBe(
-      'summary',
-    );
     expect(
       inferBodyOriginFromText(
         longEllipsisTeaser,
@@ -84,24 +90,32 @@ describe('article body origin provenance', () => {
     ).toBe('full');
   });
 
-  it('normalizes legacy body_origin labels and honors explicit contentSource hints', () => {
+  it('normalizes legacy provenance tokens and gates full-body crawls on cssSelector or removeSelector', () => {
     expect(normalizeLegacyBodyOrigin('crawled')).toBe('crawled');
     expect(normalizeLegacyBodyOrigin('extracted')).toBe('crawled');
     expect(normalizeLegacyBodyOrigin('feed_summary')).toBe('summary');
     expect(normalizeLegacyBodyOrigin('empty')).toBe('empty');
     expect(
-      normalizeLegacyBodyOrigin('feed', {
-        summary: 'Teaser.',
-        content: '<p>Teaser.</p>',
+      resolveArticleBodyOrigin({
+        bodyOrigin: 'extracted',
+        summary: 'Teaser',
+        content: '<p>Full text</p>',
       }),
-    ).toBe('summary');
+    ).toBe('crawled');
     expect(
-      normalizeLegacyBodyOrigin('feed', {
-        summary: 'Teaser.',
-        content: `<p>Teaser.</p><p>${'Expanded inline feed body paragraph. '.repeat(8)}</p>`,
+      resolveArticleBodyOrigin({
+        contentSource: 'feed_full',
+        summary: 'Same length',
+        content: '<p>Same length</p>',
       }),
     ).toBe('full');
-
+    expect(
+      resolveArticleBodyOrigin({
+        contentSource: 'feed_excerpt',
+        summary: '',
+        content: '<p>Excerpt</p>',
+      }),
+    ).toBe('summary');
     expect(
       resolveArticleBodyOrigin({
         summary: 'Summary fallback',
@@ -111,16 +125,35 @@ describe('article body origin provenance', () => {
     ).toBe('summary');
     expect(normalizePersistedBodyOrigin('extracted')).toBe('crawled');
     expect(normalizePersistedBodyOrigin('unknown')).toBe('summary');
+
+    expect(shouldCrawlArticleBody('empty')).toBe(true);
+    expect(shouldCrawlArticleBody('summary')).toBe(true);
+    expect(shouldCrawlArticleBody('full')).toBe(false);
+    expect(shouldCrawlArticleBody('full', 'article.post-body')).toBe(true);
+    expect(shouldCrawlArticleBody('full', '', '.newsletter-cta')).toBe(true);
+    expect(
+      shouldCrawlArticleBody('crawled', 'article.post-body', '.newsletter-cta'),
+    ).toBe(false);
   });
 
   it('detects articles.body_origin dynamically and caches positive schema checks per DB handle', () => {
-    const db = testDb.db;
-    expect(hasArticleBodyOriginColumn(db)).toBe(false);
+    expect(hasArticleBodyOriginColumn(testDb.db)).toBe(true);
+    expect(hasArticleBodyOriginColumn(testDb.db)).toBe(true);
 
-    db.exec(
-      "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT 'summary'",
-    );
-    expect(hasArticleBodyOriginColumn(db)).toBe(true);
-    expect(hasArticleBodyOriginColumn(db)).toBe(true);
+    const legacyDb = new Database(':memory:');
+    try {
+      legacyDb.exec(
+        'CREATE TABLE articles (id TEXT PRIMARY KEY, content TEXT)',
+      );
+      const typedLegacy = legacyDb as unknown as ReturnType<typeof getDb>;
+      expect(hasArticleBodyOriginColumn(typedLegacy)).toBe(false);
+      legacyDb.exec(
+        "ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT ''",
+      );
+      expect(hasArticleBodyOriginColumn(typedLegacy)).toBe(true);
+      expect(hasArticleBodyOriginColumn(typedLegacy)).toBe(true);
+    } finally {
+      legacyDb.close();
+    }
   });
 });
