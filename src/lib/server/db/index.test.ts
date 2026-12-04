@@ -493,6 +493,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
+      expect(defaultOut).toContain('schemaVersion: 222');
+      expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
         envFlags: ['BACKUP_DB=/app/data/feed-me-maybe.db'],
@@ -501,6 +503,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
+      expect(healthyOut).toContain('schemaVersion: 222');
+      expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -1904,6 +1908,10 @@ describe('Database initialization', () => {
       expect(doc).toContain('feed-me-maybe-20250101-120000:/source:ro');
       expect(doc.match(/chown -R 1000:1000 \/app\/data/g)?.length).toBe(2);
       expect(doc).toContain('strip_html');
+      expect(doc).toContain(
+        '## Post-Restore Client Reconciliation (IndexedDB)',
+      );
+      expect(doc).toContain('serverStateAt');
 
       const sourceDir = join(directory, 'source-backup-20250101-120000');
       mkdirSync(sourceDir);

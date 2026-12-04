@@ -7,6 +7,7 @@ import {
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
+  depends('app:reader-counts');
   if (!locals.sessionId) {
     return {
       feeds: [],
@@ -15,11 +16,11 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
+      sessionId: undefined,
       userId: 'admin',
     };
   }
 
-  depends('app:reader-counts');
   const db = getDb();
   const feeds = db
     .prepare(
@@ -140,9 +141,9 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     pinnedSearches,
     savedSearches,
     sessionId: locals.sessionId,
-    // This app currently has one local account. Keep the offline scope stable
-    // across session expiry so cached private data remains correctly owned.
-    userId: 'admin',
+    // This app currently has one local account by default; honour session-bound
+    // user IDs on user switches while keeping the offline scope stable on expiry.
+    userId: locals.userId || 'admin',
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',

@@ -87,6 +87,15 @@ let sessionBrowseSourcesOpen: boolean | undefined;
 let sessionOpenCategories: string[] | undefined;
 let sessionSidebarUnreadOnly: boolean | undefined;
 
+if (
+  typeof window !== 'undefined' &&
+  typeof window.addEventListener === 'function'
+) {
+  window.addEventListener('feed-me-maybe:private-data-cleared', () => {
+    sessionOpenCategories = undefined;
+  });
+}
+
 function emitSidebarStateChange(): void {
   if (
     typeof window !== 'undefined' &&

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { buildLoginHref } from '#lib/redirect.ts';
+  import { buildSignInHref } from '#lib/client/auth.ts';
 
   const signInHref = $derived(
-    buildLoginHref(`${page.url.pathname}${page.url.search}${page.url.hash}`),
+    buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
   );
 </script>
 

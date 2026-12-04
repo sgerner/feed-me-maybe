@@ -230,10 +230,21 @@ export function createReadingProgressCache(options?: {
     persistDirty();
   }
 
+  function cancel(): void {
+    if (writeTimer !== null) {
+      clearTimeout(writeTimer);
+      writeTimer = null;
+    }
+    dirtyEntries.clear();
+    cache = null;
+    lastSeenRaw = undefined;
+  }
+
   return {
     get,
     record,
     flush,
+    cancel,
     isDirty: () => dirtyEntries.size > 0,
   };
 }

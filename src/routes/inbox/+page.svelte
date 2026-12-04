@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext } from 'svelte';
+  import { getContext, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
@@ -8,12 +8,15 @@
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { normalizeCategory } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    shouldIgnoreStaleOfflineFallback,
+    type CachedLayoutFeedSummary,
+  } from '#lib/offline/index.ts';
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
-    SHELL_FEED_STATE_CONTEXT_KEY,
-    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
@@ -25,9 +28,12 @@
     image_url?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
+    feed_id?: string | null;
     feed_title?: string | null;
     feed_open_mode?: string | null;
+    feed_category?: string | null;
     feed_url?: string | null;
+    read?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
@@ -50,74 +56,103 @@
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
+      offlineFallback?: boolean;
     };
   } = $props();
   let articles = $state<Article[]>([]);
   let liveUnreadArticleIds = $state<string[]>([]);
   let snapshotCountDelta = $state(0);
   let baseUnreadCount = $state(0);
-  let syncing = $state(false);
-  let unreadCount = $derived(
-    Math.max(
-      0,
-      baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
-    ),
-  );
   let unreadSnapshotAt = $state(0);
-  let lastLoadedArticles: Article[] | null = null;
-  const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
-  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
-    SHELL_FEED_STATE_CONTEXT_KEY,
+  let activeTotalPages = $state(1);
+  let activeCategory = $state(untrack(() => data.category || ''));
+  let activeSort = $state<ArticleSort>(untrack(() => data.sort || 'ranked'));
+  let syncing = $state(false);
+  const isPageFallback = $derived(hasSyntheticOfflineFallback(data));
+  const isFallbackLayout = $derived(
+    hasSyntheticOfflineFallback(pageStore.data),
   );
+  const hasLiveUnreadSnapshot = $derived(unreadSnapshotAt > 0);
+  let unreadCount = $derived(
+    isPageFallback && !hasLiveUnreadSnapshot
+      ? articles.filter(
+          (article) => !article.read && !article.hidden && !article.thumbs_down,
+        ).length
+      : Math.max(
+          0,
+          baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
+        ),
+  );
+  let lastLoadedArticles: Article[] | null = null;
+  let lastViewKey = '';
+  const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const getLayoutFeedSummary = getContext<
+    (() => CachedLayoutFeedSummary) | undefined
+  >('layoutFeedSummary');
+  const layoutSummary = $derived(getLayoutFeedSummary?.());
   const totalFeedsCount = $derived(
-    pageStore.data.sessionId === 'offline' && shellFeedState
-      ? shellFeedState.getTotalFeeds()
+    isFallbackLayout
+      ? Number(
+          pageStore.data.totalFeeds ||
+            layoutSummary?.totalFeeds ||
+            pageStore.data.feeds?.length ||
+            layoutSummary?.feeds?.length ||
+            0,
+        )
       : Number(
           pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0),
         ),
   );
   const pausedFeedsCount = $derived(
-    pageStore.data.sessionId === 'offline' && shellFeedState
-      ? shellFeedState.getPausedFeeds()
+    isFallbackLayout
+      ? Number(pageStore.data.pausedFeeds || layoutSummary?.pausedFeeds || 0)
       : Number(pageStore.data.pausedFeeds ?? 0),
   );
   const activeFeedsCount = $derived(
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const activeCategoryFeedsCount = $derived.by(() => {
-    if (!data.category) return activeFeedsCount;
-    const targetCategory = normalizeCategory(data.category);
+    if (!activeCategory) return activeFeedsCount;
+    const pageFeeds = Array.isArray(pageStore.data.feeds)
+      ? pageStore.data.feeds
+      : [];
     const activeFeeds =
-      pageStore.data.sessionId === 'offline' && shellFeedState
-        ? shellFeedState.getFeeds()
-        : Array.isArray(pageStore.data.feeds)
-          ? pageStore.data.feeds
-          : [];
+      isFallbackLayout && pageFeeds.length === 0
+        ? (layoutSummary?.feeds ?? [])
+        : pageFeeds;
+    if (isFallbackLayout && activeFeeds.length === 0) {
+      const categories = Array.isArray(pageStore.data.feedCategories)
+        ? pageStore.data.feedCategories
+        : (layoutSummary?.feedCategories ?? []);
+      return categories.includes(activeCategory) ? 1 : 0;
+    }
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
-        normalizeCategory(feed.category) === targetCategory,
+        normalizeCategory(feed.category) === normalizeCategory(activeCategory),
     ).length;
   });
   const inboxPausedEmpty = $derived(
     totalFeedsCount > 0 &&
       (activeFeedsCount === 0 ||
-        (Boolean(data.category) &&
+        (Boolean(activeCategory) &&
           activeCategoryFeedsCount === 0 &&
           pausedFeedsCount > 0)),
   );
-  const currentSort = $derived<ArticleSort>(data.sort || 'ranked');
+  const currentSort = $derived<ArticleSort>(activeSort);
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       unread: '1',
-      snapshotAt: String(data.snapshotAt),
+      snapshotAt: String(
+        hasLiveUnreadSnapshot ? unreadSnapshotAt : data.snapshotAt,
+      ),
     };
-    if (data.category) params.category = data.category;
+    if (activeCategory) params.category = activeCategory;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
   });
 
   const searchUnreadHref = $derived(
-    buildCategorySearchUnreadHref(data.category || ''),
+    buildCategorySearchUnreadHref(activeCategory || ''),
   );
 
   function setSort(nextSort: ArticleSort) {
@@ -135,8 +170,8 @@
   }
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
-    if (!data.category || unreadOnly) return;
-    const target = buildCategoryStreamHref(data.category, false, currentSort);
+    if (!activeCategory || unreadOnly) return;
+    const target = buildCategoryStreamHref(activeCategory, false, currentSort);
     void goto(target, {
       replace: true,
       reset: false,
@@ -147,15 +182,77 @@
   const loadedArticles = $derived(data.articles);
 
   $effect(() => {
-    if (loadedArticles === lastLoadedArticles) return;
+    const incomingCategory = data.category || '';
+    const incomingSort: ArticleSort = data.sort || 'ranked';
+    const viewKey = `${incomingCategory}:${incomingSort}`;
+    if (isPageFallback && (hasLiveUnreadSnapshot || articles.length > 0)) {
+      const urlCategory =
+        pageStore.url.searchParams.get('category')?.trim() || '';
+      const rawUrlSort = pageStore.url.searchParams.get('sort');
+      const urlSort: ArticleSort =
+        rawUrlSort === 'newest' || rawUrlSort === 'oldest'
+          ? rawUrlSort
+          : 'ranked';
+      if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
+        return;
+      }
+    }
+    const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
+    lastViewKey = viewKey;
+    activeCategory = incomingCategory;
+    activeSort = incomingSort;
+    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
-    if (data.snapshotAt !== unreadSnapshotAt) {
-      unreadSnapshotAt = data.snapshotAt;
+    if (!isPageFallback) {
+      if (data.snapshotAt !== unreadSnapshotAt) {
+        unreadSnapshotAt = data.snapshotAt;
+        liveUnreadArticleIds = [];
+        snapshotCountDelta = 0;
+      }
+      activeTotalPages = data.totalPages;
+      baseUnreadCount = data.totalArticles;
+      articles = loadedArticles;
+      return;
+    }
+    if (
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged,
+        hasLiveSnapshot: hasLiveUnreadSnapshot,
+        recoveredCount: articles.length,
+      })
+    ) {
+      return;
+    }
+    unreadSnapshotAt = 0;
+    activeTotalPages = 1;
+    liveUnreadArticleIds = [];
+    snapshotCountDelta = 0;
+    baseUnreadCount = 0;
+    articles = [];
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePrivateDataCleared = () => {
+      unreadSnapshotAt = 0;
+      activeTotalPages = 1;
       liveUnreadArticleIds = [];
       snapshotCountDelta = 0;
-    }
-    baseUnreadCount = data.totalArticles;
-    articles = loadedArticles;
+      baseUnreadCount = 0;
+      lastLoadedArticles = null;
+      articles = [];
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
   });
 
   function addLiveUnreadArticles(articleIds: string[]): void {
@@ -186,48 +283,6 @@
       syncing = false;
     }
   }
-
-  $effect(() => {
-    const activeCategory = normalizeCategory(data.category);
-    const sort = currentSort;
-    if (
-      typeof navigator === 'undefined' ||
-      navigator.onLine !== false ||
-      loadedArticles.length > 0
-    ) {
-      return;
-    }
-    const feedsSource =
-      Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
-        ? pageStore.data.feeds
-        : (shellFeedState?.getFeeds() ?? []);
-    const feedCategoryById: Record<string, string> = Object.create(null);
-    for (const feed of feedsSource) {
-      if (feed?.id && typeof feed.category === 'string') {
-        feedCategoryById[feed.id] = normalizeCategory(feed.category);
-      }
-    }
-    const scope =
-      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin');
-    let cancelled = false;
-    void getCachedArticles(scope, {
-      visibleOnly: true,
-      unreadOnly: true,
-      category: activeCategory,
-      feedCategoryById,
-      sort,
-      limit: 150,
-    })
-      .then((cached) => {
-        if (cancelled || loadedArticles.length > 0) return;
-        articles = cached;
-        baseUnreadCount = cached.length;
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  });
 </script>
 
 <svelte:head>
@@ -238,11 +293,11 @@
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
   <StreamHeader
     eyebrow="Unread"
-    title={data.category ? `${data.category} inbox` : 'Inbox'}
+    title={activeCategory ? `${activeCategory} inbox` : 'Inbox'}
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
   />
   <FeedToolbar>
-    {#if data.category}
+    {#if activeCategory}
       <div
         class="feed-sort-tabs"
         role="group"
@@ -280,10 +335,12 @@
     {/snippet}
   </FeedToolbar>
 
-  {#key `${data.category}:${currentSort}`}
+  {#key `${activeCategory}:${currentSort}`}
     <ArticleList
       bind:articles
-      totalPages={data.totalPages}
+      totalPages={hasLiveUnreadSnapshot ? activeTotalPages : data.totalPages}
+      hasLiveSnapshot={hasLiveUnreadSnapshot}
+      isOfflineFallback={isPageFallback && !hasLiveUnreadSnapshot}
       liveUpdates
       onLiveArticlesAdded={addLiveUnreadArticles}
       onLiveArticleVisibilityChanged={updateLiveUnreadVisibility}

@@ -757,6 +757,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       [
         'export const fade = () => ({ duration: 0 });',
         'export const fly = () => ({ duration: 0 });',
+        'export const page = { data: { userId: "admin" } };',
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
