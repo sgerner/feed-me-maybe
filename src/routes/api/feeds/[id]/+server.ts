@@ -253,8 +253,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     const requestedNormalizedUrl = url;
     const shouldResolveInterruptedRedirect =
-      existing.poll_suspended_reason === 'auth_redirect' ||
-      existing.poll_suspended_reason === 'duplicate_redirect';
+      nextEnabled &&
+      (existing.poll_suspended_reason === 'auth_redirect' ||
+        existing.poll_suspended_reason === 'duplicate_redirect');
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
       let resolvedRedirectedFromUrl: string | null;
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
@@ -476,7 +477,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           validatedUrlResult.lastModified || null,
           nextRedirectedFromUrl,
         );
-      } else if (existing.poll_suspended_reason) {
+      } else if (existing.poll_suspended_reason && nextEnabled) {
         // Submitting an interrupted redirect URL that now resolves back to the
         // current canonical URL clears suspension without treating an already
         // enabled feed as disabled.

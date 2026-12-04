@@ -144,6 +144,7 @@ type GroupedFeedHealthRow = FeedHealthRow & {
   recent_error_count: number | null;
   job_id: string | null;
   job_status: string | null;
+  job_forced: number | null;
   job_attempts: number | null;
   job_max_attempts: number | null;
   job_scheduled_at: number | null;
@@ -167,6 +168,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
     COALESCE(l.recent_error_count, 0) AS recent_error_count,
     j.job_id,
     j.job_status,
+    j.job_forced,
     j.job_attempts,
     j.job_max_attempts,
     j.job_scheduled_at,
@@ -186,6 +188,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
       feed_id,
       id AS job_id,
       status AS job_status,
+      job_forced,
       attempts AS job_attempts,
       max_attempts AS job_max_attempts,
       scheduled_at AS job_scheduled_at,
@@ -195,13 +198,18 @@ const GROUPED_FEED_HEALTH_SELECT = `
         json_extract(payload, '$.feedId') AS feed_id,
         id,
         status,
+        CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 1 ELSE 0 END AS job_forced,
         attempts,
         max_attempts,
         scheduled_at,
         started_at,
         ROW_NUMBER() OVER (
           PARTITION BY json_extract(payload, '$.feedId')
-          ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, created_at ASC, id ASC
+          ORDER BY
+            CASE status WHEN 'processing' THEN 0 ELSE 1 END,
+            CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 0 ELSE 1 END,
+            created_at ASC,
+            id ASC
         ) AS rn
       FROM jobs
       WHERE type = 'feed_fetch'
@@ -238,18 +246,26 @@ function buildFeedHealthFromRow(
     (feed.last_fetch_at == null ||
       ageMs == null ||
       ageMs > staleAfterMins * 60_000);
-  const activeJob: FeedHealth['activeJob'] = feed.job_id
-    ? {
-        id: feed.job_id,
-        status: feed.job_status || 'queued',
-        attempts: Number(feed.job_attempts || 0),
-        maxAttempts: Number(feed.job_max_attempts || 0),
-        scheduledAt:
-          feed.job_scheduled_at == null ? null : Number(feed.job_scheduled_at),
-        startedAt:
-          feed.job_started_at == null ? null : Number(feed.job_started_at),
-      }
-    : null;
+  const hasRunnableJob =
+    Boolean(feed.job_id) &&
+    (feed.job_status === 'processing' ||
+      !isSuspended ||
+      Boolean(feed.job_forced));
+  const activeJob: FeedHealth['activeJob'] =
+    hasRunnableJob && feed.job_id
+      ? {
+          id: feed.job_id,
+          status: feed.job_status || 'queued',
+          attempts: Number(feed.job_attempts || 0),
+          maxAttempts: Number(feed.job_max_attempts || 0),
+          scheduledAt:
+            feed.job_scheduled_at == null
+              ? null
+              : Number(feed.job_scheduled_at),
+          startedAt:
+            feed.job_started_at == null ? null : Number(feed.job_started_at),
+        }
+      : null;
   const activeFetchLog = Boolean(feed.has_active_fetch);
 
   let status: FeedHealthStatus;
@@ -279,18 +295,14 @@ function buildFeedHealthFromRow(
     ageMins,
     effectivePollIntervalMins,
     staleAfterMins,
-    nextDueAt: isSuspended
-      ? activeJob?.status === 'queued' && activeJob.scheduledAt != null
+    nextDueAt:
+      activeJob?.status === 'queued' && activeJob.scheduledAt != null
         ? activeJob.scheduledAt
-        : null
-      : Math.min(
-          feed.last_fetch_at == null
+        : isSuspended
+          ? null
+          : feed.last_fetch_at == null
             ? now
             : feed.last_fetch_at + effectivePollIntervalMins * 60_000,
-          activeJob?.status === 'queued' && activeJob.scheduledAt != null
-            ? activeJob.scheduledAt
-            : Number.POSITIVE_INFINITY,
-        ),
     errorCount: Number(feed.error_count || 0),
     recentErrorCount: Number(feed.recent_error_count || 0),
     lastFetchStatus: feed.last_fetch_status || 'never',

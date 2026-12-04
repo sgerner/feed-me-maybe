@@ -211,7 +211,12 @@
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
     }
-    if (lower.includes('url')) {
+    if (
+      lower.includes('url') ||
+      lower.includes('redirect') ||
+      lower.includes('already subscribed') ||
+      lower.includes('source type')
+    ) {
       return 'url';
     }
     return null;

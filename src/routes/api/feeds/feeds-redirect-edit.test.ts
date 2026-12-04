@@ -393,9 +393,18 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       now,
     );
 
+    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
     const resumeSpy = vi.spyOn(resumeMod, 'reconcileResumedFeeds');
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
+
+    // Unforced Retry-After placeholder job on a suspended feed does not mask suspended status
+    expect(getFeedHealth('susp-err-batch')).toMatchObject({
+      status: 'suspended',
+      pollSuspendedReason: 'error_limit',
+      activeJob: null,
+      nextDueAt: null,
+    });
 
     // 1. Saving normal Feed Settings form with unchanged URL & enabled: true on a gone_410 feed updates metadata WITHOUT clearing suspension or running reconcileResumedFeeds
     const metaPatchRes = await PATCH(
@@ -450,5 +459,124 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       payload: { feedId: 'susp-err-batch', force: true },
       result: { retryAt: publisherDeadline },
     });
+    expect(getFeedHealth('susp-err-batch')).toMatchObject({
+      status: 'queued',
+      pollSuspendedReason: null,
+      nextDueAt: publisherDeadline,
+      activeJob: {
+        id: 'susp-batch-retry-job',
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+      },
+    });
+  });
+
+  it('auto-suspends on 10th consecutive 429 while preserving #196 Retry-After floor for manual refresh, and allows disabling an interrupted redirect feed without outbound fetches', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
+    const { enqueueFeedFetch, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: refreshPost, GET: refreshGet } =
+      await import('./[id]/refresh/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, category, enabled, error_count,
+         poll_suspended_reason, created_at, updated_at
+       ) VALUES
+         ('susp-10th-429', 'https://rate-limited.example/rss.xml?api_key=secret-196', 'Rate Limited', 'Tech', 1, 9, NULL, ?, ?),
+         ('auth-disable-only', 'https://private-origin.example/rss.xml', 'Private Origin', 'Tech', 1, 1, 'auth_redirect', ?, ?)`,
+    ).run(now, now, now, now);
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response('Too Many Requests', {
+        status: 429,
+        headers: { 'retry-after': '3600' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pollJob = enqueueFeedFetch('susp-10th-429', { now });
+    await runDueJobs({ now, maxJobs: 1 });
+
+    // Suspended after 10th error: unforced Retry-After job preserves floor without reporting feed as actively queued
+    const suspendedHealth = getFeedHealth('susp-10th-429');
+    expect(suspendedHealth).toMatchObject({
+      status: 'suspended',
+      enabled: true,
+      pollSuspendedReason: 'error_limit',
+      lastHttpStatus: 429,
+      errorCount: 10,
+      activeJob: null,
+      nextDueAt: null,
+    });
+
+    const beforeForceStatus = await refreshGet({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'susp-10th-429' },
+      url: new URL('http://localhost/api/feeds/susp-10th-429/refresh'),
+    } as never);
+    const beforeForceBody = await beforeForceStatus.json();
+    expect(beforeForceBody.health.status).toBe('suspended');
+    expect(beforeForceBody.job.id).toBe(pollJob.id);
+    const retryDeadline = beforeForceBody.job.result.retryAt as number;
+    expect(retryDeadline).toBeGreaterThan(now + 3_500_000);
+
+    // Manual Retry promotes the existing Retry-After job to force=true while honoring the #196 deadline
+    const manualRetryRes = await refreshPost({
+      request: new Request('http://localhost/api/feeds/susp-10th-429/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      locals: { sessionId: 'session-1' },
+      params: { id: 'susp-10th-429' },
+    } as never);
+    expect(manualRetryRes.status).toBe(202);
+    const manualRetryBody = await manualRetryRes.json();
+    expect(manualRetryBody.job).toMatchObject({
+      id: pollJob.id,
+      status: 'queued',
+      scheduledAt: retryDeadline,
+      payload: { feedId: 'susp-10th-429', force: true },
+    });
+    expect(manualRetryBody.health).toMatchObject({
+      status: 'queued',
+      pollSuspendedReason: 'error_limit',
+      nextDueAt: retryDeadline,
+      activeJob: {
+        id: pollJob.id,
+        status: 'queued',
+        scheduledAt: retryDeadline,
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Disabling an auth_redirect feed via normal Feed Settings (unchanged URL, enabled: false) does not trigger outbound discovery
+    fetchMock.mockClear();
+    const disableRes = await PATCH(
+      patchEvent('auth-disable-only', {
+        url: 'https://private-origin.example/rss.xml',
+        category: 'Tech',
+        enabled: false,
+        open_mode: null,
+        use_proxy: false,
+        fetch_full_text: false,
+        css_selector: '',
+        poll_interval_mins: null,
+      }),
+    );
+    expect(disableRes.status).toBe(200);
+    const disableBody = await disableRes.json();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(disableBody.feed).toMatchObject({
+      url: 'https://private-origin.example/rss.xml',
+      enabled: 0,
+      poll_suspended_reason: 'auth_redirect',
+    });
+    expect(disableBody.health.status).toBe('disabled');
   });
 });
