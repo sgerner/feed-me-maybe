@@ -24,6 +24,7 @@ import {
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -146,6 +147,7 @@ const ALLOWED_WEBHOOK_EVENTS = new Set([
   'article.saved',
   'article.read',
   'article.thumbs_up',
+  'article.manual_save',
   'article.ingested',
 ]);
 
@@ -1664,45 +1666,33 @@ export function applyArticleState(
           : null;
   if (webhookEventType) {
     const webhookArticleIds = changes
-      .filter(
-        (change) =>
-          change.changed &&
-          ((input.action !== 'thumbs_up' && input.action !== 'boost') ||
-            change.after.thumbsUp),
-      )
+      .filter((change) => {
+        if (!change.changed) return false;
+        if (webhookEventType === 'article.read') {
+          return !change.before.read && change.after.read;
+        }
+        if (webhookEventType === 'article.saved') {
+          return !change.before.saved && change.after.saved;
+        }
+        return !change.before.thumbsUp && change.after.thumbsUp;
+      })
       .map((change) => change.articleId);
     if (
       webhookArticleIds.length > 0 &&
       hasEnabledWebhookForEvent(webhookEventType)
     ) {
-      const articlesById = new Map<string, Record<string, unknown>>();
-      for (
-        let offset = 0;
-        offset < webhookArticleIds.length;
-        offset += SELECT_IN_CHUNK_SIZE
-      ) {
-        const chunk = webhookArticleIds.slice(
-          offset,
-          offset + SELECT_IN_CHUNK_SIZE,
-        );
-        const rows = db
-          .prepare(
-            `SELECT * FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-          )
-          .all(...chunk) as Array<Record<string, unknown>>;
-        for (const row of rows) {
-          if (typeof row.id === 'string') {
-            articlesById.set(row.id, row);
-          }
-        }
-      }
+      const payloadsById = buildArticleWebhookPayloadsBatch(
+        webhookArticleIds,
+        db,
+      );
       for (const articleId of webhookArticleIds) {
-        const article = articlesById.get(articleId);
-        if (article) {
-          dispatchWebhookEvent({
+        const webhookPayload = payloadsById.get(articleId);
+        if (webhookPayload) {
+          void dispatchWebhookEvent({
             type: webhookEventType,
             timestamp: now,
-            payload: { article },
+            payload: webhookPayload,
+            idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
           });
         }
       }

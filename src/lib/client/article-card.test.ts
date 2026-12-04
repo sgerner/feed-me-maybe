@@ -2,13 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createOverflowMenuDismissalGuard,
   DEFAULT_OVERFLOW_MENU_GAP_PX,
+  getOverflowFallbackMenuHeight,
   getThumbnailKey,
   hasSelectedText,
+  isApplePlatform,
   isBrokenThumbnailElement,
   isCardControlTarget,
   isCardLinkTarget,
   MIN_OVERFLOW_MENU_MAX_HEIGHT_PX,
+  openUrlInBackgroundTab,
   resolveCardBodyClickAction,
+  resolveCardLinkClickAction,
   resolveOverflowMenuLayout,
   resolveOverflowMenuMaxHeight,
   resolveOverflowMenuPlacement,
@@ -189,36 +193,85 @@ describe('selection-aware and modified card body clicks', () => {
     ).toEqual({ action: 'ignore' });
   });
 
-  it('opens new tab with queue state on Cmd/Ctrl/Shift clicks and middle-button auxclick', () => {
+  it('opens new tab with queue or external-open tracking on Cmd/Ctrl/Shift clicks and middle-button auxclick', () => {
     expect(
       resolveCardBodyClickAction(
         { button: 0, metaKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'app' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
+
+    expect(
+      resolveCardBodyClickAction(
+        { button: 0, metaKey: true, type: 'click', target: makeTarget() },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 0, ctrlKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'tab' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: false });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 0, shiftKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'archive' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
+
+    expect(
+      resolveCardBodyClickAction(
+        { button: 0, shiftKey: true, type: 'click', target: makeTarget() },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 1, type: 'auxclick', target: makeTarget() },
         { articleOpenMode: 'app' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
 
-    // Right-click auxclick and Alt-only click are ignored.
+    expect(
+      resolveCardBodyClickAction(
+        { button: 1, type: 'auxclick', target: makeTarget() },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
+
+    // Right-click auxclick and Alt clicks (including Alt+Shift/Ctrl) are ignored.
     expect(
       resolveCardBodyClickAction({
         button: 2,
@@ -235,6 +288,154 @@ describe('selection-aware and modified card body clicks', () => {
         target: makeTarget(),
       }),
     ).toEqual({ action: 'ignore' });
+
+    expect(
+      resolveCardBodyClickAction(
+        {
+          button: 0,
+          altKey: true,
+          shiftKey: true,
+          type: 'click',
+          target: makeTarget(),
+        },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore' });
+  });
+
+  it('classifies a.article-card-link modified and middle clicks for external open tracking while ignoring right clicks, Alt clicks, selections, and swipe cooldowns', () => {
+    const linkTarget = makeTarget(['a.article-card-link']);
+
+    // Unmodified primary click and keyboard activation (detail === 0)
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 1, type: 'click', target: linkTarget },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'open-article' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 0, type: 'click', target: linkTarget },
+        {
+          articleOpenMode: 'tab',
+          selection: {
+            isCollapsed: false,
+            rangeCount: 1,
+            toString: () => 'elsewhere selected',
+          },
+        },
+      ),
+    ).toEqual({ action: 'open-article' });
+
+    // Modified primary clicks and middle auxclick in tab mode record external open
+    for (const event of [
+      { button: 0, metaKey: true, type: 'click' },
+      { button: 0, ctrlKey: true, type: 'click' },
+      { button: 0, shiftKey: true, type: 'click' },
+      { button: 1, type: 'auxclick' },
+    ]) {
+      expect(
+        resolveCardLinkClickAction(
+          { ...event, target: linkTarget },
+          { articleOpenMode: 'tab' },
+        ),
+      ).toEqual({
+        action: 'allow-new-tab',
+        writeQueue: false,
+        recordExternalOpen: true,
+      });
+
+      expect(
+        resolveCardLinkClickAction(
+          { ...event, target: linkTarget },
+          { articleOpenMode: 'app' },
+        ),
+      ).toEqual({
+        action: 'allow-new-tab',
+        writeQueue: true,
+        recordExternalOpen: false,
+      });
+    }
+
+    // Right clicks and Alt clicks keep native browser behavior without recording open
+    expect(
+      resolveCardLinkClickAction(
+        { button: 2, type: 'auxclick', target: linkTarget },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 2, type: 'click', target: linkTarget },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, altKey: true, type: 'click', target: linkTarget },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 1, altKey: true, type: 'auxclick', target: linkTarget },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore' });
+
+    // Active pointer text selection and post-swipe cooldown prevent navigation and skip open recording
+    const activeSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'selected headline',
+    };
+    expect(
+      resolveCardLinkClickAction(
+        {
+          button: 0,
+          detail: 1,
+          metaKey: true,
+          type: 'click',
+          target: linkTarget,
+        },
+        { selection: activeSelection, articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'prevent-default' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 1, type: 'auxclick', target: linkTarget },
+        { selection: activeSelection, articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'prevent-default' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, ctrlKey: true, type: 'click', target: linkTarget },
+        {
+          now: 1150,
+          lastSwipeTime: 1000,
+          swipeCooldownMs: 300,
+          articleOpenMode: 'tab',
+        },
+      ),
+    ).toEqual({ action: 'prevent-default' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 1, type: 'auxclick', target: linkTarget },
+        {
+          now: 1150,
+          lastSwipeTime: 1000,
+          swipeCooldownMs: 300,
+          articleOpenMode: 'tab',
+        },
+      ),
+    ).toEqual({ action: 'prevent-default' });
   });
 
   it('prevents mousedown autoscroll only on middle-click outside card link', () => {
@@ -650,6 +851,235 @@ describe('resolveOverflowMenuPlacement and resolveOverflowMenuLayout', () => {
         'down',
       ),
     ).toBe(MIN_OVERFLOW_MENU_MAX_HEIGHT_PX);
+  });
+
+  it('accounts for the Open in reader menu item in fallbackMenuHeight and resolveOverflowMenuLayout', () => {
+    expect(
+      getOverflowFallbackMenuHeight({
+        savedOnly: false,
+        isDesktop: true,
+        includeReaderLink: false,
+      }),
+    ).toBe(106);
+    expect(
+      getOverflowFallbackMenuHeight({
+        savedOnly: false,
+        isDesktop: true,
+        includeReaderLink: true,
+      }),
+    ).toBe(154);
+    expect(
+      getOverflowFallbackMenuHeight({
+        savedOnly: false,
+        isDesktop: false,
+        includeReaderLink: false,
+      }),
+    ).toBe(154);
+    expect(
+      getOverflowFallbackMenuHeight({
+        savedOnly: false,
+        isDesktop: false,
+        includeReaderLink: true,
+      }),
+    ).toBe(202);
+    expect(
+      getOverflowFallbackMenuHeight({
+        savedOnly: true,
+        isDesktop: false,
+        includeReaderLink: true,
+      }),
+    ).toBe(154);
+
+    // Top clearance is 190 - 56 = 134px: fits 106px + 8px gap ('up'), but flips to 'down'
+    // when includeReaderLink raises desktop fallbackMenuHeight to 154px + 8px = 162px.
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 190,
+        triggerBottom: 234,
+        menuHeight: getOverflowFallbackMenuHeight({
+          isDesktop: true,
+          includeReaderLink: false,
+        }),
+        containerTop: 56,
+        containerBottom: 800,
+        viewportHeight: 800,
+      }),
+    ).toBe('up');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 190,
+        triggerBottom: 234,
+        menuHeight: getOverflowFallbackMenuHeight({
+          isDesktop: true,
+          includeReaderLink: true,
+        }),
+        containerTop: 56,
+        containerBottom: 800,
+        viewportHeight: 800,
+      }),
+    ).toBe('down');
+
+    // Combined landscape layout + 4-item mobile tab-mode menu (202px):
+    // chooses the larger <main> side and bounds maxHeight inside <main> so items scroll cleanly without clipping.
+    const tabMobileLandscape = resolveOverflowMenuLayout({
+      triggerTop: 140,
+      triggerBottom: 184,
+      menuHeight: getOverflowFallbackMenuHeight({
+        savedOnly: false,
+        isDesktop: false,
+        includeReaderLink: true,
+      }),
+      containerTop: 0,
+      containerBottom: 375,
+      viewportHeight: 375,
+      mobileNavHeight: 64,
+    });
+    expect(tabMobileLandscape).toEqual({
+      placement: 'down',
+      maxHeight: 183,
+    });
+  });
+});
+
+describe('openUrlInBackgroundTab', () => {
+  it('dispatches Ctrl+click on non-Apple platforms and Cmd+click on Apple platforms while cleaning up the temporary anchor', () => {
+    expect(isApplePlatform('MacIntel')).toBe(true);
+    expect(isApplePlatform('iPhone')).toBe(true);
+    expect(isApplePlatform('Linux x86_64')).toBe(false);
+
+    const capturedInits: MouseEventInit[] = [];
+    const appendChild = vi.fn();
+    const remove = vi.fn();
+    let createdAnchor: {
+      href: string;
+      target: string;
+      rel: string;
+      style: { display?: string };
+      dispatchEvent: (_event: MouseEvent) => boolean;
+      remove: () => void;
+    } | null = null;
+
+    const doc = {
+      body: { appendChild },
+      createElement: vi.fn(() => {
+        createdAnchor = {
+          href: '',
+          target: '',
+          rel: '',
+          style: {},
+          dispatchEvent: vi.fn(() => true),
+          remove,
+        };
+        return createdAnchor;
+      }),
+    };
+    const winOpen = vi.fn();
+
+    const linuxResult = openUrlInBackgroundTab('https://example.com/story', {
+      doc,
+      win: { open: winOpen, navigator: { platform: 'Linux x86_64' } },
+      createClickEvent: (init) => {
+        capturedInits.push(init);
+        return init as unknown as MouseEvent;
+      },
+    });
+
+    expect(linuxResult).toBe('synthetic-click');
+    expect(createdAnchor).toMatchObject({
+      href: 'https://example.com/story',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      style: { display: 'none' },
+    });
+    expect(appendChild).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(capturedInits[0]).toMatchObject({
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(winOpen).not.toHaveBeenCalled();
+
+    const macResult = openUrlInBackgroundTab('https://example.com/mac-story', {
+      doc,
+      win: { open: winOpen, navigator: { platform: 'MacIntel' } },
+      createClickEvent: (init) => {
+        capturedInits.push(init);
+        return init as unknown as MouseEvent;
+      },
+    });
+
+    expect(macResult).toBe('synthetic-click');
+    expect(capturedInits[1]).toMatchObject({
+      ctrlKey: false,
+      metaKey: true,
+    });
+    expect(winOpen).not.toHaveBeenCalled();
+  });
+
+  it('falls back to window.open when synthetic click is cancelled or throws and ignores blank URLs', () => {
+    const removeOnCancel = vi.fn();
+    const winOpen = vi.fn();
+
+    // Cancelled dispatchEvent -> window.open fallback
+    const cancelledResult = openUrlInBackgroundTab(
+      'https://example.com/cancelled',
+      {
+        doc: {
+          body: { appendChild: vi.fn() },
+          createElement: () => ({
+            href: '',
+            target: '',
+            rel: '',
+            dispatchEvent: () => false,
+            remove: removeOnCancel,
+          }),
+        },
+        win: { open: winOpen },
+        createClickEvent: (init) => init as unknown as MouseEvent,
+      },
+    );
+    expect(cancelledResult).toBe('window-open');
+    expect(removeOnCancel).toHaveBeenCalledOnce();
+    expect(winOpen).toHaveBeenCalledWith(
+      'https://example.com/cancelled',
+      '_blank',
+      'noopener,noreferrer',
+    );
+
+    // Throwing dispatchEvent -> window.open fallback
+    winOpen.mockClear();
+    const removeOnThrow = vi.fn();
+    const thrownResult = openUrlInBackgroundTab('https://example.com/throws', {
+      doc: {
+        body: { appendChild: vi.fn() },
+        createElement: () => ({
+          href: '',
+          target: '',
+          rel: '',
+          dispatchEvent: () => {
+            throw new Error('Blocked synthetic click');
+          },
+          remove: removeOnThrow,
+        }),
+      },
+      win: { open: winOpen },
+      createClickEvent: (init) => init as unknown as MouseEvent,
+    });
+    expect(thrownResult).toBe('window-open');
+    expect(removeOnThrow).toHaveBeenCalledOnce();
+    expect(winOpen).toHaveBeenCalledWith(
+      'https://example.com/throws',
+      '_blank',
+      'noopener,noreferrer',
+    );
+
+    expect(openUrlInBackgroundTab('   ', { win: { open: winOpen } })).toBe(
+      'ignored',
+    );
   });
 });
 
