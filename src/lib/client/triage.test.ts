@@ -25,6 +25,13 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  applyTriageActionToArticle,
+  deriveInitialReaderHideReason,
+  getCardTriageActions,
+  isOpenHiddenReaderState,
+  canRestoreReaderArticle,
+  resolveReaderInteraction,
+  resolveReaderToggleRead,
   executeArticleTriage,
   sendArticleToExternalService,
   shareArticleLink,
@@ -284,5 +291,93 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+  it('keeps Hide and thumbs_up for open-hidden reader stories while switching to Restore on explicit Hide', () => {
+    const initialReason = deriveInitialReaderHideReason({
+      hidden: true,
+      thumbs_down: false,
+      hide_reason: 'hide_on_open',
+    });
+    expect(initialReason).toBe('hide_on_open');
+
+    const openHiddenState = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: initialReason,
+      read: true,
+    };
+
+    expect(isOpenHiddenReaderState(openHiddenState)).toBe(true);
+    expect(canRestoreReaderArticle(openHiddenState)).toBe(false);
+
+    // Pressing Like on an open-hidden story sends thumbs_up (not boost) and keeps hidden = true
+    const liked = resolveReaderInteraction(openHiddenState, 'thumbs_up');
+    expect(liked).toEqual({
+      action: 'thumbs_up',
+      optimistic: {
+        ...openHiddenState,
+        liked: true,
+        disliked: false,
+      },
+      queueDismissal: 'unchanged',
+    });
+
+    // Pressing Hide on an open-hidden story sends hide and switches to manual_hide (Restore)
+    const explicitlyHidden = resolveReaderInteraction(openHiddenState, 'hide');
+    expect(explicitlyHidden).toEqual({
+      action: 'hide',
+      optimistic: {
+        ...openHiddenState,
+        hidden: true,
+        explicitlyHidden: true,
+        hideReason: 'manual_hide',
+      },
+      queueDismissal: 'dismiss',
+    });
+    expect(canRestoreReaderArticle(explicitlyHidden.optimistic)).toBe(true);
+
+    // Marking an open-hidden story unread clears read and hidden
+    const unreadOpen = resolveReaderToggleRead(openHiddenState);
+    expect(unreadOpen).toEqual({
+      action: 'unread',
+      optimistic: {
+        ...openHiddenState,
+        read: false,
+        hidden: false,
+        hideReason: null,
+      },
+    });
+
+    // On /history (historyOnly), pure hide_on_open cards offer Hide (not Restore),
+    // while explicit is:hidden search cards continue offering Restore.
+    const openHiddenCard = {
+      read: true,
+      read_at: 12345,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+    expect(
+      getCardTriageActions(openHiddenCard, { historyOnly: true }),
+    ).toMatchObject({
+      canHide: true,
+      canRestore: false,
+      canDislike: true,
+    });
+    expect(getCardTriageActions(openHiddenCard)).toMatchObject({
+      canHide: false,
+      canRestore: true,
+      canDislike: true,
+    });
+    expect(applyTriageActionToArticle(openHiddenCard, 'unread')).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: false,
+      hide_on_open: false,
+    });
   });
 });

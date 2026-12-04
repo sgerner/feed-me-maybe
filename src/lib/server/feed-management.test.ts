@@ -436,6 +436,73 @@ describe('feed management', () => {
     }
   });
 
+  it('reports suspended health state and excludes suspended feeds from dispatchAllFeedsRefresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedHealth, dispatchAllFeedsRefresh } =
+      await import('./feed-management');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const { vi } = await import('vitest');
+    const db = getDb();
+    const now = Date.now();
+
+    const ingestedFeedIds: string[] = [];
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        ingestedFeedIds.push(feedId);
+        return { success: true, articlesFound: 0, articlesNew: 0 };
+      });
+
+    try {
+      db.prepare("DELETE FROM jobs WHERE type = 'feed_fetch'").run();
+      db.prepare(
+        `INSERT OR REPLACE INTO feeds (
+          id, url, enabled, poll_interval_mins, error_count,
+          poll_suspended_reason, last_http_status, last_fetch_status, last_fetch_at,
+          last_error, created_at, updated_at
+        ) VALUES
+          ('mgmt-active', 'https://mgmt-active.example/rss', 1, 15, 0, NULL, 200, 'success', ?, '', ?, ?),
+          ('mgmt-susp-410', 'https://mgmt-410.example/rss', 1, 15, 1, 'gone_410', 410, 'error', ?, 'HTTP 410', ?, ?),
+          ('mgmt-susp-err', 'https://mgmt-err.example/rss', 1, 15, 10, 'error_limit', 502, 'error', ?, 'HTTP 502', ?, ?)`,
+      ).run(
+        now - 120 * 60_000,
+        now,
+        now,
+        now - 120 * 60_000,
+        now,
+        now,
+        now - 120 * 60_000,
+        now,
+        now,
+      );
+
+      const suspHealth = getFeedHealth('mgmt-susp-410', now);
+      expect(suspHealth).toMatchObject({
+        status: 'suspended',
+        stale: false,
+        nextDueAt: null,
+        pollSuspendedReason: 'gone_410',
+        lastHttpStatus: 410,
+      });
+
+      const dispatched = dispatchAllFeedsRefresh({ force: true });
+      const dispatchedFeedIds = dispatched.jobs.map(
+        (j) => (j.payload as { feedId: string }).feedId,
+      );
+      expect(dispatchedFeedIds).toContain('mgmt-active');
+      expect(dispatchedFeedIds).not.toContain('mgmt-susp-410');
+      expect(dispatchedFeedIds).not.toContain('mgmt-susp-err');
+
+      await vi.waitFor(() => {
+        expect(ingestedFeedIds).toContain('mgmt-active');
+      });
+      expect(ingestedFeedIds).not.toContain('mgmt-susp-410');
+      expect(ingestedFeedIds).not.toContain('mgmt-susp-err');
+    } finally {
+      ingestSpy.mockRestore();
+    }
+  });
+
   it('returns an empty object from parseRedditSourceMetadata for JSON "null" and non-string originalUrl values', async () => {
     const { parseRedditSourceMetadata } = await import('./feed-management');
 

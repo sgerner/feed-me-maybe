@@ -522,14 +522,32 @@ function mergeArticleWithPrevious(
     extra && 'syncedServerStateAt' in extra
       ? extra.syncedServerStateAt
       : previousSyncedAt;
+  const nextContent = preserveArticleContent(
+    incoming.content,
+    previous?.content,
+    incoming.body_origin,
+    previous?.body_origin,
+  );
+  const usedIncomingContent =
+    typeof incoming.content === 'string' &&
+    incoming.content.length > 0 &&
+    nextContent === incoming.content;
+  const hasNonEmptyContent =
+    typeof nextContent === 'string' && nextContent.length > 0;
+  let nextBodyOrigin = incoming.body_origin ?? previous?.body_origin;
+  if (
+    !usedIncomingContent &&
+    previous?.content &&
+    nextContent === previous.content
+  ) {
+    nextBodyOrigin = previous.body_origin ?? incoming.body_origin;
+  } else if (!hasNonEmptyContent && nextBodyOrigin === 'crawled') {
+    nextBodyOrigin = previous?.body_origin ?? null;
+  }
   return {
     ...withExtra,
-    content: preserveArticleContent(
-      incoming.content,
-      previous?.content,
-      incoming.body_origin,
-      previous?.body_origin,
-    ),
+    content: nextContent,
+    ...(nextBodyOrigin !== undefined ? { body_origin: nextBodyOrigin } : {}),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
@@ -622,6 +640,7 @@ function hasCachedArticleChanged(
     Boolean(previous.history_cached) !== Boolean(next.history_cached) ||
     Boolean(previous.rejected) !== Boolean(next.rejected) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
+    (previous.boosted ?? null) !== (next.boosted ?? null) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
@@ -676,6 +695,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(rest as T),
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
+      : {}),
+    ...(article.boosted !== undefined && article.boosted !== null
+      ? { boosted: Boolean(article.boosted) }
       : {}),
     ...(article.hide_on_open !== undefined && article.hide_on_open !== null
       ? { hide_on_open: Boolean(article.hide_on_open) }
@@ -2876,6 +2898,17 @@ export async function cacheOfflineSnapshot(
             timestamp,
           ),
         );
+        continue;
+      }
+      if (
+        previous.read === true &&
+        previous.saved !== true &&
+        previous.cleared_at == null &&
+        previous.feed_enabled !== false &&
+        !isCachedRecoveryCandidate(previous) &&
+        previous.body_origin === 'crawled'
+      ) {
+        reconciled.set(previous.key, previous);
       }
     }
 
@@ -3808,23 +3841,140 @@ export async function refreshOfflineArticleBodies(
   );
   if (!scopeAfterFetch || generation !== clearGeneration) return false;
 
+  const unreadArticles = snapshot.articles.filter(isOfflineArticle);
+  const savedArticles = snapshot.savedArticles.filter(isOfflineArticle);
+  const recoveryArticles = Array.isArray(snapshot.recoveryArticles)
+    ? snapshot.recoveryArticles.filter(isOfflineArticle)
+    : undefined;
+
+  const snapshotIds = new Set<string>();
+  const reconcileIds: string[] = [];
+  const reconcileSeen = new Set<string>();
+  const pushReconcileId = (id: string) => {
+    if (!id || reconcileSeen.has(id) || reconcileIds.length >= 50) return;
+    reconcileSeen.add(id);
+    reconcileIds.push(id);
+  };
+
+  for (const list of [unreadArticles, savedArticles, recoveryArticles ?? []]) {
+    for (const item of list) {
+      snapshotIds.add(item.id);
+      if (item.body_origin === 'crawled' && !item.content) {
+        pushReconcileId(item.id);
+      }
+    }
+  }
+
+  const existingScoped = await getScopedArticles(normalizedScope);
+  const missingReadCandidates = existingScoped
+    .filter(
+      (item) =>
+        !snapshotIds.has(item.id) &&
+        item.read === true &&
+        item.saved !== true &&
+        item.cleared_at == null &&
+        item.feed_enabled !== false &&
+        !isCachedRecoveryCandidate(item) &&
+        item.body_origin !== 'crawled',
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const item of missingReadCandidates) {
+    pushReconcileId(item.id);
+  }
+
+  const reconciledReadArticles: OfflineArticle[] = [];
+  if (reconcileIds.length > 0) {
+    try {
+      const postRes = await fetchImpl('/api/offline/articles', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
+        },
+        body: JSON.stringify({ ids: reconcileIds }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (postRes.ok) {
+        const postPayload: unknown = await postRes.json();
+        if (
+          postPayload &&
+          typeof postPayload === 'object' &&
+          !Array.isArray(postPayload) &&
+          !('savedArticles' in postPayload) &&
+          Array.isArray((postPayload as { articles?: unknown }).articles)
+        ) {
+          const byId = new Map<string, OfflineArticle>();
+          for (const entry of (postPayload as { articles: unknown[] })
+            .articles) {
+            if (isOfflineArticle(entry) && reconcileSeen.has(entry.id)) {
+              byId.set(entry.id, entry);
+            }
+          }
+          const backfillList = (list: OfflineArticle[]) =>
+            list.map((item) => {
+              const found = byId.get(item.id);
+              if (found && typeof found.content === 'string' && found.content) {
+                return {
+                  ...item,
+                  content: found.content,
+                  body_origin: found.body_origin ?? item.body_origin,
+                  ...(found.image_url && !item.image_url
+                    ? { image_url: found.image_url }
+                    : {}),
+                };
+              }
+              return item;
+            });
+          unreadArticles.splice(
+            0,
+            unreadArticles.length,
+            ...backfillList(unreadArticles),
+          );
+          savedArticles.splice(
+            0,
+            savedArticles.length,
+            ...backfillList(savedArticles),
+          );
+          if (recoveryArticles) {
+            recoveryArticles.splice(
+              0,
+              recoveryArticles.length,
+              ...backfillList(recoveryArticles),
+            );
+          }
+          for (const item of missingReadCandidates) {
+            const found = byId.get(item.id);
+            if (
+              found &&
+              found.cleared_at == null &&
+              found.feed_enabled !== false &&
+              found.feed_enabled !== 0
+            ) {
+              reconciledReadArticles.push(found);
+            }
+          }
+        }
+      }
+    } catch {
+      // Targeted POST reconciliation is best-effort; keep bulk GET snapshot.
+    }
+  }
+
+  if (generation !== clearGeneration) return false;
   await cacheOfflineSnapshot(
     normalizedScope,
     {
-      articles: snapshot.articles.filter(isOfflineArticle),
-      savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+      articles: [...unreadArticles, ...reconciledReadArticles],
+      savedArticles,
       historyArticles: Array.isArray(snapshot.historyArticles)
         ? snapshot.historyArticles.filter(isOfflineArticle)
         : [],
       digests: Array.isArray(snapshot.digests)
         ? snapshot.digests.filter(isOfflineDigest)
         : [],
-      ...(Array.isArray(snapshot.recoveryArticles)
-        ? {
-            recoveryArticles:
-              snapshot.recoveryArticles.filter(isOfflineArticle),
-          }
-        : {}),
+      ...(recoveryArticles ? { recoveryArticles } : {}),
       snapshotAt:
         typeof snapshot.snapshotAt === 'number' &&
         Number.isFinite(snapshot.snapshotAt)

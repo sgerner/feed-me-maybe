@@ -502,6 +502,127 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     },
   );
 
+  it('validates remove_selector and persists fetch_full_text, css_selector, and remove_selector on POST /api/feeds while queueing initial crawls', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET } = await import('./+server');
+    const db = getDb();
+
+    // Invalid remove_selector fails with 400 before fetching or creating feed
+    const badRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://clean-sub.example/rss.xml',
+          fetch_full_text: true,
+          remove_selector: 'div[unclosed',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toMatchObject({ field: 'remove_selector' });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://clean-sub.example/rss.xml',
+      title: 'Clean Subscription',
+      format: 'rss',
+      items: [
+        {
+          guid: 'item-1',
+          url: 'https://clean-sub.example/post-1',
+          title: 'Initial Story 1',
+          summary: 'Teaser 1',
+          categories: [],
+        },
+      ],
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://clean-sub.example/rss.xml',
+          fetch_full_text: true,
+          css_selector: '  article .post-content  ',
+          remove_selector: '  .ad-banner ,  .newsletter-box  ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: {
+        id: string;
+        fetch_full_text: number;
+        css_selector: string;
+        remove_selector: string;
+      };
+    };
+    expect(created.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .post-content',
+      remove_selector: '.ad-banner , .newsletter-box',
+    });
+
+    const crawlJobs = db
+      .prepare(
+        "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .all(created.feed.id);
+    expect(crawlJobs).toEqual([{ status: 'queued' }]);
+
+    const listRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof GET>[0]);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      feeds: Array<{ id: string; remove_selector: string }>;
+    };
+    expect(
+      listBody.feeds.find((f) => f.id === created.feed.id)?.remove_selector,
+    ).toBe('.ad-banner , .newsletter-box');
+
+    // Multi-stream subscription also persists extraction options across all selected streams
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://multi-clean.example/one.xml',
+      title: 'Multi Stream One',
+      format: 'rss',
+      items: [],
+    });
+    const multiRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          urls: ['https://multi-clean.example/one.xml'],
+          fetch_full_text: true,
+          css_selector: 'main article',
+          remove_selector: '.promo-rail',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(multiRes.status).toBe(201);
+    const multiCreated = (await multiRes.json()) as {
+      feeds: Array<{
+        fetch_full_text: number;
+        css_selector: string;
+        remove_selector: string;
+      }>;
+    };
+    expect(multiCreated.feeds[0]).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'main article',
+      remove_selector: '.promo-rail',
+    });
+  });
+
   it('persists fetch_full_text and normalized css_selector on POST /api/feeds and validates invalid selectors', async () => {
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -854,5 +975,84 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       vi.unstubAllGlobals();
       dnsSpy.mockRestore();
     }
+  });
+  it('returns HTTP 409 with zero duplicate articles when subscribing to a 301/308 alias of an existing feed, and records redirected_from_url on uncontested permanent redirects', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    // First: subscribe via 301 alias -> uncontested canonical URL
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-blog.example/feed.xml',
+      title: 'Canonical Blog',
+      format: 'rss',
+      items: [
+        {
+          guid: 'post-1',
+          url: 'https://canonical-blog.example/post-1',
+          title: 'Canonical Story',
+          categories: [],
+        },
+      ],
+    });
+
+    const firstRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://old-alias.example/rss' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(firstRes.status).toBe(201);
+    const firstBody = (await firstRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+        last_http_status: number | null;
+      };
+    };
+    expect(firstBody.feed).toMatchObject({
+      url: 'https://canonical-blog.example/feed.xml',
+      redirected_from_url: 'https://old-alias.example/rss',
+      last_http_status: 200,
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
+
+    // Second: subscribe via another 308 alias or website URL that discovers the same canonical URL -> HTTP 409
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://CANONICAL-BLOG.example:443/feed.xml#frag',
+      title: 'Canonical Blog',
+      format: 'rss',
+      items: [
+        {
+          guid: 'post-1',
+          url: 'https://canonical-blog.example/post-1',
+          title: 'Canonical Story',
+          categories: [],
+        },
+      ],
+    });
+
+    const dupRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://another-alias.example/feed' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(dupRes.status).toBe(409);
+    const dupBody = (await dupRes.json()) as { error: string; feedId: string };
+    expect(dupBody.feedId).toBe(firstBody.feed.id);
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
   });
 });

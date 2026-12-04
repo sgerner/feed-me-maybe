@@ -1944,7 +1944,11 @@ describe('article state foundation', () => {
     expect(executedSql.length).toBeLessThan(80);
     expect(
       (
-        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+        db
+          .prepare(
+            'SELECT COUNT(*) AS c FROM ranking_refresh_queue WHERE article_id IN (SELECT value FROM json_each(?))',
+          )
+          .get(JSON.stringify(readIds)) as {
           c: number;
         }
       ).c,
@@ -3502,6 +3506,7 @@ describe('article state foundation', () => {
 
     for (const type of offlineActions) {
       const id = `auto-hide-${type}`;
+      const wasHidden = getArticleState(id)?.hidden;
       const res = await replayOffline(id, type, autoQueuedAt, `auto-${type}`);
       expect(res.status).toBe(200);
       const body = (await res.json()) as { operationId: string };
@@ -3511,7 +3516,7 @@ describe('article state foundation', () => {
         expect(hasExplicitHide(id)).toBe(true);
         const undone = undoArticleState({ operationId: body.operationId });
         expect(undone.restoredArticleIds).toEqual([id]);
-        expect(getArticleState(id)?.hidden).toBe(true);
+        expect(getArticleState(id)?.hidden).toBe(wasHidden);
         expect(hasExplicitHide(id)).toBe(false);
       }
     }
@@ -3704,4 +3709,160 @@ describe('article state foundation', () => {
       expect(res.status).toBe(409);
     }
   }, 15_000);
+  it('retracts preference_model rows on restore, unhide, unreject, and boost without synthesizing negative deltas on undo, and unhides siblings when rejections are undone', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    for (const action of ['restore', 'unhide', 'unreject', 'boost'] as const) {
+      const id = `auto-retract-${action}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, author, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Auto Retract ${action}`,
+        `Author ${action}`,
+        now - 1000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `i-${id}`,
+        id,
+        'hide',
+        now - 1000,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+
+      const op = applyArticleState({
+        articleIds: [id],
+        action,
+      });
+      expect(getArticleState(id)?.hidden).toBe(false);
+
+      const retractedRow = db
+        .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+        .get(`i-${id}`) as { metadata: string };
+      const retractedMeta = JSON.parse(retractedRow.metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(retractedMeta.auto).toBe(true);
+      expect(retractedMeta.reason).toBe('preference_model');
+      expect(retractedMeta.undone_at).toEqual(expect.any(Number));
+
+      // Undoing restore/unhide/unreject/boost restores the auto-hide without synthesizing negative preference deltas
+      const undone = undoArticleState({ operationId: op.operationId });
+      expect(undone.restoredArticleIds).toEqual([id]);
+      expect(getArticleState(id)?.hidden).toBe(true);
+
+      const afterUndoRow = db
+        .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+        .get(`i-${id}`) as { metadata: string };
+      const afterUndoMeta = JSON.parse(afterUndoRow.metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(afterUndoMeta).toEqual({
+        auto: true,
+        reason: 'preference_model',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative' AND label = ?",
+          )
+          .get(`author:author_${action}`),
+      ).toEqual({ count: 0 });
+    }
+
+    // Rejecting 3 matching articles auto-hides unread sibling; undoing 3rd rejection unhides sibling and updates heuristic_score
+    for (const id of ['undo-rej-1', 'undo-rej-2', 'undo-rej-3', 'undo-sib']) {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 'Obituary notice.', '["Obituaries"]', 50, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Obituary: Undo Sibling ${id}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    const firstReject = applyArticleState({
+      articleIds: ['undo-rej-1'],
+      action: 'reject',
+    });
+    const secondReject = applyArticleState({
+      articleIds: ['undo-rej-2'],
+      action: 'reject',
+    });
+    const thirdReject = applyArticleState({
+      articleIds: ['undo-rej-3'],
+      action: 'reject',
+    });
+
+    const hiddenSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(hiddenSibling.hidden).toBe(1);
+    expect(hiddenSibling.heuristic_score).toBe(25);
+
+    // Add a 4th rejection, then undo it so sibling remains auto-hidden but refreshes its heuristic_score
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES ('undo-rej-4', 'feed-state', 'https://example.com/undo-rej-4', 'Obituary: Undo Sibling 4', 'Obituary notice.', '["Obituaries"]', 50, ?, ?, ?)`,
+    ).run(now, now, now);
+    const fourthReject = applyArticleState({
+      articleIds: ['undo-rej-4'],
+      action: 'reject',
+    });
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 99 WHERE id = 'undo-sib'",
+    ).run();
+    undoArticleState({ operationId: fourthReject.operationId });
+    const stillHiddenSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(stillHiddenSibling.hidden).toBe(1);
+    expect(stillHiddenSibling.heuristic_score).toBe(25);
+
+    // Undoing 3rd rejection drops evidence below 2.5 -> unhides sibling, refreshes score, and queues refresh
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 99 WHERE id = 'undo-sib'",
+    ).run();
+    undoArticleState({ operationId: thirdReject.operationId });
+    const recoveredSibling = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('undo-sib') as { hidden: number; heuristic_score: number };
+    expect(recoveredSibling.hidden).toBe(0);
+    expect(recoveredSibling.heuristic_score).toBe(25);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'undo-sib'",
+        )
+        .get(),
+    ).toEqual({ article_id: 'undo-sib' });
+
+    undoArticleState({ operationId: secondReject.operationId });
+    undoArticleState({ operationId: firstReject.operationId });
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('undo-sib'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
+  });
 });

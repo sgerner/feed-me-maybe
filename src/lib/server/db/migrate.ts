@@ -15,6 +15,8 @@ import { sanitizeHtml } from '#lib/utils/format.ts';
 
 type Database = ReturnType<typeof getDb>;
 
+const initializedConnections = new WeakSet<Database>();
+
 type Migration = {
   version: number;
   name: string;
@@ -1401,6 +1403,77 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 20,
+    name: 'separate_bounded_strength_and_raw_mass',
+    apply: (db) => {
+      ensureColumn(db, 'user_preference_memory', 'raw_mass', 'REAL');
+      db.prepare(
+        `UPDATE user_preference_memory
+         SET raw_mass = MAX(0, COALESCE(raw_mass, 0), COALESCE(strength, 0)),
+             strength = MAX(0, MIN(1, COALESCE(strength, 0)))`,
+      ).run();
+
+      const hasArchive = Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_preference_memory_archive'",
+          )
+          .get(),
+      );
+      if (hasArchive) {
+        ensureColumn(db, 'user_preference_memory_archive', 'raw_mass', 'REAL');
+        db.prepare(
+          `UPDATE user_preference_memory_archive
+           SET raw_mass = MAX(0, COALESCE(raw_mass, 0), COALESCE(strength, 0)),
+               strength = MAX(0, MIN(1, COALESCE(strength, 0)))`,
+        ).run();
+      }
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_rebuild_pending', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                         updated_at = excluded.updated_at`,
+      ).run(Date.now());
+    },
+  },
+  {
+    version: 21,
+    name: 'articles_boosted_state',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
+      db.prepare(
+        `UPDATE articles
+         SET boosted = 1
+         WHERE COALESCE(thumbs_up, 0) = 1
+           AND COALESCE(thumbs_down, 0) = 0
+           AND COALESCE(rejected, 0) = 0
+           AND EXISTS (
+             SELECT 1 FROM user_interactions ui
+             WHERE ui.article_id = articles.id
+               AND ui.interaction_type = 'boost'
+               AND json_extract(
+                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                 '$.undone_at'
+               ) IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM user_interactions later
+                 WHERE later.article_id = articles.id
+                   AND later.interaction_type IN ('unthumbs_up', 'thumbs_down', 'reject')
+                   AND json_extract(
+                     CASE WHEN json_valid(later.metadata) THEN later.metadata ELSE '{}' END,
+                     '$.undone_at'
+                   ) IS NULL
+                   AND (
+                     later.timestamp > ui.timestamp
+                     OR (later.timestamp = ui.timestamp AND later.rowid > ui.rowid)
+                   )
+               )
+           )`,
+      ).run();
+    },
+  },
+  {
     version: 23,
     name: 'ai_cache_lookup_and_status_indexes',
     apply: (db) => {
@@ -1500,6 +1573,22 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 162,
+    name: 'feed_remove_selector_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
+    },
+  },
+  {
+    version: 222,
+    name: 'feed_redirect_and_poll_suspension_lifecycle',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
+      ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
+      ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -1553,6 +1642,10 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
+  ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
+  ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
 
   db.prepare(
     "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
@@ -1785,6 +1878,7 @@ export function initializeDatabase(): void {
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
 
+  initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);
 }
 
@@ -1809,4 +1903,10 @@ export function runPendingRankingRepair(rebuild: () => number): number {
     `[db] Rebuilt heuristic and combined scores for ${repaired} articles.`,
   );
   return repaired;
+}
+
+export function ensureDatabaseInitialized(): void {
+  const db = getDb();
+  if (initializedConnections.has(db)) return;
+  initializeDatabase();
 }
