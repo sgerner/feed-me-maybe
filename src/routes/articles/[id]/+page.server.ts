@@ -39,6 +39,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
+import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 import { stripHtmlToText } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -551,15 +552,3 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     crawlStatus,
   };
 };
-
-function safeFeedSiteUrl(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  try {
-    const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
-    if (parsed.username || parsed.password) return '';
-    return parsed.href;
-  } catch {
-    return '';
-  }
-}
