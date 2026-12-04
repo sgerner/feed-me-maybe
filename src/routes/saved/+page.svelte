@@ -194,7 +194,8 @@
       activePage === 1 && !activeInitialHasMore && activeTotalPages <= 1;
     if (isFullSinglePage) return;
 
-    const scope = String(page.data.userId || 'admin');
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
     const batch = articles
       .filter((item) => !item.local_only)
       .slice(0, DEFAULT_OFFLINE_LIMITS.savedArticles);
@@ -214,7 +215,8 @@
     ) {
       return;
     }
-    const scope = String(page.data.userId || 'admin');
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
     const serverArticles = liveServerSnapshot;
     const snapshotAt = savedSnapshotAt;
     const serverStateAt = activeServerStateAt;
