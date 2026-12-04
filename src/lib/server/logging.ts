@@ -108,6 +108,11 @@ export function pruneOperationalHistory(now: number): void {
          )`,
     ).run(cutoff);
     db.prepare(
+      `DELETE FROM webhook_deliveries
+       WHERE status IN ('delivered', 'failed')
+         AND COALESCE(completed_at, updated_at, created_at) < ?`,
+    ).run(cutoff);
+    db.prepare(
       `UPDATE articles
        SET body_origin = CASE
          WHEN body_origin = 'extracted' THEN 'crawled'
@@ -210,7 +215,7 @@ export function pruneOperationalHistory(now: number): void {
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'ai_process')
+           type IN ('feed_fetch', 'ai_process', 'webhook_deliver')
            OR (
              type = 'article_crawl'
              AND (

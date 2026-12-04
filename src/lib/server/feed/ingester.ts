@@ -27,6 +27,10 @@ import {
 } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import {
+  buildArticleWebhookPayloadsBatch,
+  type ArticleWebhookPayload,
+} from '#lib/server/webhook-payload.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -290,9 +294,9 @@ function legacyArticleId(url: string, title: string, guid?: string): string {
 
 const ARTICLE_INSERT_CHUNK_SIZE = 50;
 const ARTICLE_SELECT_CHUNK_SIZE = 400;
-const WEBHOOK_SELECT_CHUNK_SIZE = 500;
 const ALLOWED_WEBHOOK_EVENTS = new Set([
   'article.saved',
+  'article.manual_save',
   'article.read',
   'article.thumbs_up',
   'article.ingested',
@@ -1127,7 +1131,10 @@ export function commitFetchedFeedResult(options: {
   );
 
   const newArticleIds: string[] = [];
-  const webhookArticles: Record<string, unknown>[] = [];
+  const webhookDispatches: Array<{
+    articleId: string;
+    payload: ArticleWebhookPayload;
+  }> = [];
   const aiQueuedArticleIds = new Set<string>();
   const crawlQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
@@ -2484,6 +2491,7 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
+      const visibleNewArticleIds: string[] = [];
       for (const {
         articleId,
         hasAnalysisText,
@@ -2506,6 +2514,7 @@ export function commitFetchedFeedResult(options: {
           existingEntry.hidden = 1;
         }
         if (isVisible) {
+          visibleNewArticleIds.push(articleId);
           if (shouldCrawl) {
             crawlCandidateIds.push(articleId);
           }
@@ -2515,6 +2524,22 @@ export function commitFetchedFeedResult(options: {
           rankingArticleIds.add(articleId);
         } else {
           rankingArticleIds.delete(articleId);
+        }
+      }
+
+      if (
+        visibleNewArticleIds.length > 0 &&
+        hasEnabledWebhookForEvent('article.ingested')
+      ) {
+        const payloadsById = buildArticleWebhookPayloadsBatch(
+          visibleNewArticleIds,
+          db,
+        );
+        for (const articleId of visibleNewArticleIds) {
+          const payload = payloadsById.get(articleId);
+          if (payload) {
+            webhookDispatches.push({ articleId, payload });
+          }
         }
       }
     }
@@ -2538,37 +2563,6 @@ export function commitFetchedFeedResult(options: {
       });
       for (const id of eligibleAiIds) {
         aiQueuedArticleIds.add(id);
-      }
-    }
-
-    if (
-      newArticleIds.length > 0 &&
-      hasEnabledWebhookForEvent('article.ingested')
-    ) {
-      const articlesById = new Map<string, Record<string, unknown>>();
-      for (
-        let offset = 0;
-        offset < newArticleIds.length;
-        offset += WEBHOOK_SELECT_CHUNK_SIZE
-      ) {
-        const chunk = newArticleIds.slice(
-          offset,
-          offset + WEBHOOK_SELECT_CHUNK_SIZE,
-        );
-        const rows = db
-          .prepare(
-            `SELECT * FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-          )
-          .all(...chunk) as Array<Record<string, unknown>>;
-        for (const row of rows) {
-          if (typeof row.id === 'string') {
-            articlesById.set(row.id, row);
-          }
-        }
-      }
-      for (const articleId of newArticleIds) {
-        const article = articlesById.get(articleId);
-        if (article) webhookArticles.push(article);
       }
     }
 
@@ -2616,16 +2610,17 @@ export function commitFetchedFeedResult(options: {
   }
   const { articlesNew } = txOutcome;
 
-  for (const article of webhookArticles) {
+  for (const { articleId, payload: webhookPayload } of webhookDispatches) {
     void dispatchWebhookEvent({
       type: 'article.ingested',
       timestamp: Date.now(),
-      payload: { article },
+      payload: webhookPayload,
+      idempotencyKey: `article.ingested:${articleId}`,
     }).catch((error) => {
       recordAppError({
         source: 'feed.ingester.webhook',
         error,
-        details: { feedId, articleId: article.id },
+        details: { feedId, articleId },
       });
     });
   }

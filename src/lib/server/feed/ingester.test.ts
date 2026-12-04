@@ -907,6 +907,106 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
+  it('suppresses article.ingested webhooks for auto-hidden items and includes feed metadata for visible items', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyPreferenceModelToArticle } =
+      await import('#lib/server/preferences.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    vi.mocked(dispatchWebhookEvent).mockClear();
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, site_url, category, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-webhook-vis',
+      'https://example.com/feed.xml',
+      'Engineering Weekly',
+      'https://example.com',
+      'Engineering',
+      'rss',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO webhooks (id, name, url, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'hook-ingested-vis',
+      'Ingested Hook',
+      'https://1.1.1.1/ingested',
+      JSON.stringify(['article.manual_save', 'article.ingested']),
+      now,
+      now,
+    );
+
+    vi.mocked(applyPreferenceModelToArticle).mockImplementation((articleId) => {
+      const row = db
+        .prepare('SELECT guid FROM articles WHERE id = ?')
+        .get(articleId) as { guid: string } | undefined;
+      if (row?.guid === 'auto-hidden-guid') {
+        db.prepare(
+          'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+        ).run(now, articleId);
+      }
+      return {
+        evaluated: true,
+        probability: row?.guid === 'auto-hidden-guid' ? 0.02 : 0.85,
+        hidden: row?.guid === 'auto-hidden-guid',
+        reason: 'test',
+      };
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'auto-hidden-guid',
+          url: 'https://example.com/posts/noise',
+          title: 'Auto Hidden Noise',
+          summary: 'Should not trigger article.ingested.',
+          categories: [],
+        },
+        {
+          guid: 'visible-guid',
+          url: 'https://example.com/posts/signal',
+          title: 'Visible Signal Story',
+          summary: 'Should trigger article.ingested with feed metadata.',
+          categories: [],
+        },
+      ],
+    });
+
+    try {
+      const result = await ingestFeed({ feedId: 'feed-webhook-vis' });
+      expect(result.success).toBe(true);
+      expect(result.articlesNew).toBe(2);
+
+      const calls = vi.mocked(dispatchWebhookEvent).mock.calls;
+      expect(calls).toHaveLength(1);
+      const dispatchedEvent = calls[0]?.[0];
+      expect(dispatchedEvent?.type).toBe('article.ingested');
+      expect(dispatchedEvent?.payload.article).toMatchObject({
+        title: 'Visible Signal Story',
+        url: 'https://example.com/posts/signal',
+        feed_title: 'Engineering Weekly',
+        feed_url: 'https://example.com/feed.xml',
+        feed_site_url: 'https://example.com',
+        feed_category: 'Engineering',
+      });
+      expect(dispatchedEvent?.payload.feed).toEqual({
+        id: 'feed-webhook-vis',
+        title: 'Engineering Weekly',
+        url: 'https://example.com/feed.xml',
+        site_url: 'https://example.com',
+        category: 'Engineering',
+      });
+    } finally {
+      vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
   it('decrypts stored Basic Auth and Cookie secrets during polling and bypasses external proxy when sensitive headers exist', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');

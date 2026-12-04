@@ -1539,6 +1539,41 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 156,
+    name: 'webhooks_presets_and_durable_deliveries',
+    apply: (db) => {
+      ensureColumn(db, 'webhooks', 'preset', "TEXT NOT NULL DEFAULT 'json'");
+      ensureColumn(db, 'webhooks', 'headers', 'TEXT');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+          id TEXT PRIMARY KEY,
+          webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+          job_id TEXT,
+          event_type TEXT NOT NULL,
+          payload TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'queued',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 4,
+          response_status INTEGER,
+          duration_ms INTEGER,
+          error_message TEXT NOT NULL DEFAULT '',
+          next_retry_at INTEGER,
+          completed_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_created
+          ON webhook_deliveries (webhook_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed
+          ON webhook_deliveries (completed_at);
+        DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+        CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed
+          ON jobs (completed_at)
+          WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed');
+      `);
+    },
+  },
+  {
     version: 162,
     name: 'feed_remove_selector_rules',
     apply: (db) => {
@@ -1715,7 +1750,12 @@ export function initializeDatabase(): void {
     "CREATE TABLE IF NOT EXISTS provider_configs (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, api_key_encrypted TEXT DEFAULT '', api_key_nonce TEXT DEFAULT '', custom_base_url TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
   ).run();
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL, secret TEXT, events TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL, preset TEXT NOT NULL DEFAULT 'json', secret TEXT, headers TEXT, events TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  ).run();
+  ensureColumn(db, 'webhooks', 'preset', "TEXT NOT NULL DEFAULT 'json'");
+  ensureColumn(db, 'webhooks', 'headers', 'TEXT');
+  db.prepare(
+    "CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE, job_id TEXT, event_type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4, response_status INTEGER, duration_ms INTEGER, error_message TEXT NOT NULL DEFAULT '', next_retry_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
   ).run();
   db.prepare(
     "CREATE TABLE IF NOT EXISTS app_error_logs (id TEXT PRIMARY KEY, source TEXT NOT NULL, message TEXT NOT NULL, details TEXT DEFAULT '{}', path TEXT DEFAULT '', method TEXT DEFAULT '', stack TEXT DEFAULT '', created_at INTEGER NOT NULL)",
@@ -1788,6 +1828,15 @@ export function initializeDatabase(): void {
             THEN json_extract(payload, '$.articleId') END,
        status
      )`,
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed')",
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_created ON webhook_deliveries (webhook_id, created_at DESC)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

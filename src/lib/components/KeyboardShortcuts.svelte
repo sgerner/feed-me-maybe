@@ -51,6 +51,10 @@
       { key: 'c', description: 'Open discussion link in new tab' },
       { key: 'h', description: 'Hide focused article' },
       { key: 's', description: 'Save focused article' },
+      {
+        key: 'Shift + S',
+        description: 'Send focused article to external service',
+      },
       { key: 'm', description: 'Toggle read / unread for focused article' },
       { key: 'l', description: 'Like or boost focused article' },
       { key: 'x', description: 'Dislike and hide focused article' },

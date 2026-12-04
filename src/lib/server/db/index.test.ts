@@ -317,6 +317,7 @@ describe('Database initialization', () => {
         20,
         21,
         23,
+        156,
         162,
         172,
         222,
@@ -442,7 +443,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -735,7 +736,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -839,7 +840,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(
         secondStartup
@@ -925,7 +926,12 @@ describe('Database initialization', () => {
             .prepare('SELECT version FROM schema_migrations ORDER BY version')
             .pluck()
             .all(),
-        ).toEqual([...Array.from({ length: 21 }, (_, i) => i + 1), 172, 222]);
+        ).toEqual([
+          ...Array.from({ length: 21 }, (_, i) => i + 1),
+          156,
+          172,
+          222,
+        ]);
 
         const insFeed = rawV16.prepare(
           'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
@@ -1046,7 +1052,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -1300,6 +1306,7 @@ describe('Database initialization', () => {
           ...Array.from({ length: 16 }, (_, i) => i + 1),
           20,
           21,
+          156,
           172,
           222,
         ]);
@@ -1618,7 +1625,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ];
       expect(
         firstCombined
@@ -2263,7 +2270,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      23, 162, 172, 222,
+      23, 156, 162, 172, 222,
     ]);
   });
 
@@ -2630,7 +2637,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
 
       expect(
@@ -2782,7 +2789,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ]);
     } finally {
       closeDb();
@@ -2938,7 +2945,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 162, 172, 222,
+        21, 23, 156, 162, 172, 222,
       ];
 
       expect(
