@@ -231,12 +231,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
-        const disabledRows = db
+        const candidateRows = db
           .prepare(
-            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
+            `SELECT id, enabled FROM feeds
+             WHERE id IN (${placeholders})
+               AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
-          .all(...feedIds) as Array<{ id: string }>;
-        if (disabledRows.length === 0) {
+          .all(...feedIds) as Array<{ id: string; enabled: number | null }>;
+        if (candidateRows.length === 0) {
           return 0;
         }
         const result = db
@@ -246,15 +248,28 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             SET enabled = 1,
                 error_count = 0,
                 last_error = NULL,
+                poll_suspended_reason = NULL,
+                last_http_status = NULL,
                 last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
                 updated_at = ?
-            WHERE id IN (${placeholders}) AND enabled = 0
+            WHERE id IN (${placeholders})
+              AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')
           `,
           )
           .run(now, ...feedIds);
-        const resumedFeedIds = disabledRows.map((row) => row.id);
-        reconcileResumedFeeds(resumedFeedIds, { now, db });
-        shouldWakePoller = resumedFeedIds.length > 0;
+        const resumedDisabledIds = candidateRows
+          .filter((row) => !row.enabled)
+          .map((row) => row.id);
+        const resumedSuspendedIds = candidateRows
+          .filter((row) => Boolean(row.enabled))
+          .map((row) => row.id);
+        if (resumedDisabledIds.length > 0) {
+          reconcileResumedFeeds(resumedDisabledIds, { now, db });
+        }
+        for (const suspendedId of resumedSuspendedIds) {
+          enqueueFeedFetch(suspendedId, { force: true, now });
+        }
+        shouldWakePoller = candidateRows.length > 0;
         return result.changes;
       }
 

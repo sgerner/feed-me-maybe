@@ -155,14 +155,14 @@ describe('poller scheduling and startup reclaim', () => {
     const fetchSpy = vi.spyOn(fetcher, 'fetchFeed').mockResolvedValue({
       success: false,
       items: [],
-      error: 'Gone',
-      httpStatus: 410,
+      error: 'Not Found',
+      httpStatus: 404,
       permanentFailure: true,
     });
 
     db.prepare(
       `INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_status, last_fetch_at, created_at, updated_at)
-       VALUES ('feed-410', 'https://gone.example/rss', 1, 15, 'success', ?, ?, ?)`,
+       VALUES ('feed-404', 'https://missing.example/rss', 1, 15, 'success', ?, ?, ?)`,
     ).run(staleAt, staleAt, staleAt);
 
     try {
@@ -1256,6 +1256,39 @@ describe('poller scheduling and startup reclaim', () => {
       jevSpy.mockRestore();
       if (prevSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('excludes feeds with non-empty poll_suspended_reason from background polling', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds } = await import('./poller');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const fetched: string[] = [];
+    const spy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        fetched.push(feedId);
+        return { success: true, articlesFound: 0, articlesNew: 0 };
+      });
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, poll_suspended_reason, last_fetch_at, created_at, updated_at)
+       VALUES ('active-due', 'https://active.example/rss', 1, NULL, NULL, ?, ?),
+              ('susp-410', 'https://gone.example/rss', 1, 'gone_410', NULL, ?, ?),
+              ('susp-err', 'https://err.example/rss', 1, 'error_limit', NULL, ?, ?),
+              ('susp-dup', 'https://dup.example/rss', 1, 'duplicate_redirect', NULL, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    try {
+      const stats = await pollFeeds();
+      expect(stats.checked).toBe(1);
+      expect(stats.due).toBe(1);
+      expect(fetched).toEqual(['active-due']);
+    } finally {
+      spy.mockRestore();
     }
   });
 });

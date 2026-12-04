@@ -1485,4 +1485,195 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       },
     ]);
   });
+  it('preserves redirected_from_url and last_http_status across preview + confirm on 301/308 redirects and returns 409 with feedId on duplicate confirmation', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'cp-1',
+          url: 'https://canonical-preview.example.com/1',
+          title: 'Moved Post',
+          publishedAt: new Date(nowMs - DAY_MS),
+          categories: [],
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://legacy-preview.example.com/rss',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates[0]?.url).toBe(
+      'https://canonical-preview.example.com/feed.xml',
+    );
+    expect(previewBody.candidates[0]?.redirectedFromUrl).toBe(
+      'https://legacy-preview.example.com/rss',
+    );
+
+    const confirmRes = await sendCreate({
+      url: 'https://canonical-preview.example.com/feed.xml',
+    });
+    expect(confirmRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    const confirmed = (await confirmRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+        last_http_status: number | null;
+      };
+    };
+    expect(confirmed.feed).toMatchObject({
+      url: 'https://canonical-preview.example.com/feed.xml',
+      redirected_from_url: 'https://legacy-preview.example.com/rss',
+      last_http_status: 200,
+    });
+
+    // Previewing a second 308 alias for the now-subscribed canonical URL marks alreadySubscribed and 409s with feedId on confirm
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://canonical-preview.example.com/feed.xml',
+      title: 'Canonical Previewed Feed',
+      format: 'rss',
+      items: [],
+    });
+    const dupPreview = await sendPreview({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupPreview.status).toBe(200);
+    const dupPreviewBody = (await dupPreview.json()) as FeedPreviewResponse;
+    expect(dupPreviewBody.candidates[0]?.alreadySubscribed).toBe(true);
+
+    const dupConfirm = await sendCreate({
+      url: 'https://second-alias.example.com/rss',
+    });
+    expect(dupConfirm.status).toBe(409);
+    expect(await dupConfirm.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: confirmed.feed.id,
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
+  });
+
+  it('tracks redirectedFromUrl for HTML-discovered multi-stream candidates that 301/308 redirect and returns 409 with feedId on multi-URL alias collision', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const essaysResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss' as const,
+      items: [],
+    };
+    const notesResult = {
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: false,
+      subscriptionUrl: 'https://pub-home.example.com/notes.atom',
+      title: 'Notes Stream',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...essaysResult,
+      discoveredFeeds: [
+        {
+          url: 'https://cdn-pub.example.com/essays.xml',
+          redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+          linkTitle: 'Essays',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: essaysResult,
+        },
+        {
+          url: 'https://pub-home.example.com/notes.atom',
+          linkTitle: 'Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: notesResult,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://pub-home.example.com',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates).toHaveLength(2);
+    expect(previewBody.candidates[0]).toMatchObject({
+      url: 'https://cdn-pub.example.com/essays.xml',
+      redirectedFromUrl: 'https://pub-home.example.com/old-essays.xml',
+    });
+    expect(previewBody.candidates[1]?.redirectedFromUrl).toBeUndefined();
+
+    const batchConfirm = await sendCreate({
+      urls: [
+        'https://cdn-pub.example.com/essays.xml',
+        'https://pub-home.example.com/notes.atom',
+      ],
+    });
+    expect(batchConfirm.status).toBe(201);
+    const batchBody = (await batchConfirm.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        redirected_from_url: string | null;
+      }>;
+    };
+    expect(batchBody.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://cdn-pub.example.com/essays.xml',
+        redirected_from_url: 'https://pub-home.example.com/old-essays.xml',
+      }),
+      expect.objectContaining({
+        url: 'https://pub-home.example.com/notes.atom',
+        redirected_from_url: null,
+      }),
+    ]);
+
+    // Submitting a multi-URL batch where an uncached alias resolves to an existing stream returns 409 with feedId
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn-pub.example.com/essays.xml',
+      title: 'Essays Stream',
+      format: 'rss',
+      items: [],
+    });
+    const aliasBatch = await sendCreate({
+      urls: ['https://legacy-essays.example.com/rss.xml'],
+    });
+    expect(aliasBatch.status).toBe(409);
+    expect(await aliasBatch.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+      feedId: batchBody.feeds[0]?.id,
+    });
+  });
 });

@@ -21,6 +21,7 @@ import {
 import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
 const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
 const UNREAD_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.articles;
@@ -28,9 +29,31 @@ const RECOVERY_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.recoveryArticles;
 const BRIEFING_READ_ARTICLE_LIMIT = 25;
 const BRIEFING_CANDIDATE_ID_LIMIT = 80;
 const HISTORY_ARTICLE_LIMIT = 50;
+const MAX_SUMMARY_CHARS = 3000;
 const MAX_BODY_CHARS = 30_000;
 const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
+
+function normalizeOfflineSummarySlice(
+  value: string | null | undefined,
+): string {
+  if (typeof value !== 'string' || !value) return '';
+  if (value.length < MAX_SUMMARY_CHARS) return value;
+  let cleaned = value;
+  const lastCharCode = cleaned.charCodeAt(cleaned.length - 1);
+  if (lastCharCode >= 0xd800 && lastCharCode <= 0xdbff) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned.replace(/&[#a-zA-Z0-9]{0,31}$/, '');
+}
+
+function normalizeOfflineArticleRow<T extends OfflineArticle>(row: T): T {
+  return {
+    ...row,
+    summary: normalizeOfflineSummarySlice(row.summary),
+    feed_site_url: safeFeedSiteUrl(row.feed_site_url),
+  };
+}
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'private, no-store, max-age=0',
@@ -107,7 +130,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const rejectedExpr =
     'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
   const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
-                   substr(COALESCE(NULLIF(TRIM(am.summary), ''), a.summary, ''), 1, 3000) AS summary,
+                   substr(COALESCE(NULLIF(TRIM(am.summary), ''), a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.body_origin,
                    a.image_url, a.categories, a.published_at, a.fetched_at, a.updated_at,
@@ -307,11 +330,11 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   return Response.json(
     {
-      articles,
-      savedArticles,
-      historyArticles,
+      articles: articles.map(normalizeOfflineArticleRow),
+      savedArticles: savedArticles.map(normalizeOfflineArticleRow),
+      historyArticles: historyArticles.map(normalizeOfflineArticleRow),
       digests,
-      recoveryArticles,
+      recoveryArticles: recoveryArticles.map(normalizeOfflineArticleRow),
       snapshotAt,
       serverStateAt,
     },
@@ -351,7 +374,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   const rows = db
     .prepare(
       `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
-              substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
+              substr(COALESCE(a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
               CASE WHEN length(a.content) <= ? THEN a.content END AS content,
               a.body_origin,
               a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
@@ -390,7 +413,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   >;
 
   const articles = rows.map((row) => ({
-    ...row,
+    ...normalizeOfflineArticleRow(row),
     crawl_status: row.crawl_status ?? 'idle',
   }));
 

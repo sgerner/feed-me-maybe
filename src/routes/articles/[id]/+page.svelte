@@ -915,6 +915,9 @@
     if (detail.status === 'failed') {
       if (!hasLoadedFullText) {
         crawlStatus = 'failed';
+        if (detail.error?.trim()) {
+          fetchContentError = detail.error.trim();
+        }
       }
       return;
     }

@@ -1215,10 +1215,14 @@ export function refreshCachedSnapshot(
   }
 
   const run = async (): Promise<boolean> => {
-    entry.lastRefreshedAt = Date.now();
-    return refreshOfflineArticleBodies(scope, options.fetchImpl).catch(
-      () => false,
-    );
+    const ok = await refreshOfflineArticleBodies(
+      scope,
+      options.fetchImpl,
+    ).catch(() => false);
+    if (ok) {
+      entry.lastRefreshedAt = Date.now();
+    }
+    return ok;
   };
 
   const next = entry.inFlight ? entry.inFlight.then(run, run) : run();
