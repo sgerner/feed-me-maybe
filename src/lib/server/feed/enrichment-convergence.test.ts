@@ -869,28 +869,30 @@ describe(
       wakeSpy.mockClear();
 
       // Perform all 7 recovery mutations and verify each one wakes the poller!
-      applyArticleState({ articleIds: ['rec-state-unhide'], action: 'unhide' });
+      // Test manual auto-hide reversal via recordInteraction('unhide') before
+      // sibling boost/restore mutations auto-reconcile feed-recover auto-hides.
+      recordInteraction('rec-interaction-unhide', 'unhide');
       expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+      applyArticleState({ articleIds: ['rec-state-unhide'], action: 'unhide' });
+      expect(wakeSpy).toHaveBeenCalledTimes(2);
 
       applyArticleState({
         articleIds: ['rec-state-restore'],
         action: 'restore',
       });
-      expect(wakeSpy).toHaveBeenCalledTimes(2);
+      expect(wakeSpy).toHaveBeenCalledTimes(3);
 
       applyArticleState({
         articleIds: ['rec-state-unreject'],
         action: 'unreject',
       });
-      expect(wakeSpy).toHaveBeenCalledTimes(3);
-
-      applyArticleState({ articleIds: ['rec-state-boost'], action: 'boost' });
       expect(wakeSpy).toHaveBeenCalledTimes(4);
 
-      undoArticleState({ operationId: hideOp.operationId });
+      applyArticleState({ articleIds: ['rec-state-boost'], action: 'boost' });
       expect(wakeSpy).toHaveBeenCalledTimes(5);
 
-      recordInteraction('rec-interaction-unhide', 'unhide');
+      undoArticleState({ operationId: hideOp.operationId });
       expect(wakeSpy).toHaveBeenCalledTimes(6);
 
       recordInteraction('rec-interaction-boost', 'boost');

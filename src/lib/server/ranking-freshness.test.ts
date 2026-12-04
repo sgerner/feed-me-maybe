@@ -830,6 +830,445 @@ describe('ranking freshness after explicit feedback', () => {
     ).toBe(50);
   });
 
+  it.each([
+    ['save', 'Go 1.24'],
+    ['thumbs_up', 'Go 1.24'],
+    ['boost', '東京ニュース速報'],
+    ['reject', 'Go 1.24'],
+    ['thumbs_down', '東京ニュース速報'],
+    ['hide', 'Go 1.24'],
+  ] as const)(
+    'bumps revision, clears cohort scores, and excludes paused feeds on zero-feature %s (%s)',
+    async (action, title) => {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { applyArticleState } = await import('./article-state');
+      const { recordInteraction } = await import('./interactions');
+      const { getRankingFeedbackRevision } =
+        await import('./ranking-freshness');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('other-feed', 'https://other.example.com/rss', 'Other', now, now);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+      ).run('paused-zf', 'https://paused.example.com/rss', 'Paused', now, now);
+
+      await article('zf-target', { title, score: 0.85 });
+      await article('zf-sibling', { title: 'AI v2', score: 0.75 });
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-visible', 'other-feed', 'https://other.example.com/v', '99%', 0.7, 50, 69, ?, ?, ?)`,
+      ).run(now - 90 * 86400000, now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-paused', 'paused-zf', 'https://paused.example.com/p', 'Go 1.24', 0.65, 50, 65, ?, ?, ?)`,
+      ).run(now, now, now);
+
+      const beforeRev = getRankingFeedbackRevision();
+      if (action === 'thumbs_down') {
+        recordInteraction('zf-target', 'thumbs_down', {
+          visibleArticleIds: ['zf-visible', 'zf-paused'],
+        });
+      } else {
+        applyArticleState({
+          articleIds: ['zf-target'],
+          action,
+          visibleArticleIds: ['zf-visible', 'zf-paused'],
+        });
+      }
+
+      expect(getRankingFeedbackRevision()).toBe(beforeRev + 1);
+      expect(
+        db.prepare('SELECT COUNT(*) AS n FROM user_preference_memory').get(),
+      ).toEqual({ n: 0 });
+
+      for (const id of ['zf-target', 'zf-sibling', 'zf-visible']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('zf-paused'),
+      ).toEqual({ jev_score: 0.65 });
+
+      const queuedIds = new Set(
+        (
+          db
+            .prepare('SELECT article_id FROM ranking_refresh_queue')
+            .all() as Array<{ article_id: string }>
+        ).map((r) => r.article_id),
+      );
+      expect(queuedIds).toEqual(
+        new Set(['zf-target', 'zf-sibling', 'zf-visible']),
+      );
+    },
+  );
+
+  it('aborts in-flight processJevArticle persistence after concurrent zero-feature vote or reversal', async () => {
+    await article('zf-vote-item', { title: 'Go 1.24', score: 0.6 });
+    await article('zf-inflight-sibling', { title: 'AI v2', score: null });
+
+    let resolveFirst!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    const { processJevArticle } = await import('./ai/jev');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const pendingVoteRace = processJevArticle('zf-inflight-sibling');
+    await vi.waitFor(() => expect(resolveFirst).toBeTypeOf('function'));
+
+    const saved = applyArticleState({
+      articleIds: ['zf-vote-item'],
+      action: 'save',
+    });
+    const revAfterSave = getRankingFeedbackRevision();
+    expect(revAfterSave).toBe(1);
+
+    resolveFirst(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.95 } } }),
+        {
+          status: 200,
+        },
+      ),
+    );
+    expect(await pendingVoteRace).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('zf-inflight-sibling'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('zf-inflight-sibling'),
+    ).toEqual({ requested_revision: revAfterSave });
+
+    // Now test concurrent zero-feature undo reversal against an in-flight score
+    let resolveSecond!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    const pendingUndoRace = processJevArticle('zf-inflight-sibling');
+    await vi.waitFor(() => expect(resolveSecond).toBeTypeOf('function'));
+
+    undoArticleState({ operationId: saved.operationId });
+    const revAfterUndo = getRankingFeedbackRevision();
+    expect(revAfterUndo).toBe(2);
+
+    resolveSecond(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+        {
+          status: 200,
+        },
+      ),
+    );
+    expect(await pendingUndoRace).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('zf-inflight-sibling'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('zf-inflight-sibling'),
+    ).toEqual({ requested_revision: revAfterUndo });
+  });
+
+  it('increments revision and refreshes visible cohorts while preserving siblings on zero-feature read, unread, and first open', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('vis-feed', 'https://vis.example.com/rss', 'Vis Feed', now, now);
+
+    await article('rss-item', { title: 'Go 1.24', score: 0.8 });
+    await article('rss-sibling', { title: 'AI v2', score: 0.75 });
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('rss-visible', 'vis-feed', 'https://vis.example.com/1', 'OS 19', 0.7, 50, 69, ?, ?, ?)`,
+    ).run(now - 90 * 86400000, now, now);
+
+    // 1. State API read -> unread -> undo on zero-feature RSS item refreshes interacted + visible, preserving sibling
+    const rev0 = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: ['rss-item'],
+      action: 'read',
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 1);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ jev_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.75 });
+
+    // Repopulate jev_score before unread transition
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.82, combined_score = 72',
+    ).run();
+
+    const unreadOp = applyArticleState({
+      articleIds: ['rss-item'],
+      action: 'unread',
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 2);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get(id),
+      ).toEqual({ jev_score: null, combined_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.82, combined_score: 72 });
+
+    // Undo of unread also preserves same-feed sibling
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.84, combined_score = 74',
+    ).run();
+    undoArticleState({
+      operationId: unreadOp.operationId,
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(rev0 + 3);
+    expect(
+      db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.84, combined_score: 74 });
+    applyArticleState({ articleIds: ['rss-item'], action: 'unread' });
+
+    // 2. First open via recordInteraction refreshes interacted + visible cohort; repeat open does not bump revision
+    const revBeforeOpen = getRankingFeedbackRevision();
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
+    ).run();
+    recordInteraction('rss-item', 'open', {
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforeOpen + 1);
+    for (const id of ['rss-item', 'rss-visible']) {
+      expect(
+        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ jev_score: null });
+    }
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.79 });
+
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
+    ).run();
+    recordInteraction('rss-item', 'open', {
+      visibleArticleIds: ['rss-visible'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforeOpen + 1);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rss-sibling'),
+    ).toEqual({ jev_score: 0.79 });
+  });
+
+  it('auto-hides unread scored and unscored siblings on repeated rejections, removes them from refresh queue, skips read/saved, and reconciles on positive votes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('other-feed', 'https://example.com/other.xml', 'Other', now, now);
+
+    const insertObit = (
+      id: string,
+      opts: {
+        feedId?: string;
+        score?: number | null;
+        read?: number;
+        saved?: number;
+        fetchedOffsetMs?: number;
+      } = {},
+    ) => {
+      const ts = now - (opts.fetchedOffsetMs ?? 0);
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'In memoriam obituary tribute.', '["Obituaries"]', ?, ?, ?, 50, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        opts.feedId ?? 'fresh-feed',
+        `https://example.com/${id}`,
+        `Obituary: Tribute ${id}`,
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.score === undefined ? 0.75 : opts.score,
+        ts,
+        now,
+        now,
+      );
+    };
+
+    insertObit('rej-1', { fetchedOffsetMs: 50_000 });
+    insertObit('rej-2', { fetchedOffsetMs: 49_000 });
+    insertObit('rej-3', { fetchedOffsetMs: 48_000 });
+    insertObit('sib-scored', { fetchedOffsetMs: 40_000, score: 0.8 });
+    insertObit('sib-unscored-cross-feed', {
+      feedId: 'other-feed',
+      fetchedOffsetMs: 45_000,
+      score: null,
+    });
+    insertObit('sib-read', { fetchedOffsetMs: 39_000, read: 1, score: null });
+    insertObit('sib-saved', { fetchedOffsetMs: 38_000, saved: 1, score: 0.8 });
+    insertObit('sib-pos-vote', { fetchedOffsetMs: 37_000, score: 0.8 });
+
+    // Seed 25 newer unrelated unscored articles so sib-unscored-cross-feed falls outside RECENT_UNSCORED_LIMIT (20)
+    for (let i = 0; i < 25; i += 1) {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'fresh-feed', ?, ?, 'Weather update.', '["Weather"]', NULL, 50, ?, ?, ?)`,
+      ).run(
+        `unrelated-unscored-${i}`,
+        `https://example.com/unrelated-${i}`,
+        `Sunny forecast ${i}`,
+        now - i * 100,
+        now,
+        now,
+      );
+    }
+
+    applyArticleState({ articleIds: ['rej-1'], action: 'reject' });
+    applyArticleState({ articleIds: ['rej-2'], action: 'reject' });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 0 });
+
+    // Third rejection crosses threshold (-18 adjustment and >= 2.5 negative evidence)
+    applyArticleState({ articleIds: ['rej-3'], action: 'reject' });
+
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-scored'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-read'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-saved'),
+    ).toEqual({ hidden: 0 });
+
+    // Newly auto-hidden siblings are removed from ranking_refresh_queue
+    const queuedAfterReject = new Set(
+      (
+        db
+          .prepare('SELECT article_id FROM ranking_refresh_queue')
+          .all() as Array<{ article_id: string }>
+      ).map((r) => r.article_id),
+    );
+    expect(queuedAfterReject.has('sib-scored')).toBe(false);
+    expect(queuedAfterReject.has('sib-unscored-cross-feed')).toBe(false);
+
+    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, and re-queue them without duplicate WITH recovered(...) score writes
+    const preparedDuringRecovery: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      preparedDuringRecovery.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      recordInteraction('sib-pos-vote', 'boost');
+      insertObit('sib-pos-vote-2', { fetchedOffsetMs: 36_000, score: 0.8 });
+      recordInteraction('sib-pos-vote-2', 'boost');
+    } finally {
+      prepareSpy.mockRestore();
+    }
+    expect(
+      preparedDuringRecovery.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+
+    const recoveredScored = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('sib-scored') as { hidden: number; heuristic_score: number };
+    const recoveredUnscored = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('sib-unscored-cross-feed') as {
+      hidden: number;
+      heuristic_score: number;
+    };
+    expect(recoveredScored.hidden).toBe(0);
+    expect(recoveredUnscored.hidden).toBe(0);
+    expect(recoveredScored.heuristic_score).toBeGreaterThan(32);
+    expect(recoveredUnscored.heuristic_score).toBeGreaterThan(32);
+
+    const queuedAfterBoost = new Set(
+      (
+        db
+          .prepare('SELECT article_id FROM ranking_refresh_queue')
+          .all() as Array<{ article_id: string }>
+      ).map((r) => r.article_id),
+    );
+    expect(queuedAfterBoost.has('sib-scored')).toBe(true);
+    expect(queuedAfterBoost.has('sib-unscored-cross-feed')).toBe(true);
+  });
+
   it('batches 500 profile mutations into one revision bump, queues only enabled feeds, and honors wakePoller option', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getRankingFeedbackRevision, refreshRankingAfterProfileMutations } =
@@ -1209,5 +1648,70 @@ describe('ranking freshness after explicit feedback', () => {
       if (prevSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevSecret;
     }
+  });
+
+  it('executes global profile refresh in a single articles pass without correlated subqueries', async () => {
+    await article('global-single-pass');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-global-sp', 'topic:science', 'topic', 'positive', 0.8, 3, ?, '', ?)`,
+    ).run(now, now);
+
+    const updatePlans: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/UPDATE\s+articles\b/i.test(sql)) {
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          ...(sql.includes('json_each(?)') ? ['{}'] : []),
+        ) as Array<{ detail: string }>;
+        updatePlans.push(...planRows.map((row) => row.detail));
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    db.exec(`
+      CREATE TEMP TABLE _global_writes (writes INTEGER NOT NULL);
+      INSERT INTO _global_writes VALUES (0);
+      CREATE TEMP TRIGGER _count_global_writes AFTER UPDATE ON main.articles
+      BEGIN
+        UPDATE _global_writes SET writes = writes + 1;
+      END;
+    `);
+
+    const totalArticles = (
+      db.prepare('SELECT COUNT(*) AS count FROM articles').get() as {
+        count: number;
+      }
+    ).count;
+
+    try {
+      refreshRankingAfterGlobalProfileMutation();
+    } finally {
+      prepareSpy.mockRestore();
+      db.exec('DROP TRIGGER IF EXISTS temp._count_global_writes;');
+    }
+
+    const writes = (
+      db.prepare('SELECT writes FROM _global_writes').get() as {
+        writes: number;
+      }
+    ).writes;
+    db.exec('DROP TABLE IF EXISTS temp._global_writes;');
+
+    expect(writes).toBe(totalArticles);
+    expect(
+      updatePlans.filter((detail) =>
+        /CORRELATED SCALAR SUBQUERY/i.test(detail),
+      ),
+    ).toHaveLength(0);
   });
 });
