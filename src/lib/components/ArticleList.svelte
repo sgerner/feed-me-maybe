@@ -66,7 +66,6 @@
   import {
     createOverflowMenuDismissalGuard,
     getThumbnailKey,
-    hasSelectedText,
     isBrokenThumbnailElement,
     resolveCardBodyClickAction,
     resolveCardLinkClickAction,
