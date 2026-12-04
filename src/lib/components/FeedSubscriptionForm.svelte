@@ -29,6 +29,7 @@
 
   export type DiscoveredCandidateOption = {
     url: string;
+    redirectedFromUrl?: string;
     title: string;
     type?: FeedPreviewFormat;
     format?: FeedPreviewFormat;
@@ -792,6 +793,18 @@
   {#if candidate.description}
     <p class="mt-2 line-clamp-2 text-xs leading-relaxed text-surface-300">
       {candidate.description}
+    </p>
+  {/if}
+
+  {#if candidate.redirectedFromUrl}
+    <p
+      class="mt-1.5 truncate text-xs text-surface-400"
+      title="Redirected from {candidate.redirectedFromUrl}"
+    >
+      Redirected from
+      <span class="text-surface-300"
+        >{formatDisplaySiteUrl(candidate.redirectedFromUrl)}</span
+      >
     </p>
   {/if}
 

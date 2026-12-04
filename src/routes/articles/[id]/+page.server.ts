@@ -31,6 +31,7 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
+  getArticleHideReason,
   hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
@@ -40,6 +41,7 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
+import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 function resolveEffectiveOpenMode(
@@ -301,11 +303,12 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   // and read flags reflect any hide-on-open / open updates immediately.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at, boosted FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
+  article.hide_reason = getArticleHideReason(params.id);
 
   let crawlStatus: ReaderCrawlStatus = 'idle';
   let upgradedInApp = false;
@@ -482,15 +485,3 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     crawlStatus,
   };
 };
-
-function safeFeedSiteUrl(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  try {
-    const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
-    if (parsed.username || parsed.password) return '';
-    return parsed.href;
-  } catch {
-    return '';
-  }
-}

@@ -15,7 +15,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { getDecayedStrength } from '#lib/server/preferences.ts';
+import {
+  resolveNetPreferences,
+  type PreferenceMemoryInputRow,
+} from '#lib/server/preferences.ts';
 import {
   buildSafeDecisionInput,
   JEV_DECISION_QUESTIONS,
@@ -118,15 +121,6 @@ type ArticleJevRow = {
   ai_signals: string | null;
 };
 
-type PreferenceRow = {
-  type: string;
-  label: string;
-  polarity: string;
-  strength: number;
-  evidence_count: number;
-  last_reinforced: number;
-};
-
 function compactText(value: unknown, limit: number): string {
   return stripHtml(String(value || ''))
     .slice(0, limit)
@@ -185,21 +179,59 @@ function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
   const revision = getRankingFeedbackRevision();
+  const notResetMeta = (column: string) =>
+    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.training_reset_at'), 0) = 0`;
   const stats = db
     .prepare(
       `SELECT
-         (SELECT COUNT(*) FROM user_interactions) AS interaction_count,
-         (SELECT COALESCE(MAX(rowid), 0) FROM user_interactions) AS interaction_max_rowid,
-         (SELECT COUNT(*) FROM user_preference_memory WHERE evidence_count > 0) AS pref_count,
-         (SELECT COALESCE(MAX(last_reinforced), 0) FROM user_preference_memory WHERE evidence_count > 0) AS pref_last_reinforced`,
+         ui.interaction_count,
+         ui.interaction_max_rowid,
+         ui.undone_count,
+         ui.undone_max_at,
+         ui.undone_sum_at,
+         pm.pref_count,
+         pm.pref_last_reinforced
+       FROM (
+         SELECT
+           COUNT(*) AS interaction_count,
+           COALESCE(MAX(rowid), 0) AS interaction_max_rowid,
+           COALESCE(SUM(CASE WHEN undone_at != 0 THEN 1 ELSE 0 END), 0) AS undone_count,
+           COALESCE(MAX(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_max_at,
+           COALESCE(SUM(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_sum_at
+         FROM (
+           SELECT
+             rowid,
+             CAST(
+               COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                   '$.undone_at'
+                 ),
+                 0
+               ) AS INTEGER
+             ) AS undone_at
+           FROM user_interactions
+           WHERE ${notResetMeta('metadata')}
+         )
+       ) ui,
+       (
+         SELECT
+           COUNT(*) AS pref_count,
+           COALESCE(MAX(last_reinforced), 0) AS pref_last_reinforced
+         FROM user_preference_memory
+         WHERE evidence_count > 0
+       ) pm`,
     )
     .get() as {
     interaction_count: number;
     interaction_max_rowid: number;
+    undone_count: number;
+    undone_max_at: number;
+    undone_sum_at: number;
     pref_count: number;
     pref_last_reinforced: number;
   };
-  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.pref_count}:${stats.pref_last_reinforced}`;
+  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.undone_count}:${stats.undone_max_at}:${stats.undone_sum_at}:${stats.pref_count}:${stats.pref_last_reinforced}`;
 
   if (
     readerProfileCache &&
@@ -214,82 +246,39 @@ function getReaderProfile(): Record<string, unknown> {
   const rows = db
     .prepare(
       `
-        SELECT type, label, polarity, strength, evidence_count, last_reinforced
+        SELECT type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
         FROM user_preference_memory
         WHERE evidence_count > 0
         ORDER BY last_reinforced DESC
       `,
     )
-    .all() as PreferenceRow[];
+    .all() as PreferenceMemoryInputRow[];
 
-  const grouped = new Map<
-    string,
-    {
-      type: string;
-      label: string;
-      positive: number;
-      negative: number;
-      positiveEvidenceCount: number;
-      negativeEvidenceCount: number;
-    }
-  >();
-
-  for (const row of rows) {
-    const type = compactText(row.type, 40);
-    const label = compactText(row.label, 120);
-    if (!type || !label) continue;
-    const key = `${type}|${label}`;
-    const current = grouped.get(key) || {
-      type,
-      label,
-      positive: 0,
-      negative: 0,
-      positiveEvidenceCount: 0,
-      negativeEvidenceCount: 0,
-    };
-    const decayed = getDecayedStrength(
-      Number(row.strength || 0),
-      Number(row.last_reinforced || 0),
-      { decayMissingFromEpoch: true },
-    );
-    const evidence = Math.max(0, Number(row.evidence_count || 0));
-    if (row.polarity === 'negative') {
-      current.negative += decayed;
-      current.negativeEvidenceCount += evidence;
-    } else {
-      current.positive += decayed;
-      current.positiveEvidenceCount += evidence;
-    }
-    grouped.set(key, current);
-  }
-
-  const preferences = [...grouped.values()]
-    .map((item) => {
-      const net = item.positive - item.negative;
-      return {
-        ...item,
-        net,
-        evidenceCount:
-          net >= 0 ? item.positiveEvidenceCount : item.negativeEvidenceCount,
-      };
-    })
-    .filter((item) => Math.abs(item.net) >= 0.08);
+  const preferences = resolveNetPreferences(rows, {
+    now,
+    decayMissingFromEpoch: true,
+    normalizeKey: (row) => {
+      const type = compactText(row.type, 40);
+      const label = compactText(row.label, 120);
+      return type && label ? { type, label } : null;
+    },
+  }).filter((item) => item.strength >= 0.08);
 
   const formatPreference = (item: (typeof preferences)[number]) => ({
     type: item.type,
     value: item.label,
-    strength: Number(Math.min(1, Math.abs(item.net)).toFixed(3)),
+    strength: Number(Math.min(1, item.strength).toFixed(3)),
     evidence_count: item.evidenceCount,
   });
 
   const positivePreferences = preferences
-    .filter((item) => item.net > 0)
-    .sort((a, b) => b.net - a.net)
+    .filter((item) => item.polarity === 'positive')
+    .sort((a, b) => b.strength - a.strength)
     .slice(0, 14)
     .map(formatPreference);
   const negativePreferences = preferences
-    .filter((item) => item.net < 0)
-    .sort((a, b) => a.net - b.net)
+    .filter((item) => item.polarity === 'negative')
+    .sort((a, b) => b.strength - a.strength)
     .slice(0, 14)
     .map(formatPreference);
 
@@ -302,6 +291,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_down, 0) = 0
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(
@@ -315,6 +305,7 @@ function getReaderProfile(): Record<string, unknown> {
             SELECT 1 FROM user_interactions ui_neg
             WHERE ui_neg.article_id = a.id
               AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
+              AND ${notResetMeta('ui_neg.metadata')}
               AND COALESCE(
                 json_extract(
                   CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{}' END,
@@ -348,6 +339,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('thumbs_down', 'hide')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_up, 0) = 0
           AND COALESCE(
             json_extract(

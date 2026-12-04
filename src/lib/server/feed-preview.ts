@@ -27,6 +27,7 @@ const MAX_PREVIEW_HEADLINE_LENGTH = 200;
 export type CachedPreviewStream = {
   sourceType: 'reddit' | 'rss';
   normalizedUrl: string;
+  redirectedFromUrl?: string | null;
   sourceMetadata: string;
   useProxy: boolean;
   autoEnabledProxy: boolean;
@@ -154,10 +155,17 @@ export function cacheDiscoveredFeedPreview(input: {
       ? candidate.title
       : candidateFeedTitle ||
         (candidate.title !== candidate.url ? candidate.title : '');
+    const redirectedFromUrl = candidate.redirectedFromUrl ?? null;
+    const aliasUrls: string[] = [];
+    if (singleStream) aliasUrls.push(requestedUrl);
+    if (redirectedFromUrl && !aliasUrls.includes(redirectedFromUrl)) {
+      aliasUrls.push(redirectedFromUrl);
+    }
     upsertCachedStream(
       {
         sourceType: 'rss',
         normalizedUrl: candidate.url,
+        redirectedFromUrl,
         sourceMetadata: '{}',
         useProxy: candidate.useProxy,
         autoEnabledProxy: candidate.autoEnabledProxy,
@@ -170,7 +178,7 @@ export function cacheDiscoveredFeedPreview(input: {
       },
       {
         proxyBaseUrl,
-        aliasUrls: singleStream ? [requestedUrl] : [],
+        aliasUrls,
         nowMs,
       },
     );
@@ -347,23 +355,28 @@ function computeStreamActivity(
   };
 }
 
-export function isFeedUrlAlreadySubscribed(
+export function findExistingSubscribedFeedId(
   candidateUrl: string,
   db = getDb(),
-): boolean {
+): string | null {
   if (isRedditUrl(candidateUrl)) {
-    return Boolean(
-      findExistingRedditFeedId(
-        normalizeRedditUrl(candidateUrl).normalizedUrl,
-        db,
-      ),
+    return findExistingRedditFeedId(
+      normalizeRedditUrl(candidateUrl).normalizedUrl,
+      db,
     );
   }
   const normalized = normalizeFeedUrl(candidateUrl);
   const row = db
-    .prepare('SELECT 1 FROM feeds WHERE url = ? LIMIT 1')
-    .get(normalized);
-  return Boolean(row);
+    .prepare('SELECT id FROM feeds WHERE url = ? LIMIT 1')
+    .get(normalized) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+export function isFeedUrlAlreadySubscribed(
+  candidateUrl: string,
+  db = getDb(),
+): boolean {
+  return findExistingSubscribedFeedId(candidateUrl, db) !== null;
 }
 
 function buildFallbackRedditDescription(sourceMetadataJson: string): string {
@@ -451,6 +464,9 @@ export function buildFeedPreviewCandidates(
 
     return {
       url: candidate.url,
+      ...(candidate.redirectedFromUrl
+        ? { redirectedFromUrl: candidate.redirectedFromUrl }
+        : {}),
       title: cleanPreviewText(candidate.title, 160) || candidate.url,
       description: cleanPreviewText(
         candidate.description ?? candidate.fetchResult.description,
