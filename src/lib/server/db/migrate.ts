@@ -1400,6 +1400,71 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 23,
+    name: 'ai_cache_lookup_and_status_indexes',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'articles',
+        'normalized_title',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'provider_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'model_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      ensureColumn(
+        db,
+        'article_ai_metadata',
+        'custom_base_url',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+
+      db.exec(`
+        UPDATE articles
+        SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239))
+        WHERE normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239));
+
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
+        CREATE TRIGGER articles_normalized_title_after_insert
+        AFTER INSERT ON articles
+        WHEN NEW.normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+        BEGIN
+          UPDATE articles
+          SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+          WHERE rowid = NEW.rowid;
+        END;
+
+        DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+        CREATE TRIGGER articles_normalized_title_after_update
+        AFTER UPDATE OF title ON articles
+        WHEN OLD.title IS NOT NEW.title
+          AND NEW.normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+        BEGIN
+          UPDATE articles
+          SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+          WHERE rowid = NEW.rowid;
+        END;
+
+        DROP INDEX IF EXISTS idx_articles_normalized_title;
+        CREATE INDEX IF NOT EXISTS idx_articles_url
+          ON articles(url);
+        CREATE INDEX IF NOT EXISTS idx_articles_normalized_title
+          ON articles(normalized_title);
+        CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency
+          ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -1463,9 +1528,28 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'articles', 'normalized_title', "TEXT NOT NULL DEFAULT ''");
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', provider_id TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '', custom_base_url TEXT NOT NULL DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
   ).run();
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'provider_id',
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'model_id',
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumn(
+    db,
+    'article_ai_metadata',
+    'custom_base_url',
+    "TEXT NOT NULL DEFAULT ''",
+  );
   db.transaction(() => {
     ensureColumn(db, 'article_ai_metadata', 'signals', "TEXT DEFAULT '[]'");
     const hasPositive = hasColumn(
@@ -1564,6 +1648,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(normalized_title)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at)',

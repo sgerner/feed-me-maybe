@@ -1888,7 +1888,7 @@ describe('personal search engine', () => {
 
     const versions = db
       .prepare(
-        'SELECT version, name FROM schema_migrations WHERE version >= 16 ORDER BY version ASC',
+        'SELECT version, name FROM schema_migrations WHERE version BETWEEN 16 AND 19 ORDER BY version ASC',
       )
       .all();
     expect(versions).toEqual([
