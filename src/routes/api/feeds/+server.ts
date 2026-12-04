@@ -100,6 +100,7 @@ function persistFeedStream(input: {
   category: string;
   fetchFullText: boolean;
   cssSelector: string;
+  removeSelector: string;
   nowMs: number;
 }): void {
   const {
@@ -110,6 +111,7 @@ function persistFeedStream(input: {
     category,
     fetchFullText,
     cssSelector,
+    removeSelector,
     nowMs,
   } = input;
   const hasStreamTitle = Boolean(stream.hasStreamTitle);
@@ -127,11 +129,11 @@ function persistFeedStream(input: {
       `INSERT INTO feeds (
         id, url, title, custom_title, description, site_url, icon_url,
         category, source_type, source_metadata, use_proxy,
-        fetch_full_text, css_selector,
+        fetch_full_text, css_selector, remove_selector,
         redirected_from_url, last_http_status,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -146,6 +148,7 @@ function persistFeedStream(input: {
       stream.useProxy ? 1 : 0,
       fetchFullText ? 1 : 0,
       cssSelector,
+      removeSelector,
       stream.redirectedFromUrl,
       stream.fetchResult.httpStatus ?? null,
       stream.fetchResult.etag || null,
@@ -174,7 +177,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const rows = db
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
-              f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector,
+              f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
               f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
@@ -285,6 +288,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
     cssSelector = selectorValidation.normalized;
+  }
+
+  let removeSelector = '';
+  if (body.remove_selector !== undefined && body.remove_selector !== null) {
+    if (typeof body.remove_selector !== 'string') {
+      return Response.json(
+        { error: 'remove_selector must be a string', field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    const removeValidation = validateCssSelector(body.remove_selector);
+    if (!removeValidation.valid) {
+      return Response.json(
+        { error: removeValidation.error, field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    removeSelector = removeValidation.normalized;
   }
 
   const db = getDb();
@@ -461,6 +482,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           category,
           fetchFullText,
           cssSelector,
+          removeSelector,
           nowMs,
         });
         createdIds.push(id);
@@ -660,6 +682,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       category,
       fetchFullText,
       cssSelector,
+      removeSelector,
       nowMs,
     });
     deleteCachedFeedPreview(url, proxyBaseUrl);

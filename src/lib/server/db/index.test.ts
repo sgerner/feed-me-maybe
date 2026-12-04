@@ -220,6 +220,7 @@ describe('Database initialization', () => {
       expect.arrayContaining([
         expect.objectContaining({ name: 'fetch_full_text' }),
         expect.objectContaining({ name: 'css_selector' }),
+        expect.objectContaining({ name: 'remove_selector' }),
         expect.objectContaining({ name: 'poll_suspended_reason' }),
         expect.objectContaining({ name: 'last_http_status' }),
         expect.objectContaining({ name: 'redirected_from_url' }),
@@ -316,6 +317,7 @@ describe('Database initialization', () => {
         20,
         21,
         23,
+        162,
         222,
       ];
       expect(versions).toEqual(expectedVersions);
@@ -428,6 +430,24 @@ describe('Database initialization', () => {
         'idx_user_interactions_visibility_active',
         'idx_user_interactions_visibility_manual',
       ]);
+
+      // Verify migration 162 applies cleanly alongside v1..v23 and sibling migrations without disturbing existing versions
+      db.prepare('DELETE FROM schema_migrations WHERE version = 162').run();
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 23, 162, 222,
+      ]);
+      expect(db.pragma('table_info(feeds)')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'remove_selector' }),
+        ]),
+      );
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -714,7 +734,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -818,7 +838,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ]);
       expect(
         secondStartup
@@ -895,7 +915,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version = 23;
+          DELETE FROM schema_migrations WHERE version IN (23, 162);
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -1025,7 +1045,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ]);
       expect(
         db
@@ -1266,7 +1286,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 23);
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 23, 162);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -1596,7 +1616,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ];
       expect(
         firstCombined
@@ -2241,7 +2261,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      23, 222,
+      23, 162, 222,
     ]);
   });
 
@@ -2608,7 +2628,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ]);
 
       expect(
@@ -2760,7 +2780,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 222,
+        21, 23, 162, 222,
       ]);
     } finally {
       closeDb();

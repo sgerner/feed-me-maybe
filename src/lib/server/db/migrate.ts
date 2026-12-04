@@ -1539,6 +1539,13 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 162,
+    name: 'feed_remove_selector_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
+    },
+  },
+  {
     version: 222,
     name: 'feed_redirect_and_poll_suspension_lifecycle',
     apply: (db) => {
@@ -1600,6 +1607,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
   ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
   ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');

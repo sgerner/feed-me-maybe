@@ -172,6 +172,7 @@
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
+    feed_remove_selector?: string | null;
   };
 
   let { data: pageData } = $props<{
@@ -781,6 +782,11 @@
       disliked,
       hideReason,
     }),
+  );
+  const hasFeedSelectors = $derived(
+    Boolean(
+      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+    ),
   );
   const primaryExternalHref = $derived(
     resolveArticlePrimaryExternalUrl(article) || article.url,
@@ -3543,7 +3549,7 @@
                 force:
                   crawlStatus === 'failed' ||
                   Boolean(fetchContentError) ||
-                  Boolean(article.feed_css_selector?.trim()),
+                  hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {
