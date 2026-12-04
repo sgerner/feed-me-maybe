@@ -160,28 +160,6 @@ function matchesAsciiWord(
   return true;
 }
 
-function findTagEnd(source: string, startIndex: number): number {
-  let pos = startIndex;
-  while (pos < source.length) {
-    const gt = source.indexOf('>', pos);
-    if (gt === -1) return -1;
-    let quote = 0;
-    for (let i = pos; i < gt; i++) {
-      const code = source.charCodeAt(i);
-      if (quote !== 0) {
-        if (code === quote) quote = 0;
-      } else if (code === 0x22 || code === 0x27) {
-        quote = code;
-      }
-    }
-    if (quote === 0) return gt;
-    const closeQuote = source.indexOf(quote === 0x22 ? '"' : "'", gt + 1);
-    if (closeQuote === -1) return -1;
-    pos = closeQuote + 1;
-  }
-  return -1;
-}
-
 function findRawTextCloseEnd(
   source: string,
   searchFrom: number,
@@ -204,29 +182,47 @@ function findRawTextCloseEnd(
       pos = afterName;
       continue;
     }
-    const closeEnd = findTagEnd(source, afterName);
+    const closeEnd = findRawTagEnd(source, afterName);
     return closeEnd === -1 ? -1 : closeEnd + 1;
   }
   return -1;
 }
 
-function isSelfClosingOpenTag(
+function isSelfClosingTagEnd(
   source: string,
   attrStart: number,
-  openEnd: number,
+  tagEnd: number,
 ): boolean {
-  let pos = openEnd - 1;
+  let pos = tagEnd - 1;
   while (pos >= attrStart && isAsciiWhitespace(source.charCodeAt(pos))) {
     pos--;
   }
   return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
 }
 
-function unwrapCdataLinear(value: string): string {
-  let cdataStart = value.indexOf('<![CDATA[');
-  if (cdataStart === -1) return value;
+function findRawTagEnd(source: string, searchFrom: number): number {
+  let quote = 0;
+  for (let i = searchFrom; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (ch === 0x3e) {
+      return i;
+    }
+    if (ch === 0x22 || ch === 0x27) {
+      quote = ch;
+    }
+  }
+  return -1;
+}
 
+function unwrapCdataLinear(value: string, firstCdata: number): string {
   const parts: string[] = [];
+  let cdataStart = firstCdata;
   let cursor = 0;
   while (cdataStart !== -1) {
     if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
@@ -242,13 +238,23 @@ function unwrapCdataLinear(value: string): string {
     cdataStart = value.indexOf('<![CDATA[', cursor);
   }
   if (cursor < value.length) parts.push(value.slice(cursor));
-  return parts.join('');
+  return parts.length === 1 ? parts[0] : parts.join('');
 }
 
-function stripRawHtmlMarkup(value: string): string {
-  const source = unwrapCdataLinear(value);
-  let firstLt = source.indexOf('<');
-  if (firstLt === -1) return source;
+export function stripHtml(value: string): string {
+  let firstLt = value.indexOf('<');
+  if (firstLt === -1) {
+    return decodeHtmlEntities(value).replace(/\s+/g, ' ').trim();
+  }
+  const firstCdata = value.indexOf('<![CDATA[', firstLt);
+  const source =
+    firstCdata === -1 ? value : unwrapCdataLinear(value, firstCdata);
+  if (firstCdata !== -1) {
+    firstLt = source.indexOf('<');
+    if (firstLt === -1) {
+      return decodeHtmlEntities(source).replace(/\s+/g, ' ').trim();
+    }
+  }
 
   const chunks: string[] = [];
   let textStart = 0;
@@ -257,7 +263,9 @@ function stripRawHtmlMarkup(value: string): string {
   while (scanPos < source.length) {
     const lt = firstLt !== -1 ? firstLt : source.indexOf('<', scanPos);
     firstLt = -1;
-    if (lt === -1 || lt + 1 >= source.length) break;
+    if (lt === -1 || lt + 1 >= source.length) {
+      break;
+    }
 
     if (source.startsWith('<!--', lt)) {
       if (lt > textStart) chunks.push(source.slice(textStart, lt));
@@ -300,22 +308,21 @@ function stripRawHtmlMarkup(value: string): string {
 
     if (
       matchesAsciiWord(source, lt + 1, 'script') &&
-      (lt + 7 >= source.length ||
-        !isTagNameContinuation(source.charCodeAt(lt + 7)))
+      !isTagNameContinuation(source.charCodeAt(lt + 7))
     ) {
       if (lt > textStart) chunks.push(source.slice(textStart, lt));
       chunks.push(' ');
-      const openEnd = findTagEnd(source, lt + 7);
-      if (openEnd === -1) {
+      const tagEnd = findRawTagEnd(source, lt + 7);
+      if (tagEnd === -1) {
         textStart = source.length;
         break;
       }
-      if (isSelfClosingOpenTag(source, lt + 7, openEnd)) {
-        textStart = openEnd + 1;
+      if (isSelfClosingTagEnd(source, lt + 7, tagEnd)) {
+        textStart = tagEnd + 1;
         scanPos = textStart;
         continue;
       }
-      const closeEnd = findRawTextCloseEnd(source, openEnd + 1, 'script');
+      const closeEnd = findRawTextCloseEnd(source, tagEnd + 1, 'script');
       if (closeEnd === -1) {
         textStart = source.length;
         break;
@@ -327,22 +334,21 @@ function stripRawHtmlMarkup(value: string): string {
 
     if (
       matchesAsciiWord(source, lt + 1, 'style') &&
-      (lt + 6 >= source.length ||
-        !isTagNameContinuation(source.charCodeAt(lt + 6)))
+      !isTagNameContinuation(source.charCodeAt(lt + 6))
     ) {
       if (lt > textStart) chunks.push(source.slice(textStart, lt));
       chunks.push(' ');
-      const openEnd = findTagEnd(source, lt + 6);
-      if (openEnd === -1) {
+      const tagEnd = findRawTagEnd(source, lt + 6);
+      if (tagEnd === -1) {
         textStart = source.length;
         break;
       }
-      if (isSelfClosingOpenTag(source, lt + 6, openEnd)) {
-        textStart = openEnd + 1;
+      if (isSelfClosingTagEnd(source, lt + 6, tagEnd)) {
+        textStart = tagEnd + 1;
         scanPos = textStart;
         continue;
       }
-      const closeEnd = findRawTextCloseEnd(source, openEnd + 1, 'style');
+      const closeEnd = findRawTextCloseEnd(source, tagEnd + 1, 'style');
       if (closeEnd === -1) {
         textStart = source.length;
         break;
@@ -359,7 +365,7 @@ function stripRawHtmlMarkup(value: string): string {
       if (lt > textStart) chunks.push(source.slice(textStart, lt));
       chunks.push(' ');
       const gtSearchStart = isCloseTag ? lt + 3 : lt + 2;
-      const tagEnd = findTagEnd(source, gtSearchStart);
+      const tagEnd = findRawTagEnd(source, gtSearchStart);
       if (tagEnd === -1) {
         textStart = source.length;
         break;
@@ -376,11 +382,7 @@ function stripRawHtmlMarkup(value: string): string {
     chunks.push(source.slice(textStart));
   }
 
-  return chunks.length === 1 ? chunks[0] : chunks.join('');
-}
-
-export function stripHtml(value: string): string {
-  const withoutTags = stripRawHtmlMarkup(value);
+  const withoutTags = chunks.length === 1 ? chunks[0] : chunks.join('');
   return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
 }
 

@@ -433,7 +433,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const navigating = new Proxy({}, { get: (_t, prop) => globalThis.__asyncButtonFocusMocks.navigating[prop] });',
         'export const syncFeed = (...args) => globalThis.__asyncButtonFocusMocks.syncFeed(...args);',
         'export const syncFeeds = (...args) => globalThis.__asyncButtonFocusMocks.syncFeeds(...args);',
-        'export const retryFeedCrawls = async () => null;',
+        'export const retryFailedCrawls = async () => ({ queuedCount: 0 });',
         'export const cancelFeedSync = () => undefined;',
         'export const buildFeedFirstPageHref = (feedId) => `/feeds/${encodeURIComponent(feedId)}`;',
         'export const formatClearFeedResultToast = () => ({ message: "Feed items cleared", type: "success" });',

@@ -110,11 +110,12 @@ export function attachLazySanitizedBodies(
   let summaryComputed = false;
   let sanitizedContent: string | undefined;
   let contentComputed = false;
-  let resolvedBodyOrigin: ArticleBodyOrigin | undefined = item.bodyOrigin;
-  let bodyOriginComputed = item.bodyOrigin !== undefined;
 
   const target = {
     ...item,
+    bodyOrigin:
+      item.bodyOrigin ??
+      inferBodyOriginFromText(bodies.rawSummary, bodies.rawContent),
   } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
@@ -124,24 +125,6 @@ export function attachLazySanitizedBodies(
     configurable: true,
   });
   Object.defineProperties(target, {
-    bodyOrigin: {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (!bodyOriginComputed) {
-          bodyOriginComputed = true;
-          resolvedBodyOrigin = inferBodyOriginFromText(
-            bodies.rawSummary,
-            bodies.rawContent,
-          );
-        }
-        return resolvedBodyOrigin;
-      },
-      set(value: ArticleBodyOrigin | undefined) {
-        bodyOriginComputed = true;
-        resolvedBodyOrigin = value;
-      },
-    },
     summary: {
       enumerable: true,
       configurable: true,
@@ -150,10 +133,7 @@ export function attachLazySanitizedBodies(
           summaryComputed = true;
           if (bodies.rawSummary) {
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
-            const bounded =
-              clean.length > 500
-                ? truncateSummary(bodies.rawSummary, 500)
-                : clean;
+            const bounded = clean.length > 500 ? truncateSummary(clean) : clean;
             sanitizedSummary = bounded || undefined;
           }
         }
@@ -190,6 +170,7 @@ const parser: FeedParser = new Parser({
   timeout: 15000,
   customFields: {
     item: [
+      ['description', 'rssDescription'],
       ['media:content', 'mediaContent', { keepArray: true }],
       ['media:thumbnail', 'mediaThumbnail', { keepArray: true }],
       ['dc:creator', 'dcCreator'],
@@ -627,31 +608,36 @@ export function extractRedditAtomFooterLinks(options: {
 
 export function populateRedditAtomLinks(items: FetchedItem[]): void {
   for (const item of items) {
-    if (item.externalUrl && item.commentsUrl) continue;
     const rawBodies = getRawFetchedItemBodies(item);
     const rawHtml = rawBodies
       ? rawBodies.rawContent || rawBodies.rawSummary
       : item.content || item.summary || '';
-    const itemBaseUrl =
-      (rawBodies
-        ? rawBodies.rawContent
-          ? rawBodies.contentBase
-          : rawBodies.summaryBase
-        : undefined) || item.url;
-    const extracted = extractRedditAtomFooterLinks({
-      rawHtml,
-      entryUrl: item.url,
-      entryId: item.guid,
-      baseUrl: itemBaseUrl,
-    });
-    if (!item.externalUrl && extracted.externalUrl) {
-      item.externalUrl = extracted.externalUrl;
-      if (item.bodyOrigin === 'full') {
-        item.bodyOrigin = item.content || item.summary ? 'summary' : 'empty';
+    if (!item.externalUrl || !item.commentsUrl) {
+      const itemBaseUrl =
+        (rawBodies
+          ? rawBodies.rawContent
+            ? rawBodies.contentBase
+            : rawBodies.summaryBase
+          : undefined) || item.url;
+      const extracted = extractRedditAtomFooterLinks({
+        rawHtml,
+        entryUrl: item.url,
+        entryId: item.guid,
+        baseUrl: itemBaseUrl,
+      });
+      if (!item.externalUrl && extracted.externalUrl) {
+        item.externalUrl = extracted.externalUrl;
+      }
+      if (!item.commentsUrl && extracted.commentsUrl) {
+        item.commentsUrl = extracted.commentsUrl;
       }
     }
-    if (!item.commentsUrl && extracted.commentsUrl) {
-      item.commentsUrl = extracted.commentsUrl;
+    if (item.externalUrl && item.bodyOrigin === 'full') {
+      item.bodyOrigin =
+        stripHtml(rawHtml).length > 0 ||
+        /<(?:img|picture|video|audio|iframe|figure|svg)\b/i.test(rawHtml)
+          ? 'summary'
+          : 'empty';
     }
   }
 }
@@ -1413,8 +1399,9 @@ function parseJsonFeed(source: string) {
       const summaryRaw = coerceText(item.summary);
       const contentTextRaw = coerceText(item.content_text);
       const contentHtmlRaw = coerceText(item.content_html);
-      const derivedSummary = summaryRaw
-        ? htmlText(summaryRaw)
+      const explicitSummary = summaryRaw ? htmlText(summaryRaw) : '';
+      const derivedSummary = explicitSummary
+        ? explicitSummary
         : contentTextRaw
           ? htmlText(contentTextRaw)
           : contentHtmlRaw || '';
@@ -1426,6 +1413,7 @@ function parseJsonFeed(source: string) {
           title: item.title,
           author: authorName,
           summary: derivedSummary,
+          explicitSummary,
           content: contentHtmlRaw || htmlText(contentTextRaw),
           mediaContent: { url: item.image || item.banner_image },
           categories: item.tags,
@@ -1751,26 +1739,45 @@ export async function fetchFeed(
             : (
                 coerceText(item['content:encoded']) || coerceText(item.content)
               ).trim();
+        const explicitSummary =
+          format === 'rss'
+            ? (
+                coerceText(item.rssDescription) || coerceText(item.summary)
+              ).trim()
+            : format === 'json'
+              ? coerceText(item.explicitSummary).trim()
+              : coerceText(item.summary).trim();
         const summary =
           coerceText(item.summary) ||
+          coerceText(item.rssDescription) ||
           coerceText(item.content) ||
           coerceText(item.contentSnippet);
         const content = explicitFullBody || coerceText(item.content) || summary;
+        const richMediaPattern =
+          /<(?:img|picture|video|audio|iframe|figure|svg)\b/i;
+        const explicitFullPlain = explicitFullBody
+          ? stripHtml(explicitFullBody)
+          : '';
+        const explicitSummaryPlain = explicitSummary
+          ? stripHtml(explicitSummary)
+          : '';
+        const explicitFullHasMedia = richMediaPattern.test(explicitFullBody);
+        const explicitSummaryHasMedia = richMediaPattern.test(explicitSummary);
+        const duplicatesSummaryTeaser =
+          explicitFullBody.length > 0 &&
+          explicitSummary.length > 0 &&
+          explicitFullPlain === explicitSummaryPlain &&
+          (!explicitFullHasMedia || explicitSummaryHasMedia);
         const hasExplicitFullBody =
           explicitFullBody.length > 0 &&
-          (stripHtml(explicitFullBody).length > 0 ||
-            /<(?:img|video|audio|iframe|figure|svg)\b/i.test(explicitFullBody));
+          !duplicatesSummaryTeaser &&
+          (explicitFullPlain.length > 0 || explicitFullHasMedia);
         const hasAnyBody =
           hasExplicitFullBody ||
           stripHtml(content).length > 0 ||
           stripHtml(summary).length > 0 ||
-          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(content) ||
-          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(summary);
-        const bodyOrigin: ArticleBodyOrigin = hasExplicitFullBody
-          ? 'full'
-          : hasAnyBody
-            ? 'summary'
-            : 'empty';
+          richMediaPattern.test(content) ||
+          richMediaPattern.test(summary);
 
         const identifier = coerceText(item.guid) || coerceText(item.id);
         const enclosure = item.enclosure as { url?: unknown } | undefined;
@@ -1801,10 +1808,24 @@ export async function fetchFeed(
 
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
+        const resolvedExternalUrl =
+          externalUrl && !areEquivalentRedditTargetUrls(externalUrl, safeUrl)
+            ? externalUrl
+            : undefined;
         const commentsUrl = safeCommentsHttpUrl(
           item.commentsUrl ?? item.comments,
           finalUrl,
         );
+        const isRedditAtomLinkPost =
+          format === 'atom' &&
+          Boolean(resolvedExternalUrl) &&
+          isRedditUrl(safeUrl);
+        const resolvedBodyOrigin: ArticleBodyOrigin =
+          hasExplicitFullBody && !isRedditAtomLinkPost
+            ? 'full'
+            : hasAnyBody
+              ? 'summary'
+              : 'empty';
 
         return attachLazySanitizedBodies(
           {
@@ -1817,13 +1838,9 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
-            bodyOrigin,
+            bodyOrigin: resolvedBodyOrigin,
             imageUrl: safeImageUrl || undefined,
-            externalUrl:
-              externalUrl &&
-              !areEquivalentRedditTargetUrls(externalUrl, safeUrl)
-                ? externalUrl
-                : undefined,
+            externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             categories: normalizeTextArray(item.categories),
             publishedAt: parsePublicationDate(

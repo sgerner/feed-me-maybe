@@ -27,7 +27,6 @@ import {
   openOpmlImportPicker,
   reconcileOpmlOfflineCache,
   resolveFeedDisplayStatus,
-  retryFailedCrawls,
   syncFeed,
   syncFeeds,
 } from './feeds';
@@ -744,20 +743,6 @@ describe('feed sync 401 redirect handling', () => {
     expect(ok).toBe(false);
     expect(mocks.addToast).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
-  });
-
-  it('toasts once and navigates to /login?returnTo=... on 401 from retryFailedCrawls', async () => {
-    mocks.fetchWithCsrf.mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
-    );
-
-    const result = await retryFailedCrawls();
-    expect(result).toBe(false);
-    expect(mocks.addToast).toHaveBeenCalledTimes(1);
-    expect(mocks.goto).toHaveBeenCalledWith(
-      '/login?returnTo=%2Finbox%3Fcategory%3DTech',
-      { replace: true },
-    );
   });
 });
 

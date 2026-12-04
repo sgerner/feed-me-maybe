@@ -36,11 +36,8 @@ type FeedDetailMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   syncFeed: ReturnType<typeof vi.fn>;
-  retryFeedCrawls: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
-  completeFeedStateMutation: ReturnType<typeof vi.fn>;
-  emitFeedStateMutation: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   pageStore: {
     url: URL;
@@ -299,9 +296,6 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
-    const categoryModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/category.ts'),
-    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
@@ -321,11 +315,8 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const page = { get url() { return globalThis.__feedDetailTestMocks.pageStore.url; }, get data() { return globalThis.__feedDetailTestMocks.pageStore.data; } };',
         'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
-        'export const retryFeedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFeedCrawls(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
-        'export const completeFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.completeFeedStateMutation(...args);',
-        'export const emitFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.emitFeedStateMutation(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
         'export const formatClearFeedResultToast = (...args) => globalThis.__feedDetailTestMocks.formatClearFeedResultToast(...args);',
@@ -422,14 +413,6 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         )
         .replace(
           /from\s+['"]#lib\/utils\/toggle-button\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/category\.ts['"]/g,
-          `from ${JSON.stringify(categoryModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/sidebar-state\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         );
 
@@ -531,11 +514,8 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         json: async () => ({}),
       }),
       syncFeed: vi.fn().mockResolvedValue('completed'),
-      retryFeedCrawls: vi.fn().mockResolvedValue(null),
       cancelFeedSync: vi.fn(),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
-      completeFeedStateMutation: vi.fn(),
-      emitFeedStateMutation: vi.fn().mockReturnValue(1),
       addToast: vi.fn(),
       pageStore: {
         url: new URL('http://localhost/feeds/feed-1'),

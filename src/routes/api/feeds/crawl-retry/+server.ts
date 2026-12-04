@@ -3,48 +3,70 @@ import {
   MAX_MANUAL_CRAWL_RETRY_BATCH,
   retryFailedArticleCrawls,
 } from '#lib/server/feed/job-queue.ts';
-import { wakePoller } from '#lib/server/poller.ts';
+import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 
-export const POST: RequestHandler = async ({ request, locals }) => {
+export const POST: RequestHandler = async ({ locals, request }) => {
   if (!locals.sessionId) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  let feedId: string | undefined;
   let limit = MAX_MANUAL_CRAWL_RETRY_BATCH;
-  const rawBody = await request.text();
-  if (rawBody.trim() !== '') {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
-    } catch {
-      return Response.json({ error: 'Invalid request body' }, { status: 400 });
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return Response.json({ error: 'Invalid request body' }, { status: 400 });
-    }
-    const requestedLimit = (parsed as { limit?: unknown }).limit;
-    if (requestedLimit !== undefined) {
-      if (
-        typeof requestedLimit !== 'number' ||
-        !Number.isInteger(requestedLimit) ||
-        requestedLimit < 1
-      ) {
+
+  if (request) {
+    const rawBody = await request.text();
+    if (rawBody.trim() !== '') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
         return Response.json(
-          { error: 'limit must be a positive integer' },
+          { error: 'Invalid request body' },
           { status: 400 },
         );
       }
-      limit = Math.min(MAX_MANUAL_CRAWL_RETRY_BATCH, requestedLimit);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return Response.json(
+          { error: 'Invalid request body' },
+          { status: 400 },
+        );
+      }
+      const body = parsed as { feedId?: unknown; limit?: unknown };
+      if (typeof body.feedId === 'string' && body.feedId.trim()) {
+        feedId = body.feedId.trim();
+      }
+      if (body.limit !== undefined) {
+        if (
+          typeof body.limit !== 'number' ||
+          !Number.isInteger(body.limit) ||
+          body.limit < 1
+        ) {
+          return Response.json(
+            { error: 'limit must be a positive integer' },
+            { status: 400 },
+          );
+        }
+        limit = Math.min(body.limit, MAX_MANUAL_CRAWL_RETRY_BATCH);
+      }
     }
   }
 
-  const result = retryFailedArticleCrawls({ limit });
-  if (result.queued > 0) {
+  const retried = retryFailedArticleCrawls({
+    ...(feedId ? { feedId } : {}),
+    limit,
+    includePermanent: true,
+  });
+  if (retried > 0) {
     wakePoller();
+  } else {
+    scheduleNextPoll();
   }
+
   return Response.json({
     success: true,
-    queued: result.queued,
-    limit: result.limit,
+    retried,
+    queued: retried,
+    queuedCount: retried,
+    limit,
   });
 };

@@ -102,11 +102,21 @@ export async function activateOfflineUser(userScope: string): Promise<string> {
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
-  options: { allowShorter?: boolean } = {},
+  incomingBodyOrigin?: string | null,
+  previousBodyOrigin?: string | null,
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
+    if (incomingBodyOrigin === 'crawled') {
+      return incomingContent;
+    }
     if (
-      !options.allowShorter &&
+      previousBodyOrigin === 'crawled' &&
+      typeof previousContent === 'string' &&
+      previousContent.length > 0
+    ) {
+      return previousContent;
+    }
+    if (
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
     ) {
@@ -159,9 +169,12 @@ function mergeArticleWithPrevious(
     ...previous,
     ...incoming,
     ...extra,
-    content: preserveArticleContent(incoming.content, previous?.content, {
-      allowShorter: incoming.body_origin === 'crawled',
-    }),
+    content: preserveArticleContent(
+      incoming.content,
+      previous?.content,
+      incoming.body_origin,
+      previous?.body_origin,
+    ),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
@@ -1413,30 +1426,6 @@ function isOfflineArticle(value: unknown): value is OfflineArticle {
   );
 }
 
-let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-
-export function cancelScheduledOfflineArticleBodyRefresh(): void {
-  if (scheduledBodyRefreshTimer !== null) {
-    clearTimeout(scheduledBodyRefreshTimer);
-    scheduledBodyRefreshTimer = null;
-  }
-}
-
-export function scheduleOfflineArticleBodyRefresh(
-  userScope: string,
-  delayMs = 600,
-  fetchImpl: typeof fetch = fetch,
-): void {
-  cancelScheduledOfflineArticleBodyRefresh();
-  scheduledBodyRefreshTimer = setTimeout(
-    () => {
-      scheduledBodyRefreshTimer = null;
-      void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
-    },
-    Math.max(0, delayMs),
-  );
-}
-
 /** Refresh bounded private article bodies from an authenticated, no-store API. */
 export async function refreshOfflineArticleBodies(
   userScope: string,
@@ -1477,6 +1466,71 @@ export async function refreshOfflineArticleBodies(
       : {}),
   });
   return true;
+}
+
+const DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS = 600;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightBodyRefresh: Promise<boolean> | null = null;
+let pendingTrailingRefresh: {
+  userScope: string;
+  delayMs: number;
+  fetchImpl: typeof fetch;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingTrailingRefresh = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: {
+    delayMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    Math.floor(options.delayMs ?? DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS),
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (inFlightBodyRefresh) {
+    pendingTrailingRefresh = { userScope, delayMs, fetchImpl };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const run = refreshOfflineArticleBodies(userScope, fetchImpl)
+      .catch(() => false)
+      .finally(() => {
+        if (inFlightBodyRefresh === run) {
+          inFlightBodyRefresh = null;
+        }
+        const trailing = pendingTrailingRefresh;
+        pendingTrailingRefresh = null;
+        if (trailing) {
+          scheduleOfflineArticleBodyRefresh(trailing.userScope, {
+            delayMs: trailing.delayMs,
+            fetchImpl: trailing.fetchImpl,
+          });
+        }
+      });
+    inFlightBodyRefresh = run;
+  }, delayMs);
 }
 
 export async function applyMutationsToCachedArticles(

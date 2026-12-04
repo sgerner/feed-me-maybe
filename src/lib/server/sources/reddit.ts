@@ -1,4 +1,5 @@
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
   areEquivalentRedditTargetUrls,
@@ -7,7 +8,6 @@ import {
   fetchFeed,
   populateRedditAtomLinks,
   readRetryAt,
-  type ArticleBodyOrigin,
   type FetchResult,
   type FetchedItem,
   type RawFetchedBodies,
@@ -18,12 +18,12 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { stripHtml, truncateSummary } from '#lib/server/normalization.ts';
 import {
   decodeHtmlEntities,
-  formatContent,
-  sanitizeHtml,
-} from '#lib/utils/format.ts';
+  stripHtml,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
+import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
 
 export { isRedditUrl };
 
@@ -302,20 +302,17 @@ function getRedditRawBodies(item: FetchedItem): RawFetchedBodies | undefined {
 }
 
 function attachRedditLazyBodies(
-  item: Omit<FetchedItem, 'summary' | 'content' | 'bodyOrigin'>,
+  item: Omit<FetchedItem, 'summary' | 'content'>,
   bodies: RawFetchedBodies,
   renderers: {
     renderSummary: () => string | undefined;
     renderContent: () => string | undefined;
-    renderBodyOrigin: () => ArticleBodyOrigin;
   },
 ): FetchedItem {
   let sanitizedSummary: string | undefined;
   let summaryComputed = false;
   let sanitizedContent: string | undefined;
   let contentComputed = false;
-  let resolvedBodyOrigin: ArticleBodyOrigin | undefined;
-  let bodyOriginComputed = false;
   const target = { ...item } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
@@ -325,21 +322,6 @@ function attachRedditLazyBodies(
     configurable: true,
   });
   Object.defineProperties(target, {
-    bodyOrigin: {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (!bodyOriginComputed) {
-          bodyOriginComputed = true;
-          resolvedBodyOrigin = renderers.renderBodyOrigin();
-        }
-        return resolvedBodyOrigin;
-      },
-      set(value: ArticleBodyOrigin | undefined) {
-        bodyOriginComputed = true;
-        resolvedBodyOrigin = value;
-      },
-    },
     summary: {
       enumerable: true,
       configurable: true,
@@ -685,25 +667,18 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       ? permalink
       : undefined;
 
-  const resolvedExternalUrl =
+  const externalUrl =
     candidateExternalUrl &&
     !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
       ? candidateExternalUrl
       : undefined;
 
-  const getBodyOrigin = (): ArticleBodyOrigin => {
-    const hasRenderableBody = renderedBodyComputed
-      ? Boolean(renderedBody)
-      : Boolean(
-          rawContent &&
-          (stripHtml(rawContent) ||
-            /<(?:img|picture|video|audio|iframe|svg)\b/i.test(rawContent)),
-        );
-    if (hasRenderableBody && !resolvedExternalUrl) {
-      return 'full';
-    }
-    return hasRenderableBody || rawSummary ? 'summary' : 'empty';
-  };
+  const bodyOrigin: ArticleBodyOrigin =
+    hasUsableBody && !externalUrl
+      ? 'full'
+      : hasUsableBody || Boolean(title)
+        ? 'summary'
+        : 'empty';
 
   return attachRedditLazyBodies(
     {
@@ -711,8 +686,9 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       url: permalink,
       title,
       author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
+      bodyOrigin,
       imageUrl: extractBestRedditImage(post),
-      externalUrl: resolvedExternalUrl,
+      externalUrl,
       commentsUrl,
       categories,
       publishedAt: post.created_utc
@@ -728,20 +704,8 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     {
       renderSummary: getRenderedSummary,
       renderContent: getRenderedContent,
-      renderBodyOrigin: getBodyOrigin,
     },
   );
-}
-
-function stripHtmlOrDecode(html: string | null | undefined): string | null {
-  if (!html) return null;
-  const trimmed = html.trim();
-  if (!trimmed) return null;
-  // Reddit JSON feeds entity-encode selftext_html and body_html once unless raw_json=1 is used.
-  const decoded = /<(?:!--|\/?[a-zA-Z!])/.test(trimmed)
-    ? trimmed
-    : decodeHtmlEntities(trimmed).trim();
-  return decoded || null;
 }
 
 function extractCommentsPreview(commentsListing: any): any[] | undefined {
@@ -751,12 +715,19 @@ function extractCommentsPreview(commentsListing: any): any[] | undefined {
     .map((child: any) => {
       const c = child.data;
       if (!c) return null;
+      const rawBodyHtml =
+        typeof c.body_html === 'string' ? c.body_html.trim() : '';
+      const unescapedBodyHtml = rawBodyHtml
+        ? /<(?:!--|[/?]?[a-zA-Z])/.test(rawBodyHtml)
+          ? rawBodyHtml
+          : decodeHtmlEntities(rawBodyHtml)
+        : '';
       return {
         id: c.id,
         author: c.author,
         body:
           (typeof c.body === 'string' && c.body) ||
-          stripHtml(stripHtmlOrDecode(c.body_html) || '') ||
+          (unescapedBodyHtml ? stripHtml(unescapedBodyHtml) : '') ||
           '',
         score: c.score,
         createdAt: c.created_utc
@@ -844,12 +815,6 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
                   .join('\n\n');
                 return combined ? capSummary(combined) : undefined;
               },
-              renderBodyOrigin: () =>
-                postItem.bodyOrigin === 'full'
-                  ? 'full'
-                  : combinedRawSummary
-                    ? 'summary'
-                    : (postItem.bodyOrigin ?? 'empty'),
             },
           );
         }

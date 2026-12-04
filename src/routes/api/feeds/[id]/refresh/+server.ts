@@ -64,7 +64,12 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 
   const { force, retryCrawls } = await parseRefreshOptions(request);
   if (retryCrawls) {
-    return Response.json(dispatchFeedCrawlRetry(feed.id), { status: 202 });
+    return Response.json(
+      dispatchFeedCrawlRetry(feed.id, {
+        path: `/api/feeds/${feed.id}/refresh`,
+      }),
+      { status: 202 },
+    );
   }
   return Response.json(
     dispatchFeedRefresh(feed.id, {

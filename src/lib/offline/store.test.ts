@@ -797,55 +797,117 @@ describe('offline article cache', () => {
     ).toBeLessThanOrEqual(300);
   });
 
-  it('replaces cached offline article bodies when body_origin is crawled while still blocking summary downgrades', async () => {
-    await cacheArticles('reader', [
-      {
-        id: 'offline-crawl-sync',
-        url: 'https://example.com/offline-crawl',
-        title: 'Offline Crawl Sync',
-        summary: 'Short teaser',
-        content:
-          '<article><p>Clean article prose.</p><div class="chrome">Lots of old navigation boilerplate and related article links from before CSS selector cleanup.</div></article>',
-        body_origin: 'crawled',
-        read: false,
-        saved: false,
-      },
-    ]);
+  it('protects cached crawled bodies against feed teaser regressions while accepting shorter CSS-selector crawled replacements and coalescing debounced body refreshes', async () => {
+    const {
+      cancelScheduledOfflineArticleBodyRefresh,
+      scheduleOfflineArticleBodyRefresh,
+    } = await import('./store');
+    vi.useFakeTimers();
+    try {
+      const crawledFullBody =
+        '<article><p>Publisher crawled full text with complete paragraphs that must survive subsequent feed snapshots.</p></article>';
+      await cacheArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 1000),
+          content: crawledFullBody,
+          body_origin: 'crawled',
+        },
+      ]);
 
-    // Non-crawled shorter summary payload must NOT downgrade existing cached full body
-    await cacheArticles('reader', [
-      {
-        id: 'offline-crawl-sync',
-        url: 'https://example.com/offline-crawl',
-        title: 'Offline Crawl Sync',
-        summary: 'Short teaser',
-        content: '<p>Short teaser</p>',
-        body_origin: 'summary',
-        read: false,
-        saved: false,
-      },
-    ]);
-    expect((await getCachedArticles('reader'))[0]?.content).toContain(
-      'Lots of old navigation boilerplate',
-    );
+      // Routine feed snapshot carrying a shorter or even noisy non-crawled body must NOT overwrite cached crawled text
+      await cacheArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 2000),
+          content: '<p>Short feed summary teaser on repoll.</p>',
+          body_origin: 'summary',
+        },
+      ]);
+      expect((await getCachedArticles('reader'))[0]).toMatchObject({
+        id: 'art-crawled-guard',
+        content: crawledFullBody,
+      });
 
-    // Crawled payload (e.g. from /api/offline/articles or reader SSE upgrade after CSS selector cleanup) replaces shorter body cleanly
-    await cacheArticles('reader', [
-      {
-        id: 'offline-crawl-sync',
-        url: 'https://example.com/offline-crawl',
-        title: 'Offline Crawl Sync',
-        summary: 'Short teaser',
-        content: '<article><p>Clean article prose.</p></article>',
+      // Authoritative shorter CSS-selector extraction (body_origin === 'crawled') DOES replace a longer noisy body (#170)
+      const cleanSelectorBody =
+        '<p>Clean CSS-selector extracted prose without boilerplate.</p>';
+      await cacheSavedArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 3000),
+          saved: true,
+          content: cleanSelectorBody,
+          body_origin: 'crawled',
+        },
+      ]);
+      expect((await getCachedSavedArticles('reader'))[0]).toMatchObject({
+        id: 'art-crawled-guard',
+        content: cleanSelectorBody,
         body_origin: 'crawled',
-        read: false,
-        saved: false,
-      },
-    ]);
-    expect((await getCachedArticles('reader'))[0]).toMatchObject({
-      content: '<article><p>Clean article prose.</p></article>',
-      body_origin: 'crawled',
-    });
+      });
+
+      // Debounced scheduleOfflineArticleBodyRefresh coalesces rapid SSE bursts into a single fetch
+      let resolveFirstFetch: ((res: Response) => void) | null = null;
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveFirstFetch = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            articles: [
+              {
+                ...cachedArticle('art-crawled-guard', 4000),
+                saved: true,
+                content:
+                  '<p>Refreshed full crawled article body after SSE reconnect.</p>',
+                body_origin: 'crawled',
+              },
+            ],
+            savedArticles: [
+              {
+                ...cachedArticle('art-crawled-guard', 4000),
+                saved: true,
+                content:
+                  '<p>Refreshed full crawled article body after SSE reconnect.</p>',
+                body_origin: 'crawled',
+              },
+            ],
+          }),
+        );
+
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Trigger another refresh while first fetch is still in flight -> schedules a single trailing refresh
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      resolveFirstFetch!(
+        Response.json({
+          articles: [],
+          savedArticles: [],
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect((await getCachedSavedArticles('reader'))[0]?.content).toContain(
+        'Refreshed full crawled article body after SSE reconnect.',
+      );
+    } finally {
+      cancelScheduledOfflineArticleBodyRefresh();
+      vi.useRealTimers();
+    }
   });
 
   it('reconciles category renames and triggers background article body refresh when resuming paused feeds online', async () => {

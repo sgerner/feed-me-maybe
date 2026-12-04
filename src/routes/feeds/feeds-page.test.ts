@@ -60,7 +60,6 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  retryFeedCrawls: ReturnType<typeof vi.fn>;
   refreshOfflineArticleBodies: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
@@ -653,7 +652,6 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
-        'export const retryFeedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFeedCrawls(...args);',
         'export const refreshOfflineArticleBodies = (...args) => globalThis.__feedsPageTestMocks.refreshOfflineArticleBodies(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
@@ -821,7 +819,6 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
-      retryFeedCrawls: vi.fn().mockResolvedValue(null),
       refreshOfflineArticleBodies: vi.fn().mockResolvedValue(true),
       cancelFeedSync: vi.fn(),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),

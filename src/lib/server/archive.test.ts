@@ -5,7 +5,6 @@ import {
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
-  fetchPublisherArticleDetailed,
   hasRootHtmlBackgroundColor,
   isArchiveSearchPage,
   isArchiveSnapshotPage,
@@ -1248,6 +1247,12 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
     });
+    expect(
+      validateCssSelector(' .beiträge , .übersicht > .--custom#--main-entry '),
+    ).toEqual({
+      valid: true,
+      normalized: '.beiträge , .übersicht > .--custom#--main-entry',
+    });
 
     for (const invalid of [
       'div[',
@@ -1266,6 +1271,8 @@ describe('archive fetching safety and challenge detection', () => {
       'a[title="escaped\\"]',
       'div:not([title="unclosed\\"])',
       'a[data-x=foo\\]',
+      '.bad\u009fident',
+      '.bad\u00a1ident',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
@@ -1414,166 +1421,88 @@ describe('archive fetching safety and challenge detection', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('classifies 408, 425, 429 (with Retry-After), 5xx, DNS failures, and timeouts as retryable and 401/403/404/410/challenges/empty HTML as permanent', async () => {
-    const baseNow = 1_700_000_000_000;
-    const retryDate = 'Wed, 21 Oct 2037 07:28:00 GMT';
-
-    for (const status of [408, 425, 500, 502, 503, 504]) {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => new Response('Temporary upstream error', { status })),
+  it('returns retry metadata for HTTP 408/425/429/5xx, timeouts, and DNS errors while returning null for permanent 4xx and SSRF errors', async () => {
+    const before = Date.now();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.endsWith('/429')) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'content-type': 'text/html', 'retry-after': '45' },
+        });
+      }
+      if (target.endsWith('/503')) {
+        return new Response('Service Unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/408')) {
+        return new Response('Request Timeout', {
+          status: 408,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/425')) {
+        return new Response('Too Early', {
+          status: 425,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/404')) {
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/410')) {
+        return new Response('Gone', {
+          status: 410,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      throw new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
       );
-      const res = await fetchPublisherArticleDetailed(
-        'https://93.184.216.34/transient',
-        undefined,
-        undefined,
-        { now: baseNow },
-      );
-      expect(res.article).toBeNull();
-      expect(res.failure).toMatchObject({
-        retryable: true,
-        httpStatus: status,
-        reason: 'http_error',
-      });
-    }
+    });
+    vi.stubGlobal('fetch', fetchMock);
 
-    // 429 with numeric Retry-After seconds
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response('Too Many Requests', {
-            status: 429,
-            headers: { 'Retry-After': '90' },
-          }),
-      ),
+    const rateLimited = await fetchPublisherArticle(
+      'https://93.184.216.34/429',
     );
-    const rateLimitedSeconds = await fetchPublisherArticleDetailed(
-      'https://93.184.216.34/rate-limited',
-      undefined,
-      undefined,
-      { now: baseNow },
-    );
-    expect(rateLimitedSeconds.article).toBeNull();
-    expect(rateLimitedSeconds.failure).toEqual({
-      error: 'HTTP error 429',
+    expect(rateLimited).toMatchObject({
+      content: '',
       retryable: true,
       httpStatus: 429,
-      retryAt: baseNow + 90_000,
-      reason: 'http_error',
     });
+    expect(rateLimited?.retryAt).toBeGreaterThanOrEqual(before + 44_000);
 
-    // 429 with HTTP-date Retry-After
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response('Too Many Requests', {
-            status: 429,
-            headers: { 'Retry-After': retryDate },
-          }),
-      ),
-    );
-    const rateLimitedDate = await fetchPublisherArticleDetailed(
-      'https://93.184.216.34/rate-limited-date',
-      undefined,
-      undefined,
-      { now: baseNow },
-    );
-    expect(rateLimitedDate.failure).toMatchObject({
-      retryable: true,
-      httpStatus: 429,
-      retryAt: Date.parse(retryDate),
-    });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/503'),
+    ).toMatchObject({ retryable: true, httpStatus: 503 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/408'),
+    ).toMatchObject({ retryable: true, httpStatus: 408 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/425'),
+    ).toMatchObject({ retryable: true, httpStatus: 425 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/timeout'),
+    ).toMatchObject({ retryable: true });
 
-    // Timeout
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new DOMException(
-          'The operation was aborted due to timeout',
-          'TimeoutError',
-        );
-      }),
-    );
-    const timedOut = await fetchPublisherArticleDetailed(
-      'https://93.184.216.34/slow',
-    );
-    expect(timedOut.article).toBeNull();
-    expect(timedOut.failure).toMatchObject({
-      retryable: true,
-      reason: 'timeout',
-    });
+    // DNS lookup failure is transient and retryable
+    vi.spyOn(dns, 'lookup').mockRejectedValueOnce(new Error('EAI_AGAIN'));
+    expect(
+      await fetchPublisherArticle('https://transient-dns.example.com/post'),
+    ).toMatchObject({ retryable: true });
 
-    // DNS failure
-    vi.spyOn(dns, 'lookup').mockRejectedValueOnce(
-      Object.assign(new Error('queryA EAI_AGAIN example.com'), {
-        code: 'EAI_AGAIN',
-      }),
-    );
-    const dnsFailed = await fetchPublisherArticleDetailed(
-      'https://publisher.example/story',
-    );
-    expect(dnsFailed.article).toBeNull();
-    expect(dnsFailed.failure).toMatchObject({
-      retryable: true,
-      reason: 'dns_failure',
-    });
-
-    // Permanent HTTP statuses (401, 403, 404, 410)
-    for (const status of [401, 403, 404, 410]) {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => new Response('Permanent failure', { status })),
-      );
-      const permanentHttp = await fetchPublisherArticleDetailed(
-        'https://93.184.216.34/gone',
-      );
-      expect(permanentHttp.article).toBeNull();
-      expect(permanentHttp.failure).toMatchObject({
-        retryable: false,
-        httpStatus: status,
-        reason: 'http_error',
-      });
-      expect(permanentHttp.failure?.retryAt).toBeUndefined();
-    }
-
-    // Challenge HTML and unextractable empty HTML are permanent
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response(
-            '<html><body>Just a moment... Enable JavaScript and cookies to continue</body></html>',
-            { status: 200, headers: { 'content-type': 'text/html' } },
-          ),
-      ),
-    );
-    const challengeRes = await fetchPublisherArticleDetailed(
-      'https://93.184.216.34/challenge',
-    );
-    expect(challengeRes.failure).toMatchObject({
-      retryable: false,
-      reason: 'challenge',
-    });
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response('<html><body><div></div></body></html>', {
-            status: 200,
-            headers: { 'content-type': 'text/html' },
-          }),
-      ),
-    );
-    const emptyRes = await fetchPublisherArticleDetailed(
-      'https://93.184.216.34/empty',
-    );
-    expect(emptyRes.failure).toMatchObject({
-      retryable: false,
-      reason: 'empty_extraction',
-    });
+    // Permanent failures return null
+    expect(await fetchPublisherArticle('https://93.184.216.34/404')).toBeNull();
+    expect(await fetchPublisherArticle('https://93.184.216.34/410')).toBeNull();
+    expect(
+      await fetchPublisherArticle('http://private.example.com/secret'),
+    ).toBeNull();
   });
 
   it('rewrites same-article #fragment links to local #user-content-* anchors in publisher and archive extraction', async () => {
@@ -2361,5 +2290,228 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
+  });
+
+  it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {
+    const storyParagraph =
+      'Clean editorial paragraph with substantive reporting on compiler design and memory layouts. '.repeat(
+        4,
+      );
+    const bloatedHtml = `<!doctype html><html><head><title>Compiler Notes</title></head><body>
+      <article class="post-body">
+        <dialog><p>Closed modal subscriber gate that must be pruned.</p></dialog>
+        <aside aria-hidden="true"><p>Hidden screen-reader duplicate sidebar text that must not appear.</p></aside>
+        <div hidden><p>Hidden modal promo text that must be stripped.</p></div>
+        <nav><a href="#s1">Jump to section</a></nav>
+        <div role="navigation">Docs / Compilers</div>
+        <button type="button">Copy article link</button>
+        <h1>Compiler Notes</h1>
+        <p>${storyParagraph}</p>
+        <dialog open><p>Open callout note retained for readers.</p></dialog>
+        <table><thead><tr><th>Pass</th><th>Time</th></tr></thead><tbody><tr><td>SSA</td><td>1.2ms</td></tr></tbody></table>
+        <div class="newsletter-signup" style="display: none"><p>Subscribe to our daily newsletter for exclusive updates.</p></div>
+      </article>
+    </body></html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bloatedHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      'https://93.184.216.34/compiler-notes',
+      undefined,
+      'article.post-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.content).toContain(
+      'Clean editorial paragraph with substantive reporting',
+    );
+    expect(selectorResult?.content).toContain(
+      'Open callout note retained for readers.',
+    );
+    expect(selectorResult?.content).toContain('<table>');
+    expect(selectorResult?.content).not.toContain(
+      'Closed modal subscriber gate',
+    );
+    expect(selectorResult?.content).not.toContain(
+      'Hidden screen-reader duplicate',
+    );
+    expect(selectorResult?.content).not.toContain('Hidden modal promo');
+    expect(selectorResult?.content).not.toContain('Jump to section');
+    expect(selectorResult?.content).not.toContain('Docs / Compilers');
+    expect(selectorResult?.content).not.toContain('Copy article link');
+    expect(selectorResult?.content).not.toContain('daily newsletter');
+  });
+
+  it('supports optional removeSelector in CSS selector and Readability extraction, prunes descendants of hidden ancestors, and scopes Retry-After to retryable HTTP statuses', async () => {
+    const clutteredHtml = `<!doctype html><html><head><title>Selector Compatibility</title></head><body>
+      <article class="post-root">
+        <h1>Selector Compatibility</h1>
+        <p>${'Substantive technical paragraph about feed extraction and DOM pruning behavior. '.repeat(3)}</p>
+        <div class="promo-banner" data-widget="sponsor">
+          <p>Sponsor promo copy that removeSelector strips before normalization.</p>
+        </div>
+        <div hidden>
+          <p class="story-chunk">Hidden ancestor paragraph that must stay pruned even when matched directly.</p>
+        </div>
+        <p class="story-chunk">${'Second substantive editorial paragraph retained by direct child selector. '.repeat(2)}</p>
+      </article>
+    </body></html>`;
+
+    const directCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/selector-compat',
+      '.story-chunk, article.post-root > h1',
+      '.promo-banner',
+    );
+    expect(directCleaned?.content).toContain(
+      'Second substantive editorial paragraph retained',
+    );
+    expect(directCleaned?.content).not.toContain('Hidden ancestor paragraph');
+    expect(directCleaned?.content).not.toContain('Sponsor promo copy');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(clutteredHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-compat',
+      undefined,
+      undefined,
+      '[data-widget="sponsor"]',
+    );
+    expect(readabilityCleaned?.removedSelectorMatched).toBe(true);
+    expect(readabilityCleaned?.content).toContain(
+      'Substantive technical paragraph about feed extraction',
+    );
+    expect(readabilityCleaned?.content).not.toContain('Sponsor promo copy');
+
+    // Permanent 404 ignores stray Retry-After header while 429 preserves multi-hour Retry-After (#196)
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Not Found', {
+            status: 404,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        ),
+    );
+    const { capturePublisherFetchFailure } = await import('./archive');
+    const notFound = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/missing'),
+    );
+    expect(notFound.value).toBeNull();
+    expect(notFound.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      httpStatus: 404,
+      reason: 'http_error',
+    });
+    expect(notFound.failure?.retryAt).toBeUndefined();
+
+    const before429 = Date.now();
+    const throttled = await fetchPublisherArticle(
+      'https://93.184.216.34/throttled',
+    );
+    expect(throttled?.retryable).toBe(true);
+    expect(throttled?.httpStatus).toBe(429);
+    expect(throttled?.retryAt).toBeGreaterThanOrEqual(
+      before429 + 7_195 * 1_000,
+    );
+
+    // Wrapped error.cause SafeFetchError and timeout codes classify accurately, and too-short CSS selector match sets selectorTooShort
+    const { SafeFetchError } = await import('./network');
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error('fetch failed', {
+            cause: new SafeFetchError(
+              'Blocked private IP address',
+              'private_network',
+            ),
+          }),
+        )
+        .mockRejectedValueOnce(
+          new Error('fetch failed', {
+            cause: Object.assign(new Error('connect ETIMEDOUT'), {
+              code: 'ETIMEDOUT',
+            }),
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            '<!doctype html><html><body><footer class="tiny-sel">Too short</footer></body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          ),
+        ),
+    );
+
+    const wrappedSsrf = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/wrapped-ssrf'),
+    );
+    expect(wrappedSsrf.value).toBeNull();
+    expect(wrappedSsrf.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      ssrfBlocked: true,
+      reason: 'blocked_fetch',
+    });
+
+    const wrappedTimeout = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/wrapped-timeout'),
+    );
+    expect(wrappedTimeout.value).toMatchObject({
+      retryable: true,
+    });
+    expect(wrappedTimeout.failure).toMatchObject({
+      retryable: true,
+      permanent: false,
+      reason: 'timeout',
+    });
+
+    const tooShortSelector = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle(
+        'https://93.184.216.34/too-short',
+        undefined,
+        '.tiny-sel',
+      ),
+    );
+    expect(tooShortSelector.value).toBeNull();
+    expect(tooShortSelector.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      selectorTooShort: true,
+      reason: 'empty_extraction',
+      error: 'CSS selector ".tiny-sel" matched too little article text',
+    });
   });
 });

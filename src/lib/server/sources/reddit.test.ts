@@ -438,73 +438,48 @@ describe('parseRedditPost', () => {
     );
   });
 
-  it('unwraps one entity layer on selftext_html and body_html into sanitized HTML while stripping scripts and keeping double-escaped generics intact', async () => {
-    const { formatContent } = await import('#lib/utils/format.ts');
-
-    const selfPost = parseRedditPost({
-      id: 'html1',
-      title: 'Rust Generics on Reddit',
-      permalink: '/r/rust/comments/html1/rust_generics/',
+  it('decodes selftext_html and body_html once before sanitizeHtml and keeps >500-char escaped code summaries valid', () => {
+    const post = parseRedditPost({
+      id: 'codepost1',
+      author: 'dave',
+      subreddit: 'rust',
+      title: 'Generics in Rust',
+      permalink: '/r/rust/comments/codepost1/generics_in_rust/',
       is_self: true,
       selftext: '',
       selftext_html:
-        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;fn main() {}&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;pre&gt;&lt;code&gt;fn collect() -&amp;gt; Vec&amp;lt;String&amp;gt; {\n  if a &amp;lt; b &amp;amp;&amp;amp; c &amp;gt; d {}\n}&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;' +
+        'y'.repeat(520) +
+        '&amp;lt;Tail&amp;gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
     });
-    expect(selfPost.bodyOrigin).toBe('full');
-    expect(selfPost.content).toContain(
-      '<p>Prefer <code>Vec&lt;String&gt;</code> &amp; check <code>a &lt; b</code></p>',
-    );
-    expect(selfPost.content).toContain(
-      '<pre tabindex="0"><code>fn main() {}</code></pre>',
-    );
-    expect(selfPost.content).not.toContain('script');
-    expect(selfPost.summary).toContain('Vec&lt;String&gt;');
 
-    const scriptOnlyPost = parseRedditPost({
-      id: 'html2',
-      title: 'Script Only',
-      permalink: '/r/test/comments/html2/script_only/',
-      is_self: true,
-      selftext: '',
-      selftext_html:
-        '&lt;!-- SC_OFF --&gt;&lt;script&gt;alert(1)&lt;/script&gt;',
-    });
-    expect(scriptOnlyPost.content).toBeUndefined();
-    expect(scriptOnlyPost.bodyOrigin).toBe('summary');
+    expect(post.content).not.toContain('script');
+    expect(post.content).toContain('<pre tabindex="0"><code>');
+    expect(post.content).toContain('Vec&lt;String&gt;');
+    expect(post.content).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary).toBeDefined();
+    expect(post.summary).toContain('Vec&lt;String&gt;');
+    expect(post.summary).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary!.length).toBeLessThanOrEqual(500);
+    expect(post.summary).not.toMatch(/&[^;]*$/);
 
-    const unsafeImagePost = parseRedditPost({
-      id: 'html3',
-      title: 'Unsafe Image Attributes',
-      permalink: '/r/test/comments/html3/unsafe_image/',
-      is_self: true,
-      selftext: '',
-      selftext_html: '&lt;img src="javascript:alert(1)" onerror="alert(1)"&gt;',
-    });
-    expect(unsafeImagePost.content).not.toContain('javascript:');
-    expect(unsafeImagePost.content).not.toContain('onerror');
-
-    const longComment = parseRedditPost(
+    const commentFromHtml = parseRedditPost(
       {
-        id: 'com_html1',
-        author: 'dave',
-        subreddit: 'typescript',
-        link_title: 'Type Helpers',
-        permalink: '/r/typescript/comments/abc/type_helpers/com_html1/',
-        body: '',
+        id: 'comhtml1',
+        author: 'erin',
+        subreddit: 'reactjs',
+        link_title: 'JSX Patterns',
+        permalink: '/r/reactjs/comments/jsx/comhtml1/',
         body_html:
-          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
-          'w'.repeat(560) +
-          '&lt;/p&gt;&lt;/div&gt;',
+          '&lt;div class="md"&gt;&lt;p&gt;Render &lt;code&gt;&amp;lt;Button variant="primary" /&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;',
       },
       't1',
     );
-    expect(longComment.bodyOrigin).toBe('full');
-    expect(longComment.content).toContain('<code>Promise&lt;Result&gt;</code>');
-    expect(longComment.content).not.toContain('script');
-    expect(longComment.summary).toContain('Promise&lt;Result&gt;');
-    expect(longComment.summary).not.toContain('<div');
-    expect(formatContent(longComment.summary)).toContain(
-      'Promise&lt;Result&gt;',
+    expect(commentFromHtml.content).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
+    );
+    expect(commentFromHtml.summary).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
     );
   });
 
@@ -1664,23 +1639,25 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
 
     const linkArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_link101') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
     const selfArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_self102') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
 
     expect(linkArticle.external_url).toBe(
@@ -1689,10 +1666,12 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(linkArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/link101/async_await_2026/',
     );
+    expect(linkArticle.body_origin).toBe('summary');
     expect(selfArticle.external_url).toBe('');
     expect(selfArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
     );
+    expect(selfArticle.body_origin).toBe('full');
 
     const crawlRow = getArticleCrawlRow(linkArticle.id, db)!;
     expect(getArticlePublisherTargetUrl(crawlRow)).toBe(

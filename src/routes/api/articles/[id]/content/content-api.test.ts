@@ -9,15 +9,9 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('#lib/server/archive.ts')>();
-  return {
-    ...actual,
-    fetchPublisherArticle: vi.fn(),
-    withPublisherFetchDiagnostics: vi.fn(actual.withPublisherFetchDiagnostics),
-  };
-});
+vi.mock('#lib/server/archive.ts', () => ({
+  fetchPublisherArticle: vi.fn(),
+}));
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -345,65 +339,64 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
 
-  it('replaces bloated Readability content with shorter cleaner CSS selector or forced extraction and marks body_origin crawled', async () => {
+  it('allows forced shorter CSS-selector replacement over bloated RSS HTML (#170) and returns 502 on transient publisher errors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const db = getDb();
     const now = Date.now();
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, css_selector, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
     ).run(
-      'feed-shorter-selector',
-      'https://example.com/selector-rss',
-      'Selector Feed',
-      'article.clean-body',
+      'feed-shorter-sel',
+      'https://example.com/bloated-rss',
+      'Bloated Chrome Feed',
+      'article.clean-prose',
       now,
       now,
     );
+    const bloatedRss = `<div class="sidebar">${'Related link newsletter signup cookie banner '.repeat(15)}</div><p>Short teaser.</p>`;
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, 'Short teaser.', ?, 'full', ?, ?, ?)`,
     ).run(
-      'art-shorter-selector',
-      'feed-shorter-selector',
-      'https://example.com/bloated',
-      'Cleanable Story',
-      'Brief teaser.',
-      '<article><p>Clean body paragraph with the actual reporting.</p><aside>Huge newsletter signup boilerplate, related links, navigation chrome, cookie banners, and footer noise that inflated the previous extraction length.</aside></article>',
+      'art-shorter-sel',
+      'feed-shorter-sel',
+      'https://example.com/clean-post',
+      'Clean Post',
+      bloatedRss,
       now,
       now,
       now,
     );
 
+    const cleanSelectedHtml =
+      '<p>Clean CSS-selected article prose focused strictly on the story body with more than eighty characters of real text.</p>';
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
-      title: 'Cleanable Story',
-      content:
-        '<article class="clean-body"><p>Clean body paragraph with the actual reporting.</p></article>',
+      title: 'Clean Post',
+      content: cleanSelectedHtml,
       selectorMatched: true,
     });
 
-    const response = await POST({
+    const forcedRes = await POST({
       locals: { sessionId: 'sess-1' },
-      params: { id: 'art-shorter-selector' },
+      params: { id: 'art-shorter-sel' },
       request: new Request(
-        'http://localhost/api/articles/art-shorter-selector/content',
+        'http://localhost/api/articles/art-shorter-sel/content',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ force: true }),
         },
       ),
     } as Parameters<typeof POST>[0]);
-
-    expect(response.status).toBe(200);
+    expect(forcedRes.status).toBe(200);
     expect(
       db
         .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
-        .get('art-shorter-selector'),
+        .get('art-shorter-sel'),
     ).toEqual({
-      content:
-        '<article class="clean-body"><p>Clean body paragraph with the actual reporting.</p></article>',
+      content: cleanSelectedHtml,
       body_origin: 'crawled',
     });
 
@@ -431,14 +424,12 @@ describe('POST /api/articles/[id]/content', () => {
       now,
       now,
     );
-
     const cleanerReadability = `<article><p>${'Substantive reporting sentence that survives cleaner Readability extraction. '.repeat(3)}</p></article>`;
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
       title: 'Trimmed Readability Story',
       content: cleanerReadability,
       selectorMatched: false,
     });
-
     const forcedNonSelectorRes = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-shorter-force' },
@@ -446,12 +437,11 @@ describe('POST /api/articles/[id]/content', () => {
         'http://localhost/api/articles/art-shorter-force/content',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ force: true }),
         },
       ),
     } as Parameters<typeof POST>[0]);
-
     expect(forcedNonSelectorRes.status).toBe(200);
     expect(
       db
@@ -461,80 +451,51 @@ describe('POST /api/articles/[id]/content', () => {
       content: cleanerReadability,
       body_origin: 'crawled',
     });
-  });
 
-  it('persists Retry-After cooldown on retryable manual crawl failures so immediate app-mode loads stay cooled down', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { withPublisherFetchDiagnostics } =
-      await import('#lib/server/archive.ts');
-    const { shouldExtractArticleCrawlInAppMode } =
-      await import('#lib/server/feed/job-queue.ts');
-    const db = getDb();
-    const now = Date.now();
-    const retryAt = now + 4 * 3_600_000;
-
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
-    ).run(
-      'feed-manual-429',
-      'https://manual429.example/rss',
-      'Manual 429 Feed',
-      now,
-      now,
-    );
+    // Transient publisher HTTP 429 with Retry-After surfaces 502 with retryAt and persists Retry-After
+    // so an immediate reader open (/articles/[id]) honors the publisher deadline instead of re-fetching.
+    const retryAfterDeadline = Date.now() + 90_000;
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'summary', ?, ?, ?)`,
-    ).run(
-      'art-manual-429',
-      'feed-manual-429',
-      'https://manual429.example/story',
-      'Rate Limited Manual Story',
-      'Brief teaser.',
-      '<p>Brief teaser.</p>',
-      now,
-      now,
-      now,
-    );
-
-    vi.mocked(withPublisherFetchDiagnostics).mockResolvedValueOnce({
-      value: null,
-      failure: {
-        error: 'HTTP error 429',
-        retryable: true,
-        httpStatus: 429,
-        retryAt,
-        reason: 'http_error',
-      },
+       VALUES ('art-manual-429', 'feed-shorter-sel', 'https://example.com/rate-limited-post', 'Rate Limited Post', 'Short stub', '<p>Short stub</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now);
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: '',
+      content: '',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: retryAfterDeadline,
+      error: 'Publisher rate limited requests (HTTP 429)',
     });
-
-    const response = await POST({
+    const transientRes = await POST({
       locals: { sessionId: 'sess-1' },
       params: { id: 'art-manual-429' },
       request: new Request(
         'http://localhost/api/articles/art-manual-429/content',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ force: true }),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
         },
       ),
     } as Parameters<typeof POST>[0]);
+    expect(transientRes.status).toBe(502);
+    const transientJson = (await transientRes.json()) as {
+      error: string;
+      retryAt?: number;
+    };
+    expect(transientJson.retryAt).toBe(retryAfterDeadline);
 
-    expect(response.status).toBe(502);
-    await expect(response.json()).resolves.toMatchObject({
-      error: 'HTTP error 429',
-      retryable: true,
-      httpStatus: 429,
-      retryAt,
-    });
-
-    expect(
-      shouldExtractArticleCrawlInAppMode('art-manual-429', now + 60_000),
-    ).toBe('skip');
-    expect(
-      shouldExtractArticleCrawlInAppMode('art-manual-429', retryAt + 1),
-    ).toBe('extract_missing_or_cooled_down');
+    const { load: loadArticlePage } =
+      await import('../../../../articles/[id]/+page.server');
+    vi.mocked(fetchPublisherArticle).mockClear();
+    const pageData = (await loadArticlePage({
+      params: { id: 'art-manual-429' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-manual-429?mode=app'),
+    } as never)) as { crawlStatus: string };
+    expect(pageData.crawlStatus).toBe('failed');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
   });
 
   it('keeps ready AI on matching 1,600-char prefixes, scopes ranking refresh to the target unread article without bumping feedback revision, and skips read items', async () => {

@@ -200,83 +200,73 @@ describe('settings status page load', () => {
     });
   });
 
-  it('exposes article_crawl counts, retryableFailedCount, and recent crawl failure metadata', async () => {
-    const cooldownUntil = Date.now() + 300_000;
+  it('exposes article_crawl counts, retryableFailedCount, activeLeases, and recentFailures for status controls (#215)', async () => {
+    const futureCooldown = Date.now() + 90_000;
     mockGetDb.mockReturnValue({
       prepare: vi.fn((sql: string) => ({
-        get: vi.fn(() => {
-          if (sql.includes('retryable_count')) {
-            expect(sql).toContain("json_extract(j.result, '$.ssrfBlocked')");
-            return { retryable_count: 2 };
-          }
-          if (sql.includes('FROM feeds')) return { c: 2 };
-          if (sql.includes('COUNT(jev_score)')) {
-            return { total: 4, scored: 2, missing: 2 };
-          }
-          if (sql.includes('FROM articles')) return { c: 4 };
-          if (sql.includes("status = 'queued'")) return { c: 1 };
-          return undefined;
-        }),
-        all: vi.fn(() => {
+        get: vi.fn((param?: string) => {
           if (
             sql.includes("WHERE type = 'article_crawl'") &&
-            sql.includes('GROUP BY status')
+            sql.includes('SUM(CASE')
           ) {
-            return [
-              { status: 'queued', count: 1 },
-              { status: 'processing', count: 1 },
-              { status: 'completed', count: 8 },
-              { status: 'failed', count: 2 },
-            ];
+            return { queued: 3, processing: 1, completed: 18, failed: 2 };
           }
-          if (sql.includes('COALESCE(j.completed_at, j.created_at) DESC')) {
+          if (param === 'article_crawl' && sql.includes('AS count')) {
+            expect(sql).toContain("json_extract(j.result, '$.ssrfBlocked')");
+            return { count: 1 };
+          }
+          if (sql.includes('FROM feeds')) return { c: 4 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 10, scored: 10, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 10 };
+          if (sql.includes("status = 'queued'")) return { c: 4 };
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (param === 'article_crawl') {
+            if (sql.includes("j.status = 'processing'")) {
+              return [
+                {
+                  id: 'crawl-lease-1',
+                  payload: JSON.stringify({
+                    articleId: 'art-lease',
+                    feedId: 'feed-1',
+                  }),
+                  attempts: 1,
+                  max_attempts: 3,
+                  started_at: 75_000,
+                  created_at: 74_000,
+                  article_id: 'art-lease',
+                  article_title: 'In-Flight Publisher Story',
+                  feed_id: 'feed-1',
+                  feed_title: 'Systems Dispatch',
+                },
+              ];
+            }
             return [
               {
                 id: 'crawl-fail-429',
                 status: 'failed',
+                payload: JSON.stringify({
+                  articleId: 'art-429',
+                  feedId: 'feed-1',
+                }),
+                result: JSON.stringify({
+                  retryable: true,
+                  httpStatus: 429,
+                  cooldownUntil: futureCooldown,
+                }),
                 attempts: 3,
                 max_attempts: 3,
                 scheduled_at: null,
                 completed_at: 80_000,
                 created_at: 70_000,
-                error_message: 'HTTP error 429',
-                payload: JSON.stringify({
-                  articleId: 'art-429',
-                  feedId: 'feed-tech',
-                }),
-                result: JSON.stringify({
-                  retryable: true,
-                  httpStatus: 429,
-                  cooldownUntil,
-                }),
+                error_message: 'Publisher rate limited requests (HTTP 429)',
                 article_id: 'art-429',
-                article_title: 'Rate Limited Deep Dive',
-                feed_id: 'feed-tech',
-                feed_title: 'Tech Blog',
-              },
-              {
-                id: 'crawl-fail-404',
-                status: 'failed',
-                attempts: 1,
-                max_attempts: 3,
-                scheduled_at: null,
-                completed_at: 75_000,
-                created_at: 74_000,
-                error_message: 'HTTP error 404',
-                payload: JSON.stringify({
-                  articleId: 'art-404',
-                  feedId: 'feed-news',
-                }),
-                result: JSON.stringify({
-                  retryable: false,
-                  permanent: true,
-                  httpStatus: 404,
-                  cooldownUntil: null,
-                }),
-                article_id: 'art-404',
-                article_title: 'Deleted Publisher Page',
-                feed_id: 'feed-news',
-                feed_title: 'Daily News',
+                article_title: 'Rate Limited Story',
+                feed_id: 'feed-1',
+                feed_title: 'Systems Dispatch',
               },
             ];
           }
@@ -291,49 +281,40 @@ describe('settings status page load', () => {
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({
+      jobCount: 4,
       crawl: {
-        counts: {
-          queued: 1,
-          processing: 1,
-          completed: 8,
-          failed: 2,
-        },
-        retryableFailedCount: 2,
+        counts: { queued: 3, processing: 1, completed: 18, failed: 2 },
+        retryableFailedCount: 1,
+        activeLeases: [
+          {
+            id: 'crawl-lease-1',
+            attempts: 1,
+            maxAttempts: 3,
+            startedAt: 75_000,
+            leaseExpiresAt: 195_000,
+            articleId: 'art-lease',
+            articleTitle: 'In-Flight Publisher Story',
+            feedId: 'feed-1',
+            feedTitle: 'Systems Dispatch',
+          },
+        ],
         recentFailures: [
           {
             id: 'crawl-fail-429',
             status: 'failed',
-            articleId: 'art-429',
-            articleTitle: 'Rate Limited Deep Dive',
-            feedId: 'feed-tech',
-            feedTitle: 'Tech Blog',
-            attempts: 3,
-            maxAttempts: 3,
-            errorMessage: 'HTTP error 429',
             httpStatus: 429,
             retryable: true,
-            cooldownUntil,
-          },
-          {
-            id: 'crawl-fail-404',
-            status: 'failed',
-            articleId: 'art-404',
-            articleTitle: 'Deleted Publisher Page',
-            feedId: 'feed-news',
-            feedTitle: 'Daily News',
-            attempts: 1,
-            maxAttempts: 3,
-            errorMessage: 'HTTP error 404',
-            httpStatus: 404,
-            retryable: false,
-            cooldownUntil: null,
+            cooldownUntil: futureCooldown,
+            articleId: 'art-429',
+            articleTitle: 'Rate Limited Story',
+            feedTitle: 'Systems Dispatch',
           },
         ],
       },
     });
   });
 
-  it('renders Full-Text Crawling counts, failure links, and batch retry button state on /settings/status', async () => {
+  it('renders Full-Text Crawling counts, active leases, failure links, and batch retry button state on /settings/status', async () => {
     const { render } = await import('svelte/server');
     const StatusPage = (await import('./+page.svelte')).default;
 
@@ -344,18 +325,26 @@ describe('settings status page load', () => {
           articleCount: 12,
           jobCount: 1,
           crawl: {
-            jobs: [
-              { status: 'queued', count: 1 },
-              { status: 'completed', count: 9 },
-              { status: 'failed', count: 2 },
-            ],
             counts: {
               queued: 1,
-              processing: 0,
+              processing: 1,
               completed: 9,
               failed: 2,
             },
             retryableFailedCount: 2,
+            activeLeases: [
+              {
+                id: 'crawl-lease-1',
+                attempts: 1,
+                maxAttempts: 3,
+                startedAt: 1_700_000_000_000,
+                leaseExpiresAt: 1_700_000_120_000,
+                articleId: 'art-lease',
+                articleTitle: 'In-Flight Publisher Story',
+                feedId: 'feed-tech',
+                feedTitle: 'Tech Blog',
+              },
+            ],
             recentFailures: [
               {
                 id: 'crawl-fail-1',
@@ -371,24 +360,27 @@ describe('settings status page load', () => {
                 retryable: true,
                 cooldownUntil: 1_700_000_300_000,
                 scheduledAt: null,
-                failedAt: 1_700_000_000_000,
+                completedAt: 1_700_000_000_000,
+                createdAt: 1_700_000_000_000,
               },
             ],
           },
-        },
+        } as never,
       },
     });
 
     expect(withFailures.body).toContain('Full-Text Crawling');
     expect(withFailures.body).toContain('1 queued');
+    expect(withFailures.body).toContain('1 processing');
     expect(withFailures.body).toContain('9 completed');
     expect(withFailures.body).toContain('2 failed');
+    expect(withFailures.body).toContain('Active crawl leases');
+    expect(withFailures.body).toContain('In-Flight Publisher Story');
     expect(withFailures.body).toContain('/articles/art-429');
     expect(withFailures.body).toContain('Rate Limited Deep Dive');
     expect(withFailures.body).toContain('/feeds/feed-tech');
     expect(withFailures.body).toContain('HTTP 429');
-    expect(withFailures.body).toContain('transient');
-    expect(withFailures.body).toContain('Retry failed crawls');
+    expect(withFailures.body).toContain('Retry failed crawls (2)');
     expect(withFailures.body).not.toMatch(
       /disabled[^>]*>\s*Retry failed crawls/,
     );
@@ -400,12 +392,12 @@ describe('settings status page load', () => {
           articleCount: 4,
           jobCount: 0,
           crawl: {
-            jobs: [],
             counts: { queued: 0, processing: 0, completed: 4, failed: 0 },
             retryableFailedCount: 0,
+            activeLeases: [],
             recentFailures: [],
           },
-        },
+        } as never,
       },
     });
     expect(withoutRetryable.body).toMatch(

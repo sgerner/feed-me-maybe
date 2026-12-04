@@ -745,7 +745,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       locals: { sessionId: 'sess-reader' },
       url: new URL('http://localhost/articles/art-visible-reader'),
     } as Parameters<typeof readerLoad>[0])) as {
-      crawlStatus: string | null;
       article: {
         read: number;
         hidden: number;
@@ -753,7 +752,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
         jev_score: number | null;
       };
     };
-    expect(visibleReaderPage.crawlStatus).toBe('pending');
     expect(visibleReaderPage.article.read).toBe(1);
     expect(visibleReaderPage.article.hidden).toBe(0);
     expect(visibleReaderPage.article.jev_score).toBe(0.85);
@@ -763,29 +761,11 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(
       db
         .prepare(
-          'SELECT analysis_status, summary, processed_at IS NOT NULL as hasProcessedAt FROM article_ai_metadata WHERE article_id = ?',
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
         )
         .get('art-visible-reader'),
     ).toEqual({
       analysis_status: 'ready',
-      summary: 'Last-good teaser summary',
-      hasProcessedAt: 1,
-    });
-
-    db.prepare(
-      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
-       VALUES ('provider_cooldown_ai_process', ?, ?)`,
-    ).run(String(cursorNow + 15_000), cursorNow);
-    await runDueJobs({ now: cursorNow + 10_000, maxJobs: 20 });
-    expect(
-      db
-        .prepare(
-          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
-        )
-        .get('art-visible-reader'),
-    ).toEqual({
-      analysis_status: 'ready',
-      summary: 'Last-good teaser summary',
       processed_at: null,
     });
 

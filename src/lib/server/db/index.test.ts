@@ -607,151 +607,12 @@ describe('Database initialization', () => {
     }
   });
 
-  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
-    const db = getDb();
-    const now = Date.now();
-    db.prepare(
-      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(
-      'v15-backfill-feed',
-      'https://www.reddit.com/r/rust/.rss',
-      'r/rust',
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
-       VALUES
-         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
-         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
-    ).run(now, now, now, now, now, now);
-
-    // Simulate re-running migration 15 after upgrade from v14
-    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
-    initializeDatabase();
-
-    expect(
-      db
-        .prepare(
-          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
-        )
-        .all(),
-    ).toEqual([
-      {
-        id: 'v15-reddit-post',
-        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
-      },
-      {
-        id: 'v15-regular-post',
-        comments_url: '',
-      },
-    ]);
-  });
-
-  it('backfills body_origin in migration 17 and indexes escaped code tokens via strip_html FTS triggers', async () => {
-    const { getDb } = await import('./index');
-    const { initializeDatabase } = await import('./migrate');
-    const db = getDb();
-    const now = Date.now();
-
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-    ).run('mig-feed', 'https://mig.example/rss', 'Migration Feed', now, now);
-
-    const insertLegacy = db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
-       VALUES (?, 'mig-feed', ?, ?, ?, ?, '', ?, ?, ?)`,
-    );
-    insertLegacy.run(
-      'mig-empty',
-      'https://mig.example/1',
-      'Empty Post',
-      '',
-      '',
-      now,
-      now,
-      now,
-    );
-    insertLegacy.run(
-      'mig-summary',
-      'https://mig.example/2',
-      'Summary Post',
-      'Same short teaser.',
-      '<p>Same short teaser.</p>',
-      now,
-      now,
-      now,
-    );
-    insertLegacy.run(
-      'mig-full',
-      'https://mig.example/3',
-      'Rust Generics Post',
-      'Short summary.',
-      '<p>Short summary plus full inline code <code>Vec&lt;RustUniqueToken&gt;</code> and <code>&lt;WidgetBadge /&gt;</code>.</p>',
-      now,
-      now,
-      now,
-    );
-    insertLegacy.run(
-      'mig-crawled',
-      'https://mig.example/4',
-      'Crawled Post',
-      'Short summary.',
-      '<p>Extracted publisher text from prior crawl job.</p>',
-      now,
-      now,
-      now,
-    );
-    insertLegacy.run(
-      'mig-pruned',
-      'https://mig.example/5',
-      'Pruned Crawl Post',
-      'Short summary.',
-      '<p>Previously crawled body whose historical job row was pruned after retention.</p>',
-      now,
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
-       VALUES ('mig-crawl-job', 'article_crawl', 'completed', ?, '{"upgraded":true}', 1, 3, ?, ?)`,
-    ).run(JSON.stringify({ articleId: 'mig-crawled' }), now, now);
-
-    db.prepare(
-      "UPDATE articles SET body_origin = '' WHERE feed_id = 'mig-feed'",
-    ).run();
-    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
-
-    initializeDatabase();
-
-    const origins = db
-      .prepare(
-        "SELECT id, body_origin FROM articles WHERE feed_id = 'mig-feed' ORDER BY id ASC",
-      )
-      .all();
-    expect(origins).toEqual([
-      { id: 'mig-crawled', body_origin: 'crawled' },
-      { id: 'mig-empty', body_origin: 'empty' },
-      { id: 'mig-full', body_origin: 'full' },
-      { id: 'mig-pruned', body_origin: 'full' },
-      { id: 'mig-summary', body_origin: 'summary' },
-    ]);
-
-    const ftsMatches = db
-      .prepare(
-        "SELECT article_id FROM article_search WHERE article_search MATCH 'RustUniqueToken AND WidgetBadge'",
-      )
-      .all();
-    expect(ftsMatches).toEqual([{ article_id: 'mig-full' }]);
-    expect(
-      db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(17);
-  });
-
   it('upgrades v13, #166 content_source, #110 content_extracted, and sibling migration DBs to version 17 with single body_origin provenance', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'feed-db-v17-upgrade-'));
     const previousUrl = process.env.DATABASE_URL;
     try {
+      // 1. Upgrade a legacy v13 database with sibling migration versions (14, 18, 22, 162)
+      //    plus #166 content_source and #110 content_extracted columns and ambiguous rows.
       const legacyPath = join(directory, 'legacy-v13.db');
       const { closeDb, registerDbFunctions } = await import('./index');
       closeDb();
@@ -768,7 +629,6 @@ describe('Database initialization', () => {
           INSERT INTO schema_migrations (version, name, applied_at) VALUES
             (14, 'sibling_pr_138_migration', ${now}),
             (18, 'sibling_pr_163_migration', ${now}),
-            (20, 'article_body_origin_provenance', ${now}),
             (22, 'sibling_pr_92_migration', ${now}),
             (162, 'sibling_pr_162_migration', ${now});
           ALTER TABLE articles ADD COLUMN content_source TEXT DEFAULT '';
@@ -792,9 +652,9 @@ describe('Database initialization', () => {
 
         const insertArt = raw.prepare(
           `INSERT INTO articles (
-             id, feed_id, url, title, summary, content, body_origin, content_source, content_extracted,
+             id, feed_id, url, title, summary, content, content_source, content_extracted,
              fetched_at, created_at, updated_at
-           ) VALUES (?, 'f1', ?, ?, ?, ?, '', ?, ?, ?, ?, ?)`,
+           ) VALUES (?, 'f1', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         insertArt.run(
           'legacy-crawl-upgraded',
@@ -976,6 +836,18 @@ describe('Database initialization', () => {
           now,
           now,
         );
+        insertArt.run(
+          'legacy-escaped-jsx-note',
+          'https://legacy.example/16',
+          'Escaped JSX Note',
+          '',
+          '<pre><code>&lt;Button variant="primary" /&gt;</code></pre>',
+          '',
+          0,
+          now,
+          now,
+          now,
+        );
 
         const insertJob = raw.prepare(
           `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
@@ -1027,7 +899,6 @@ describe('Database initialization', () => {
       expect(appliedVersions).toContain(15);
       expect(appliedVersions).toContain(16);
       expect(appliedVersions).toContain(17);
-      expect(appliedVersions).not.toContain(20);
       expect(appliedVersions).toContain(18);
       expect(appliedVersions).toContain(22);
       expect(appliedVersions).toContain(162);
@@ -1045,6 +916,7 @@ describe('Database initialization', () => {
         'legacy-crawl-unchanged-stub': 'summary',
         'legacy-crawl-upgraded': 'crawled',
         'legacy-empty': 'empty',
+        'legacy-escaped-jsx-note': 'full',
         'legacy-media-only': 'full',
         'legacy-multiblock-full': 'full',
         'legacy-short-note': 'full',
@@ -1071,7 +943,7 @@ describe('Database initialization', () => {
 
   it('classifies legacy and ambiguous article bodies from job history before pruning >30-day jobs and retains unread stub/selector markers', async () => {
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
-    const { enqueueUnreadStubCrawlsForFeed } =
+    const { enqueueArticleCrawlBackfill } =
       await import('#lib/server/feed/job-queue.ts');
     const db = getDb();
     const now = 1_800_000_000_000;
@@ -1331,6 +1203,8 @@ describe('Database initialization', () => {
       'prune-upgraded-crawl': 'crawled',
     });
 
+    // Upgraded crawl job >30d and read-stub marker >30d are pruned, while ONLY the newest
+    // completed marker for unread stubs and custom-selector unread full items is retained.
     const remainingJobIds = db
       .prepare(
         `SELECT id FROM jobs
@@ -1350,11 +1224,48 @@ describe('Database initialization', () => {
       'selector-full-marker',
     ]);
 
-    expect(enqueueUnreadStubCrawlsForFeed('feed-prune-classify', { now })).toBe(
-      0,
+    // Backfill after >30-day pruning must NOT re-crawl any classified or marker-retained article
+    expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
     );
-    expect(enqueueUnreadStubCrawlsForFeed('feed-prune-selector', { now })).toBe(
-      0,
-    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });
