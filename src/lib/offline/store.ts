@@ -423,8 +423,20 @@ export async function runFencedScopeWrite<T>(
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
+  incomingBodyOrigin?: string | null,
+  previousBodyOrigin?: string | null,
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
+    if (incomingBodyOrigin === 'crawled') {
+      return incomingContent;
+    }
+    if (
+      previousBodyOrigin === 'crawled' &&
+      typeof previousContent === 'string' &&
+      previousContent.length > 0
+    ) {
+      return previousContent;
+    }
     if (
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
@@ -505,7 +517,12 @@ function mergeArticleWithPrevious(
       : previousSyncedAt;
   return {
     ...withExtra,
-    content: preserveArticleContent(incoming.content, previous?.content),
+    content: preserveArticleContent(
+      incoming.content,
+      previous?.content,
+      incoming.body_origin,
+      previous?.body_origin,
+    ),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
@@ -575,6 +592,7 @@ function hasCachedArticleChanged(
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
+    (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
@@ -2887,6 +2905,71 @@ export async function refreshOfflineArticleBodies(
   return generation === clearGeneration;
 }
 
+const DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS = 600;
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightBodyRefresh: Promise<boolean> | null = null;
+let pendingTrailingRefresh: {
+  userScope: string;
+  delayMs: number;
+  fetchImpl: typeof fetch;
+} | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+  pendingTrailingRefresh = null;
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  options: {
+    delayMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {},
+): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const delayMs = Math.max(
+    0,
+    Math.floor(options.delayMs ?? DEFAULT_OFFLINE_BODY_REFRESH_DEBOUNCE_MS),
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (inFlightBodyRefresh) {
+    pendingTrailingRefresh = { userScope, delayMs, fetchImpl };
+    return;
+  }
+
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+  }
+  scheduledBodyRefreshTimer = setTimeout(() => {
+    scheduledBodyRefreshTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const run = refreshOfflineArticleBodies(userScope, fetchImpl)
+      .catch(() => false)
+      .finally(() => {
+        if (inFlightBodyRefresh === run) {
+          inFlightBodyRefresh = null;
+        }
+        const trailing = pendingTrailingRefresh;
+        pendingTrailingRefresh = null;
+        if (trailing) {
+          scheduleOfflineArticleBodyRefresh(trailing.userScope, {
+            delayMs: trailing.delayMs,
+            fetchImpl: trailing.fetchImpl,
+          });
+        }
+      });
+    inFlightBodyRefresh = run;
+  }, delayMs);
+}
+
 export async function applyMutationsToCachedArticles(
   userScope: string,
   mutations: ReadonlyArray<{ articleId: string; type: OfflineMutationType }>,
@@ -2973,6 +3056,7 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  cancelScheduledOfflineArticleBodyRefresh();
   latestRequestedScope = null;
   clearGeneration += 1;
   const clearGen = clearGeneration;
