@@ -1,0 +1,2427 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { build, transform } from 'esbuild';
+import { parseHTML } from 'linkedom';
+import { compile, compileModule, preprocess } from 'svelte/compiler';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {
+  READER_SPEECH_DESCRIPTION_ID,
+  SPEECH_RATE_STORAGE_KEY,
+} from '#lib/utils/reader-tts.ts';
+import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
+
+type ReaderPageTestMocks = {
+  beforeNavigate: ReturnType<typeof vi.fn>;
+  goto: ReturnType<typeof vi.fn>;
+  invalidate: ReturnType<typeof vi.fn>;
+  refreshAll: ReturnType<typeof vi.fn>;
+  page: {
+    url: URL;
+    data: Record<string, unknown>;
+  };
+};
+
+declare global {
+  var __readerPageTestMocks: ReaderPageTestMocks | undefined;
+}
+
+interface ClientBundleModule {
+  mount: (
+    component: unknown,
+    options: {
+      target: Element;
+      props?: Record<string, unknown>;
+      context?: Map<unknown, unknown>;
+    },
+  ) => Record<string, unknown>;
+  unmount: (component: Record<string, unknown>) => Promise<void> | void;
+  flushSync: (fn?: () => void) => void;
+  tick: () => Promise<void>;
+  Page: unknown;
+  SHORTCUT_SHELL_CONTEXT_KEY: symbol;
+  getToasts: () => Array<{ id: number; message: string; type: string }>;
+  removeToast: (id: number) => void;
+  createReactivePageProps: (initialData: Record<string, unknown>) => {
+    props: { data: Record<string, unknown> };
+    setData: (nextData: Record<string, unknown>) => void;
+  };
+}
+
+class MockSpeechSynthesisUtterance {
+  text: string;
+  rate = 1;
+  lang = '';
+  onstart: (() => void) | null = null;
+  onpause: (() => void) | null = null;
+  onresume: (() => void) | null = null;
+  onend: (() => void) | null = null;
+  onerror: ((event: { error?: string }) => void) | null = null;
+
+  constructor(text: string) {
+    this.text = text;
+  }
+}
+
+function createStorageMock(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? (map.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+}
+
+function createSpeechSynthesisController() {
+  const utterances: MockSpeechSynthesisUtterance[] = [];
+  const synth = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    utterances,
+    speak: vi.fn((utterance: MockSpeechSynthesisUtterance) => {
+      utterances.push(utterance);
+      synth.speaking = true;
+      synth.paused = false;
+      utterance.onstart?.();
+    }),
+    cancel: vi.fn(() => {
+      synth.speaking = false;
+      synth.paused = false;
+      synth.pending = false;
+    }),
+    pause: vi.fn(() => {
+      if (synth.speaking) {
+        synth.paused = true;
+      }
+    }),
+    resume: vi.fn(() => {
+      if (synth.paused) {
+        synth.paused = false;
+        synth.speaking = true;
+        utterances[utterances.length - 1]?.onresume?.();
+      }
+    }),
+  };
+  return synth;
+}
+
+const GLOBAL_DOM_KEYS = [
+  'window',
+  'document',
+  'location',
+  'navigator',
+  'localStorage',
+  'sessionStorage',
+  'Element',
+  'HTMLElement',
+  'HTMLDetailsElement',
+  'HTMLButtonElement',
+  'HTMLHeadingElement',
+  'HTMLInputElement',
+  'HTMLMediaElement',
+  'SVGElement',
+  'Node',
+  'Text',
+  'Comment',
+  'DocumentFragment',
+  'Event',
+  'CustomEvent',
+  'KeyboardEvent',
+  'MouseEvent',
+  'MutationObserver',
+  'SpeechSynthesisUtterance',
+  'CSS',
+  'getComputedStyle',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+] as const;
+
+function attachRect(
+  el: { getBoundingClientRect: () => DOMRect },
+  rect: {
+    top: number;
+    bottom?: number;
+    height?: number;
+    width?: number;
+  },
+  onMeasure?: () => void,
+) {
+  const height =
+    rect.height ?? (rect.bottom !== undefined ? rect.bottom - rect.top : 40);
+  const bottom = rect.bottom ?? rect.top + height;
+  const width = rect.width ?? 680;
+  el.getBoundingClientRect = () => {
+    onMeasure?.();
+    return {
+      top: rect.top,
+      bottom,
+      left: 0,
+      right: width,
+      width,
+      height,
+      x: 0,
+      y: rect.top,
+      toJSON: () => ({}),
+    } as DOMRect;
+  };
+}
+
+function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
+  for (const el of root.querySelectorAll('button, a, summary')) {
+    const ariaLabel = el.getAttribute('aria-label');
+    if (!ariaLabel) continue;
+    const clone = el.cloneNode(true) as HTMLElement;
+    for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
+      hidden.remove();
+    }
+    const visibleText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!visibleText) continue;
+    expect(
+      hasExactVisibleLabelPrefix(ariaLabel, visibleText),
+      `Expected aria-label "${ariaLabel}" to start with exact visible text "${visibleText}"`,
+    ).toBe(true);
+  }
+}
+
+function installReaderDom(options?: {
+  withMain?: boolean;
+  prefersReducedMotion?: boolean;
+}) {
+  const withMain = options?.withMain !== false;
+  let reducedMotion = Boolean(options?.prefersReducedMotion);
+
+  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of GLOBAL_DOM_KEYS) {
+    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+
+  const shellHtml = withMain
+    ? '<!doctype html><html><head></head><body><main id="main-content"><div id="app"></div></main></body></html>'
+    : '<!doctype html><html><head></head><body><div id="app"></div></body></html>';
+
+  const parsed = parseHTML(shellHtml);
+  const { window, document, Event, CustomEvent } = parsed;
+
+  let activeEl: Element | null = document.body;
+  const focusCalls: Array<{ target: HTMLElement; options?: FocusOptions }> = [];
+  const scrollIntoViewCalls: Array<{
+    target: Element;
+    options?: ScrollIntoViewOptions | boolean;
+  }> = [];
+  const scrollMargins = new WeakMap<Element, string>();
+
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      return activeEl;
+    },
+  });
+  Object.defineProperty(document, 'cookie', {
+    configurable: true,
+    writable: true,
+    value: '',
+  });
+
+  // Svelte 5 reads firstChild/nextSibling getters from Node.prototype.
+  Object.defineProperty(window.Node.prototype, 'firstChild', {
+    configurable: true,
+    get(this: { childNodes?: unknown[] } | null) {
+      return this?.childNodes?.[0] ?? null;
+    },
+  });
+  Object.defineProperty(window.Node.prototype, 'nextSibling', {
+    configurable: true,
+    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
+      const parent = this?.parentNode;
+      if (!parent) return null;
+      const siblings = parent.childNodes;
+      const index = siblings.indexOf(this);
+      return index >= 0 ? (siblings[index + 1] ?? null) : null;
+    },
+  });
+
+  // Reflect boolean `open` content attribute on HTMLElement (for <details> and <dialog>)
+  // and align HTMLDetailsElement instanceof checks in LinkeDOM.
+  Object.defineProperty(window.HTMLElement.prototype, 'open', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.hasAttribute('open');
+    },
+    set(this: HTMLElement, value: boolean) {
+      if (value) {
+        this.setAttribute('open', '');
+      } else {
+        this.removeAttribute('open');
+      }
+    },
+  });
+
+  class LinkedomDetailsElement extends window.HTMLElement {
+    static [Symbol.hasInstance](instance: unknown): boolean {
+      return Boolean(
+        instance &&
+        typeof instance === 'object' &&
+        (instance as { tagName?: unknown }).tagName === 'DETAILS',
+      );
+    }
+  }
+
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+
+  window.HTMLElement.prototype.focus = function (
+    this: HTMLElement,
+    focusOptions?: FocusOptions,
+  ) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+    const previousActive = activeEl;
+    focusCalls.push({ target: this, options: focusOptions });
+    setActiveElement(this);
+    if (
+      previousActive &&
+      previousActive !== this &&
+      previousActive !== document.body
+    ) {
+      previousActive.dispatchEvent(new Event('blur'));
+    }
+  };
+
+  window.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (activeEl === this) {
+      setActiveElement(document.body);
+      this.dispatchEvent(new Event('blur'));
+    }
+  };
+
+  // Preserve EventTarget `this` binding for Svelte 5 delegated event listeners.
+  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
+    addEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) => void;
+    removeEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | EventListenerOptions,
+    ) => void;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const listenerMap = new WeakMap<
+    EventListener,
+    WeakMap<object, EventListener>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byTarget = listenerMap.get(listener);
+    if (!byTarget) {
+      byTarget = new WeakMap();
+      listenerMap.set(listener, byTarget);
+    }
+    let wrapped = byTarget.get(this);
+    if (!wrapped) {
+      wrapped = listener.bind(this);
+      byTarget.set(this, wrapped);
+    }
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origAdd.call(this, type, wrapped, capture);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    const wrapped =
+      typeof listener === 'function'
+        ? (listenerMap.get(listener)?.get(this) ?? listener)
+        : listener;
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origRemove.call(this, type, wrapped, capture);
+  };
+
+  const computedStyleStub = (el: Element) => ({
+    getPropertyValue: () => '',
+    opacity: '1',
+    transform: 'none',
+    scrollMarginTop: scrollMargins.get(el) ?? '',
+  });
+
+  const matchMedia = vi.fn((query: string) => ({
+    matches:
+      query === '(prefers-reduced-motion: reduce)' ? reducedMotion : false,
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+
+  (
+    window.Element.prototype as unknown as {
+      animate?: () => {
+        cancel: () => void;
+        finish: () => void;
+        onfinish: null | (() => void);
+        finished: Promise<void>;
+      };
+      scrollIntoView?: (arg?: ScrollIntoViewOptions | boolean) => void;
+    }
+  ).animate = () => {
+    const anim = {
+      onfinish: null as null | (() => void),
+      finished: Promise.resolve(),
+      cancel() {},
+      finish() {
+        anim.onfinish?.();
+      },
+    };
+    queueMicrotask(() => anim.onfinish?.());
+    return anim;
+  };
+
+  (
+    window.Element.prototype as unknown as {
+      scrollIntoView: (arg?: ScrollIntoViewOptions | boolean) => void;
+    }
+  ).scrollIntoView = vi.fn(function (
+    this: Element,
+    arg?: ScrollIntoViewOptions | boolean,
+  ) {
+    scrollIntoViewCalls.push({ target: this, options: arg });
+  });
+
+  const localStorageMock = createStorageMock();
+  const sessionStorageMock = createStorageMock();
+  const speechSynthesis = createSpeechSynthesisController();
+  const locationUrl = new URL('http://localhost/articles/art-1');
+  const cssPolyfill = {
+    escape(value: string): string {
+      return String(value)
+        .replace(/([^a-zA-Z0-9_-])/gu, '\\$1')
+        .replace(/^(-?\d)/u, '\\$1');
+    },
+  };
+
+  Object.assign(window, {
+    localStorage: localStorageMock,
+    sessionStorage: sessionStorageMock,
+    matchMedia,
+    getComputedStyle: computedStyleStub,
+    speechSynthesis,
+    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+    CSS: cssPolyfill,
+    location: locationUrl,
+  });
+
+  type MockMainElement = Omit<
+    HTMLElement,
+    'scrollHeight' | 'clientHeight' | 'scrollTo'
+  > & {
+    scrollHeight: number;
+    clientHeight: number;
+    scrollTo: ReturnType<typeof vi.fn>;
+  };
+
+  const mainEl = document.getElementById(
+    'main-content',
+  ) as MockMainElement | null;
+  if (mainEl) {
+    let currentScrollTop = 0;
+    let currentScrollHeight = 2400;
+    let currentClientHeight = 800;
+    Object.defineProperties(mainEl, {
+      scrollTop: {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: (val: number) => {
+          currentScrollTop = val;
+        },
+      },
+      scrollLeft: {
+        configurable: true,
+        writable: true,
+        value: 0,
+      },
+      scrollHeight: {
+        configurable: true,
+        get: () => currentScrollHeight,
+        set: (val: number) => {
+          currentScrollHeight = val;
+        },
+      },
+      clientHeight: {
+        configurable: true,
+        get: () => currentClientHeight,
+        set: (val: number) => {
+          currentClientHeight = val;
+        },
+      },
+    });
+    attachRect(mainEl, { top: 0, height: 800, bottom: 800 });
+    mainEl.scrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
+      if (typeof opts === 'number') {
+        currentScrollTop = y ?? 0;
+      } else if (opts && typeof opts.top === 'number') {
+        currentScrollTop = opts.top;
+      }
+    });
+  }
+
+  const domGlobals: Record<string, unknown> = {
+    window,
+    document,
+    location: locationUrl,
+    navigator: { onLine: true, userAgent: 'node' },
+    localStorage: localStorageMock,
+    sessionStorage: sessionStorageMock,
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    HTMLDetailsElement: LinkedomDetailsElement,
+    HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
+    HTMLHeadingElement: window.HTMLHeadingElement ?? window.HTMLElement,
+    HTMLInputElement: window.HTMLInputElement ?? window.HTMLElement,
+    HTMLMediaElement:
+      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      class HTMLMediaElement {},
+    SVGElement: window.SVGElement,
+    Node: window.Node,
+    Text: window.Text,
+    Comment: window.Comment,
+    DocumentFragment: window.DocumentFragment,
+    Event,
+    CustomEvent,
+    KeyboardEvent: window.KeyboardEvent ?? Event,
+    MouseEvent: window.MouseEvent ?? Event,
+    MutationObserver: window.MutationObserver,
+    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+    CSS: cssPolyfill,
+    getComputedStyle: computedStyleStub,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  };
+  for (const [key, value] of Object.entries(domGlobals)) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      writable: true,
+      value,
+    });
+  }
+
+  const target = document.getElementById('app') as unknown as HTMLElement;
+
+  return {
+    window,
+    document: document as unknown as Document,
+    Event: Event as unknown as typeof globalThis.Event,
+    MouseEvent: (window.MouseEvent ??
+      Event) as unknown as typeof globalThis.MouseEvent,
+    target,
+    mainEl,
+    localStorage: localStorageMock,
+    speechSynthesis,
+    focusCalls,
+    scrollIntoViewCalls,
+    setReducedMotion(next: boolean) {
+      reducedMotion = next;
+    },
+    setScrollMarginTop(el: Element, value: string) {
+      scrollMargins.set(el, value);
+    },
+    restore() {
+      for (const key of GLOBAL_DOM_KEYS) {
+        const desc = savedDescriptors.get(key);
+        if (desc) {
+          Object.defineProperty(globalThis, key, desc);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    },
+  };
+}
+
+describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity', () => {
+  let tempDir = '';
+  let bundlePath = '';
+  const cleanupFns: Array<() => Promise<void> | void> = [];
+
+  beforeAll(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fmm-reader-page-test-'));
+    bundlePath = join(tempDir, 'reader-page-bundle.mjs');
+    const pagePath = resolve(
+      process.cwd(),
+      'src/routes/articles/[id]/+page.svelte',
+    );
+    const reactivePropsPath = join(tempDir, 'reactive-props.svelte.ts');
+    writeFileSync(
+      reactivePropsPath,
+      `
+        export function createReactivePageProps(initialData: Record<string, unknown>) {
+          let currentData = $state(initialData);
+          return {
+            props: {
+              get data() {
+                return currentData;
+              },
+            },
+            setData(nextData: Record<string, unknown>) {
+              currentData = nextData;
+            },
+          };
+        }
+      `,
+      'utf8',
+    );
+    const wrapperSource = `
+      import { mount, unmount, flushSync, tick } from 'svelte';
+      import Page from ${JSON.stringify(pagePath)};
+      import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
+      import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+      import { createReactivePageProps } from ${JSON.stringify(reactivePropsPath)};
+      export {
+        mount,
+        unmount,
+        flushSync,
+        tick,
+        Page,
+        SHORTCUT_SHELL_CONTEXT_KEY,
+        getToasts,
+        removeToast,
+        createReactivePageProps,
+      };
+    `;
+
+    const result = await build({
+      stdin: {
+        contents: wrapperSource,
+        resolveDir: process.cwd(),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'browser',
+      conditions: ['browser', 'svelte'],
+      plugins: [
+        {
+          name: 'sveltekit-app-stubs',
+          setup(builder) {
+            builder.onResolve(
+              { filter: /^\$app\/(navigation|state)$/ },
+              (args) => ({
+                path: args.path,
+                namespace: 'sveltekit-app-stub',
+              }),
+            );
+            builder.onLoad(
+              { filter: /.*/, namespace: 'sveltekit-app-stub' },
+              (args) => {
+                if (args.path === '$app/navigation') {
+                  return {
+                    contents: `
+                      export const beforeNavigate = (...a) => globalThis.__readerPageTestMocks.beforeNavigate(...a);
+                      export const goto = (...a) => globalThis.__readerPageTestMocks.goto(...a);
+                      export const invalidate = (...a) => globalThis.__readerPageTestMocks.invalidate(...a);
+                      export const refreshAll = (...a) => globalThis.__readerPageTestMocks.refreshAll(...a);
+                    `,
+                    loader: 'js',
+                  };
+                }
+                return {
+                  contents: `
+                    export const page = {
+                      get url() { return globalThis.__readerPageTestMocks.page.url; },
+                      get data() { return globalThis.__readerPageTestMocks.page.data; },
+                    };
+                  `,
+                  loader: 'js',
+                };
+              },
+            );
+          },
+        },
+        {
+          name: 'svelte-client-compiler',
+          setup(builder) {
+            builder.onLoad({ filter: /\.svelte\.(js|ts)$/ }, async (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const stripped = args.path.endsWith('.ts')
+                ? (await transform(source, { loader: 'ts' })).code
+                : source;
+              const compiled = compileModule(stripped, {
+                filename: args.path,
+                generate: 'client',
+              });
+              return {
+                contents: compiled.js.code,
+                loader: 'js',
+                resolveDir: process.cwd(),
+              };
+            });
+            builder.onLoad({ filter: /\.svelte$/ }, async (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const preprocessed = await preprocess(source, vitePreprocess(), {
+                filename: args.path,
+              });
+              const compiled = compile(preprocessed.code, {
+                filename: args.path,
+                generate: 'client',
+                css: 'injected',
+              });
+              return {
+                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
+                loader: 'js',
+              };
+            });
+          },
+        },
+      ],
+    });
+
+    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
+  }, 30_000);
+
+  afterEach(async () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    globalThis.__readerPageTestMocks = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  async function mountReaderPage(options?: {
+    content?: string;
+    summary?: string | null;
+    title?: string;
+    articleOverrides?: Record<string, unknown>;
+    withMain?: boolean;
+    prefersReducedMotion?: boolean;
+    storedSpeechRate?: string;
+    storedReadingProgress?: Record<
+      string,
+      { ratio: number; scrollTop: number; updatedAt: number }
+    >;
+    fetchImpl?: (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => Promise<Response>;
+  }) {
+    const dom = installReaderDom({
+      withMain: options?.withMain,
+      prefersReducedMotion: options?.prefersReducedMotion,
+    });
+    cleanupFns.push(() => dom.restore());
+
+    if (options?.storedSpeechRate !== undefined) {
+      dom.localStorage.setItem(
+        SPEECH_RATE_STORAGE_KEY,
+        options.storedSpeechRate,
+      );
+    }
+    if (options?.storedReadingProgress !== undefined) {
+      dom.localStorage.setItem(
+        'feed-me-maybe:reading-progress',
+        JSON.stringify(options.storedReadingProgress),
+      );
+    }
+
+    globalThis.__readerPageTestMocks = {
+      beforeNavigate: vi.fn(),
+      goto: vi.fn().mockResolvedValue(undefined),
+      invalidate: vi.fn().mockResolvedValue(undefined),
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      page: {
+        url: new URL('http://localhost/articles/art-1'),
+        data: {
+          userId: 'admin',
+          sessionId: 'test-session',
+        },
+      },
+    };
+
+    const fetchMock = vi.fn(
+      options?.fetchImpl ?? (async () => Response.json({ ok: true })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const clientBundle = (await import(
+      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
+    )) as ClientBundleModule;
+
+    for (const existing of [...clientBundle.getToasts()]) {
+      clientBundle.removeToast(existing.id);
+    }
+
+    let registeredViewHandler: {
+      onShortcut?: (event: unknown) => boolean;
+      onCloseMenu?: (menu: Element) => void;
+      onEscape?: (event: KeyboardEvent) => boolean;
+    } | null = null;
+    const focusMainContent = vi.fn(() => {
+      dom.mainEl?.focus();
+    });
+
+    const articleContent =
+      options?.content !== undefined
+        ? options.content
+        : [
+            '<h2 id="intro">Introduction</h2>',
+            '<p>First spoken paragraph in the reader body.</p>',
+            '<h2 id="deep-dive">Deep Dive</h2>',
+            '<p>Second spoken paragraph with additional detail.</p>',
+          ].join('');
+
+    const reactiveState = clientBundle.createReactivePageProps({
+      article: {
+        id: 'art-1',
+        url: 'https://example.com/posts/art-1',
+        title: options?.title ?? 'Deduplicating Reader Controls',
+        summary: options?.summary ?? null,
+        content: articleContent,
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+        ...(options?.articleOverrides ?? {}),
+      },
+      neighbors: {
+        previous: 'art-0',
+        next: 'art-2',
+      },
+    });
+
+    const context = new Map<unknown, unknown>([
+      [
+        clientBundle.SHORTCUT_SHELL_CONTEXT_KEY,
+        {
+          registerViewHandler(handler: typeof registeredViewHandler) {
+            registeredViewHandler = handler;
+            return () => {
+              if (registeredViewHandler === handler) {
+                registeredViewHandler = null;
+              }
+            };
+          },
+          focusMainContent,
+        },
+      ],
+    ]);
+
+    let unmounted = false;
+    const instance = clientBundle.mount(clientBundle.Page, {
+      target: dom.target,
+      props: reactiveState.props,
+      context,
+    });
+    const unmountPage = async () => {
+      if (unmounted) return;
+      unmounted = true;
+      await clientBundle.unmount(instance);
+    };
+    cleanupFns.push(unmountPage);
+
+    async function flushUi() {
+      clientBundle.flushSync();
+      for (let i = 0; i < 4; i++) {
+        await clientBundle.tick();
+        await Promise.resolve();
+      }
+      clientBundle.flushSync();
+    }
+
+    function dispatchPrimaryClick(el: Element) {
+      const clickEvent = Object.assign(
+        new dom.Event('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      );
+      el.dispatchEvent(clickEvent);
+      return clickEvent;
+    }
+
+    function triggerShortcut(
+      key: string,
+      overrides: Partial<{ shiftKey: boolean; target: unknown }> = {},
+    ) {
+      const event = {
+        key,
+        shiftKey: false,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+        repeat: false,
+        defaultPrevented: false,
+        target: dom.document.activeElement ?? dom.document.body,
+        preventDefault: vi.fn(),
+        ...overrides,
+      };
+      const handled = registeredViewHandler?.onShortcut?.(event) ?? false;
+      return { event, handled };
+    }
+
+    await flushUi();
+
+    return {
+      ...dom,
+      fetchMock,
+      flushUi,
+      dispatchPrimaryClick,
+      triggerShortcut,
+      triggerEscape: (event: KeyboardEvent) =>
+        registeredViewHandler?.onEscape?.(event) ?? false,
+      setPageData: reactiveState.setData,
+      unmountPage,
+      getToasts: clientBundle.getToasts,
+      focusMainContent,
+    };
+  }
+
+  it('preserves exact idle and active TTS DOM, classes, SVGs, ARIA contracts, and handlers across floating and overflow toolbars', async () => {
+    const { target, localStorage, speechSynthesis, flushUi } =
+      await mountReaderPage();
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    const actionBar = target.querySelector('.reader-action-bar') as HTMLElement;
+    expect(actionBar).not.toBeNull();
+    expect(actionBar.classList.contains('reader-action-bar-tts')).toBe(false);
+    expect(target.querySelector('.reader-tts-controls')).toBeNull();
+
+    // Idle floating speaker trigger
+    const idleReadAloudBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement | null;
+    expect(idleReadAloudBtn).not.toBeNull();
+    expect(idleReadAloudBtn?.classList.contains('reader-bar-btn')).toBe(true);
+    expect(idleReadAloudBtn?.classList.contains('reader-bar-btn-active')).toBe(
+      false,
+    );
+    expect(idleReadAloudBtn?.getAttribute('title')).toBe(
+      'Listen to article (p)',
+    );
+    expect(idleReadAloudBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(idleReadAloudBtn?.hasAttribute('aria-disabled')).toBe(false);
+    const idleSpeakerSvg = idleReadAloudBtn?.querySelector('svg');
+    expect(idleSpeakerSvg?.getAttribute('width')).toBe('18');
+    expect(idleSpeakerSvg?.getAttribute('height')).toBe('18');
+    expect(idleSpeakerSvg?.getAttribute('fill')).toBe('none');
+    expect(idleSpeakerSvg?.getAttribute('stroke-width')).toBe('2');
+    expect(idleSpeakerSvg?.getAttribute('aria-hidden')).toBe('true');
+
+    // Idle overflow #reader-more-actions Read aloud group
+    const moreDetails = target.querySelector(
+      'details.reader-bar-more[data-reader-more]',
+    ) as HTMLDetailsElement;
+    const moreSummary = moreDetails.querySelector('summary') as HTMLElement;
+    const overflowGroup = target.querySelector(
+      '#reader-more-actions [role="group"][aria-label="Read aloud controls"]',
+    ) as HTMLElement;
+    expect(overflowGroup).not.toBeNull();
+
+    const overflowListenBtn = overflowGroup.querySelector(
+      'button[aria-label="Listen to article"]',
+    ) as HTMLButtonElement;
+    expect(overflowListenBtn.hasAttribute('aria-pressed')).toBe(false);
+    expect(overflowListenBtn.hasAttribute('disabled')).toBe(false);
+    expect(overflowListenBtn.hasAttribute('aria-disabled')).toBe(false);
+    expect(overflowListenBtn.getAttribute('title')).toBe(
+      'Listen to article (p)',
+    );
+    expect(overflowListenBtn.querySelector('span.ml-1\\.5')?.textContent).toBe(
+      'Listen',
+    );
+    const overflowIdleSvg = overflowListenBtn.querySelector('svg');
+    expect(overflowIdleSvg?.getAttribute('width')).toBe('16');
+    expect(overflowIdleSvg?.getAttribute('height')).toBe('16');
+    expect(overflowIdleSvg?.getAttribute('fill')).toBe('none');
+
+    // Pause/Resume, Stop, and skip row are hidden while idle; rate controls remain available
+    expect(
+      overflowGroup.querySelector('button[aria-label="Pause reading aloud"]'),
+    ).toBeNull();
+    expect(
+      overflowGroup.querySelector('button[aria-label="Stop reading aloud"]'),
+    ).toBeNull();
+    expect(
+      overflowGroup.querySelector('button[aria-label="Previous spoken block"]'),
+    ).toBeNull();
+
+    const slowerBtn = overflowGroup.querySelector(
+      'button[aria-label="Slower speech speed"]',
+    ) as HTMLButtonElement;
+    const fasterBtn = overflowGroup.querySelector(
+      'button[aria-label="Faster speech speed"]',
+    ) as HTMLButtonElement;
+    const overflowStatus = overflowGroup.querySelector(
+      '[role="status"][aria-live="polite"]',
+    ) as HTMLElement;
+    expect(slowerBtn.hasAttribute('aria-pressed')).toBe(false);
+    expect(slowerBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(slowerBtn.querySelector('svg')?.getAttribute('width')).toBe('14');
+    expect(slowerBtn.querySelector('svg')?.getAttribute('stroke-width')).toBe(
+      '2',
+    );
+    expect(slowerBtn.querySelector('span.ml-1')?.textContent).toBe('Slower');
+    expect(fasterBtn.hasAttribute('aria-pressed')).toBe(false);
+    expect(fasterBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(fasterBtn.querySelector('svg')?.getAttribute('stroke-width')).toBe(
+      '2',
+    );
+    expect(fasterBtn.querySelector('span.ml-1')?.textContent).toBe('Faster');
+    expect(overflowStatus.hasAttribute('title')).toBe(false);
+    expect(overflowStatus.querySelector('.sr-only')?.textContent?.trim()).toBe(
+      'Speech speed',
+    );
+    expect(overflowStatus.textContent?.trim()).toMatch(/^Speech speed\s*1x$/);
+
+    // Open overflow menu and start speech via plain Listen button -> closes menu via closeReaderMore
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+    expect(moreDetails.open).toBe(true);
+    expect(moreSummary.getAttribute('aria-expanded')).toBe('true');
+
+    overflowListenBtn.click();
+    await flushUi();
+
+    expect(moreDetails.open).toBe(false);
+    expect(moreSummary.getAttribute('aria-expanded')).toBe('false');
+    expect(speechSynthesis.speak).toHaveBeenCalledTimes(1);
+    expect(speechSynthesis.utterances[0]?.text).toBe(
+      'Deduplicating Reader Controls',
+    );
+
+    // Active speaking state across both toolbars (5 speech blocks: title + 2 headings + 2 paragraphs)
+    expect(actionBar.classList.contains('reader-action-bar-tts')).toBe(true);
+    expect(
+      target.querySelector(
+        '.reader-bar-primary button[aria-label="Read article aloud"]',
+      ),
+    ).toBeNull();
+
+    const floatingTts = target.querySelector(
+      '.reader-tts-controls[role="group"][aria-label="Speech playback controls"]',
+    ) as HTMLElement;
+    expect(floatingTts).not.toBeNull();
+    expect(
+      floatingTts.querySelector('.reader-bar-divider[aria-hidden="true"]'),
+    ).not.toBeNull();
+
+    const floatingButtons = Array.from(floatingTts.querySelectorAll('button'));
+    expect(floatingButtons.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Previous spoken block',
+      'Pause reading aloud',
+      'Next spoken block',
+      'Stop reading aloud',
+      'Jump to spoken block (1 of 5)',
+      'Decrease speech speed',
+      'Increase speech speed',
+    ]);
+    for (const btn of floatingButtons) {
+      expect(btn.hasAttribute('aria-pressed')).toBe(false);
+      expect(btn.hasAttribute('disabled')).toBe(false);
+    }
+
+    const [
+      floatPrev,
+      floatPlayPause,
+      floatNext,
+      floatStop,
+      floatJump,
+      floatRateDown,
+      floatRateUp,
+    ] = floatingButtons as HTMLButtonElement[];
+    expect(floatPrev.getAttribute('aria-disabled')).toBe('true');
+    expect(floatNext.getAttribute('aria-disabled')).toBe('false');
+    expect(floatPlayPause.hasAttribute('aria-disabled')).toBe(false);
+    expect(floatStop.hasAttribute('aria-disabled')).toBe(false);
+    expect(floatJump.hasAttribute('aria-disabled')).toBe(false);
+    expect(floatPlayPause.classList.contains('reader-bar-btn')).toBe(true);
+    expect(floatPlayPause.classList.contains('reader-bar-btn-active')).toBe(
+      true,
+    );
+    expect(floatPlayPause.querySelector('svg')?.getAttribute('width')).toBe(
+      '16',
+    );
+    expect(floatPlayPause.querySelectorAll('rect')).toHaveLength(2);
+    expect(floatPlayPause.querySelector('svg')?.hasAttribute('stroke')).toBe(
+      false,
+    );
+    expect(floatStop.querySelector('svg')?.getAttribute('width')).toBe('15');
+    expect(floatStop.querySelector('svg')?.hasAttribute('stroke')).toBe(false);
+    expect(floatJump.querySelector('svg')?.getAttribute('width')).toBe('16');
+    expect(
+      floatRateDown.querySelector('svg')?.getAttribute('stroke-width'),
+    ).toBe('2.5');
+    expect(floatRateUp.querySelector('svg')?.getAttribute('stroke-width')).toBe(
+      '2.5',
+    );
+
+    const floatStatus = floatingTts.querySelector(
+      'span.reader-tts-rate[role="status"][aria-live="polite"]',
+    ) as HTMLElement;
+    expect(floatStatus.getAttribute('title')).toBe('Speech speed: 1x');
+    expect(floatStatus.querySelector('.sr-only')?.textContent?.trim()).toBe(
+      'Speech speed',
+    );
+    expect(floatStatus.textContent?.trim()).toMatch(/^Speech speed\s*1x$/);
+
+    // Overflow active controls parity: Listen unmounts; Pause/Resume + Stop render as plain action buttons
+    expect(
+      overflowGroup.querySelector('button[aria-label="Listen to article"]'),
+    ).toBeNull();
+
+    const overflowPlayPause = overflowGroup.querySelector(
+      'button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    const overflowStop = overflowGroup.querySelector(
+      'button[aria-label="Stop reading aloud"]',
+    ) as HTMLButtonElement;
+    expect(overflowPlayPause).not.toBeNull();
+    expect(overflowPlayPause.hasAttribute('aria-pressed')).toBe(false);
+    expect(overflowPlayPause.hasAttribute('aria-disabled')).toBe(false);
+    expect(overflowPlayPause.classList.contains('action-btn')).toBe(true);
+    expect(overflowPlayPause.className).not.toContain('!text-primary-300');
+    expect(overflowPlayPause.querySelector('svg')?.getAttribute('width')).toBe(
+      '15',
+    );
+    expect(overflowPlayPause.querySelector('span.ml-1\\.5')?.textContent).toBe(
+      'Pause',
+    );
+    expect(overflowStop).not.toBeNull();
+    expect(overflowStop.hasAttribute('aria-pressed')).toBe(false);
+    expect(overflowStop.hasAttribute('aria-disabled')).toBe(false);
+    expect(overflowStop.getAttribute('title')).toBe(
+      'Stop reading aloud (Shift+P)',
+    );
+    expect(overflowStop.querySelector('span.ml-1\\.5')?.textContent).toBe(
+      'Stop',
+    );
+
+    const overflowPrev = overflowGroup.querySelector(
+      'button[aria-label="Previous spoken block"]',
+    ) as HTMLButtonElement;
+    const overflowNext = overflowGroup.querySelector(
+      'button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    const overflowJump = overflowGroup.querySelector(
+      'button[aria-label="Jump (1/5) to spoken block"]',
+    ) as HTMLButtonElement;
+    expect(overflowPrev.hasAttribute('disabled')).toBe(false);
+    expect(overflowPrev.getAttribute('aria-disabled')).toBe('true');
+    expect(overflowPrev.querySelector('svg')).toBeNull();
+    expect(overflowPrev.querySelector('span')?.textContent).toBe('Previous');
+    expect(overflowNext.hasAttribute('disabled')).toBe(false);
+    expect(overflowNext.getAttribute('aria-disabled')).toBe('false');
+    expect(overflowNext.querySelector('svg')).toBeNull();
+    expect(overflowNext.querySelector('span')?.textContent).toBe('Next');
+    expect(overflowJump.hasAttribute('aria-disabled')).toBe(false);
+    expect(overflowJump.querySelector('svg')).toBeNull();
+    expect(overflowJump.querySelector('span')?.textContent).toBe('Jump (1/5)');
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    // Pause and Resume transitions sync both toolbars
+    floatPlayPause.click();
+    await flushUi();
+    expect(speechSynthesis.pause).toHaveBeenCalledTimes(1);
+    expect(floatPlayPause.getAttribute('aria-label')).toBe(
+      'Resume reading aloud',
+    );
+    expect(floatPlayPause.querySelector('polygon')).not.toBeNull();
+    expect(overflowPlayPause.getAttribute('aria-label')).toBe(
+      'Resume reading aloud',
+    );
+    expect(overflowPlayPause.querySelector('span.ml-1\\.5')?.textContent).toBe(
+      'Resume',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    overflowPlayPause.click();
+    await flushUi();
+    expect(floatPlayPause.getAttribute('aria-label')).toBe(
+      'Pause reading aloud',
+    );
+    expect(overflowPlayPause.querySelector('span.ml-1\\.5')?.textContent).toBe(
+      'Pause',
+    );
+
+    // Skip bounds across blocks 1..5
+    for (let step = 0; step < 4; step++) {
+      floatNext.click();
+      await flushUi();
+    }
+    expect(floatPrev.getAttribute('aria-disabled')).toBe('false');
+    expect(overflowPrev.getAttribute('aria-disabled')).toBe('false');
+    expect(floatNext.getAttribute('aria-disabled')).toBe('true');
+    expect(overflowNext.getAttribute('aria-disabled')).toBe('true');
+    expect(floatJump.getAttribute('aria-label')).toBe(
+      'Jump to spoken block (5 of 5)',
+    );
+    expect(
+      overflowGroup
+        .querySelector('button[aria-label="Jump (5/5) to spoken block"]')
+        ?.textContent?.trim(),
+    ).toBe('Jump (5/5)');
+
+    // Overflow Jump closes #reader-more-actions
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+    const jump5Btn = overflowGroup.querySelector(
+      'button[aria-label="Jump (5/5) to spoken block"]',
+    ) as HTMLButtonElement;
+    jump5Btn.click();
+    await flushUi();
+    expect(moreDetails.open).toBe(false);
+
+    // Rate bounds: step down to 0.75x and up to 2x
+    slowerBtn.click();
+    await flushUi();
+    expect(floatRateDown.getAttribute('aria-disabled')).toBe('true');
+    expect(slowerBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(floatStatus.getAttribute('title')).toBe('Speech speed: 0.75x');
+    expect(overflowStatus.textContent?.trim()).toMatch(
+      /^Speech speed\s*0\.75x$/,
+    );
+    expect(localStorage.getItem(SPEECH_RATE_STORAGE_KEY)).toBe('0.75');
+
+    for (let i = 0; i < 5; i++) {
+      floatRateUp.click();
+      await flushUi();
+    }
+    expect(floatRateUp.getAttribute('aria-disabled')).toBe('true');
+    expect(fasterBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(floatStatus.getAttribute('title')).toBe('Speech speed: 2x');
+    expect(overflowStatus.textContent?.trim()).toMatch(/^Speech speed\s*2x$/);
+    expect(localStorage.getItem(SPEECH_RATE_STORAGE_KEY)).toBe('2');
+
+    // Stop speech returns both toolbars to idle
+    floatStop.click();
+    await flushUi();
+    expect(actionBar.classList.contains('reader-action-bar-tts')).toBe(false);
+    expect(target.querySelector('.reader-tts-controls')).toBeNull();
+    expect(
+      overflowGroup.querySelector('button[aria-label="Listen to article"]'),
+    ).not.toBeNull();
+    expect(
+      overflowGroup.querySelector('button[aria-label="Stop reading aloud"]'),
+    ).toBeNull();
+    expect(
+      target.querySelector(
+        '.reader-bar-primary button[aria-label="Read article aloud"]',
+      ),
+    ).not.toBeNull();
+  });
+
+  it('expands closed <details>, checks comfort bands, clamps to maxScroll, and honors reduced motion when scrolling spoken blocks', async () => {
+    const { target, mainEl, setReducedMotion, flushUi } = await mountReaderPage(
+      {
+        content: [
+          '<p id="p-comfort">Paragraph already inside comfort band.</p>',
+          '<details id="speech-details"><summary>Hidden transcript</summary><p id="p-hidden">Paragraph nested inside closed details near bottom.</p></details>',
+        ].join(''),
+      },
+    );
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollTop = 200;
+    mainEl!.scrollHeight = 1500;
+    mainEl!.clientHeight = 800; // maxScroll = 700
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const titleEl = target.querySelector('h1') as HTMLElement;
+    const comfortP = target.querySelector(
+      '#user-content-p-comfort',
+    ) as HTMLElement;
+    const speechDetails = target.querySelector(
+      '#user-content-speech-details',
+    ) as HTMLDetailsElement;
+    const hiddenP = target.querySelector(
+      '#user-content-p-hidden',
+    ) as HTMLElement;
+    const moreDetails = target.querySelector(
+      'details.reader-bar-more[data-reader-more]',
+    ) as HTMLDetailsElement;
+
+    // Start near top so index 0 (title) is selected; place title inside comfort band [72, 684]
+    mainEl!.scrollTop = 0;
+    attachRect(titleEl, { top: 120, bottom: 170 });
+    attachRect(comfortP, { top: 240, bottom: 320 });
+
+    let detailsWasOpenBeforeMeasure = false;
+    attachRect(hiddenP, { top: 960, bottom: 1020 }, () => {
+      detailsWasOpenBeforeMeasure = speechDetails.open;
+    });
+
+    expect(speechDetails.open).toBe(false);
+    mainEl!.scrollTo.mockClear();
+
+    const startBtn = target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    startBtn.click();
+    await flushUi();
+
+    // Title is within [72, 684], so normal highlight skips scrolling
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // Clicking Jump to spoken block sets force=true and scrolls even inside comfort band:
+    // targetOffset = Math.max(72, Math.min(160, Math.round(800 * 0.28))) = 160 -> clamped at 0
+    const jumpBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label^="Jump to spoken block"]',
+    ) as HTMLButtonElement;
+    jumpBtn.click();
+    await flushUi();
+    expect(mainEl!.scrollTo).toHaveBeenLastCalledWith({
+      top: 0,
+      behavior: 'smooth',
+    });
+
+    // Advance to block 1 (comfortP, within comfort band) -> no scroll
+    mainEl!.scrollTo.mockClear();
+    const nextBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    nextBtn.click();
+    await flushUi();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // Advance past summary ("Hidden transcript") to hiddenP inside closed <details> with reduced motion:
+    // main.scrollTop = 300; targetRect.top = 960; offset = 160 -> unclamped 1100 -> clamped to maxScroll = 700
+    mainEl!.scrollTop = 300;
+    setReducedMotion(true);
+    nextBtn.click(); // summary block inside <details>
+    await flushUi();
+    nextBtn.click(); // hiddenP inside <details>
+    await flushUi();
+
+    expect(speechDetails.open).toBe(true);
+    expect(detailsWasOpenBeforeMeasure).toBe(true);
+    expect(moreDetails.open).toBe(false);
+    expect(mainEl!.scrollTo).toHaveBeenLastCalledWith({
+      top: 700,
+      behavior: 'auto',
+    });
+  });
+
+  it('expands closed <details>, applies scrollMarginTop, records return pill, updates activeHeadingId, and focuses targets on anchor clicks', async () => {
+    const {
+      target,
+      mainEl,
+      focusCalls,
+      setReducedMotion,
+      setScrollMarginTop,
+      flushUi,
+      dispatchPrimaryClick,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="overview">Overview</h2>',
+        '<p>Jump to <a id="inline-anchor-link" href="#deep-section">Deep Section</a>.</p>',
+        '<details id="anchor-details"><summary>Expand section</summary><h2 id="deep-section">Deep Section</h2></details>',
+      ].join(''),
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollTop = 100;
+    mainEl!.scrollHeight = 800;
+    mainEl!.clientHeight = 800; // maxScroll = 0 -> clampToMax: 'when-positive' leaves nextTop unclamped
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const anchorDetails = target.querySelector(
+      '#user-content-anchor-details',
+    ) as HTMLDetailsElement;
+    const deepHeading = target.querySelector(
+      '#user-content-deep-section',
+    ) as HTMLElement;
+    setScrollMarginTop(deepHeading, '64px');
+
+    let detailsOpenWhenMeasured = false;
+    attachRect(deepHeading, { top: 620, bottom: 660 }, () => {
+      detailsOpenWhenMeasured = anchorDetails.open;
+    });
+
+    mainEl!.scrollTo.mockClear();
+    focusCalls.length = 0;
+
+    const inlineLink = target.querySelector(
+      '#user-content-inline-anchor-link',
+    ) as HTMLAnchorElement;
+    dispatchPrimaryClick(inlineLink);
+    await flushUi();
+
+    // 100 + (620 - 0) - 64 = 656, and return pill appears
+    expect(anchorDetails.open).toBe(true);
+    expect(detailsOpenWhenMeasured).toBe(true);
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 656,
+      behavior: 'smooth',
+    });
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+    expect(deepHeading.getAttribute('tabindex')).toBe('-1');
+    expect(focusCalls[focusCalls.length - 1]).toEqual({
+      target: deepHeading,
+      options: { preventScroll: true },
+    });
+
+    // Expand inline Table of contents (collapsed by default) to inspect active heading link
+    const outlineToggleBtn = target.querySelector(
+      'nav[aria-label="Table of contents"] button[aria-controls="reader-outline-list"]',
+    ) as HTMLButtonElement;
+    expect(outlineToggleBtn).not.toBeNull();
+    outlineToggleBtn.click();
+    await flushUi();
+
+    const activeTocLink = target.querySelector(
+      'nav[aria-label="Table of contents"] a[href="#user-content-deep-section"]',
+    );
+    expect(activeTocLink?.getAttribute('aria-current')).toBe('location');
+
+    // Outline link click with positive maxScroll (1200 - 800 = 400), default 40px scrollMarginTop, and reduced motion
+    const overviewHeading = target.querySelector(
+      '#user-content-overview',
+    ) as HTMLElement;
+    overviewHeading.setAttribute('tabindex', '0');
+    attachRect(overviewHeading, { top: 180, bottom: 220 });
+    mainEl!.scrollHeight = 1200;
+    mainEl!.scrollTop = 50;
+    setReducedMotion(true);
+    mainEl!.scrollTo.mockClear();
+
+    const overviewTocLink = target.querySelector(
+      'nav[aria-label="Table of contents"] a[href="#user-content-overview"]',
+    ) as HTMLAnchorElement;
+    dispatchPrimaryClick(overviewTocLink);
+    await flushUi();
+
+    // 50 + (180 - 0) - 40 = 190, preserving existing tabindex="0"
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 190,
+      behavior: 'auto',
+    });
+    expect(overviewHeading.getAttribute('tabindex')).toBe('0');
+    expect(overviewTocLink.getAttribute('aria-current')).toBe('location');
+  });
+
+  it('falls back to scrollIntoView with center/start block alignment when #main-content is absent', async () => {
+    const {
+      target,
+      scrollIntoViewCalls,
+      setReducedMotion,
+      flushUi,
+      dispatchPrimaryClick,
+    } = await mountReaderPage({
+      withMain: false,
+      prefersReducedMotion: true,
+      content: [
+        '<h2 id="fallback-sec">Fallback Section</h2>',
+        '<p>Paragraph with <a id="fallback-link" href="#fallback-sec">section link</a>.</p>',
+      ].join(''),
+    });
+
+    scrollIntoViewCalls.length = 0;
+
+    // Speech start without #main-content -> scrollIntoView({ behavior: 'auto', block: 'center' })
+    const startBtn = target.querySelector(
+      'button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    startBtn.click();
+    await flushUi();
+
+    const titleEl = target.querySelector('h1') as HTMLElement;
+    expect(scrollIntoViewCalls).toContainEqual({
+      target: titleEl,
+      options: { behavior: 'auto', block: 'center' },
+    });
+
+    // Anchor click without #main-content and standard motion -> scrollIntoView({ behavior: 'smooth', block: 'start' })
+    setReducedMotion(false);
+    scrollIntoViewCalls.length = 0;
+    const fallbackHeading = target.querySelector(
+      '#user-content-fallback-sec',
+    ) as HTMLElement;
+    const fallbackLink = target.querySelector(
+      '#user-content-fallback-link',
+    ) as HTMLAnchorElement;
+    dispatchPrimaryClick(fallbackLink);
+    await flushUi();
+
+    expect(scrollIntoViewCalls).toContainEqual({
+      target: fallbackHeading,
+      options: { behavior: 'smooth', block: 'start' },
+    });
+  });
+
+  it('resolves empty <a name> anchors to visible heading targets while honoring target scrollMarginTop fallback and native link focusability', async () => {
+    const {
+      target,
+      mainEl,
+      focusCalls,
+      setScrollMarginTop,
+      flushUi,
+      dispatchPrimaryClick,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="intro">Introduction</h2>',
+        '<p><a id="fnref-1" href="#legacy-anchor">[1]</a></p>',
+        '<details id="legacy-details"><summary>Archived Notes</summary><a name="legacy-anchor"></a><h2 id="legacy-heading">Legacy Heading</h2><p><a href="#fnref-1">Back to ref</a></p></details>',
+      ].join(''),
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollTop = 80;
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const legacyDetails = target.querySelector(
+      '#user-content-legacy-details',
+    ) as HTMLDetailsElement;
+    const legacyAnchor = target.querySelector(
+      '#user-content-legacy-anchor',
+    ) as HTMLElement;
+    const legacyHeading = target.querySelector(
+      '#user-content-legacy-heading',
+    ) as HTMLElement;
+    const fnRefLink = target.querySelector(
+      '#user-content-fnref-1',
+    ) as HTMLAnchorElement;
+    const backLink = legacyDetails.querySelector(
+      'a[href="#user-content-fnref-1"]',
+    ) as HTMLAnchorElement;
+
+    // Set scrollMarginTop only on the raw anchor target to verify fallback when focusEl !== targetEl
+    setScrollMarginTop(legacyAnchor, '52px');
+    attachRect(legacyHeading, { top: 500, bottom: 540 });
+    attachRect(fnRefLink, { top: 160, bottom: 184 });
+
+    mainEl!.scrollTo.mockClear();
+    focusCalls.length = 0;
+
+    dispatchPrimaryClick(fnRefLink);
+    await flushUi();
+
+    // 80 + (500 - 0) - 52 = 528; activeHeadingId syncs to resolved focusEl.id
+    expect(legacyDetails.open).toBe(true);
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 528,
+      behavior: 'smooth',
+    });
+    expect(legacyHeading.getAttribute('tabindex')).toBe('-1');
+    expect(focusCalls[focusCalls.length - 1]).toEqual({
+      target: legacyHeading,
+      options: { preventScroll: true },
+    });
+
+    const outlineToggleBtn = target.querySelector(
+      'nav[aria-label="Table of contents"] button[aria-controls="reader-outline-list"]',
+    ) as HTMLButtonElement;
+    outlineToggleBtn.click();
+    await flushUi();
+
+    const legacyTocLink = target.querySelector(
+      'nav[aria-label="Table of contents"] a[href="#user-content-legacy-heading"]',
+    );
+    expect(legacyTocLink?.getAttribute('aria-current')).toBe('location');
+
+    // Clicking back to natively focusable <a href> preserves native focus without adding tabindex="-1"
+    mainEl!.scrollTo.mockClear();
+    focusCalls.length = 0;
+    dispatchPrimaryClick(backLink);
+    await flushUi();
+
+    expect(fnRefLink.hasAttribute('tabindex')).toBe(false);
+    expect(focusCalls[focusCalls.length - 1]).toEqual({
+      target: fnRefLink,
+      options: { preventScroll: true },
+    });
+  });
+
+  it('hands off focus across speech start, stop, natural end, error, open overflow menu, shortcuts, and article transitions without stealing unrelated focus', async () => {
+    const {
+      target,
+      document,
+      mainEl,
+      speechSynthesis,
+      flushUi,
+      triggerShortcut,
+      setPageData,
+      unmountPage,
+    } = await mountReaderPage({
+      content: '<p id="only-p">Single spoken paragraph.</p>',
+    });
+
+    // 1. Activating floating Read article aloud hands focus to Pause reading aloud
+    const readAloudBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    readAloudBtn.focus();
+    expect(document.activeElement).toBe(readAloudBtn);
+
+    readAloudBtn.click();
+    await flushUi();
+
+    const floatPauseBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    expect(floatPauseBtn).not.toBeNull();
+    expect(document.activeElement).toBe(floatPauseBtn);
+
+    // 2. Activating floating Stop reading aloud restores focus to Read article aloud
+    const floatStopBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Stop reading aloud"]',
+    ) as HTMLButtonElement;
+    floatStopBtn.focus();
+    floatStopBtn.click();
+    await flushUi();
+
+    const restoredReadAloud = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredReadAloud);
+
+    // 3. Natural utterance completion while Pause holds focus restores focus to Read article aloud
+    restoredReadAloud.focus();
+    restoredReadAloud.click();
+    await flushUi();
+    // Advance from block 0 (title) to block 1 (paragraph) and let it finish naturally
+    const firstUtterance =
+      speechSynthesis.utterances[speechSynthesis.utterances.length - 1]!;
+    firstUtterance.onend?.();
+    await flushUi();
+    const finalUtterance =
+      speechSynthesis.utterances[speechSynthesis.utterances.length - 1]!;
+    const activePause = target.querySelector(
+      '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    activePause.focus();
+    finalUtterance.onend?.();
+    await flushUi();
+
+    const afterEndReadAloud = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(afterEndReadAloud);
+
+    // 4. Open overflow menu: starting via Listen or stopping via Stop closes menu and focuses <summary>;
+    //    if playback ends while #reader-more-actions remains open, focus lands on overflow Listen
+    const moreDetails = target.querySelector(
+      'details.reader-bar-more[data-reader-more]',
+    ) as HTMLDetailsElement;
+    const moreSummary = moreDetails.querySelector(
+      'summary[aria-label="More reader actions"]',
+    ) as HTMLElement;
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+
+    const moreListenBtn = target.querySelector(
+      '#reader-more-actions button[aria-label="Listen to article"]',
+    ) as HTMLButtonElement;
+    moreListenBtn.focus();
+    moreListenBtn.click();
+    await flushUi();
+
+    expect(moreDetails.open).toBe(false);
+    expect(document.activeElement).toBe(moreSummary);
+
+    // Reopen overflow menu while speaking: clicking Stop closes menu and focuses <summary>
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+
+    const moreStopBtn = target.querySelector(
+      '#reader-more-actions button[aria-label="Stop reading aloud"]',
+    ) as HTMLButtonElement;
+    moreStopBtn.focus();
+    moreStopBtn.click();
+    await flushUi();
+
+    expect(moreDetails.open).toBe(false);
+    expect(document.activeElement).toBe(moreSummary);
+
+    // Restart speech, reopen overflow menu, focus Stop, and end playback while menu stays open -> focus lands on overflow Listen
+    const restartFromToolbar = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    restartFromToolbar.click();
+    await flushUi();
+
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+
+    const openMenuStopBtn = target.querySelector(
+      '#reader-more-actions button[aria-label="Stop reading aloud"]',
+    ) as HTMLButtonElement;
+    openMenuStopBtn.focus();
+    speechSynthesis.utterances[
+      speechSynthesis.utterances.length - 1
+    ]?.onerror?.({ error: 'synthesis-failed' });
+    await flushUi();
+
+    expect(moreDetails.open).toBe(true);
+    const restoredMoreListen = target.querySelector(
+      '#reader-more-actions button[aria-label="Listen to article"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredMoreListen);
+
+    // Close menu and verify keyboard shortcuts (p / Shift+P) from #main-content leave focus untouched
+    moreDetails.open = false;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+
+    mainEl!.setAttribute('tabindex', '-1');
+    mainEl!.focus();
+    expect(document.activeElement).toBe(mainEl);
+
+    expect(triggerShortcut('p').handled).toBe(true);
+    await flushUi();
+    expect(document.activeElement).toBe(mainEl);
+
+    expect(triggerShortcut('P', { shiftKey: true }).handled).toBe(true);
+    await flushUi();
+    expect(document.activeElement).toBe(mainEl);
+
+    // 5. Async utterance.onerror while focus is on Pause restores focus to Read article aloud,
+    //    whereas immediate synchronous onerror inside speak() keeps focus on originating trigger
+    const triggerForError = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    triggerForError.focus();
+    triggerForError.click();
+    await flushUi();
+    const pauseBeforeAsyncErr = target.querySelector(
+      '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(pauseBeforeAsyncErr);
+
+    const errUtterance =
+      speechSynthesis.utterances[speechSynthesis.utterances.length - 1]!;
+    errUtterance.onerror?.({ error: 'synthesis-failed' });
+    await flushUi();
+
+    const afterAsyncErrBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(afterAsyncErrBtn);
+
+    // Immediate synchronous onerror during speak()
+    speechSynthesis.speak.mockImplementationOnce(
+      (utterance: MockSpeechSynthesisUtterance) => {
+        speechSynthesis.utterances.push(utterance);
+        utterance.onerror?.({ error: 'audio-busy' });
+      },
+    );
+    afterAsyncErrBtn.focus();
+    afterAsyncErrBtn.click();
+    await flushUi();
+    const keptTriggerBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(keptTriggerBtn);
+
+    // 6. Navigating to another article or unmounting cancels speech with restoreFocus: false (does not steal focus from Save button)
+    keptTriggerBtn.click();
+    await flushUi();
+    const saveBtn = target.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLButtonElement;
+    saveBtn.focus();
+    expect(document.activeElement).toBe(saveBtn);
+
+    setPageData({
+      article: {
+        id: 'art-2',
+        url: 'https://example.com/posts/art-2',
+        title: 'Second Reader Story',
+        content: '<p>Updated body paragraph.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-1', next: null },
+    });
+    await flushUi();
+
+    expect(target.querySelector('.reader-tts-controls')).toBeNull();
+    expect(document.activeElement).toBe(saveBtn);
+
+    await unmountPage();
+  });
+
+  it('maintains aria-current="step", token-safe aria-describedby, paused live status, and temporary tabindex="-1" on Jump across layouts', async () => {
+    const { target, document, flushUi } = await mountReaderPage({
+      content: [
+        '<p id="p-annotated" aria-describedby="author-note">Annotated first paragraph with important context.</p>',
+        '<p id="p-second">Second paragraph for skip verification.</p>',
+      ].join(''),
+    });
+
+    const titleEl = target.querySelector('h1') as HTMLElement;
+    const annotatedP = target.querySelector(
+      '#user-content-p-annotated',
+    ) as HTMLElement;
+    annotatedP.setAttribute('aria-describedby', 'author-note');
+
+    const descEl = target.querySelector(
+      `#${READER_SPEECH_DESCRIPTION_ID}`,
+    ) as HTMLElement;
+    const statusEl = target.querySelector('#reader-tts-status') as HTMLElement;
+    expect(descEl.textContent).toBe('');
+    expect(statusEl.textContent).toBe('');
+
+    // Start speech at block 0 (title, total 3 blocks)
+    const startBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    startBtn.click();
+    await flushUi();
+
+    expect(titleEl.getAttribute('data-tts-active')).toBe('true');
+    expect(titleEl.getAttribute('aria-current')).toBe('step');
+    expect(titleEl.getAttribute('aria-describedby')).toBe(
+      READER_SPEECH_DESCRIPTION_ID,
+    );
+    expect(descEl.textContent).toBe('Currently reading aloud, block 1 of 3');
+    // Silent while actively speaking to avoid competing with speechSynthesis audio
+    expect(statusEl.textContent).toBe('');
+
+    // Advance to block 1 (annotatedP) -> clears title ARIA state and preserves author-note token on annotatedP
+    const nextBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    nextBtn.click();
+    await flushUi();
+
+    expect(titleEl.hasAttribute('data-tts-active')).toBe(false);
+    expect(titleEl.hasAttribute('aria-current')).toBe(false);
+    expect(titleEl.hasAttribute('aria-describedby')).toBe(false);
+
+    expect(annotatedP.getAttribute('data-tts-active')).toBe('true');
+    expect(annotatedP.getAttribute('aria-current')).toBe('step');
+    expect(annotatedP.getAttribute('aria-describedby')).toBe(
+      `author-note ${READER_SPEECH_DESCRIPTION_ID}`,
+    );
+    expect(descEl.textContent).toBe('Currently reading aloud, block 2 of 3');
+
+    // Pausing populates #reader-tts-status with paused position + preview; resuming clears it
+    const pauseBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Pause reading aloud"]',
+    ) as HTMLButtonElement;
+    pauseBtn.click();
+    await flushUi();
+
+    expect(descEl.textContent).toBe('Paused reading aloud, block 2 of 3');
+    expect(statusEl.textContent).toBe(
+      'Paused reading aloud, block 2 of 3: Annotated first paragraph with important context.',
+    );
+
+    // Opening and closing #reader-more-actions preserves active spoken block state and paused status
+    const moreDetails = target.querySelector(
+      'details.reader-bar-more[data-reader-more]',
+    ) as HTMLDetailsElement;
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+    expect(annotatedP.getAttribute('aria-current')).toBe('step');
+
+    // Clicking overflow Jump (2/3) closes #reader-more-actions and focuses annotatedP with temporary tabindex="-1"
+    const moreJumpBtn = target.querySelector(
+      '#reader-more-actions button[aria-label="Jump (2/3) to spoken block"]',
+    ) as HTMLButtonElement;
+    moreJumpBtn.click();
+    await flushUi();
+
+    expect(moreDetails.open).toBe(false);
+    expect(document.activeElement).toBe(annotatedP);
+    expect(annotatedP.getAttribute('tabindex')).toBe('-1');
+
+    // Stopping speech while focus rests on the spoken prose block keeps focus on annotatedP (never steals to toolbar)
+    // and strips temporary ARIA tokens while preserving author-note
+    const stopBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Stop reading aloud"]',
+    ) as HTMLButtonElement;
+    stopBtn.click();
+    await flushUi();
+
+    expect(document.activeElement).toBe(annotatedP);
+    expect(annotatedP.hasAttribute('data-tts-active')).toBe(false);
+    expect(annotatedP.hasAttribute('aria-current')).toBe(false);
+    expect(annotatedP.getAttribute('aria-describedby')).toBe('author-note');
+    expect(descEl.textContent).toBe('');
+    expect(statusEl.textContent).toBe('');
+
+    // Blurring the prose block removes temporary tabindex="-1"
+    annotatedP.blur();
+    expect(annotatedP.hasAttribute('tabindex')).toBe(false);
+  });
+
+  it('restarts playback from block 0 and scrolls #main-content to top when at 100% progress or after natural completion, and shrinks comfort band above .reader-action-bar', async () => {
+    const { target, mainEl, speechSynthesis, flushUi } = await mountReaderPage({
+      content: [
+        '<p id="p-top">Opening paragraph at top of article.</p>',
+        '<p id="p-bottom">Closing paragraph at bottom of article.</p>',
+      ].join(''),
+      storedReadingProgress: {
+        'art-1': {
+          ratio: 1,
+          scrollTop: 1600,
+          updatedAt: Date.now(),
+        },
+      },
+    });
+
+    expect(mainEl).not.toBeNull();
+    expect(mainEl!.scrollTop).toBe(1600);
+
+    const titleEl = target.querySelector('h1') as HTMLElement;
+    const topP = target.querySelector('#user-content-p-top') as HTMLElement;
+    const bottomP = target.querySelector(
+      '#user-content-p-bottom',
+    ) as HTMLElement;
+    const actionBar = target.querySelector('.reader-action-bar') as HTMLElement;
+
+    // Simulate viewport at bottom (scrollTop = 1600): title is far above viewport (-1480), bottomP is visible (420)
+    attachRect(titleEl, { top: -1480, bottom: -1430 });
+    attachRect(topP, { top: -1380, bottom: -1300 });
+    attachRect(bottomP, { top: 420, bottom: 500 });
+    mainEl!.scrollTo.mockClear();
+
+    const startBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    startBtn.click();
+    await flushUi();
+
+    // Restarts from index 0 (title) and forces scroll back toward top (1600 + (-1480) - 160 = -40 -> clamped to 0)
+    expect(speechSynthesis.utterances[0]?.text).toBe(
+      'Deduplicating Reader Controls',
+    );
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 0,
+      behavior: 'smooth',
+    });
+
+    // Verify stacked .reader-action-bar height shrinks bottom comfort band:
+    // Place topP at top=620..670. Default comfortBottom is 800-116=684 (would NOT scroll),
+    // but with a 112px stacked .reader-action-bar at top=660..772, comfortBottom becomes min(684, 660-16)=644,
+    // so topP.bottom (670) > 644 triggers scrolling!
+    mainEl!.scrollTop = 200;
+    attachRect(actionBar, { top: 660, bottom: 772, height: 112 });
+    attachRect(topP, { top: 620, bottom: 670 });
+    mainEl!.scrollTo.mockClear();
+
+    const nextBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    nextBtn.click();
+    await flushUi();
+
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 660, // 200 + (620 - 0) - 160 = 660
+      behavior: 'smooth',
+    });
+
+    // Verify a visible .mobile-status-strip stacked above .reader-action-bar shrinks comfortBottom further:
+    // Place bottomP at top=580..625 (inside actionBar's 644 limit, so hidden strip height=0 skips scroll,
+    // while visible 28px strip at top=628..656 lowers comfortBottom to 612 and scrolls).
+    const statusStrip = target.ownerDocument.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    target.appendChild(statusStrip);
+    attachRect(statusStrip, { top: 0, bottom: 0, height: 0 });
+    attachRect(bottomP, { top: 580, bottom: 625 });
+    mainEl!.scrollTo.mockClear();
+
+    nextBtn.click(); // advance to bottomP (index 2): hidden strip -> stays inside 644 comfort band
+    await flushUi();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    const prevBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Previous spoken block"]',
+    ) as HTMLButtonElement;
+    attachRect(topP, { top: 200, bottom: 250 });
+    prevBtn.click(); // step back to topP (comfortably inside band)
+    await flushUi();
+
+    attachRect(statusStrip, { top: 628, bottom: 656, height: 28 });
+    mainEl!.scrollTo.mockClear();
+    nextBtn.click(); // advance to bottomP again with visible status strip -> 625 > 612 triggers scroll!
+    await flushUi();
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 1080, // 660 + (580 - 0) - 160 = 1080
+      behavior: 'smooth',
+    });
+    statusStrip.remove();
+
+    // Natural utterance completion at mid-scroll followed by immediate replay also restarts from block 0
+    mainEl!.scrollTop = 900;
+    attachRect(titleEl, { top: -780, bottom: -730 });
+    const lastUtterance =
+      speechSynthesis.utterances[speechSynthesis.utterances.length - 1]!;
+    lastUtterance.onend?.();
+    await flushUi();
+
+    mainEl!.scrollTo.mockClear();
+    const replayBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    replayBtn.click();
+    await flushUi();
+
+    expect(
+      speechSynthesis.utterances[speechSynthesis.utterances.length - 1]?.text,
+    ).toBe('Deduplicating Reader Controls');
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 0,
+      behavior: 'smooth',
+    });
+  });
+
+  it('guards aria-disabled boundary TTS controls, locked reactions, and Fetch full text across 200/422/500 responses while preserving focus', async () => {
+    let resolveFetch!: (res: Response) => void;
+    const { target, document, speechSynthesis, fetchMock, flushUi, getToasts } =
+      await mountReaderPage({
+        summary: '<p>Short feed summary.</p>',
+        content: '<p>Short feed summary.</p>',
+        articleOverrides: {
+          hidden: true,
+          explicitly_hidden: true,
+        },
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/content')) {
+            return new Promise<Response>((resolve) => {
+              resolveFetch = resolve;
+            });
+          }
+          return Response.json({ ok: true });
+        },
+      });
+
+    // 1. Locked Like & Dislike controls expose aria-disabled="true" without native disabled, retain focus, and block clicks
+    const likeBtn = target.querySelector(
+      'button[aria-label="Like article"]',
+    ) as HTMLButtonElement;
+    const dislikeBtn = target.querySelector(
+      'button[aria-label="Dislike and hide article"]',
+    ) as HTMLButtonElement;
+    expect(likeBtn.hasAttribute('disabled')).toBe(false);
+    expect(likeBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(dislikeBtn.hasAttribute('disabled')).toBe(false);
+    expect(dislikeBtn.getAttribute('aria-disabled')).toBe('true');
+
+    likeBtn.focus();
+    expect(document.activeElement).toBe(likeBtn);
+    fetchMock.mockClear();
+    likeBtn.click();
+    dislikeBtn.click();
+    await flushUi();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Boundary TTS controls (Previous at block 0) retain focus and block duplicate clicks
+    const startBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    startBtn.click();
+    await flushUi();
+
+    const floatPrev = target.querySelector(
+      '.reader-tts-controls button[aria-label="Previous spoken block"]',
+    ) as HTMLButtonElement;
+    expect(floatPrev.getAttribute('aria-disabled')).toBe('true');
+    floatPrev.focus();
+    expect(document.activeElement).toBe(floatPrev);
+    const speakCountBeforeBoundaryClick =
+      speechSynthesis.speak.mock.calls.length;
+    floatPrev.click();
+    await flushUi();
+    expect(speechSynthesis.speak.mock.calls.length).toBe(
+      speakCountBeforeBoundaryClick,
+    );
+
+    // 3. Fetch full text: sets aria-busy="true" & aria-disabled="true" in flight, preserves focus on 500 error,
+    //    stops active speech without stealing focus on 200 full-text replacement, and keeps focus on 422 alreadyFullText
+    const fetchBtn = target.querySelector(
+      'button.btn.preset-tonal',
+    ) as HTMLButtonElement;
+    expect(fetchBtn).not.toBeNull();
+    expect(fetchBtn.hasAttribute('disabled')).toBe(false);
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+
+    fetchBtn.focus();
+    fetchBtn.click();
+    await flushUi();
+
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('true');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+    // Duplicate click while busy is blocked
+    const contentCallsInFlight = fetchMock.mock.calls.filter(([u]) =>
+      String(u).endsWith('/content'),
+    ).length;
+    fetchBtn.click();
+    expect(
+      fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/content'))
+        .length,
+    ).toBe(contentCallsInFlight);
+
+    // Resolve with 500 error -> retains focus on Fetch full text and re-enables button
+    resolveFetch(
+      new Response(JSON.stringify({ error: 'Upstream timeout' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(document.activeElement).toBe(fetchBtn);
+
+    // Retry and resolve with 200 new full-text content while speech is active ->
+    // speech stops cleanly (restoreFocus: false) and focus stays on Fetch full text (now aria-disabled="true")
+    fetchBtn.click();
+    await flushUi();
+    resolveFetch(
+      Response.json({
+        content:
+          '<p>Complete extracted article body with multiple rich sentences.</p>',
+      }),
+    );
+    await flushUi();
+
+    expect(target.querySelector('.reader-tts-controls')).toBeNull();
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(fetchBtn);
+
+    // Subsequent click when aria-disabled="true" is blocked by guarded button click
+    const toastsBeforeBlockedClick = getToasts().length;
+    fetchBtn.click();
+    await flushUi();
+    expect(getToasts().length).toBe(toastsBeforeBlockedClick);
+  });
+
+  it('preserves user tab-away during in-flight Fetch full text and handles 422 alreadyFullText cleanly', async () => {
+    let resolveFetch!: (res: Response) => void;
+    const { target, document, flushUi, getToasts } = await mountReaderPage({
+      summary: '<p>Summary text.</p>',
+      content: '<p>Summary text.</p>',
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/content')) {
+          return new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const fetchBtn = target.querySelector(
+      'button.btn.preset-tonal',
+    ) as HTMLButtonElement;
+    const saveBtn = target.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLButtonElement;
+
+    fetchBtn.focus();
+    fetchBtn.click();
+    await flushUi();
+
+    // User tabs away to Save before response arrives
+    saveBtn.focus();
+    expect(document.activeElement).toBe(saveBtn);
+
+    resolveFetch(
+      new Response(JSON.stringify({ alreadyFullText: true }), {
+        status: 422,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(saveBtn);
+    expect(
+      getToasts().some((t) =>
+        t.message.includes('Full article text is already loaded'),
+      ),
+    ).toBe(true);
+  });
+
+  it('preserves fragment return pill, lightbox focus restore across <a name> zoom buttons and linked images, active TTS comfort band, and aria-disabled keydown guards on the combined head', async () => {
+    const {
+      target,
+      document,
+      Event,
+      MouseEvent,
+      mainEl,
+      dispatchPrimaryClick,
+      triggerEscape,
+      flushUi,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="overview">Overview</h2>',
+        '<p>Lead paragraph with <a href="#fig-1">Jump to Figure 1</a> inline anchor.</p>',
+        '<details id="fig-details"><summary>Figure Appendix</summary>',
+        '<p><a name="fig-1"><picture><source srcset="/img/fig-1-1280.webp 1280w" type="image/webp"><img src="/img/fig-1.png" alt="Figure 1"></picture></a></p>',
+        '<p>Spoken appendix commentary beneath Figure 1.</p>',
+        '</details>',
+        '<p><a href="https://example.com/interactive"><img src="/img/dashboard.png" alt="Interactive Dashboard"></a></p>',
+      ].join(''),
+    });
+
+    const jumpLink = target.querySelector(
+      'a[href="#user-content-fig-1"]',
+    ) as HTMLAnchorElement;
+    const figDetails = target.querySelector(
+      '#user-content-fig-details',
+    ) as HTMLDetailsElement;
+    const namedAnchor = target.querySelector(
+      '#user-content-fig-1',
+    ) as HTMLElement;
+    const linkedImageAnchor = target.querySelector(
+      'a[data-image-link="true"]',
+    ) as HTMLAnchorElement;
+
+    expect(jumpLink).not.toBeNull();
+    expect(figDetails.open).toBe(false);
+    expect(namedAnchor.hasAttribute('href')).toBe(false);
+    expect(namedAnchor.hasAttribute('data-image-link')).toBe(false);
+
+    const zoomButton = namedAnchor.querySelector(
+      'button[aria-label="Enlarge image: Figure 1"]',
+    ) as HTMLButtonElement;
+    expect(zoomButton).not.toBeNull();
+
+    // Position reader at scrollTop = 260, with #user-content-fig-1 further down
+    const proseEl = target.querySelector('.prose') as HTMLElement;
+    mainEl!.scrollTop = 260;
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+    proseEl.getBoundingClientRect = () =>
+      ({
+        top: 120 - mainEl!.scrollTop,
+        bottom: 1920 - mainEl!.scrollTop,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 1800,
+        x: 0,
+        y: 120 - mainEl!.scrollTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    attachRect(namedAnchor, { top: 640, height: 180, bottom: 820 });
+
+    // 1. Click #fragment link -> opens closed <details>, scrolls via shared helper, focuses linkless <a id="user-content-fig-1">, and shows Back to reading pill
+    jumpLink.focus();
+    dispatchPrimaryClick(jumpLink);
+    await flushUi();
+
+    expect(figDetails.open).toBe(true);
+    expect(namedAnchor.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(namedAnchor);
+    // 260 + (640 - 0) - 40 = 860
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 860,
+      behavior: 'smooth',
+    });
+
+    const returnPill = target.querySelector(
+      '[data-reader-return-pill]',
+    ) as HTMLElement;
+    expect(returnPill).not.toBeNull();
+    expect(returnPill.textContent).toContain('Back to reading');
+
+    // 2. Start TTS while mobile status strip + action bar are visible -> comfort band clears stacked strip, and Enter/Space on aria-disabled boundary button are guarded
+    const statusStrip = document.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    attachRect(statusStrip, { top: 650, height: 44, bottom: 694 });
+    document.body.appendChild(statusStrip);
+
+    const actionBar = target.querySelector('.reader-action-bar') as HTMLElement;
+    attachRect(actionBar, { top: 702, height: 86, bottom: 788 });
+
+    const commentaryBlock = Array.from(target.querySelectorAll('p')).find((p) =>
+      p.textContent?.includes('Spoken appendix commentary'),
+    ) as HTMLElement;
+    // Bottom 645 > statusStrip.top - 16 (634) -> must scroll to clear mobile-status-strip
+    attachRect(commentaryBlock, { top: 580, height: 65, bottom: 645 });
+
+    mainEl!.scrollTo.mockClear();
+    const readAloudBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    readAloudBtn.click();
+    await flushUi();
+
+    const nextSpeechBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    while (commentaryBlock.getAttribute('data-tts-active') !== 'true') {
+      nextSpeechBtn.click();
+      await flushUi();
+    }
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+
+    // At the final spoken block, Next spoken block is aria-disabled="true" and blocks Enter/Space keydown
+    expect(nextSpeechBtn.getAttribute('aria-disabled')).toBe('true');
+    const enterKeyEv = Object.assign(
+      new Event('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      { key: 'Enter' },
+    ) as unknown as KeyboardEvent;
+    nextSpeechBtn.dispatchEvent(enterKeyEv);
+    expect(enterKeyEv.defaultPrevented).toBe(true);
+
+    // 3. Open lightbox from zoom button inside <a name="fig-1"> -> preserves return pill & active speech, traps Escape, and restores focus to zoomButton
+    zoomButton.focus();
+    zoomButton.click();
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).not.toBeNull();
+    // Return pill hides while modal lightbox is open, then reappears once lightbox closes
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(commentaryBlock.getAttribute('data-tts-active')).toBe('true');
+
+    // View-level Escape returns false while lightbox is open, and document Escape closes lightbox + restores focus to zoomButton
+    const escapeEv = Object.assign(
+      new Event('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      { key: 'Escape' },
+    ) as unknown as KeyboardEvent;
+    expect(triggerEscape(escapeEv)).toBe(false);
+    document.dispatchEvent(escapeEv);
+    await flushUi();
+
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+    expect(document.activeElement).toBe(zoomButton);
+
+    // Reopen zoomButton and dismiss via backdrop click -> restores focus to zoomButton
+    zoomButton.click();
+    await flushUi();
+    const backdrop = target.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    backdrop.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(zoomButton);
+
+    // Open lightbox from standalone linked image <a data-image-link="true"> and close via Close button -> restores focus to linkedImageAnchor
+    linkedImageAnchor.focus();
+    dispatchPrimaryClick(linkedImageAnchor);
+    await flushUi();
+    const closeViewerBtn = target.querySelector(
+      'button[aria-label="Close image viewer"]',
+    ) as HTMLButtonElement;
+    expect(closeViewerBtn).not.toBeNull();
+    closeViewerBtn.focus();
+    closeViewerBtn.click();
+    await flushUi();
+    expect(
+      target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(linkedImageAnchor);
+
+    // 4. Return pill remained intact throughout lightbox interactions; clicking Back to reading restores origin scrollTop via scrollElementTo('auto') and focuses jumpLink
+    const backToReadingBtn = Array.from(
+      target.querySelectorAll<HTMLButtonElement>(
+        '[data-reader-return-pill] button',
+      ),
+    ).find((b) => b.textContent?.includes('Back to reading'))!;
+    expect(backToReadingBtn).toBeDefined();
+
+    mainEl!.scrollTo.mockClear();
+    backToReadingBtn.focus();
+    backToReadingBtn.click();
+    await flushUi();
+
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 260,
+      behavior: 'auto',
+    });
+    expect(mainEl!.scrollTop).toBe(260);
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(document.activeElement).toBe(jumpLink);
+
+    statusStrip.remove();
+  });
+});

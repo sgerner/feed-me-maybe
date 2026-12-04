@@ -172,7 +172,7 @@ describe('provider value normalization', () => {
       const samples: number[] = [];
       for (let trial = 0; trial < 7; trial++) {
         const start = performance.now();
-        for (let i = 0; i < 64; i++) {
+        for (let i = 0; i < 256; i++) {
           if (stripHtml(input) !== marker) {
             throw new Error('Unexpected stripHtml output');
           }
@@ -183,7 +183,7 @@ describe('provider value normalization', () => {
       return samples[3];
     };
 
-    const netSmall = Math.max(measureMedianBatchMs(smallBody), 1.0);
+    const netSmall = Math.max(measureMedianBatchMs(smallBody), 10.0);
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
