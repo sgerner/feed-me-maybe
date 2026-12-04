@@ -57,6 +57,9 @@ export const load: PageServerLoad = async ({ locals }) => {
         last_success_at: lastSuccessAt,
         health_status: health?.status ?? 'never',
         health_stale: health?.stale ?? false,
+        crawl_failure_count: health?.crawlFailureCount ?? 0,
+        crawl_pending_count: health?.crawlPendingCount ?? 0,
+        last_crawl_error: health?.lastCrawlError ?? '',
       };
     }),
   };

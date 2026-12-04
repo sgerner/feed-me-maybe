@@ -392,6 +392,172 @@ describe('feed management', () => {
     });
   });
 
+  it('aggregates active article_crawl failures and pending counts separately from RSS feed_fetch errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAllFeedHealth, getFeedHealth } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+         id, url, enabled, fetch_full_text, poll_interval_mins,
+         error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+       ) VALUES (?, ?, 1, 1, 15, 0, 'success', ?, '', ?, ?)`,
+    ).run(
+      'feed-crawl-health',
+      'https://example.com/crawl-health',
+      now - 2 * 60_000,
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, cleared_at, fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-crawl-health', ?, ?, 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'ch-unread-fail',
+      'https://example.com/ch-1',
+      'Unread Fail',
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ch-saved-fail',
+      'https://example.com/ch-2',
+      'Saved Hidden Fail',
+      1,
+      1,
+      1,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ch-recovered',
+      'https://example.com/ch-3',
+      'Recovered Unchanged',
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ch-queued',
+      'https://example.com/ch-4',
+      'Queued Crawl',
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ch-cleared-fail',
+      'https://example.com/ch-5',
+      'Cleared Fail',
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, 1, 3, ?, ?)`,
+    );
+    insertJob.run(
+      'job-ch-1',
+      'failed',
+      JSON.stringify({ articleId: 'ch-unread-fail' }),
+      'Publisher HTTP 503',
+      now - 5_000,
+      now - 10_000,
+    );
+    insertJob.run(
+      'job-ch-2',
+      'failed',
+      JSON.stringify({ articleId: 'ch-saved-fail' }),
+      'Publisher HTTP 429',
+      now - 1_000,
+      now - 8_000,
+    );
+    insertJob.run(
+      'job-ch-3-old',
+      'failed',
+      JSON.stringify({ articleId: 'ch-recovered' }),
+      'Old transient error',
+      now - 20_000,
+      now - 25_000,
+    );
+    insertJob.run(
+      'job-ch-3-new',
+      'completed',
+      JSON.stringify({ articleId: 'ch-recovered' }),
+      '',
+      now - 500,
+      now - 500,
+    );
+    insertJob.run(
+      'job-ch-4',
+      'queued',
+      JSON.stringify({ articleId: 'ch-queued' }),
+      '',
+      null,
+      now,
+    );
+    insertJob.run(
+      'job-ch-5',
+      'failed',
+      JSON.stringify({ articleId: 'ch-cleared-fail' }),
+      'Cleared error',
+      now,
+      now,
+    );
+
+    const single = getFeedHealth('feed-crawl-health', now);
+    expect(single?.status).toBe('healthy');
+    expect(single?.errorCount).toBe(0);
+    expect(single?.crawlFailureCount).toBe(2);
+    expect(single?.crawlPendingCount).toBe(1);
+    expect(single?.lastCrawlError).toBe('Publisher HTTP 429');
+
+    const list = getAllFeedHealth(now);
+    expect(list.find((h) => h.feedId === 'feed-crawl-health')).toMatchObject({
+      status: 'healthy',
+      crawlFailureCount: 2,
+      crawlPendingCount: 1,
+      lastCrawlError: 'Publisher HTTP 429',
+    });
+
+    // Disabling fetch_full_text suppresses per-feed crawl health counts
+    db.prepare(
+      `UPDATE feeds SET fetch_full_text = 0 WHERE id = 'feed-crawl-health'`,
+    ).run();
+    expect(getFeedHealth('feed-crawl-health', now)).toMatchObject({
+      crawlFailureCount: 0,
+      crawlPendingCount: 0,
+      lastCrawlError: '',
+    });
+  });
+
   it('normalizes multi-feed discovery candidates while preserving descriptive link titles and formats', async () => {
     const fetcher = await import('#lib/server/feed/fetcher.ts');
     const { vi } = await import('vitest');

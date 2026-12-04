@@ -228,6 +228,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   let shouldWakePoller = false;
   let queuedCount: number | undefined;
+  let deletedArticleIds: string[] = [];
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
@@ -331,6 +332,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           .run(nextCategory, now, ...feedIds).changes;
       }
 
+      deletedArticleIds = (
+        db
+          .prepare(`SELECT id FROM articles WHERE feed_id IN (${placeholders})`)
+          .all(...feedIds) as Array<{ id: string }>
+      ).map((row) => row.id);
       deleteJobsForFeeds(feedIds, db);
       return db
         .prepare(`DELETE FROM feeds WHERE id IN (${placeholders})`)
@@ -347,5 +353,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     action,
     updated,
     ...(queuedCount !== undefined ? { queued: queuedCount } : {}),
+    ...(action === 'delete' ? { deletedArticleIds } : {}),
   });
 };
