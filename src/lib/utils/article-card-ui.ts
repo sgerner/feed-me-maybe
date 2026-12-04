@@ -276,8 +276,9 @@ export function getCardSwipeIndicator(input: {
   canRestore?: boolean;
   isHiddenCard?: boolean;
 }): CardSwipeIndicator | null {
+  const isRestorable = Boolean(input.isHiddenCard || input.canRestore);
   if (input.swipeOffset > 0) {
-    if (input.isHiddenCard || input.canRestore) {
+    if (isRestorable) {
       return {
         direction: 'right',
         label: 'Restore',
@@ -307,7 +308,7 @@ export function getCardSwipeIndicator(input: {
     };
   }
 
-  if (input.swipeOffset < 0 && canSwipeCardLeft(input)) {
+  if (input.swipeOffset < 0 && !input.isHiddenCard && canSwipeCardLeft(input)) {
     return {
       direction: 'left',
       label:

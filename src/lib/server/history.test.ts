@@ -121,6 +121,10 @@ describe('reading history query, routes, and offline snapshot', () => {
       now - 1_000,
       'art-saved-read',
     );
+    applyArticleState({
+      articleIds: ['art-saved-read'],
+      action: 'boost',
+    });
 
     // 6. Opened (hide_on_open) AND subsequently manually hidden (must be excluded)
     insertTestArticle(db, {
@@ -207,10 +211,21 @@ describe('reading history query, routes, and offline snapshot', () => {
       'art-legacy-read',
     ]);
     expect(
+      history.articles.find((a) => a.id === 'art-saved-read'),
+    ).toMatchObject({
+      read: true,
+      saved: true,
+      thumbs_up: true,
+      boosted: true,
+      hidden: false,
+      hide_on_open: false,
+    });
+    expect(
       history.articles.find((a) => a.id === 'art-opened-auto-hidden'),
     ).toMatchObject({
       read: true,
       hidden: true,
+      boosted: false,
       hide_on_open: true,
     });
     expect(

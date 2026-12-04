@@ -772,6 +772,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
       : {}),
+    ...(article.boosted !== undefined && article.boosted !== null
+      ? { boosted: Boolean(article.boosted) }
+      : {}),
     ...(article.hide_on_open !== undefined && article.hide_on_open !== null
       ? { hide_on_open: Boolean(article.hide_on_open) }
       : {}),

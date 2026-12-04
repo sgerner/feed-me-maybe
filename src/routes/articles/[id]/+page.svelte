@@ -190,6 +190,7 @@
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
+    feed_remove_selector?: string | null;
   };
 
   let { data: pageData } = $props<{
@@ -908,6 +909,11 @@
       disliked,
       hideReason,
     }),
+  );
+  const hasFeedSelectors = $derived(
+    Boolean(
+      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+    ),
   );
   const primaryExternalHref = $derived(
     resolveArticlePrimaryExternalUrl(article) || article.url,
@@ -3141,6 +3147,11 @@
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
       return true;
     }
+    if (key === 'b') {
+      event.preventDefault();
+      openUrlInBackgroundTab(resolveArticlePrimaryExternalUrl(article));
+      return true;
+    }
     if (key === 'v') {
       event.preventDefault();
       window.open(primaryExternalHref, '_blank', 'noopener,noreferrer');
@@ -3150,11 +3161,6 @@
       if (!discussionHref) return false;
       event.preventDefault();
       window.open(discussionHref, '_blank', 'noopener,noreferrer');
-      return true;
-    }
-    if (key === 'b') {
-      event.preventDefault();
-      openUrlInBackgroundTab(primaryExternalHref);
       return true;
     }
     if (key === 'd') {
@@ -3299,6 +3305,11 @@
     if (dismissalChange !== null) {
       markQueueArticleDismissed(targetArticleId, dismissalChange);
     }
+    disliked = optimistic.disliked;
+    saved = optimistic.saved;
+    hidden = optimistic.hidden;
+    explicitlyHidden = optimistic.explicitlyHidden;
+    hideReason = optimistic.hideReason;
 
     await trackInFlightTriage(
       (async () => {
@@ -4074,7 +4085,7 @@
                 force:
                   crawlStatus === 'failed' ||
                   Boolean(fetchContentError) ||
-                  Boolean(article.feed_css_selector?.trim()),
+                  hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {

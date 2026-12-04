@@ -241,7 +241,7 @@ function buildFeedArticleSelect(): string {
            am.summary AS ai_summary,
            substr(a.content, 1, ${DIGEST_CONTENT_EXCERPT_SQL_CHARS}) AS content_excerpt,
            a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down,
            a.rejected, a.cleared_at,
            a.heuristic_score, a.combined_score,
            ${rankingScoreExpression('a')} AS rank_score,

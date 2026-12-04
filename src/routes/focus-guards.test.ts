@@ -21,9 +21,11 @@ vi.mock('$app/navigation', () => ({
   beforeNavigate: vi.fn(),
   goto: vi.fn(),
   invalidate: vi.fn(),
+  invalidateAll: vi.fn(),
   refreshAll: vi.fn(),
 }));
 
+import MemoryPage from './settings/memory/+page.svelte';
 import RecoveryPage from './recovery/+page.svelte';
 import SearchPage from './search/+page.svelte';
 
@@ -91,6 +93,65 @@ describe('Search and Recovery initial disclosure and ARIA contracts', () => {
     ).toBe(true);
     expect(
       hasExactVisibleLabelPrefix('Restoring… Hidden Article', 'Restoring…'),
+    ).toBe(true);
+  });
+
+  it('renders /settings/memory heading tabindex and archived restore controls with exact visible label prefixes', () => {
+    mockPage.url = new URL('http://localhost/settings/memory');
+    const doc = renderDom(MemoryPage, {
+      data: {
+        preferences: [
+          {
+            id: 'pref-1',
+            polarity: 'positive',
+            type: 'topic',
+            label: 'topic:distributed_systems',
+            displayLabel: 'Distributed Systems',
+            displayType: 'Topic',
+            strength: 0.85,
+            evidence_count: 3,
+          },
+        ],
+        archivedPreferences: [
+          {
+            id: 'arch-1',
+            polarity: 'negative',
+            type: 'author',
+            label: 'author:jane_doe',
+            displayLabel: 'Jane Doe',
+            displayType: 'Author',
+            strength: 0.7,
+            evidence_count: 2,
+            archive_reason: 'user_deleted',
+          },
+          {
+            id: 'arch-2',
+            polarity: 'positive',
+            type: 'topic',
+            label: 'topic:sqlite',
+            displayLabel: 'SQLite',
+            displayType: 'Topic',
+            strength: 0.9,
+            evidence_count: 4,
+            archive_reason: 'reset_training',
+          },
+        ],
+      },
+    });
+
+    const heading = doc.getElementById('memory-preferences-heading');
+    expect(heading?.getAttribute('tabindex')).toBe('-1');
+
+    const restoreAllBtn = doc.getElementById('restore-all-archived-prefs');
+    expect(restoreAllBtn?.textContent?.trim()).toBe('Restore all (2)');
+
+    const restoreFirst = doc.getElementById('restore-pref-arch-1');
+    expect(restoreFirst).not.toBeNull();
+    expect(
+      hasExactVisibleLabelPrefix(
+        restoreFirst?.getAttribute('aria-label') ?? '',
+        restoreFirst?.textContent?.trim() ?? '',
+      ),
     ).toBe(true);
   });
 });

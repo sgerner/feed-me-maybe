@@ -44,12 +44,10 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
   const initialRows = db
     .prepare(
       `
-    SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
-           a.external_url, a.comments_url, a.summary, a.image_url,
-           a.published_at, a.fetched_at, a.updated_at,
-           a.saved, a.read, a.read_at, a.hidden, a.rejected,
-           a.thumbs_up, a.thumbs_down, a.cleared_at,
-           a.heuristic_score, a.combined_score,
+    SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url, a.external_url, a.comments_url, a.summary,
+           a.image_url, a.published_at, a.fetched_at, a.updated_at, a.saved, a.read, a.read_at,
+           a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
+           a.cleared_at, a.heuristic_score, a.combined_score,
            (${hideReasonExpr}) as hide_reason,
            (${stateChangedExpr}) as state_changed_at,
            CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,

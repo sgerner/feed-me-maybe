@@ -415,7 +415,7 @@ export function applyMutationToArticle(
           ? { boosted: false }
           : {}),
         thumbs_down: false,
-        rejected: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: wasRejected ? false : article.hidden,
         ...(wasRejected
           ? article.hide_reason !== undefined

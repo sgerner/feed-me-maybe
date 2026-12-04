@@ -206,6 +206,7 @@ import * as liveArticlesModule from '#lib/client/live-articles.ts';
 import * as openArticleModule from '#lib/client/open-article.ts';
 import * as triageModule from '#lib/client/triage.ts';
 import * as articleSortModule from '#lib/constants/article-sort.ts';
+import * as feedsModule from '#lib/feeds.ts';
 import * as offlineIndexModule from '#lib/offline/index.ts';
 import * as offlineTypesModule from '#lib/offline/types.ts';
 import * as readerQueueModule from '#lib/reader-queue.ts';
@@ -556,7 +557,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     globalThis.__fallbackRaceBridge = {
       navigation: harness.navMocks,
       toast: harness.toastMocks,
-      feeds: { syncFeeds: vi.fn(async () => true) },
+      feeds: { ...feedsModule, syncFeeds: vi.fn(async () => true) },
       category: categoryModule,
       articleCard: articleCardModule,
       articleListPagination: articleListPaginationModule,

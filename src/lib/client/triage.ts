@@ -233,6 +233,7 @@ export function isPureOpenHiddenCard(
 
 export type CardTriageContext = {
   savedOnly?: boolean;
+  historyOnly?: boolean;
   feedbackMode?: 'standard' | 'boost';
   allowOpenHiddenHide?: boolean;
 };
@@ -287,7 +288,8 @@ export function getCardTriageActions(
 
   const isRejected = Boolean(article.thumbs_down || article.rejected);
   const pureOpenHidden =
-    context.allowOpenHiddenHide !== false && isPureOpenHiddenCard(article);
+    Boolean(context.historyOnly || context.allowOpenHiddenHide) &&
+    isPureOpenHiddenCard(article);
   const isHiddenOrRejected =
     (Boolean(article.hidden) && !pureOpenHidden) || isRejected;
   return {
@@ -860,5 +862,57 @@ export async function shareArticleLink(
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return;
     addToast('Could not share this article', 'error');
+  }
+}
+
+export async function sendArticleToExternalService(article: {
+  id: string;
+  title?: string;
+}): Promise<{ ok: boolean; queued: number }> {
+  try {
+    const res = await fetchWithCsrf(
+      `/api/articles/${encodeURIComponent(article.id)}/save`,
+      { method: 'POST' },
+    );
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return { ok: false, queued: 0 };
+    }
+    const payload = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      queued?: number;
+      failed?: number;
+      warning?: string;
+      error?: string;
+    };
+
+    if (!res.ok) {
+      addToast(payload.error || 'Could not send to external service', 'error');
+      return { ok: false, queued: 0 };
+    }
+
+    const queued = typeof payload.queued === 'number' ? payload.queued : 0;
+    if (queued === 0) {
+      addToast(
+        'No active external save webhooks configured — add one in Settings → Webhooks',
+        'info',
+      );
+      return { ok: true, queued: 0 };
+    }
+
+    if (payload.warning) {
+      addToast(payload.warning, 'warning');
+    } else {
+      addToast(
+        queued === 1
+          ? 'Sent to external service'
+          : `Sent to ${queued} external services`,
+        'success',
+      );
+    }
+    return { ok: true, queued };
+  } catch {
+    addToast('Could not send to external service', 'error');
+    return { ok: false, queued: 0 };
   }
 }

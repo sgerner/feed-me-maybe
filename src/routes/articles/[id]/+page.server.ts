@@ -272,6 +272,7 @@ export const load: PageServerLoad = async ({
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
+           f.remove_selector as feed_remove_selector,
            am.summary as ai_summary
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
@@ -330,23 +331,10 @@ export const load: PageServerLoad = async ({
   // and read flags reflect any hide-on-open / open updates immediately.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at, boosted FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
-  article.boosted = article.thumbs_up
-    ? Boolean(
-        db
-          .prepare(
-            `SELECT 1 FROM user_interactions
-             WHERE article_id = ?
-               AND interaction_type = 'boost'
-               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-             LIMIT 1`,
-          )
-          .get(params.id),
-      )
-    : false;
   article.explicitly_hidden = hasExplicitHide(params.id);
   article.hide_reason = getArticleHideReason(params.id);
 

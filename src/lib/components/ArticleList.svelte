@@ -89,6 +89,7 @@
     applyTriageActionToArticle,
     executeArticleTriage,
     getCardTriageActions,
+    sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
     type TriageAction,
@@ -684,13 +685,28 @@
     article: Article,
     options: {
       forceTab?: boolean;
+      forceReader?: boolean;
+      nativeTab?: boolean;
       background?: boolean;
+      backgroundTab?: boolean;
       modeOverride?: string;
     } = {},
   ) {
-    const forceTab = Boolean(options.forceTab || options.background);
+    const isBackgroundTab = Boolean(
+      options.background || options.backgroundTab,
+    );
+    const backgroundHref = isBackgroundTab
+      ? resolveArticlePrimaryExternalUrl(article)
+      : null;
+    if (isBackgroundTab && !backgroundHref) return;
+
+    const forceTab = Boolean(
+      options.forceTab || isBackgroundTab || options.nativeTab,
+    );
     const globalMode = effectiveArticleOpenMode();
     const hideOnOpen = effectiveHideOnOpen();
+    const resolvedModeOverride =
+      options.modeOverride || (options.forceReader ? 'app' : undefined);
 
     if ((navigator.onLine === false || article.local_only) && !forceTab) {
       if (openCachedArticle) {
@@ -702,9 +718,11 @@
     }
 
     // Determine mode: explicit override, feed override, or global default
-    const mode = forceTab
-      ? 'tab'
-      : options.modeOverride || article.feed_open_mode || globalMode;
+    const mode = resolvedModeOverride
+      ? resolvedModeOverride
+      : forceTab
+        ? 'tab'
+        : article.feed_open_mode || globalMode;
 
     writeScrollRestoreState();
 
@@ -712,11 +730,14 @@
       if (openingArticle) {
         openingArticle = null;
       }
-      const externalHref = articleExternalHref(article);
-      if (options.background) {
-        openUrlInBackgroundTab(externalHref);
-      } else {
-        window.open(externalHref, '_blank', 'noopener,noreferrer');
+      if (isBackgroundTab && backgroundHref) {
+        openUrlInBackgroundTab(backgroundHref);
+      } else if (!options.nativeTab) {
+        window.open(
+          articleExternalHref(article),
+          '_blank',
+          'noopener,noreferrer',
+        );
       }
       await recordExternalArticleOpen(article);
     } else {
@@ -739,7 +760,7 @@
       try {
         await goto(
           buildReaderArticleHref(article.id, {
-            ...(options.modeOverride ? { mode: options.modeOverride } : {}),
+            ...(resolvedModeOverride ? { mode: resolvedModeOverride } : {}),
             from: currentStreamOrigin(),
             queued: canSkipServerNeighbors(writtenQueue, article.id),
           }),
@@ -1083,7 +1104,11 @@
   });
 
   function cardTriageActions(article: Article) {
-    return getCardTriageActions(article, { savedOnly, feedbackMode });
+    return getCardTriageActions(article, {
+      savedOnly,
+      historyOnly: isHistoryView,
+      feedbackMode,
+    });
   }
 
   async function interact(articleId: string, requestedType: InteractionType) {
@@ -1096,6 +1121,7 @@
     const isCardRejected = Boolean(
       previousArticle?.rejected || previousArticle?.thumbs_down,
     );
+    const effectiveRemoveOnUnsave = Boolean(savedOnly || removeOnUnsave);
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
@@ -1144,13 +1170,13 @@
             unreadOnly: isUnreadOnlyView,
             savedOnly,
             historyOnly: isHistoryView,
-            removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+            removeOnUnsave: effectiveRemoveOnUnsave,
             removeOnRestore,
             keepHiddenCards,
           }) ||
           (!savedOnly &&
-            !keepHiddenCards &&
             !isHistoryView &&
+            !keepHiddenCards &&
             (type === 'restore' || type === 'unhide'));
 
     let removedOptimistically = false;
@@ -1376,11 +1402,21 @@
     if (!canTriggerSingleKeyShortcut(e, { allowRepeat })) {
       return false;
     }
-    if (e.shiftKey) {
-      return false;
-    }
 
     syncFocusedIndexFromDom();
+
+    if (e.shiftKey) {
+      if (focusedIndex < 0 || !articles[focusedIndex]) {
+        return false;
+      }
+      const focusedArticle = articles[focusedIndex];
+      if (e.key === 'S' || e.key === 's') {
+        e.preventDefault();
+        void sendArticleToExternalService(focusedArticle);
+        return true;
+      }
+      return false;
+    }
 
     if (e.key === ' ') {
       const targetEl =
@@ -1432,14 +1468,14 @@
       void openArticle(focusedArticle);
       return true;
     }
+    if (e.key === 'b') {
+      e.preventDefault();
+      void openArticle(focusedArticle, { forceTab: true, backgroundTab: true });
+      return true;
+    }
     if (e.key === 'v') {
       e.preventDefault();
       void openArticle(focusedArticle, { forceTab: true });
-      return true;
-    }
-    if (e.key === 'b') {
-      e.preventDefault();
-      void openArticle(focusedArticle, { forceTab: true, background: true });
       return true;
     }
     if (e.key === 'c') {
@@ -1586,7 +1622,7 @@
         writeReaderQueue();
       }
       if (resolution.recordExternalOpen) {
-        void recordExternalArticleOpen(article);
+        void openArticle(article, { forceTab: true, nativeTab: true });
       }
       return;
     }
@@ -1616,7 +1652,7 @@
       }
       window.open(articleHref(article), '_blank', 'noopener,noreferrer');
       if (resolution.recordExternalOpen) {
-        void recordExternalArticleOpen(article);
+        void openArticle(article, { forceTab: true, nativeTab: true });
       }
       return;
     }
@@ -3154,7 +3190,7 @@
                       interact(article.id, 'restore');
                     }}
                     aria-label="Restore {article.title}"
-                    title="Restore article (h)"
+                    title="Restore article"
                   >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -3380,7 +3416,8 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    data-article-overflow-menu
+                    class="absolute right-0 z-40 flex min-w-56 flex-col gap-1 overflow-y-auto overscroll-contain whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
                     'down'
                       ? 'top-full mt-1.5'
                       : 'bottom-full mb-1.5'}"
@@ -3527,6 +3564,33 @@
                         Open discussion
                       </a>
                     {/if}
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Send to external service: {article.title}"
+                      title="Send to external service (Shift+S)"
+                      onclick={(e) => {
+                        closeDisclosureMenu(e.currentTarget);
+                        void sendArticleToExternalService(article);
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><path d="M22 2 11 13" /><path
+                          d="m22 2-7 20-4-9-9-4Z"
+                        /></svg
+                      >
+                      Send to external service
+                    </button>
                     <button
                       type="button"
                       class="article-menu-item"

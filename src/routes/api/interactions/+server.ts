@@ -131,25 +131,31 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ? `open:${rawIdempotencyKey.trim()}`
       : undefined;
 
+  const actions: Partial<Record<string, ArticleStateAction>> = {
+    read: 'read',
+    unread: 'unread',
+    save: 'save',
+    unsave: 'unsave',
+    hide: 'hide',
+    unhide: 'unhide',
+    thumbs_up: 'thumbs_up',
+    unthumbs_up: 'unthumbs_up',
+    thumbs_down: 'reject',
+    boost: 'boost',
+    restore: 'restore',
+    open: 'open',
+  };
+
   // The service worker replays mutations through this compatibility endpoint
-  // so older clients and the installed PWA share one queue contract, and all
-  // `open` intents (online and offline) route through the versioned state API
-  // for shared idempotent open behavior.
-  if ((hasOfflineProtocol && offlineKey) || type === 'open') {
-    const actions: Partial<Record<string, ArticleStateAction>> = {
-      read: 'read',
-      unread: 'unread',
-      save: 'save',
-      unsave: 'unsave',
-      hide: 'hide',
-      unhide: 'unhide',
-      thumbs_up: 'thumbs_up',
-      unthumbs_up: 'unthumbs_up',
-      thumbs_down: 'reject',
-      boost: 'boost',
-      restore: 'restore',
-      open: 'open',
-    };
+  // so older clients and the installed PWA share one queue contract, and
+  // idempotent/explicit-intent `open` requests route through the versioned
+  // state API while legacy online `open` calls preserve recordInteraction
+  // compatibility.
+  if (
+    (hasOfflineProtocol && offlineKey) ||
+    (type === 'open' &&
+      (Boolean(onlineIdempotencyKey) || hideOnOpen !== undefined))
+  ) {
     const action = actions[type as InteractionType];
     if (!action) {
       return Response.json(
@@ -173,15 +179,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         ...(action === 'open' && hideOnOpen !== undefined
           ? { hideOnOpen }
           : {}),
-        ...(type === 'thumbs_down' || type === 'thumbs_up' || type === 'boost'
-          ? visibleArticleIds.length
-            ? { visibleArticleIds }
-            : {}
+        ...(REACTION_TYPES.has(type as InteractionType) &&
+        visibleArticleIds.length
+          ? { visibleArticleIds }
           : {}),
       });
       const serverStateAt = readServerStateWatermark();
+      const after = result.changes?.[0]?.after;
       return Response.json({
         success: true,
+        ...(action === 'open' && after
+          ? { read: after.read, hidden: after.hidden }
+          : {}),
         ...result,
         ...(previousServerStateAt !== undefined
           ? { previousServerStateAt }
@@ -202,12 +211,38 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  if (REACTION_TYPES.has(type as InteractionType)) {
-    recordInteraction(articleId, type as InteractionType, {
-      visibleArticleIds,
-    });
-  } else {
-    recordInteraction(articleId, type as InteractionType);
+  if (type === 'open') {
+    const state =
+      visibleArticleIds.length > 0
+        ? recordInteraction(articleId, 'open', { visibleArticleIds })
+        : recordInteraction(articleId, 'open');
+    if (state) {
+      return Response.json({
+        success: true,
+        read: state.read,
+        hidden: state.hidden,
+      });
+    }
+    return Response.json({ success: true });
   }
-  return Response.json({ success: true });
+
+  const action = actions[type as InteractionType];
+  if (!action) {
+    return Response.json({ error: 'Unsupported interaction' }, { status: 400 });
+  }
+  try {
+    applyArticleState({
+      articleIds: [articleId],
+      action,
+      ...(visibleArticleIds.length ? { visibleArticleIds } : {}),
+    });
+    return Response.json({ success: true });
+  } catch (caught) {
+    const message =
+      caught instanceof Error ? caught.message : 'State update failed';
+    return Response.json(
+      { error: message },
+      { status: caught instanceof ArticleStateError ? caught.status : 400 },
+    );
+  }
 };

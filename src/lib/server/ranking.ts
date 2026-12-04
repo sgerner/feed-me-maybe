@@ -793,7 +793,7 @@ export function buildGlobalStreamFilter(
 
 const ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url, a.categories,
-  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.heuristic_score, a.combined_score,
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;

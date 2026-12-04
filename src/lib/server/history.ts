@@ -421,7 +421,7 @@ export function listHistoryArticles(
     .prepare(
       `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
               a.categories, a.published_at, a.fetched_at, a.updated_at, a.read, a.read_at, a.saved,
-              a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
+              a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
               a.heuristic_score, a.combined_score,
               CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open,
               ${readExpr} AS _cursor_ts,
@@ -471,6 +471,7 @@ export function listHistoryArticles(
         saved: Boolean(row.saved),
         hidden: Boolean(row.hidden),
         thumbs_up: Boolean(row.thumbs_up),
+        boosted: Boolean(row.boosted),
         thumbs_down: Boolean(row.thumbs_down),
         rejected: Boolean(row.rejected || row.thumbs_down),
         hide_on_open: Boolean(row.hide_on_open),

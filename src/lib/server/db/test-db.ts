@@ -60,6 +60,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM user_preference_memory;
       DELETE FROM user_preference_memory_archive;
       DELETE FROM provider_configs;
+      DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;
       DELETE FROM app_error_logs;
       DELETE FROM sessions;
@@ -154,6 +155,7 @@ export type InsertTestArticleOptions = {
   hidden?: boolean | number;
   clearedAt?: number | null;
   thumbsUp?: boolean | number;
+  boosted?: boolean | number;
   thumbsDown?: boolean | number;
   rejected?: boolean | number;
   stateVersion?: number;
@@ -174,9 +176,9 @@ export function insertTestArticle(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
       external_url, comments_url, categories, published_at, fetched_at, read, saved, hidden,
-      cleared_at, thumbs_up, thumbs_down, rejected, state_version,
+      cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -197,6 +199,7 @@ export function insertTestArticle(
     options.hidden ? 1 : 0,
     options.clearedAt ?? null,
     options.thumbsUp ? 1 : 0,
+    options.boosted ? 1 : 0,
     options.thumbsDown ? 1 : 0,
     options.rejected ? 1 : 0,
     options.stateVersion ?? 0,

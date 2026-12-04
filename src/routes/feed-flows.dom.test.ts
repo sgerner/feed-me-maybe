@@ -843,6 +843,149 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     ]);
   });
 
+  it('displays masked secret badges on /feeds/[id] without exposing secret values and sends null only when explicitly cleared', async () => {
+    pageState.page.url = new URL('http://localhost/feeds/feed-auth');
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-auth',
+            url: 'https://members.example.com/rss.xml',
+            title: 'Members Only',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+            auth_username: 'alice',
+            has_auth_password: true,
+            has_cookie_header: true,
+            user_agent: 'CustomAgent/1.0',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-auth',
+            url: 'https://members.example.com/rss.xml',
+            title: 'Members Only',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+            auth_username: 'alice',
+            has_auth_password: false,
+            has_cookie_header: true,
+            user_agent: 'CustomAgent/1.0',
+          },
+        }),
+      );
+
+    mounted = mount(FeedDetailPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-auth',
+            url: 'https://members.example.com/rss.xml',
+            title: 'Members Only',
+            category: 'Tech',
+            enabled: true,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+            auth_username: 'alice',
+            has_auth_password: true,
+            has_cookie_header: true,
+            user_agent: 'CustomAgent/1.0',
+          },
+          feedId: 'feed-auth',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: true,
+        },
+      },
+    });
+    flushSync();
+
+    const settingsBtn = env.container.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    flushSync();
+
+    // Masked badges rendered; password and cookie inputs remain empty
+    expect(env.container.textContent).toContain('Saved ••••••••');
+    const passwordInputs = Array.from(
+      env.container.querySelectorAll<HTMLInputElement>(
+        'input[type="password"]',
+      ),
+    );
+    expect(passwordInputs).toHaveLength(2);
+    expect(passwordInputs[0].value).toBe('');
+    expect(passwordInputs[1].value).toBe('');
+
+    // Saving without touching password/cookie preserves existing secrets (omits auth_password & cookie_header)
+    const saveBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Save Changes'))!;
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    });
+    const [, keepInit] = csrfMocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    const keepBody = JSON.parse(String(keepInit.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(keepBody).not.toHaveProperty('auth_password');
+    expect(keepBody).not.toHaveProperty('cookie_header');
+    expect(keepBody.auth_username).toBe('alice');
+    expect(keepBody.user_agent).toBe('CustomAgent/1.0');
+
+    // Settings panel stays open after save; clear password independently while keeping cookie saved
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Settings saved');
+    });
+
+    const clearPasswordBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Clear password'))!;
+    expect(clearPasswordBtn).toBeTruthy();
+    clearPasswordBtn.click();
+    flushSync();
+
+    const saveAfterClearBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Save Changes'))!;
+    saveAfterClearBtn.click();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    });
+    const [, clearInit] = csrfMocks.fetchWithCsrf.mock.calls[1] as [
+      string,
+      RequestInit,
+    ];
+    const clearBody = JSON.parse(String(clearInit.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(clearBody.auth_password).toBeNull();
+    expect(clearBody).not.toHaveProperty('cookie_header');
+  });
+
   it('positions reader offline status strip and toasts, handles Retry/Dismiss transitions, and scrolls cached-reader anchors via shared helpers', async () => {
     pageState.page.url = new URL('http://localhost/articles/art-42');
     pageState.page.route = { id: '/articles/[id]' };

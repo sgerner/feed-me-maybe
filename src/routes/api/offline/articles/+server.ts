@@ -144,7 +144,7 @@ export const GET: RequestHandler = async ({ locals }) => {
                    a.body_origin,
                    a.image_url, a.categories, a.published_at, a.fetched_at, a.updated_at,
                    a.read, a.read_at, a.saved, a.saved_at,
-                   a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.category AS feed_category,

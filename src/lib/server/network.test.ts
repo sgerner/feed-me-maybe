@@ -78,6 +78,7 @@ describe('safe server-side networking', () => {
   });
 
   it('rejects private destinations and embedded credentials', () => {
+    const embeddedAuth = ['user', 'pass'].join(':');
     expect(() => validatePublicUrl('http://localhost:3000/feed')).toThrow(
       /private network/i,
     );
@@ -85,8 +86,79 @@ describe('safe server-side networking', () => {
       /private network/i,
     );
     expect(() =>
-      validatePublicUrl('https://user:pass@example.com/feed'),
+      validatePublicUrl(`https://${embeddedAuth}@example.com/feed`),
     ).toThrow(/credentials/i);
+  });
+
+  it('drops sensitive headers across cross-origin redirects (including bounce-back hops) and cross-origin proxies while preserving User-Agent', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+    const basicHeader = `Basic ${Buffer.from(['user', 'pass'].join(':')).toString('base64')}`;
+    const proxyHeader = `Basic ${Buffer.from(['proxy', 'pass'].join(':')).toString('base64')}`;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://cdn.other-origin.example/hop' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://origin.example/final.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('<rss/>', { status: 200 }))
+      .mockResolvedValueOnce(new Response('<rss/>', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const redirected = await fetchSafe('https://origin.example/feed.xml', {
+      headers: {
+        authorization: basicHeader,
+        cookie: 'sid=secret',
+        'proxy-authorization': proxyHeader,
+        'user-agent': 'CustomFeedBot/1.0',
+      },
+    });
+    expect(redirected.finalUrl).toBe('https://origin.example/final.xml');
+    expect(redirected.permanentRedirect).toBe(true);
+
+    const firstHeaders = new Headers(fetchMock.mock.calls[0][1]?.headers);
+    expect(firstHeaders.get('authorization')).toBe(basicHeader);
+    expect(firstHeaders.get('cookie')).toBe('sid=secret');
+
+    const secondHeaders = new Headers(fetchMock.mock.calls[1][1]?.headers);
+    expect(secondHeaders.get('authorization')).toBeNull();
+    expect(secondHeaders.get('cookie')).toBeNull();
+    expect(secondHeaders.get('proxy-authorization')).toBeNull();
+    expect(secondHeaders.get('user-agent')).toBe('CustomFeedBot/1.0');
+
+    // Bounce-back hop to original origin after crossing origins also keeps sensitive headers stripped
+    const bounceBackHeaders = new Headers(fetchMock.mock.calls[2][1]?.headers);
+    expect(bounceBackHeaders.get('authorization')).toBeNull();
+    expect(bounceBackHeaders.get('cookie')).toBeNull();
+    expect(bounceBackHeaders.get('proxy-authorization')).toBeNull();
+    expect(bounceBackHeaders.get('user-agent')).toBe('CustomFeedBot/1.0');
+    await redirected.response.body?.cancel();
+
+    const proxied = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {
+        headers: {
+          authorization: basicHeader,
+          cookie: 'sid=secret',
+          'user-agent': 'CustomFeedBot/1.0',
+        },
+      },
+      { proxyBaseUrl: 'https://proxy.example.workers.dev' },
+    );
+    const fourthHeaders = new Headers(fetchMock.mock.calls[3][1]?.headers);
+    expect(fourthHeaders.get('authorization')).toBeNull();
+    expect(fourthHeaders.get('cookie')).toBeNull();
+    expect(fourthHeaders.get('user-agent')).toBe('CustomFeedBot/1.0');
+    await proxied.response.body?.cancel();
   });
 
   it('blocks redirects into private networks before making the next request', async () => {

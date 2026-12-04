@@ -311,6 +311,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
+    const focusTrapModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
@@ -431,6 +434,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
           `from ${JSON.stringify(focusModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus-trap\.ts['"]/g,
+          `from ${JSON.stringify(focusTrapModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
@@ -1232,6 +1239,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           use_proxy: false,
           fetch_full_text: false,
           css_selector: '',
+          auth_username: '',
+          user_agent: '',
+          remove_selector: '',
           poll_interval_mins: null,
         }),
       }),

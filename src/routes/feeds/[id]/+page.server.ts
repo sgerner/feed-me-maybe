@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getFeedHealth } from '#lib/server/feed-management.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -20,16 +21,17 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const snapshotAt = Date.now();
 
   // Verify feed exists and load saved bookmark count for delete/clear confirmations
-  const feed = db
+  const rawFeed = db
     .prepare(
       `SELECT f.*,
               (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
        FROM feeds f WHERE f.id = ?`,
     )
-    .get(feedId) as any;
-  if (!feed) {
+    .get(feedId) as Record<string, unknown> | undefined;
+  if (!rawFeed) {
     throw error(404, 'Feed not found');
   }
+  const feed = redactFeedSecrets(rawFeed);
 
   const articlePage = getFeedArticles({
     feedId,

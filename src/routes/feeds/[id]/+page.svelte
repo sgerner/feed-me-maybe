@@ -35,6 +35,7 @@
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
   } from '#lib/utils/focus.ts';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     completeFeedStateMutation,
     emitFeedStateMutation,
@@ -82,8 +83,33 @@
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
+    auth_username?: string | null;
+    has_auth_password?: boolean;
+    has_cookie_header?: boolean;
+    user_agent?: string | null;
+    remove_selector?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
+  };
+
+  type SelectorPreviewResponse = {
+    article: {
+      id: string;
+      title: string;
+      url: string;
+    };
+    title: string;
+    content: string;
+    plainTextLength: number;
+    selectorMatches: number;
+    removedMatches: number;
+    matchCounts: {
+      selector: number;
+      removed: number;
+    };
+    mode: 'selector' | 'readability';
+    usedFallback: boolean;
+    finalUrl: string;
   };
 
   let { data: pageData } = $props<{
@@ -125,7 +151,15 @@
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
 
-  type SaveSettingsField = 'url' | 'poll_interval_mins' | 'css_selector';
+  type SaveSettingsField =
+    | 'url'
+    | 'poll_interval_mins'
+    | 'css_selector'
+    | 'auth_username'
+    | 'auth_password'
+    | 'cookie_header'
+    | 'user_agent'
+    | 'remove_selector';
 
   // Settings form state
   let title = $state('');
@@ -139,6 +173,37 @@
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let authUsername = $state('');
+  let authPassword = $state('');
+  let clearAuthPassword = $state(false);
+  let cookieHeader = $state('');
+  let clearCookieHeader = $state(false);
+  let userAgent = $state('');
+
+  const hasConfiguredSensitiveHeaders = $derived(
+    Boolean(
+      authUsername.trim() ||
+      authPassword.length > 0 ||
+      (feed.has_auth_password && !clearAuthPassword) ||
+      cookieHeader.trim().length > 0 ||
+      (feed.has_cookie_header && !clearCookieHeader),
+    ),
+  );
+
+  let removeSelector = $state('');
+  let reloadingArticles = $state(false);
+
+  // Live selector preview drawer state
+  let showPreviewDrawer = $state(false);
+  let selectedPreviewArticleId = $state('');
+  let previewLoading = $state(false);
+  let previewError = $state('');
+  let previewResult = $state<SelectorPreviewResponse | null>(null);
+  let showPreviewHtmlSource = $state(false);
+  let previewTriggerEl = $state<HTMLButtonElement | null>(null);
+  let previewDrawerEl = $state<HTMLElement | null>(null);
+  let previewPreviouslyFocused: HTMLElement | null = null;
+  let reloadButtonEl = $state<HTMLButtonElement | null>(null);
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
@@ -235,16 +300,36 @@
     if (
       explicitField === 'url' ||
       explicitField === 'poll_interval_mins' ||
-      explicitField === 'css_selector'
+      explicitField === 'css_selector' ||
+      explicitField === 'auth_username' ||
+      explicitField === 'auth_password' ||
+      explicitField === 'cookie_header' ||
+      explicitField === 'user_agent' ||
+      explicitField === 'remove_selector'
     ) {
       return explicitField;
     }
     const lower = message.toLowerCase();
+    if (lower.includes('remove')) {
+      return 'remove_selector';
+    }
     if (lower.includes('css') || lower.includes('selector')) {
       return 'css_selector';
     }
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
+    }
+    if (lower.includes('username')) {
+      return 'auth_username';
+    }
+    if (lower.includes('password')) {
+      return 'auth_password';
+    }
+    if (lower.includes('cookie')) {
+      return 'cookie_header';
+    }
+    if (lower.includes('user-agent') || lower.includes('user_agent')) {
+      return 'user_agent';
     }
     if (
       lower.includes('url') ||
@@ -445,6 +530,23 @@
       useProxy = Boolean(incomingFeed.use_proxy);
       fetchFullText = Boolean(incomingFeed.fetch_full_text);
       cssSelector = String(incomingFeed.css_selector ?? '');
+      authUsername = String(incomingFeed.auth_username ?? '');
+      userAgent = String(incomingFeed.user_agent ?? '');
+      authPassword = '';
+      clearAuthPassword = false;
+      cookieHeader = '';
+      clearCookieHeader = false;
+      removeSelector = String(incomingFeed.remove_selector ?? '');
+    }
+  });
+
+  $effect(() => {
+    if (
+      articles.length > 0 &&
+      (!selectedPreviewArticleId ||
+        !articles.some((item) => item.id === selectedPreviewArticleId))
+    ) {
+      selectedPreviewArticleId = articles[0].id;
     }
   });
 
@@ -558,7 +660,20 @@
         use_proxy: useProxy,
         fetch_full_text: fetchFullText,
         css_selector: cssSelector.trim(),
+        auth_username: authUsername.trim(),
+        user_agent: userAgent.trim(),
+        remove_selector: removeSelector.trim(),
       };
+      if (authPassword.length > 0) {
+        payload.auth_password = authPassword;
+      } else if (clearAuthPassword) {
+        payload.auth_password = null;
+      }
+      if (cookieHeader.trim().length > 0) {
+        payload.cookie_header = cookieHeader.trim();
+      } else if (clearCookieHeader) {
+        payload.cookie_header = null;
+      }
       if (title.trim() !== existingTitle) {
         payload.title = title;
       }
@@ -661,7 +776,20 @@
         useProxy = Boolean(data.feed.use_proxy);
         fetchFullText = Boolean(data.feed.fetch_full_text);
         cssSelector = String(data.feed.css_selector ?? '');
+        authUsername = String(data.feed.auth_username ?? '');
+        userAgent = String(data.feed.user_agent ?? '');
+        authPassword = '';
+        clearAuthPassword = false;
+        cookieHeader = '';
+        clearCookieHeader = false;
+        removeSelector = String(data.feed.remove_selector ?? '');
         saving = false;
+      }
+      if (typeof data.queuedCrawls === 'number' && data.queuedCrawls > 0) {
+        addToast(
+          `Queued full-text extraction for ${data.queuedCrawls} unread ${data.queuedCrawls === 1 ? 'article' : 'articles'}`,
+          'info',
+        );
       }
       const urlChanged =
         Boolean(data.feed.url) && data.feed.url !== previousUrl;
@@ -697,15 +825,11 @@
       saveError =
         error instanceof Error ? error.message : 'Failed to save settings';
       saving = false;
-      if (focusGuard.shouldRestore()) {
+      if (!showPreviewDrawer && focusGuard.shouldRestore()) {
         await tick();
         restoreSettingsFocus();
       }
       return;
-    } finally {
-      if (!unmounted) {
-        saving = false;
-      }
     }
 
     let refreshSucceeded = false;
@@ -717,8 +841,7 @@
     } finally {
       completeFeedStateMutation(mutationId, { refreshSucceeded });
     }
-
-    if (!unmounted && focusGuard.shouldRestore()) {
+    if (!unmounted && !showPreviewDrawer && focusGuard.shouldRestore()) {
       try {
         await tick();
         restoreSettingsFocus();
@@ -732,6 +855,130 @@
       }
     }, 2000);
   }
+
+  async function reloadUnreadArticles() {
+    if (reloadingArticles || saving) return;
+    const focusGuard = createFocusGuard(() => reloadButtonEl);
+    reloadingArticles = true;
+    saveError = '';
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fetch_full_text: fetchFullText,
+          css_selector: cssSelector.trim(),
+          remove_selector: removeSelector.trim(),
+          reload_articles: true,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+        queuedCrawls?: number;
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to reload unread articles');
+      }
+      if (data?.feed) {
+        feed = data.feed;
+        fetchFullText = Boolean(data.feed.fetch_full_text);
+        cssSelector = String(data.feed.css_selector ?? '');
+        removeSelector = String(data.feed.remove_selector ?? '');
+      }
+      const queued = Number(data?.queuedCrawls || 0);
+      addToast(
+        queued > 0
+          ? `Queued re-extraction for ${queued} unread ${queued === 1 ? 'article' : 'articles'}`
+          : 'No unread unsaved articles to reload',
+        queued > 0 ? 'success' : 'info',
+      );
+      try {
+        await refreshAll();
+      } catch {
+        // Preserve successful reload state if UI refresh fails
+      }
+    } catch (error) {
+      saveError =
+        error instanceof Error
+          ? error.message
+          : 'Failed to reload unread articles';
+    } finally {
+      reloadingArticles = false;
+      try {
+        await tick();
+        focusGuard.restore(() => reloadButtonEl);
+      } catch {
+        // Ignore focus restoration errors.
+      }
+    }
+  }
+
+  async function runSelectorPreview() {
+    if (previewLoading) return;
+    previewLoading = true;
+    previewError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/preview-selector`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(selectedPreviewArticleId
+              ? { article_id: selectedPreviewArticleId }
+              : {}),
+            css_selector: cssSelector.trim(),
+            remove_selector: removeSelector.trim(),
+            use_proxy: useProxy,
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (SelectorPreviewResponse & { error?: string }) | null;
+      if (!res.ok || !data?.content) {
+        previewResult = null;
+        throw new Error(
+          data?.error || 'Could not preview selectors for this article.',
+        );
+      }
+      previewResult = data;
+    } catch (error) {
+      previewError =
+        error instanceof Error
+          ? error.message
+          : 'Could not preview selectors for this article.';
+    } finally {
+      previewLoading = false;
+    }
+  }
+
+  function openPreviewDrawer() {
+    previewPreviouslyFocused =
+      (typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null) ?? previewTriggerEl;
+    showPreviewDrawer = true;
+    void runSelectorPreview();
+  }
+
+  function closePreviewDrawer() {
+    showPreviewDrawer = false;
+  }
+
+  $effect(() => {
+    if (!showPreviewDrawer) return;
+    const opener = previewPreviouslyFocused;
+    previewPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => previewDrawerEl,
+      initialFocus: 'first',
+      initialFocusTiming: 'tick',
+      previouslyFocused: opener,
+      fallbackFocus: () => previewTriggerEl,
+      onEscape: closePreviewDrawer,
+    });
+  });
 
   function requestDeleteFeed() {
     if (deleting || clearing) return;
@@ -915,7 +1162,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.has_cookie_header || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -962,6 +1209,27 @@
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
               >Full Text</span
+            >
+          {/if}
+          {#if feed.auth_username || feed.has_auth_password}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              >Basic Auth</span
+            >
+          {/if}
+          {#if feed.has_cookie_header}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
+              >Cookie</span
+            >
+          {/if}
+          {#if feed.user_agent}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-surface-200) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              >User-Agent</span
             >
           {/if}
           {#if pageData.showHiddenContent}
@@ -1454,6 +1722,12 @@
             <p class="text-xs" style="color: var(--color-surface-300);">
               Set <code>PROXY_BASE_URL</code> to enable proxy fetching for this feed.
             </p>
+          {:else if useProxy && hasConfiguredSensitiveHeaders}
+            <p class="text-xs" style="color: var(--color-warning-300);">
+              Direct requests are used automatically while Basic Auth or Cookie
+              headers are configured so credentials are not stripped by the
+              proxy.
+            </p>
           {/if}
         </div>
         <div class="flex flex-col gap-2 pt-5">
@@ -1472,7 +1746,7 @@
             Queue background publisher extraction for summary-only articles.
           </p>
         </div>
-        <label class="label md:col-span-2">
+        <label class="label">
           <span class="mb-1 block text-sm font-medium"
             >CSS Selector Rules (optional)</span
           >
@@ -1505,6 +1779,370 @@
             blank to use automatic Readability extraction.
           </span>
         </label>
+
+        <div
+          class="rounded-sm border border-white/10 bg-white/[0.03] p-4 md:col-span-2"
+        >
+          <div class="mb-4">
+            <h2 class="text-sm font-semibold text-surface-100">
+              Authentication &amp; Request Headers
+            </h2>
+            <p class="mt-0.5 text-xs text-surface-300">
+              Passwords and cookies are encrypted at rest and omitted from OPML
+              exports. Leave secret fields blank to keep saved values.
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <label class="label block">
+              <span class="mb-1 block text-sm font-medium">
+                HTTP Basic Auth Username
+              </span>
+              <input
+                class="input glass-input"
+                type="text"
+                maxlength={256}
+                autocomplete="off"
+                bind:value={authUsername}
+                oninput={() => {
+                  if (saveErrorField === 'auth_username') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder="Optional username"
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'auth_username'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'auth_username' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+
+            <div class="label block">
+              <div
+                class="mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <label
+                  for="feed-settings-auth-password"
+                  class="text-sm font-medium"
+                >
+                  HTTP Basic Auth Password
+                </label>
+                {#if feed.has_auth_password}
+                  <div class="flex items-center gap-2">
+                    {#if clearAuthPassword}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Will clear on save
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearAuthPassword = false;
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Keep saved
+                      </button>
+                    {:else}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
+                      >
+                        Saved ••••••••
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearAuthPassword = true;
+                          authPassword = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear password
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <input
+                id="feed-settings-auth-password"
+                class="input glass-input"
+                type="password"
+                maxlength={512}
+                autocomplete="new-password"
+                bind:value={authPassword}
+                oninput={() => {
+                  if (authPassword.length > 0) clearAuthPassword = false;
+                  if (saveErrorField === 'auth_password') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder={clearAuthPassword
+                  ? 'Password will be removed on save'
+                  : feed.has_auth_password
+                    ? 'Leave blank to keep saved password'
+                    : 'Optional password'}
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'auth_password'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'auth_password' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </div>
+
+            <div class="label block">
+              <div
+                class="mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <label
+                  for="feed-settings-cookie-header"
+                  class="text-sm font-medium"
+                >
+                  Cookie Header
+                </label>
+                {#if feed.has_cookie_header}
+                  <div class="flex items-center gap-2">
+                    {#if clearCookieHeader}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Will clear on save
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearCookieHeader = false;
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Keep saved
+                      </button>
+                    {:else}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
+                      >
+                        Saved ••••••••
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearCookieHeader = true;
+                          cookieHeader = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear cookie
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <input
+                id="feed-settings-cookie-header"
+                class="input glass-input"
+                type="password"
+                maxlength={4096}
+                autocomplete="off"
+                bind:value={cookieHeader}
+                oninput={() => {
+                  if (cookieHeader.length > 0) clearCookieHeader = false;
+                  if (saveErrorField === 'cookie_header') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder={clearCookieHeader
+                  ? 'Cookie will be removed on save'
+                  : feed.has_cookie_header
+                    ? 'Leave blank to keep saved cookie'
+                    : 'e.g., session=...; tier=subscriber'}
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'cookie_header'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'cookie_header' &&
+                saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </div>
+
+            <label class="label block">
+              <span class="mb-1 block text-sm font-medium">
+                Custom User-Agent
+              </span>
+              <input
+                class="input glass-input"
+                type="text"
+                maxlength={512}
+                autocomplete="off"
+                bind:value={userAgent}
+                oninput={() => {
+                  if (saveErrorField === 'user_agent') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder="Use default Feed Me Maybe User-Agent"
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'user_agent'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'user_agent' && saveError
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+          </div>
+        </div>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium"
+            >Remove Elements Selector (optional)</span
+          >
+          <input
+            class="input glass-input font-mono text-sm"
+            type="text"
+            bind:value={removeSelector}
+            oninput={() => {
+              if (saveErrorField === 'remove_selector') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="e.g., .ads, #sidebar, .newsletter-signup"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'remove_selector'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'remove_selector' && saveError
+              ? 'feed-remove-selector-help feed-settings-error'
+              : 'feed-remove-selector-help'}
+          />
+          <span
+            id="feed-remove-selector-help"
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            Strips matching nodes before HTML sanitization in both selector and
+            Readability modes.
+          </span>
+        </label>
+        <div
+          class="flex flex-col gap-3 rounded-sm border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
+          style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 45%, transparent);"
+        >
+          <div class="min-w-0 flex-1">
+            <label class="label block">
+              <span class="mb-1 block text-xs font-medium text-surface-200">
+                Sample article for selector preview
+              </span>
+              {#if articles.length > 0}
+                <select
+                  class="select glass-input text-sm"
+                  bind:value={selectedPreviewArticleId}
+                  aria-disabled={saving ? 'true' : undefined}
+                  onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+                  onclick={(event) => guardAriaDisabledClick(event, saving)}
+                  onkeydown={(event) =>
+                    guardAriaDisabledKeydown(event, saving, {
+                      keys: SELECT_ACTIVATION_KEYS,
+                    })}
+                >
+                  {#each articles as sample (sample.id)}
+                    <option value={sample.id}>
+                      {sample.title || sample.url}
+                    </option>
+                  {/each}
+                </select>
+              {:else}
+                <p class="text-xs text-surface-300">
+                  Uses the latest stored article in this feed without saving
+                  changes.
+                </p>
+              {/if}
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              bind:this={previewTriggerEl}
+              type="button"
+              class="btn preset-filled-surface-200-800"
+              aria-disabled={previewLoading}
+              aria-busy={previewLoading && !showPreviewDrawer}
+              aria-haspopup="dialog"
+              aria-expanded={showPreviewDrawer}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, previewLoading)) return;
+                openPreviewDrawer();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, previewLoading)}
+            >
+              {previewLoading && !showPreviewDrawer
+                ? 'Previewing…'
+                : 'Preview Selectors'}
+            </button>
+            <button
+              bind:this={reloadButtonEl}
+              type="button"
+              class="btn preset-tonal"
+              aria-disabled={reloadingArticles || saving || !enabled}
+              aria-busy={reloadingArticles}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(
+                    event,
+                    reloadingArticles || saving || !enabled,
+                  )
+                ) {
+                  return;
+                }
+                void reloadUnreadArticles();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  reloadingArticles || saving || !enabled,
+                )}
+            >
+              {reloadingArticles ? 'Queueing…' : 'Reload Unread Articles'}
+            </button>
+          </div>
+        </div>
       </div>
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
@@ -1673,3 +2311,237 @@
     />
   {/key}
 </PullToRefresh>
+
+{#if showPreviewDrawer}
+  <div
+    class="fixed inset-0 z-50 flex justify-end"
+    style="background: rgba(5, 8, 15, 0.72); backdrop-filter: blur(4px);"
+    role="presentation"
+    onclick={(event) => {
+      if (event.target === event.currentTarget) closePreviewDrawer();
+    }}
+  >
+    <div
+      bind:this={previewDrawerEl}
+      class="flex h-full w-full max-w-2xl flex-col overflow-hidden border-l shadow-2xl"
+      style="background: var(--color-surface-950, #0d1117); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent);"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="selector-preview-drawer-title"
+      tabindex="-1"
+      in:fly={{ x: 28, duration: 180 }}
+    >
+      <div
+        class="flex items-start justify-between gap-4 border-b px-5 py-4"
+        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+      >
+        <div class="min-w-0">
+          <h2
+            id="selector-preview-drawer-title"
+            class="text-base font-bold text-surface-50"
+          >
+            Live Selector Preview
+          </h2>
+          <p class="mt-0.5 truncate text-xs text-surface-300">
+            Test inclusion and removal selectors without mutating stored
+            articles.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn preset-tonal px-2.5 py-1.5 text-xs"
+          onclick={closePreviewDrawer}
+          aria-label="Close selector preview"
+        >
+          Close
+        </button>
+      </div>
+
+      <div
+        class="space-y-3 border-b px-5 py-4"
+        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 60%, transparent);"
+      >
+        {#if articles.length > 0}
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Stored article
+            </span>
+            <select
+              class="select glass-input text-xs"
+              bind:value={selectedPreviewArticleId}
+              onchange={() => void runSelectorPreview()}
+              aria-disabled={previewLoading ? 'true' : undefined}
+              onmousedown={(event) =>
+                guardAriaDisabledClick(event, previewLoading)}
+              onclick={(event) => guardAriaDisabledClick(event, previewLoading)}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, previewLoading, {
+                  keys: SELECT_ACTIVATION_KEYS,
+                })}
+            >
+              {#each articles as sample (sample.id)}
+                <option value={sample.id}>
+                  {sample.title || sample.url}
+                </option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              CSS Selector Rules
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={cssSelector}
+              placeholder="e.g. article .post-body"
+              readonly={previewLoading}
+              aria-disabled={previewLoading ? 'true' : undefined}
+            />
+          </label>
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Remove Elements Selector
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={removeSelector}
+              placeholder="e.g. .ads, #sidebar"
+              readonly={previewLoading}
+              aria-disabled={previewLoading ? 'true' : undefined}
+            />
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+              aria-disabled={previewLoading}
+              aria-busy={previewLoading}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, previewLoading)) return;
+                void runSelectorPreview();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, previewLoading)}
+            >
+              {previewLoading ? 'Testing…' : 'Test Preview'}
+            </button>
+            {#if previewResult}
+              <button
+                type="button"
+                class="btn preset-tonal px-3 py-1.5 text-xs"
+                onclick={() => (showPreviewHtmlSource = !showPreviewHtmlSource)}
+              >
+                {showPreviewHtmlSource ? 'Rendered View' : 'Sanitized HTML'}
+              </button>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+            aria-disabled={saving || previewLoading || saveInactive}
+            aria-busy={saving}
+            onclick={async (event) => {
+              if (
+                guardAriaDisabledClick(
+                  event,
+                  saving || previewLoading || saveInactive,
+                )
+              ) {
+                return;
+              }
+              await saveSettings();
+              if (!saveError) closePreviewDrawer();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(
+                event,
+                saving || previewLoading || saveInactive,
+              )}
+          >
+            {saving ? 'Saving…' : 'Save Rules'}
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto px-5 py-4">
+        {#if previewError}
+          <div
+            role="alert"
+            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
+          >
+            {previewError}
+          </div>
+        {/if}
+
+        {#if previewLoading && !previewResult}
+          <p class="text-sm text-surface-300" role="status">
+            Fetching publisher page and evaluating selectors…
+          </p>
+        {:else if previewResult}
+          <div class="mb-4 flex flex-wrap items-center gap-2 text-xs">
+            <span
+              class="rounded-sm px-2 py-1 font-semibold"
+              style={previewResult.usedFallback
+                ? 'background: color-mix(in oklch, var(--color-warning-500) 16%, transparent); color: var(--color-warning-300);'
+                : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+            >
+              {#if previewResult.mode === 'selector'}
+                CSS Selector Mode
+              {:else if previewResult.usedFallback}
+                0 Selector Matches · Readability Fallback
+              {:else}
+                Readability Mode
+              {/if}
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Selector matches: <strong>{previewResult.selectorMatches}</strong>
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Removed: <strong>{previewResult.removedMatches}</strong>
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Plain text:
+              <strong
+                >{previewResult.plainTextLength.toLocaleString()} chars</strong
+              >
+            </span>
+          </div>
+
+          <div class="mb-3 border-b border-white/10 pb-3">
+            <h3 class="text-base font-semibold text-surface-50">
+              {previewResult.title || previewResult.article.title}
+            </h3>
+            <p class="mt-0.5 break-all text-xs text-surface-300">
+              {previewResult.finalUrl || previewResult.article.url}
+            </p>
+          </div>
+
+          {#if showPreviewHtmlSource}
+            <pre
+              class="overflow-x-auto rounded-sm border border-white/10 bg-black/40 p-3 font-mono text-xs text-surface-200 whitespace-pre-wrap break-words">{previewResult.content}</pre>
+          {:else}
+            <div class="article-prose max-w-none text-sm text-surface-100">
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html previewResult.content}
+            </div>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}

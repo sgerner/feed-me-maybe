@@ -40,6 +40,7 @@ import {
   parseSearchStateFilters,
   resolveReaderInteraction,
   resolveReaderToggleRead,
+  sendArticleToExternalService,
   shareArticleLink,
   toOfflineMutationType,
   toStateAction,
@@ -412,6 +413,55 @@ describe('shared client triage helper', () => {
     ]).toEqual([]);
   });
 
+  it('sends article to external service without mutating local triage or offline state', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 2, deliveryIds: ['d1', 'd2'] }),
+    );
+
+    const sent = await sendArticleToExternalService({
+      id: 'art/1',
+      title: 'Story',
+    });
+    expect(sent).toEqual({ ok: true, queued: 2 });
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/art%2F1/save',
+      { method: 'POST' },
+    );
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(mocks.invalidate).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Sent to 2 external services',
+      'success',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 0, deliveryIds: [] }),
+    );
+    const noneQueued = await sendArticleToExternalService({ id: 'art-2' });
+    expect(noneQueued).toEqual({ ok: true, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'No active external save webhooks configured — add one in Settings → Webhooks',
+      'info',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error:
+            'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+        },
+        { status: 409 },
+      ),
+    );
+    const unreadable = await sendArticleToExternalService({ id: 'art-3' });
+    expect(unreadable).toEqual({ ok: false, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      'error',
+    );
+  });
+
   it('queues online 401 mutations in outbox with blockedStatus 401 and notifies layout status', async () => {
     const dispatchEvent = vi.fn();
     vi.stubGlobal('window', { dispatchEvent });
@@ -485,5 +535,93 @@ describe('shared client triage helper', () => {
       { replace: true },
     );
     vi.unstubAllGlobals();
+  });
+  it('keeps Hide and thumbs_up for open-hidden reader stories while switching to Restore on explicit Hide', () => {
+    const initialReason = deriveInitialReaderHideReason({
+      hidden: true,
+      thumbs_down: false,
+      hide_reason: 'hide_on_open',
+    });
+    expect(initialReason).toBe('hide_on_open');
+
+    const openHiddenState = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: initialReason,
+      read: true,
+    };
+
+    expect(isOpenHiddenReaderState(openHiddenState)).toBe(true);
+    expect(canRestoreReaderArticle(openHiddenState)).toBe(false);
+
+    // Pressing Like on an open-hidden story sends thumbs_up (not boost) and keeps hidden = true
+    const liked = resolveReaderInteraction(openHiddenState, 'thumbs_up');
+    expect(liked).toEqual({
+      action: 'thumbs_up',
+      optimistic: {
+        ...openHiddenState,
+        liked: true,
+        disliked: false,
+      },
+      queueDismissal: 'unchanged',
+    });
+
+    // Pressing Hide on an open-hidden story sends hide and switches to manual_hide (Restore)
+    const explicitlyHidden = resolveReaderInteraction(openHiddenState, 'hide');
+    expect(explicitlyHidden).toEqual({
+      action: 'hide',
+      optimistic: {
+        ...openHiddenState,
+        hidden: true,
+        explicitlyHidden: true,
+        hideReason: 'manual_hide',
+      },
+      queueDismissal: 'dismiss',
+    });
+    expect(canRestoreReaderArticle(explicitlyHidden.optimistic)).toBe(true);
+
+    // Marking an open-hidden story unread clears read and hidden
+    const unreadOpen = resolveReaderToggleRead(openHiddenState);
+    expect(unreadOpen).toEqual({
+      action: 'unread',
+      optimistic: {
+        ...openHiddenState,
+        read: false,
+        hidden: false,
+        hideReason: null,
+      },
+    });
+
+    // On /history (historyOnly), pure hide_on_open cards offer Hide (not Restore),
+    // while explicit is:hidden search cards continue offering Restore.
+    const openHiddenCard = {
+      read: true,
+      read_at: 12345,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+    expect(
+      getCardTriageActions(openHiddenCard, { historyOnly: true }),
+    ).toMatchObject({
+      canHide: true,
+      canRestore: false,
+      canDislike: true,
+    });
+    expect(getCardTriageActions(openHiddenCard)).toMatchObject({
+      canHide: false,
+      canRestore: true,
+      canDislike: true,
+    });
+    expect(applyTriageActionToArticle(openHiddenCard, 'unread')).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: false,
+      hide_on_open: false,
+    });
   });
 });
