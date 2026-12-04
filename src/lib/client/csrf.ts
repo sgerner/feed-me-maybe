@@ -47,7 +47,6 @@ export async function fetchWithCsrf(
 ): Promise<Response> {
   const effectiveFetch = fetchImpl ?? fetch;
   const { timeoutMs, ...requestInit } = init;
-  const initialToken = getCsrfToken();
   const canRetryBody = !(
     typeof ReadableStream !== 'undefined' &&
     requestInit.body instanceof ReadableStream
@@ -64,6 +63,8 @@ export async function fetchWithCsrf(
     (typeof Request !== 'undefined' && input instanceof Request
       ? input.headers
       : undefined);
+  const firstHeaders = csrfHeaders(baseHeaders);
+  const sentToken = firstHeaders.get(CSRF_HEADER_NAME);
   const effectiveTimeoutMs =
     timeoutMs === null
       ? undefined
@@ -71,7 +72,7 @@ export async function fetchWithCsrf(
         (requestInit.signal == null
           ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
           : undefined));
-  const createAttemptInit = (): RequestInit => {
+  const createAttemptInit = (headers: Headers): RequestInit => {
     const timeoutSignal =
       effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
         ? AbortSignal.timeout(effectiveTimeoutMs)
@@ -82,20 +83,23 @@ export async function fetchWithCsrf(
         : (requestInit.signal ?? timeoutSignal);
     return {
       ...requestInit,
-      headers: csrfHeaders(baseHeaders),
+      headers,
       ...(signal ? { signal } : {}),
     };
   };
 
-  const response = await effectiveFetch(input, createAttemptInit());
+  const response = await effectiveFetch(input, createAttemptInit(firstHeaders));
   if (response.status !== 403 || !canRetryBody || requestInit.signal?.aborted) {
     return response;
   }
 
   const refreshedToken = getCsrfToken();
-  if (!refreshedToken || refreshedToken === initialToken) {
+  if (!refreshedToken || refreshedToken === sentToken) {
     return response;
   }
 
-  return effectiveFetch(retryInput, createAttemptInit());
+  return effectiveFetch(
+    retryInput,
+    createAttemptInit(csrfHeaders(baseHeaders)),
+  );
 }

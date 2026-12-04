@@ -1424,7 +1424,6 @@ function triggerOfflineBodyRefreshIfOnline(
     void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
   }
 }
-
 export type SyncOfflineFeedActionOptions = {
   resumed?: boolean;
   fetchImpl?: typeof fetch;
@@ -1574,6 +1573,8 @@ export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT =
   'feed-me-maybe:private-data-cleared';
 export const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'] as const;
 const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
+const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
+  'feed-me-maybe:sidebar-open-categories';
 const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
@@ -1596,6 +1597,7 @@ function removeReaderWebStorageEntries(): void {
 
   try {
     host.localStorage?.removeItem(READING_PROGRESS_STORAGE_KEY);
+    host.localStorage?.removeItem(SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY);
   } catch {
     // Ignore storage access errors in restricted contexts.
   }

@@ -123,6 +123,8 @@ export async function exitAuthenticatedShell(): Promise<void> {
 
 const FALLBACK_PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
 const FALLBACK_READING_PROGRESS_KEY = 'feed-me-maybe:reading-progress';
+const FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY =
+  'feed-me-maybe:sidebar-open-categories';
 const FALLBACK_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
 const FALLBACK_SCROLL_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
@@ -142,6 +144,7 @@ function runFallbackWebStorageCleanup(): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(FALLBACK_READING_PROGRESS_KEY);
+      localStorage.removeItem(FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY);
     }
   } catch {
     // Ignore Web Storage access errors after server logout.
