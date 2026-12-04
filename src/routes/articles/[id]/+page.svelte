@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { fade, fly } from 'svelte/transition';
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { beforeNavigate, goto, refreshAll } from '$app/navigation';
@@ -2924,6 +2925,11 @@
     if (key === 'o') {
       event.preventDefault();
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (key === 'b') {
+      event.preventDefault();
+      openUrlInBackgroundTab(resolveArticlePrimaryExternalUrl(article));
       return true;
     }
     if (key === 'v') {
