@@ -8,7 +8,13 @@ import {
   it,
   vi,
 } from 'vitest';
+import { stringifySetCookie } from 'cookie';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+vi.mock('$app/env', () => ({
+  building: true,
+  dev: true,
+}));
 
 vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
   const actual =
@@ -1363,6 +1369,236 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       { css_selector: 'article .post-body', status: 'queued' },
       { css_selector: 'article .post-body', status: 'queued' },
     ]);
+  });
+
+  it('enforces the hooks.server CSRF contract with bounded single-retry recovery across #265 preview, multi-stream subscription, and OPML import requests', async () => {
+    const { handle } = await import('../../../hooks.server');
+    const { POST: importOpmlPost } = await import('../opml/import/+server');
+    const { fetchWithCsrf } = await import('#lib/client/csrf.ts');
+    const { createSession, getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const session = createSession();
+    const jar = new Map<string, string>([[getSessionCookieName(), session.id]]);
+    let documentCookie = '';
+    const syncDocumentCookieFromSetCookies = (setCookies: string[]) => {
+      for (const raw of setCookies) {
+        const firstSegment = raw.split(';')[0] ?? '';
+        const eqIndex = firstSegment.indexOf('=');
+        if (eqIndex <= 0) continue;
+        const name = firstSegment.slice(0, eqIndex).trim();
+        const value = firstSegment.slice(eqIndex + 1).trim();
+        if (raw.includes('Max-Age=0')) {
+          jar.delete(name);
+        } else {
+          jar.set(name, value);
+        }
+      }
+      documentCookie = [...jar.entries()]
+        .filter(([name]) => name !== getSessionCookieName())
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    };
+
+    const cookiesAdapter = {
+      get: (name: string) => jar.get(name),
+      set: (name: string, value: string, options?: Record<string, unknown>) => {
+        if (options?.maxAge === 0) jar.delete(name);
+        else jar.set(name, value);
+      },
+      delete: (name: string) => {
+        jar.delete(name);
+      },
+      serialize: (
+        name: string,
+        value: string,
+        options: Record<string, unknown> = {},
+      ) =>
+        stringifySetCookie({
+          name,
+          value,
+          httpOnly: true,
+          path: '/',
+          sameSite: 'lax',
+          ...options,
+        } as Parameters<typeof stringifySetCookie>[0]),
+    };
+
+    let networkCalls = 0;
+    let forceForbidden = false;
+    let rotateEveryForbiddenCounter = 0;
+
+    vi.stubGlobal('document', {
+      get cookie() {
+        return documentCookie;
+      },
+      set cookie(value: string) {
+        documentCookie = value;
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        networkCalls += 1;
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        const url = new URL(urlStr, 'http://localhost');
+        const request = new Request(url, init);
+
+        if (forceForbidden) {
+          rotateEveryForbiddenCounter += 1;
+          const rotated = `forced-csrf-${rotateEveryForbiddenCounter}`;
+          const res = new Response(
+            JSON.stringify({ error: 'CSRF validation failed' }),
+            {
+              status: 403,
+              headers: {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
+                'Set-Cookie': `feed-me-maybe-csrf=${rotated}; Path=/; SameSite=Strict`,
+              },
+            },
+          );
+          syncDocumentCookieFromSetCookies(res.headers.getSetCookie());
+          return res;
+        }
+
+        const event = {
+          cookies: cookiesAdapter,
+          locals: {} as App.Locals,
+          request,
+          url,
+        };
+        const response = await handle({
+          event: event as unknown as Parameters<typeof handle>[0]['event'],
+          resolve: async (resolvedEvent) => {
+            if (resolvedEvent.url.pathname === '/api/feeds/preview') {
+              return previewFeedPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof previewFeedPost
+                >[0],
+              );
+            }
+            if (resolvedEvent.url.pathname === '/api/feeds') {
+              return createFeedPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof createFeedPost
+                >[0],
+              );
+            }
+            if (resolvedEvent.url.pathname === '/api/opml/import') {
+              return importOpmlPost(
+                resolvedEvent as unknown as Parameters<
+                  typeof importOpmlPost
+                >[0],
+              );
+            }
+            return new Response('Not found', { status: 404 });
+          },
+        });
+        syncDocumentCookieFromSetCookies(response.headers.getSetCookie());
+        return response;
+      },
+    );
+
+    try {
+      const streamA = {
+        success: true,
+        subscriptionUrl: 'https://csrf-pub.example.com/a.xml',
+        title: 'Stream A',
+        format: 'rss' as const,
+        items: [],
+      };
+      const streamB = {
+        success: true,
+        subscriptionUrl: 'https://csrf-pub.example.com/b.atom',
+        title: 'Stream B',
+        format: 'atom' as const,
+        items: [],
+      };
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        ...streamA,
+        discoveredFeeds: [
+          {
+            url: streamA.subscriptionUrl,
+            mimeType: 'application/rss+xml',
+            format: 'rss',
+            fetchResult: streamA,
+          },
+          {
+            url: streamB.subscriptionUrl,
+            mimeType: 'application/atom+xml',
+            format: 'atom',
+            fetchResult: streamB,
+          },
+        ],
+      });
+
+      // 1. Missing/expired CSRF cookie on POST /api/feeds/preview -> 403 rotates cookie -> 1 retry -> 200
+      const previewRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(previewRes.status).toBe(200);
+      expect(networkCalls).toBe(2); // Initial 403 + 1 retry
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 2. Multi-stream POST /api/feeds uses refreshed CSRF cookie on first try and reuses preview cache (0 extra fetchFeed calls)
+      networkCalls = 0;
+      const createRes = await fetchWithCsrf('/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls: [streamA.subscriptionUrl, streamB.subscriptionUrl],
+          category: 'Security',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      expect(networkCalls).toBe(1);
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 2b. POST /api/opml/import with expired CSRF cookie recovers in 1 retry
+      jar.delete('feed-me-maybe-csrf');
+      documentCookie = 'feed-me-maybe-csrf=stale-opml-csrf';
+      networkCalls = 0;
+      const opmlRes = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opml: '<?xml version="1.0"?><opml version="2.0"><body><outline text="OPML Feed" xmlUrl="https://opml.example.com/rss.xml"/></body></opml>',
+        }),
+      });
+      expect(opmlRes.status).toBe(200);
+      expect(networkCalls).toBe(2);
+
+      // 3. Persistent 403 responses are strictly bounded to 1 retry (2 network calls max)
+      networkCalls = 0;
+      forceForbidden = true;
+      const boundedRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(boundedRes.status).toBe(403);
+      expect(networkCalls).toBe(2);
+      forceForbidden = false;
+
+      // 4. Expired/revoked session on POST /api/feeds/preview returns 401 with session-clearing Set-Cookie and 0 retries
+      jar.set(getSessionCookieName(), 'expired-session-token');
+      networkCalls = 0;
+      const unauthRes = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://csrf-pub.example.com' }),
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(networkCalls).toBe(1);
+      expect(jar.has(getSessionCookieName())).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('preserves lazy sanitization getters in consolidated preview cache and protects distinct stream link titles across polls', async () => {

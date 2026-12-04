@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { clearCsrfCookie } from '#lib/server/auth/csrf.ts';
 import {
   destroySession,
   clearSessionCookie,
@@ -12,13 +13,15 @@ export const POST: RequestHandler = async ({ cookies, url, request }) => {
     destroySession(sessionId);
   }
 
-  const cookieHeader = clearSessionCookie({ url, request });
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  });
+  headers.append('Set-Cookie', clearSessionCookie({ url, request }));
+  headers.append('Set-Cookie', clearCsrfCookie({ url, request }));
 
   return new Response(JSON.stringify({ success: true }), {
     status: 200,
-    headers: {
-      'Content-Type': 'application/json',
-      'Set-Cookie': cookieHeader,
-    },
+    headers,
   });
 };

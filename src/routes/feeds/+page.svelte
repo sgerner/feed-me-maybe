@@ -40,6 +40,8 @@
     type FeedStateMutation,
     removeSidebarCategory,
     renameSidebarCategory,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type Feed = {
@@ -104,7 +106,12 @@
   let pendingFeedMutations = $state.raw<PendingLocalFeedMutation[]>([]);
   let lastObservedServerFeeds: Feed[] | undefined = undefined;
 
-  const offlineScope = $derived(String(data.userId || 'admin'));
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
+  const offlineScope = $derived(
+    shellFeedState?.getUserId() || String(data.userId || 'admin'),
+  );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
   async function handleRetryFeedCrawls(feedId: string) {
@@ -132,8 +139,31 @@
     return encodeURIComponent(category);
   }
 
+  const baseFeeds = $derived.by((): Feed[] => {
+    if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
+      return data.feeds;
+    }
+    return shellFeedState.getFeeds().map((feed) => ({
+      id: feed.id,
+      url: feed.url ?? '',
+      title: feed.title ?? null,
+      category: feed.category ?? null,
+      icon_url: feed.icon_url ?? null,
+      enabled: feed.enabled ?? 1,
+      error_count: Number(feed.error_count ?? 0),
+      last_fetch_status: feed.last_fetch_status ?? null,
+      last_fetch_at: feed.last_fetch_at ?? null,
+      last_error: feed.last_error ?? null,
+      health_status: feed.health_status,
+      health_stale: feed.health_stale,
+      unread_count: Number(feed.unread_count ?? 0),
+      saved_count: Number(feed.saved_count ?? 0),
+      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+    }));
+  });
+
   const effectiveFeeds = $derived.by(() => {
-    let current: Feed[] = data.feeds;
+    let current: Feed[] = baseFeeds;
     for (const entry of pendingFeedMutations) {
       current = applyFeedStateMutationToFeeds(current, entry.mutation).map(
         (feed) => {
@@ -241,12 +271,7 @@
   });
 
   $effect(() => {
-    if (
-      !confirmingBatchDelete &&
-      !editingCategoryFeedId &&
-      !renamingGroupCategory
-    )
-      return;
+    if (!editingCategoryFeedId && !renamingGroupCategory) return;
 
     const handleKeydown = (event: KeyboardEvent) => {
       if (
@@ -291,16 +316,10 @@
       }
 
       if (
+        confirmingBatchDelete ||
         isEditableTarget(event.target) ||
         (activeEl && isEditableTarget(activeEl))
       ) {
-        return;
-      }
-
-      if (confirmingBatchDelete) {
-        if (batchPending) return;
-        event.preventDefault();
-        void cancelBatchDelete();
         return;
       }
 
@@ -569,7 +588,7 @@
         await syncOfflineFeedAction(offlineScope, affectedFeedIds, {
           type: 'update',
           category: nextCategory,
-        });
+        }).catch(() => undefined);
         renameSidebarCategory(sourceCategory, nextCategory);
         addToast(
           `Renamed ${sourceCategory} to ${nextCategory} (${count} ${count === 1 ? 'feed' : 'feeds'})`,
@@ -703,7 +722,7 @@
         await syncOfflineFeedAction(offlineScope, affectedFeedIds, {
           type: 'update',
           category: '',
-        });
+        }).catch(() => undefined);
         removeSidebarCategory(sourceCategory);
         if (renamingGroupCategory === category) {
           renamingGroupCategory = null;
@@ -803,6 +822,7 @@
   function resolveBatchOfflineAction(
     action: string,
     category: string,
+    deletedArticleIds?: string[],
   ): ReconcileCachedFeedAction | null {
     switch (action) {
       case 'enable':
@@ -812,7 +832,9 @@
       case 'set_category':
         return { type: 'update', category };
       case 'delete':
-        return { type: 'delete' };
+        return deletedArticleIds?.length
+          ? { type: 'delete', articleIds: deletedArticleIds }
+          : { type: 'delete' };
       default:
         return null;
     }
@@ -842,8 +864,10 @@
       );
     const nextBatchCategory = normalizeCategory(batchCategory);
     let succeeded = false;
+    let mutationId: number | null = null;
     batchPending = true;
     try {
+      const targetFeedIds = [...selectedIds];
       const payload: Record<string, unknown> = {
         feedIds: targetFeedIds,
         action,
@@ -860,7 +884,10 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
-      let mutationId: number;
+
+      if (action === 'disable' || action === 'delete') {
+        cancelFeedSync(targetFeedIds);
+      }
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
           type: 'delete_feeds',
@@ -889,9 +916,16 @@
       if (action === 'disable' || action === 'delete') {
         cancelFeedSync(targetFeedIds);
       }
+      const deletedArticleIds =
+        action === 'delete' && Array.isArray(result?.deletedArticleIds)
+          ? result.deletedArticleIds.filter(
+              (id: unknown): id is string => typeof id === 'string',
+            )
+          : undefined;
       const offlineAction = resolveBatchOfflineAction(
         action,
         nextBatchCategory,
+        deletedArticleIds,
       );
       if (offlineAction) {
         await syncOfflineFeedAction(
@@ -903,7 +937,6 @@
           },
         ).catch(() => undefined);
       }
-
       const count = Number(result?.updated ?? targetFeedIds.length);
       const label =
         action === 'enable'
@@ -916,15 +949,6 @@
       addToast(label, 'success');
       resetSelectionState();
       succeeded = true;
-      let refreshSucceeded = false;
-      try {
-        await refreshAll();
-        refreshSucceeded = true;
-      } catch {
-        // Keep post-mutation state and focus restoration if background refresh fails.
-      } finally {
-        finishLocalFeedMutation(mutationId, refreshSucceeded);
-      }
     } catch (error) {
       addToast(
         error instanceof Error ? error.message : 'Batch update failed',
@@ -932,6 +956,20 @@
       );
     } finally {
       batchPending = false;
+    }
+
+    if (succeeded) {
+      let refreshSucceeded = false;
+      try {
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-mutation refresh failures from batch status and focus restoration.
+      } finally {
+        if (mutationId !== null) {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
     }
 
     await tick();
@@ -990,6 +1028,7 @@
 
     const nextCategoryValue = normalizeCategory(editingCategoryValue);
     let saved = false;
+    let mutationId: number | null = null;
     savingCategory = true;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${feedId}`, {
@@ -1001,7 +1040,7 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
-      const mutationId = beginLocalFeedMutation({
+      mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
         category: nextCategoryValue,
@@ -1014,15 +1053,6 @@
       editingCategoryFeedId = null;
       editingCategoryValue = '';
       saved = true;
-      let refreshSucceeded = false;
-      try {
-        await refreshAll();
-        refreshSucceeded = true;
-      } catch {
-        // Keep post-save state and focus restoration if background refresh fails.
-      } finally {
-        finishLocalFeedMutation(mutationId, refreshSucceeded);
-      }
     } catch (error) {
       addToast(
         error instanceof Error ? error.message : 'Failed to update category',
@@ -1030,6 +1060,20 @@
       );
     } finally {
       savingCategory = false;
+    }
+
+    if (saved) {
+      let refreshSucceeded = false;
+      try {
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-mutation refresh failures from save status and focus restoration.
+      } finally {
+        if (mutationId !== null) {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
     }
 
     await tick();
@@ -1075,7 +1119,7 @@
     }
     const triggerButton = event.currentTarget;
     importOpmlWithToasts({
-      userScope: String(data.userId || 'admin'),
+      userScope: offlineScope,
       isBusy: () => importingOpml,
       setBusy: (busy) => {
         importingOpml = busy;
@@ -1116,8 +1160,17 @@
     });
   }
 
+  function feedHostname(feed: Feed): string {
+    if (!feed.url) return '';
+    try {
+      return new URL(feed.url).hostname;
+    } catch {
+      return feed.url;
+    }
+  }
+
   function feedLabel(feed: Feed): string {
-    return feed.title?.trim() || new URL(feed.url).hostname;
+    return feed.title?.trim() || feedHostname(feed) || feed.id;
   }
 
   function statusLabel(feed: Feed): string {
@@ -1632,9 +1685,11 @@
                         >
                           {feedLabel(feed)}
                         </h3>
-                        <p class="truncate text-xs text-surface-300">
-                          {new URL(feed.url).hostname}
-                        </p>
+                        {#if feedHostname(feed)}
+                          <p class="truncate text-xs text-surface-300">
+                            {feedHostname(feed)}
+                          </p>
+                        {/if}
                       </div>
                     </a>
                   </div>

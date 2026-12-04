@@ -3903,18 +3903,18 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), and feed encrypted auth (172) coexist.
+    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), search/history/AI indexes (18, 19, 23), and feed encrypted auth (172) coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
     ).toBe(172);
     expect(
       db
         .prepare(
-          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 172) ORDER BY version',
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 18, 19, 23, 172) ORDER BY version',
         )
         .pluck()
         .all(),
-    ).toEqual([14, 15, 16, 17, 172]);
+    ).toEqual([14, 15, 16, 17, 18, 19, 23, 172]);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
