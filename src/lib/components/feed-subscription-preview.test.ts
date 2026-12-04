@@ -72,6 +72,8 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
 
     expect(body).toContain('Feed URL');
     expect(body).toContain('Preview feed');
+    expect(body).toContain('Fetch full text automatically');
+    expect(body).toContain('CSS selector');
     expect(body).toContain('Add another feed after subscribing');
     expect(body).toContain('Authentication &amp; headers');
     expect(body).toContain('https://user:pass@host/feed.xml');
