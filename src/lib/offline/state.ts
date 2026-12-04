@@ -13,6 +13,61 @@ export type OfflineVisibilityOptions = {
   category?: string | null;
 };
 
+export interface OfflineFallbackDataCandidate {
+  offlineFallback?: unknown;
+  sessionId?: unknown;
+  snapshotAt?: unknown;
+}
+
+export interface StaleOfflineFallbackOptions {
+  isFallback: boolean;
+  viewChanged?: boolean;
+  hasLiveSnapshot?: boolean;
+  recoveredCount?: number;
+}
+
+export function hasSyntheticOfflineFallback(
+  ...sources: Array<
+    OfflineFallbackDataCandidate | Record<string, unknown> | null | undefined
+  >
+): boolean {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const candidate = source as OfflineFallbackDataCandidate;
+    if (candidate.offlineFallback === true) return true;
+    if (candidate.sessionId === 'offline') return true;
+    if (candidate.snapshotAt === 0) return true;
+  }
+  return false;
+}
+
+export function shouldIgnoreStaleOfflineFallback(
+  options: StaleOfflineFallbackOptions,
+): boolean;
+export function shouldIgnoreStaleOfflineFallback(
+  isFallback: boolean,
+  hasLiveSnapshot?: boolean,
+): boolean;
+export function shouldIgnoreStaleOfflineFallback(
+  optionsOrFallback: StaleOfflineFallbackOptions | boolean,
+  hasLiveSnapshot?: boolean,
+): boolean {
+  if (typeof optionsOrFallback === 'boolean') {
+    return (
+      Boolean(optionsOrFallback) &&
+      Boolean(hasLiveSnapshot) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    );
+  }
+  if (!optionsOrFallback.isFallback || optionsOrFallback.viewChanged) {
+    return false;
+  }
+  return (
+    Boolean(optionsOrFallback.hasLiveSnapshot) ||
+    (optionsOrFallback.recoveredCount ?? 0) > 0
+  );
+}
+
 export function isValidOfflineHideReason(
   value: unknown,
 ): value is OfflineHideReason {
@@ -99,22 +154,55 @@ export function matchesOfflineVisibility(
   return !isHidden && !isRejected;
 }
 
+export type OfflineMutationGroup = 'read' | 'save' | 'hide' | 'thumbs_up';
+
+export function offlineMutationGroup(
+  type: OfflineMutationType,
+): OfflineMutationGroup {
+  if (type === 'read' || type === 'unread') return 'read';
+  if (type === 'save' || type === 'unsave') return 'save';
+  if (
+    type === 'hide' ||
+    type === 'unhide' ||
+    type === 'restore' ||
+    type === 'thumbs_down'
+  ) {
+    return 'hide';
+  }
+  return 'thumbs_up';
+}
+
 export function mutationDedupeKey(
   articleId: string,
   type: OfflineMutationType,
 ): string {
-  const group =
-    type === 'read' || type === 'unread'
-      ? 'read'
-      : type === 'save' || type === 'unsave'
-        ? 'save'
-        : type === 'hide' ||
-            type === 'unhide' ||
-            type === 'restore' ||
-            type === 'thumbs_down'
-          ? 'hide'
-          : 'thumbs_up';
-  return `${articleId}:${group}`;
+  return `${articleId}:${offlineMutationGroup(type)}`;
+}
+
+export function supersedesMutationType(
+  incoming: OfflineMutationType,
+  prior: OfflineMutationType,
+): boolean {
+  if (offlineMutationGroup(incoming) === offlineMutationGroup(prior)) {
+    return true;
+  }
+  if (incoming === 'boost') {
+    return (
+      prior === 'hide' ||
+      prior === 'unhide' ||
+      prior === 'restore' ||
+      prior === 'thumbs_down'
+    );
+  }
+  if (incoming === 'thumbs_down') {
+    return (
+      prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+    );
+  }
+  if (incoming === 'thumbs_up') {
+    return prior === 'thumbs_down';
+  }
+  return false;
 }
 
 export function applyMutationToArticle(

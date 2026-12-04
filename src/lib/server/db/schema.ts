@@ -73,6 +73,7 @@ export const articles = sqliteTable(
     guid: text('guid').default(''),
     url: text('url').notNull(),
     title: text('title').notNull().default('Untitled'),
+    normalizedTitle: text('normalized_title').notNull().default(''),
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
@@ -151,6 +152,8 @@ export const articles = sqliteTable(
         .on(table.feedId, table.url)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
+      index('idx_articles_url').on(table.url),
+      index('idx_articles_normalized_title').on(table.normalizedTitle),
       index('idx_articles_jev_backfill')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NULL`),
@@ -182,27 +185,39 @@ export const articles = sqliteTable(
 );
 
 // ── Article AI Metadata ──
-export const articleAiMetadata = sqliteTable('article_ai_metadata', {
-  id: text('id').primaryKey(),
-  articleId: text('article_id')
-    .notNull()
-    .unique()
-    .references(() => articles.id, { onDelete: 'cascade' }),
-  summary: text('summary').default(''),
-  topics: text('topics').default('[]'), // JSON array
-  entities: text('entities').default('[]'), // JSON array
-  contentType: text('content_type').default(''),
-  aiRelevanceScore: real('ai_relevance_score').default(0),
-  noveltyScore: real('novelty_score').default(0),
-  qualityScore: real('quality_score').default(0),
-  likelyUserInterest: text('likely_user_interest').default(''),
-  signals: text('signals').default('[]'),
-  explanation: text('explanation').default(''),
-  analysisStatus: text('analysis_status').notNull().default('pending'),
-  analysisError: text('analysis_error').notNull().default(''),
-  processedAt: integer('processed_at', { mode: 'timestamp' }),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-});
+export const articleAiMetadata = sqliteTable(
+  'article_ai_metadata',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .unique()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    summary: text('summary').default(''),
+    topics: text('topics').default('[]'), // JSON array
+    entities: text('entities').default('[]'), // JSON array
+    contentType: text('content_type').default(''),
+    aiRelevanceScore: real('ai_relevance_score').default(0),
+    noveltyScore: real('novelty_score').default(0),
+    qualityScore: real('quality_score').default(0),
+    likelyUserInterest: text('likely_user_interest').default(''),
+    signals: text('signals').default('[]'),
+    explanation: text('explanation').default(''),
+    providerId: text('provider_id').notNull().default(''),
+    modelId: text('model_id').notNull().default(''),
+    customBaseUrl: text('custom_base_url').notNull().default(''),
+    analysisStatus: text('analysis_status').notNull().default('pending'),
+    analysisError: text('analysis_error').notNull().default(''),
+    processedAt: integer('processed_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_ai_metadata_status_recency').on(
+      table.analysisStatus,
+      sql`CASE WHEN ${table.processedAt} IS NOT NULL THEN ${table.processedAt} ELSE ${table.createdAt} END DESC`,
+    ),
+  ],
+);
 
 export const articleStateHistory = sqliteTable(
   'article_state_history',

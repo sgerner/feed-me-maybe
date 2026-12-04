@@ -1,17 +1,37 @@
 import { invalidate } from '$app/navigation';
-import {
-  redirectToLoginOnUnauthorized,
-  UnauthorizedError,
-} from '#lib/client/auth.ts';
+import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import * as offline from '#lib/offline/index.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+
+async function recordMutationWatermarkAndRefreshIfRolledBack(
+  scope: string,
+  previousServerStateAt?: number | null,
+  nextServerStateAt?: number | null,
+): Promise<void> {
+  const registry = offline as Record<string, unknown>;
+  const recordWatermark = registry['recordServerMutationWatermark'];
+  if (typeof recordWatermark !== 'function') {
+    return;
+  }
+  const rolledBack = await (
+    recordWatermark as typeof offline.recordServerMutationWatermark
+  )(scope, previousServerStateAt, nextServerStateAt).catch(() => false);
+  const refreshBodies = registry['refreshOfflineArticleBodies'];
+  if (rolledBack && typeof refreshBodies === 'function') {
+    void (refreshBodies as typeof offline.refreshOfflineArticleBodies)(
+      scope,
+    ).catch(() => false);
+  }
+}
 
 export type TriageAction =
   | 'read'
@@ -416,6 +436,12 @@ export async function executeArticleTriage(options: {
     (action === 'thumbs_down' || action === 'thumbs_up' || action === 'boost');
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (
+      cacheSnapshot &&
+      (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    ) {
+      await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    }
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
@@ -435,24 +461,86 @@ export async function executeArticleTriage(options: {
     }),
   });
   if (res.status === 401) {
-    await redirectToLoginOnUnauthorized();
-    throw new UnauthorizedError();
+    if (
+      cacheSnapshot &&
+      (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    ) {
+      await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    }
+    await enqueueOfflineMutation(scope, {
+      articleId,
+      type: offlineType,
+      blockedStatus: 401,
+      ...(sendVisibility ? { visibleArticleIds } : {}),
+    });
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:outbox-changed', {
+          detail: { scope },
+        }),
+      );
+    }
+    addToast('Session expired — action saved. Sign in to sync.', 'warning');
+    return { mode: 'offline' };
   }
   if (!res.ok) {
+    const errPayload = (await res.json().catch(() => null)) as {
+      serverStateAt?: number;
+    } | null;
+    if (typeof errPayload?.serverStateAt === 'number') {
+      await recordMutationWatermarkAndRefreshIfRolledBack(
+        scope,
+        undefined,
+        errPayload.serverStateAt,
+      );
+    }
+    if (res.status === 404 && action === 'unsave') {
+      await clearSupersededOfflineMutations(
+        scope,
+        articleId,
+        offlineType,
+      ).catch(() => 0);
+      await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+        () => undefined,
+      );
+      invalidateReaderCounts();
+      addToast(triageActionLabel(action), 'success');
+      return {
+        mode: 'online',
+        changed: true,
+      };
+    }
     throw new Error('Request failed');
   }
 
   const result = (await res.json()) as {
     operationId: string;
+    previousServerStateAt?: number;
+    serverStateAt?: number;
     changes: Array<{
       changed: boolean;
+      createdAt?: number;
       after?: ArticleStatePayload;
     }>;
   };
   const change = result.changes[0];
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
+  const effectiveWatermark =
+    typeof result.serverStateAt === 'number' &&
+    Number.isFinite(result.serverStateAt)
+      ? Math.floor(result.serverStateAt)
+      : typeof change?.createdAt === 'number' &&
+          Number.isFinite(change.createdAt)
+        ? Math.floor(change.createdAt)
+        : undefined;
 
+  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
+    () => 0,
+  );
   if (
     cacheSnapshot &&
     (action === 'save' ||
@@ -461,11 +549,40 @@ export async function executeArticleTriage(options: {
       action === 'restore' ||
       action === 'unhide')
   ) {
-    void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    const enrichedSnapshot = {
+      ...cacheSnapshot,
+      ...(action === 'save' && typeof change?.createdAt === 'number'
+        ? { saved_at: change.createdAt }
+        : {}),
+      ...(action === 'save' && effectiveWatermark !== undefined
+        ? { syncedServerStateAt: effectiveWatermark }
+        : {}),
+    } as OfflineArticle;
+    await cacheArticles(scope, [enrichedSnapshot]).catch(() => undefined);
   } else {
-    void applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
       () => undefined,
     );
+  }
+  if (
+    typeof result.previousServerStateAt === 'number' ||
+    typeof result.serverStateAt === 'number'
+  ) {
+    await recordMutationWatermarkAndRefreshIfRolledBack(
+      scope,
+      result.previousServerStateAt,
+      effectiveWatermark,
+    );
+  } else if (effectiveWatermark !== undefined) {
+    const advanceWatermark = (offline as Record<string, unknown>)[
+      'advanceServerStateWatermark'
+    ];
+    if (typeof advanceWatermark === 'function') {
+      await (advanceWatermark as typeof offline.advanceServerStateWatermark)(
+        scope,
+        effectiveWatermark,
+      ).catch(() => undefined);
+    }
   }
 
   invalidateReaderCounts();

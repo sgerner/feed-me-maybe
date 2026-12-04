@@ -36,6 +36,7 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       totalArticles: number;
       initialHasMore: boolean;
       snapshotAt: number;
+      serverStateAt: number;
     };
 
     expect(empty.articles).toEqual([]);
@@ -44,6 +45,7 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     expect(empty.totalArticles).toBe(0);
     expect(empty.initialHasMore).toBe(false);
     expect(empty.snapshotAt).toBeGreaterThan(0);
+    expect(empty.serverStateAt).toBe(0);
   });
 
   it('caps /saved loads at 25 items, preserves paused/hidden/disliked bookmarks, and omits content', async () => {
@@ -52,11 +54,12 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     const baseTime = Date.now() - 60_000;
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO feeds (id, url, title, category, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
       'feed-active',
       'https://example.com/active.xml',
       'Active Feed',
+      'Systems',
       1,
       'app',
       baseTime,
@@ -148,6 +151,7 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       'saved-28',
     ]);
     expect(pageOne.articles[24]?.id).toBe('saved-06');
+    expect(pageOne.articles[1]?.feed_category).toBe('Systems');
     expect('content' in pageOne.articles[0]).toBe(false);
 
     const pageTwo = (await load({
@@ -363,6 +367,106 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
         rejected: 1,
       }),
     ]);
+  });
+
+  it('tracks serverStateAt across paginated /saved loads and detects watermark regression after SQLite restore', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 120_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-1',
+      'https://example.com/feed.xml',
+      'Feed',
+      1,
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (let i = 1; i <= 26; i += 1) {
+      const id = `pre-${String(i).padStart(2, '0')}`;
+      const savedAt = baseTime + i * 1_000;
+      insertArticle.run(
+        id,
+        'feed-1',
+        `https://example.com/${id}`,
+        `Pre ${i}`,
+        `Summary ${i}`,
+        `<p>Body ${i}</p>`,
+        1,
+        savedAt,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const preRestoreLoad = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      totalArticles: number;
+      initialHasMore: boolean;
+      serverStateAt: number;
+    };
+    expect(preRestoreLoad.totalArticles).toBe(26);
+    expect(preRestoreLoad.initialHasMore).toBe(true);
+    expect(preRestoreLoad.articles).toHaveLength(25);
+    expect(preRestoreLoad.serverStateAt).toBe(baseTime + 26_000);
+
+    // Post-backup bookmark advances serverStateAt
+    const postSavedAt = baseTime + 50_000;
+    insertArticle.run(
+      'post-01',
+      'feed-1',
+      'https://example.com/post-01',
+      'Post 1',
+      'Summary post',
+      '<p>Post body</p>',
+      1,
+      postSavedAt,
+      baseTime,
+      baseTime,
+      baseTime,
+      postSavedAt,
+    );
+
+    const advancedLoad = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      totalArticles: number;
+      serverStateAt: number;
+    };
+    expect(advancedLoad.totalArticles).toBe(27);
+    expect(advancedLoad.serverStateAt).toBe(postSavedAt);
+
+    // Simulate restoring earlier SQLite backup without post-01
+    db.prepare('DELETE FROM articles WHERE id = ?').run('post-01');
+
+    const restoredLoad = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      totalArticles: number;
+      initialHasMore: boolean;
+      serverStateAt: number;
+    };
+    expect(restoredLoad.totalArticles).toBe(26);
+    expect(restoredLoad.initialHasMore).toBe(true);
+    expect(restoredLoad.serverStateAt).toBeLessThan(advancedLoad.serverStateAt);
+    expect(restoredLoad.serverStateAt).toBe(preRestoreLoad.serverStateAt);
   });
 
   it('projects external_url and comments_url across /saved load and GET /api/articles?saved=1', async () => {

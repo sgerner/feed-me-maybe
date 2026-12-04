@@ -261,8 +261,12 @@ export function getCardSwipeIndicator(input: {
   canSave?: boolean;
   isHiddenCard?: boolean;
 }): CardSwipeIndicator | null {
-  if (input.swipeOffset > 0 && (input.isHiddenCard || input.canSave !== false)) {
-    const willUnsave = !input.isHiddenCard && Boolean(input.savedOnly || input.saved);
+  if (
+    input.swipeOffset > 0 &&
+    (input.isHiddenCard || input.canSave !== false)
+  ) {
+    const willUnsave =
+      !input.isHiddenCard && Boolean(input.savedOnly || input.saved);
     return {
       direction: 'right',
       label: input.isHiddenCard ? 'Restore' : willUnsave ? 'Unsave' : 'Save',

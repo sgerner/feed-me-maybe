@@ -399,6 +399,12 @@ function refreshCohortTargets(input: {
   now: number;
   wakePoller?: boolean;
 }): { targetIds: string[]; enabledTargetIds: string[] } {
+  if (
+    !input.includeFeedSiblings &&
+    getExistingIds(input.articleIds, true).length === 0
+  ) {
+    return { targetIds: [], enabledTargetIds: [] };
+  }
   const db = getDb();
   const interactedSet = new Set(getExistingIds(input.articleIds));
   const targetIds = getFeedbackTargets(

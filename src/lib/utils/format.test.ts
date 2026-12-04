@@ -1104,6 +1104,14 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(sanitized).toContain(
       '<pre tabindex="0"><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>',
     );
+
+    const renderedWithCopyButton = renderContent(
+      '<div class="code-wrapper"><button class="copy-btn">Copy snippet</button><pre><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre></div>',
+    );
+    expect(renderedWithCopyButton).toContain(
+      '<pre tabindex="0"><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre>',
+    );
+    expect(renderedWithCopyButton).not.toContain('Copy snippet');
   });
 });
 
