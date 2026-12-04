@@ -1,11 +1,89 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMutationToArticle,
+  hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  shouldIgnoreStaleOfflineFallback,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
+  it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 2,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: true,
+        hasLiveSnapshot: true,
+        recoveredCount: 2,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: false,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 3,
+      }),
+    ).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(true, true)).toBe(true);
+    expect(shouldIgnoreStaleOfflineFallback(true, false)).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(false, true)).toBe(false);
+  });
+
+  it('supersedes conflicting cross-group reaction and visibility mutations', () => {
+    expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('boost', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'restore')).toBe(true);
+    expect(supersedesMutationType('save', 'hide')).toBe(false);
+    expect(supersedesMutationType('read', 'thumbs_up')).toBe(false);
+  });
+
+  it('distinguishes synthetic fallback payloads from real server responses', () => {
+    expect(hasSyntheticOfflineFallback({ offlineFallback: true })).toBe(true);
+    expect(hasSyntheticOfflineFallback({ sessionId: 'offline' })).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 0 },
+        { sessionId: 'real-session' },
+      ),
+    ).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 1_700_000_000_000 },
+        { sessionId: 'real-session', totalFeeds: 3 },
+      ),
+    ).toBe(false);
+    expect(hasSyntheticOfflineFallback(null, undefined)).toBe(false);
+  });
+
   it('hides rejected and hidden articles from ordinary views', () => {
     expect(
       matchesOfflineVisibility({ hidden: false, thumbs_down: false }),
@@ -16,6 +94,13 @@ describe('offline article visibility', () => {
     expect(matchesOfflineVisibility({ hidden: false, thumbs_down: true })).toBe(
       false,
     );
+    expect(
+      matchesOfflineVisibility({
+        hidden: false,
+        thumbs_down: false,
+        rejected: true,
+      }),
+    ).toBe(false);
   });
 
   it('keeps explicit hidden and rejected views available', () => {
@@ -24,6 +109,67 @@ describe('offline article visibility', () => {
     ).toBe(true);
     expect(
       matchesOfflineVisibility({ hidden: true, thumbs_down: true }, 'rejected'),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, rejected: true },
+        'rejected',
+      ),
+    ).toBe(true);
+  });
+
+  it('filters cached articles by category option case-insensitively while excluding paused and cleared unsaved items', () => {
+    const engineeringArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      saved: false,
+    };
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Tech' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false, feed_category: null },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, feed_enabled: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: true },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, hidden: true },
+        { filter: 'hidden', category: 'Engineering' },
+      ),
     ).toBe(true);
   });
 
@@ -35,11 +181,16 @@ describe('offline article visibility', () => {
         title: 'Story',
         hidden: true,
         thumbs_down: true,
+        rejected: true,
       },
       'restore',
     );
 
-    expect(restored).toMatchObject({ hidden: false, thumbs_down: false });
+    expect(restored).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
     expect(mutationDedupeKey('article-1', 'restore')).toBe('article-1:hide');
     expect(mutationDedupeKey('article-1', 'restore')).toBe(
       mutationDedupeKey('article-1', 'hide'),
@@ -83,6 +234,45 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-1', 'read')).toBe(
       mutationDedupeKey('article-1', 'unread'),
     );
+  });
+
+  it('includes pure hide_on_open read items in history visibility and clears pure hide_on_open on unread', () => {
+    const autoHiddenRead = {
+      id: 'auto-1',
+      url: 'https://example.com/auto',
+      title: 'Auto Hidden',
+      read: true,
+      hidden: true,
+      hide_on_open: true,
+      thumbs_down: false,
+      cleared_at: null,
+    };
+    const manualHiddenRead = {
+      ...autoHiddenRead,
+      id: 'manual-1',
+      hide_on_open: false,
+    };
+
+    expect(matchesOfflineVisibility(autoHiddenRead)).toBe(false);
+    expect(matchesOfflineVisibility(autoHiddenRead, 'history')).toBe(true);
+    expect(matchesOfflineVisibility(manualHiddenRead, 'history')).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...autoHiddenRead, thumbs_down: true },
+        'history',
+      ),
+    ).toBe(false);
+
+    expect(applyMutationToArticle(autoHiddenRead, 'unread')).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: false,
+      hide_on_open: false,
+    });
+    expect(applyMutationToArticle(manualHiddenRead, 'unread')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
   });
 
   it('filters cached articles by feed_category when category options are provided', () => {

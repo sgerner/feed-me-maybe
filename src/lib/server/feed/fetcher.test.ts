@@ -1302,6 +1302,40 @@ describe('Feed Fetcher', () => {
     });
   });
 
+  it('preserves escaped generics, JSX, and comparisons in >500-char summaries without trailing partial entities', async () => {
+    const padding = 'x'.repeat(435);
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0">
+        <channel>
+          <title>Engineering Feed</title>
+          <item>
+            <title>Escaped Generics</title>
+            <link>https://example.com/posts/generics</link>
+            <description><![CDATA[<script>evil()</script><p>Use <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code> when <code>a &lt; b</code> ${padding}&lt;Trailing&gt;</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/rss');
+    expect(result.success).toBe(true);
+    const summary = result.items[0]?.summary ?? '';
+    expect(summary).not.toContain('evil()');
+    expect(summary).toContain('Vec&lt;String&gt;');
+    expect(summary).toContain('&amp;');
+    expect(summary).toContain('&lt;Button /&gt;');
+    expect(summary).toContain('a &lt; b');
+    expect(summary.length).toBeLessThanOrEqual(500);
+    expect(summary).not.toMatch(/&[^;]*$/);
+  });
+
   it('discovers a valid 4th feed after 3 broken links and caps alternate link scanning at 12', async () => {
     const links = Array.from({ length: 14 }, (_, idx) => {
       const n = idx + 1;
@@ -1460,6 +1494,95 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeGreaterThan(1);
   });
 
+  it('unwraps entity-only Atom HTML titles and bodies once, leaves text and JSON Feed entries unaltered, and escapes angle brackets in capped summaries', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { formatContent } = await import('#lib/utils/format.ts');
+    const longTail = 'word '.repeat(120);
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target.endsWith('/atom.xml')) {
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <title type="html">&amp;lt;em&amp;gt;Systems&amp;lt;/em&amp;gt; &amp;amp;amp; Types</title>
+            <entry>
+              <id>atom-double-html</id>
+              <title type="html">&amp;lt;b&amp;gt;Guide:&amp;lt;/b&amp;gt; &amp;lt;code&amp;gt;Vec&amp;amp;lt;String&amp;amp;gt;&amp;lt;/code&amp;gt;</title>
+              <link href="https://example.com/a1"/>
+              <summary type="html">&lt;p&gt;Use &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; and &lt;code&gt;&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;&lt;/code&gt; safely ${longTail}&lt;/p&gt;</summary>
+              <content type="html">&amp;lt;p&amp;gt;Unwrapped &amp;lt;code&amp;gt;Result&amp;amp;lt;T, E&amp;amp;gt;&amp;lt;/code&amp;gt; body.&amp;lt;/p&amp;gt;</content>
+            </entry>
+            <entry>
+              <id>atom-generic-html</id>
+              <title type="html">Understanding Vec&amp;lt;String&amp;gt; when a &amp;lt; b</title>
+              <link href="https://example.com/a2"/>
+              <summary>Short summary</summary>
+            </entry>
+            <entry>
+              <id>atom-plain-text</id>
+              <title type="text">&amp;lt;em&amp;gt;Literal Entity Title&amp;lt;/em&amp;gt;</title>
+              <link href="https://example.com/a3"/>
+              <summary type="text">Vec&lt;String&gt; stays literal</summary>
+            </entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          version: 'https://jsonfeed.org/version/1.1',
+          title: 'Typed JSON Feed',
+          items: [
+            {
+              id: 'json-1',
+              url: 'https://example.com/j1',
+              title: '<em>Literal JSON Title</em> & Vec<String>',
+              content_text: `Check Vec<String> & <script>example()</script> ${longTail}`,
+            },
+          ],
+        }),
+        { headers: { 'content-type': 'application/feed+json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const atomRes = await fetchFeed('https://example.com/atom.xml');
+    expect(atomRes.success).toBe(true);
+    expect(atomRes.title).toBe('Systems & Types');
+    expect(atomRes.items[0].title).toBe('Guide: Vec<String>');
+    expect(atomRes.items[0].summary).toContain('Vec&lt;String&gt;');
+    expect(atomRes.items[0].summary).toContain(
+      '&lt;script&gt;init()&lt;/script&gt;',
+    );
+    expect(atomRes.items[0].content).toBe(
+      '<p>Unwrapped <code>Result&lt;T, E&gt;</code> body.</p>',
+    );
+    expect(formatContent(atomRes.items[0].summary)).toContain(
+      'Vec&lt;String&gt;',
+    );
+    expect(formatContent(atomRes.items[0].summary)).toContain(
+      '&lt;script&gt;init()&lt;/script&gt;',
+    );
+    expect(atomRes.items[1].title).toBe('Understanding Vec<String> when a < b');
+    expect(atomRes.items[2].title).toBe(
+      '&lt;em&gt;Literal Entity Title&lt;/em&gt;',
+    );
+    expect(atomRes.items[2].summary).toBe('Vec&lt;String&gt; stays literal');
+
+    const jsonRes = await fetchFeed('https://example.com/feed.json');
+    expect(jsonRes.success).toBe(true);
+    expect(jsonRes.items[0].title).toBe(
+      '<em>Literal JSON Title</em> & Vec<String>',
+    );
+    expect(jsonRes.items[0].content).toContain(
+      'Vec&lt;String&gt; &amp; &lt;script&gt;example()&lt;/script&gt;',
+    );
+    expect(formatContent(jsonRes.items[0].summary)).toContain(
+      'Vec&lt;String&gt;',
+    );
+  });
+
   it('advertises application/json in Accept headers and follows content-negotiated alternate links while ignoring empty hrefs', async () => {
     const fetchMock = vi.fn(
       async (input: string | URL, init?: RequestInit): Promise<Response> => {
@@ -1605,6 +1728,117 @@ describe('Feed Fetcher', () => {
       useProxy: false,
       autoEnabledProxy: false,
     });
+  });
+
+  it('tags bodyOrigin across RSS, Atom, and JSON Feed items including >500-character teasers', async () => {
+    const longTeaser =
+      'Summary teaser sentence with editorial overview. '.repeat(14);
+    expect(longTeaser.length).toBeGreaterThan(500);
+
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Origin Test RSS</title>
+          <item>
+            <guid>rss-empty</guid>
+            <link>https://example.com/rss-empty</link>
+            <title>Empty Item</title>
+          </item>
+          <item>
+            <guid>rss-long-teaser</guid>
+            <link>https://example.com/rss-long-teaser</link>
+            <title>Long Description Teaser</title>
+            <description><![CDATA[<p>${longTeaser}</p>]]></description>
+          </item>
+          <item>
+            <guid>rss-full</guid>
+            <link>https://example.com/rss-full</link>
+            <title>Full Encoded Item</title>
+            <description>Short summary.</description>
+            <content:encoded><![CDATA[<p>Full inline article body delivered via content:encoded.</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Origin Test Atom</title>
+        <entry>
+          <id>urn:uuid:atom-teaser</id>
+          <title>Atom Long Summary</title>
+          <link href="https://example.com/atom-teaser" />
+          <summary>${longTeaser}</summary>
+        </entry>
+        <entry>
+          <id>urn:uuid:atom-full</id>
+          <title>Atom Full Content</title>
+          <link href="https://example.com/atom-full" />
+          <summary>Short summary.</summary>
+          <content type="html">&lt;p&gt;Full inline Atom content body.&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Origin Test JSON',
+      items: [
+        {
+          id: 'json-teaser',
+          url: 'https://example.com/json-teaser',
+          title: 'JSON Long Summary',
+          summary: longTeaser,
+        },
+        {
+          id: 'json-full',
+          url: 'https://example.com/json-full',
+          title: 'JSON Full Content',
+          summary: 'Short summary',
+          content_html: '<p>Full inline JSON Feed HTML body.</p>',
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target.endsWith('/rss.xml')) {
+        return new Response(rssXml, {
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }
+      if (target.endsWith('/atom.xml')) {
+        return new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        });
+      }
+      return new Response(jsonFeed, {
+        headers: { 'content-type': 'application/feed+json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rssRes = await fetchFeed('https://example.com/rss.xml');
+    expect(rssRes.success).toBe(true);
+    expect(rssRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['rss-empty', 'empty'],
+      ['rss-long-teaser', 'summary'],
+      ['rss-full', 'full'],
+    ]);
+
+    const atomRes = await fetchFeed('https://example.com/atom.xml');
+    expect(atomRes.success).toBe(true);
+    expect(atomRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['urn:uuid:atom-teaser', 'summary'],
+      ['urn:uuid:atom-full', 'full'],
+    ]);
+
+    const jsonRes = await fetchFeed('https://example.com/feed.json');
+    expect(jsonRes.success).toBe(true);
+    expect(jsonRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['json-teaser', 'summary'],
+      ['json-full', 'full'],
+    ]);
   });
 
   it('caps extracted item authors to 512 characters across RSS, Atom, and JSON Feed', async () => {

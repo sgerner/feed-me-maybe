@@ -4,6 +4,10 @@ import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/e
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
+  hasPureHideOnOpen,
+  markHideOnOpenInteractionsUndone,
+} from '#lib/server/history.ts';
+import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -305,11 +309,19 @@ export function recordInteraction(
           if (updated.changes > 0) pendingWebhook = 'article.read';
           break;
         }
-        case 'unread':
-          db.prepare(
-            'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-          ).run(now, articleId);
+        case 'unread': {
+          if (hasPureHideOnOpen(articleId)) {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
+            ).run(now, articleId);
+            markHideOnOpenInteractionsUndone(articleId, now);
+          } else {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
+            ).run(now, articleId);
+          }
           break;
+        }
       }
 
       if (

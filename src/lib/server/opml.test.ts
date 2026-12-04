@@ -889,6 +889,196 @@ describe('parseOpml', () => {
     ]);
   });
 
+  it('surfaces warnings when active OPML outlines have invalid CSS selectors and backfills unread stubs when OPML enables full text (#166)', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('existing-opml-stub-feed', 'https://opml-backfill.example/rss', 'OPML Backfill', 1, 0, '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('opml-unread-stub', 'existing-opml-stub-feed', 'https://opml-backfill.example/1', 'Unread Stub', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="OPML Backfill" xmlUrl="https://opml-backfill.example/rss" fmmFetchFullText="true" fmmCssSelector="article .entry-content" />
+    <outline text="Broken Selector Feed" xmlUrl="https://broken-selector.example/rss" crawler="true" scraper_rules="div[" />
+  </body>
+</opml>`;
+
+    const result = importOpml(xml);
+    expect(result.imported).toBe(2);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings?.[0]).toContain('Broken Selector Feed');
+
+    // Broken selector outline still imported with fetch_full_text=1 and fallback css_selector=''
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://broken-selector.example/rss'),
+    ).toEqual({ fetch_full_text: 1, css_selector: '' });
+
+    // Existing feed had its unread stub queued for full-text crawl with the imported selector
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.cssSelector') AS css_selector
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'existing-opml-stub-feed'`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'opml-unread-stub',
+        css_selector: 'article .entry-content',
+      },
+    ]);
+  });
+
+  it('preserves renamed categories on flat external OPML re-imports while normalizing non-ASCII whitespace and honoring explicit category="" and full FMM ungrouped backups', () => {
+    const db = getDb();
+    const now = Date.now();
+    const feedUrl = 'https://curated-folder.example/rss.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+       VALUES ('curated-folder-feed', ?, 'Curated Feed', '\u00a0Engineering\u3000', 1, ?, ?)`,
+    ).run(feedUrl, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('curated-folder-art', 'curated-folder-feed', 'https://curated-folder.example/1', 'Folder Post', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Export trims non-ASCII whitespace around folder names so sidebar folders and OPML match
+    const exported = exportOpml();
+    expect(exported).toContain('<outline text="Engineering">');
+    expect(exported).not.toContain('\u00a0Engineering\u3000');
+
+    // Normalize stored category as atomic rename would
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      'Engineering',
+      'curated-folder-feed',
+    );
+
+    // 1. Flat third-party OPML without folder wrapper or category attribute preserves 'Engineering'
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Curated Feed" xmlUrl="${feedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: 'Engineering' });
+    expect(
+      db
+        .prepare('SELECT category FROM article_search WHERE article_id = ?')
+        .get('curated-folder-art'),
+    ).toEqual({ category: 'Engineering' });
+
+    // 2. Explicit empty category="" attribute clears category to Unsorted
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Curated Feed" xmlUrl="${feedUrl}" category=""/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'curated-folder-feed',
+          enabled: true,
+          title: 'Curated Feed',
+          category: '',
+          openMode: null,
+        },
+      ],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: '' });
+
+    // 3. Full FMM backup outline at top-level resets category to Unsorted
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      'Engineering',
+      'curated-folder-feed',
+    );
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Curated Feed" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'curated-folder-feed',
+          enabled: true,
+          title: 'Curated Feed',
+          category: '',
+          openMode: null,
+        },
+      ],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: '' });
+
+    // 4. Nested outline with empty category="" inside a folder wrapper with non-ASCII whitespace inherits the normalized parent folder category
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="&#160;Systems&#12288;"><outline text="Curated Feed" xmlUrl="${feedUrl}" category="&#160;"/></outline></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'curated-folder-feed',
+          enabled: true,
+          title: 'Curated Feed',
+          category: 'Systems',
+          openMode: null,
+        },
+      ],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: 'Systems' });
+  });
+
   it('preserves existing category and article_search.category on flat third-party re-import while clearing top-level full FMM backup and explicit empty category', () => {
     const db = getDb();
     const now = Date.now();

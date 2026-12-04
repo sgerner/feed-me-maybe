@@ -73,9 +73,11 @@ export const articles = sqliteTable(
     guid: text('guid').default(''),
     url: text('url').notNull(),
     title: text('title').notNull().default('Untitled'),
+    normalizedTitle: text('normalized_title').notNull().default(''),
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
+    bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
@@ -110,7 +112,9 @@ export const articles = sqliteTable(
   (table) => {
     const visibleRankExpr = sql`CASE WHEN ${table.combinedScore} IS NOT NULL AND ${table.combinedScore} != 0 THEN ${table.combinedScore} WHEN ${table.heuristicScore} IS NOT NULL THEN ${table.heuristicScore} ELSE 0 END DESC`;
     const savedOrderExpr = sql`CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
+    const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
+    const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
     return [
       index('idx_articles_feed_id').on(table.feedId),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
@@ -126,13 +130,29 @@ export const articles = sqliteTable(
       index('idx_articles_saved_order')
         .on(savedOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.saved} = 1`),
-      index('idx_articles_effective_publication').on(
-        sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`,
-      ),
+      index('idx_articles_read_order')
+        .on(table.read, readOrderExpr, sql`${table.id} DESC`)
+        .where(sql`${table.read} = 1`),
+      index('idx_articles_effective_publication').on(effectivePublicationExpr),
+      index('idx_articles_search_counts')
+        .on(
+          table.read,
+          table.hidden,
+          table.rejected,
+          table.thumbsDown,
+          table.saved,
+          table.feedId,
+          effectivePublicationExpr,
+          table.categories,
+          table.id,
+        )
+        .where(sql`${table.read} = 0`),
       uniqueIndex('idx_articles_feed_url_noguid')
         .on(table.feedId, table.url)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
+      index('idx_articles_url').on(table.url),
+      index('idx_articles_normalized_title').on(table.normalizedTitle),
       index('idx_articles_jev_backfill')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NULL`),
@@ -149,13 +169,13 @@ export const articles = sqliteTable(
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
         ),
-      index('idx_articles_recovery_uncleared_order')
-        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
-      index('idx_articles_feed_recovery_uncleared_order')
-        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
@@ -164,27 +184,39 @@ export const articles = sqliteTable(
 );
 
 // ── Article AI Metadata ──
-export const articleAiMetadata = sqliteTable('article_ai_metadata', {
-  id: text('id').primaryKey(),
-  articleId: text('article_id')
-    .notNull()
-    .unique()
-    .references(() => articles.id, { onDelete: 'cascade' }),
-  summary: text('summary').default(''),
-  topics: text('topics').default('[]'), // JSON array
-  entities: text('entities').default('[]'), // JSON array
-  contentType: text('content_type').default(''),
-  aiRelevanceScore: real('ai_relevance_score').default(0),
-  noveltyScore: real('novelty_score').default(0),
-  qualityScore: real('quality_score').default(0),
-  likelyUserInterest: text('likely_user_interest').default(''),
-  signals: text('signals').default('[]'),
-  explanation: text('explanation').default(''),
-  analysisStatus: text('analysis_status').notNull().default('pending'),
-  analysisError: text('analysis_error').notNull().default(''),
-  processedAt: integer('processed_at', { mode: 'timestamp' }),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-});
+export const articleAiMetadata = sqliteTable(
+  'article_ai_metadata',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .unique()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    summary: text('summary').default(''),
+    topics: text('topics').default('[]'), // JSON array
+    entities: text('entities').default('[]'), // JSON array
+    contentType: text('content_type').default(''),
+    aiRelevanceScore: real('ai_relevance_score').default(0),
+    noveltyScore: real('novelty_score').default(0),
+    qualityScore: real('quality_score').default(0),
+    likelyUserInterest: text('likely_user_interest').default(''),
+    signals: text('signals').default('[]'),
+    explanation: text('explanation').default(''),
+    providerId: text('provider_id').notNull().default(''),
+    modelId: text('model_id').notNull().default(''),
+    customBaseUrl: text('custom_base_url').notNull().default(''),
+    analysisStatus: text('analysis_status').notNull().default('pending'),
+    analysisError: text('analysis_error').notNull().default(''),
+    processedAt: integer('processed_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_ai_metadata_status_recency').on(
+      table.analysisStatus,
+      sql`CASE WHEN ${table.processedAt} IS NOT NULL THEN ${table.processedAt} ELSE ${table.createdAt} END DESC`,
+    ),
+  ],
+);
 
 export const articleStateHistory = sqliteTable(
   'article_state_history',
@@ -226,7 +258,20 @@ export const savedSearches = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },
-  (table) => [index('idx_saved_searches_updated').on(table.updatedAt)],
+  (table) => [
+    index('idx_saved_searches_updated').on(table.updatedAt),
+    index('idx_saved_searches_pinned_order').on(
+      sql`${table.pinned} DESC`,
+      sql`lower(${table.name}) ASC`,
+      sql`${table.updatedAt} DESC`,
+      table.id,
+      table.name,
+      table.query,
+      table.description,
+      table.sort,
+      table.createdAt,
+    ),
+  ],
 );
 
 // ── Feed Fetch Logs ──
