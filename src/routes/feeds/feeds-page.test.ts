@@ -162,6 +162,8 @@ type TestFeed = {
   last_error?: string | null;
   health_status?: string;
   health_stale?: boolean;
+  crawl_failure_count?: number;
+  last_crawl_error?: string | null;
   unread_count: number;
   saved_count?: number;
   visible_count: number;
@@ -173,6 +175,7 @@ type FeedsPageMocks = {
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
+  retryFailedCrawls: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -626,6 +629,11 @@ function sampleFeeds(
     last_fetch_status: item.last_fetch_status ?? null,
     last_fetch_at: item.last_fetch_at ?? null,
     last_error: item.last_error ?? null,
+    poll_suspended_reason: item.poll_suspended_reason ?? null,
+    last_http_status: item.last_http_status ?? null,
+    redirected_from_url: item.redirected_from_url ?? null,
+    crawl_failure_count: item.crawl_failure_count ?? 0,
+    last_crawl_error: item.last_crawl_error ?? null,
     health_status: item.health_status ?? 'healthy',
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
@@ -762,6 +770,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
+        'export const retryFailedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFailedCrawls(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -929,6 +938,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       }),
       importOpmlWithToasts: vi.fn(),
       cancelFeedSync: vi.fn(),
+      retryFailedCrawls: vi.fn().mockResolvedValue(true),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -2542,5 +2552,45 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(
       target.querySelector('a[href="/?category=Systems"]')?.textContent,
     ).toBe('Systems');
+  });
+
+  it('renders per-card Retry crawls inside feedCard across category and flat sort views and triggers retryFailedCrawls', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-crawl-err',
+        url: 'https://crawl.example/rss.xml',
+        title: 'Crawl Failure Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        crawl_failure_count: 2,
+        last_crawl_error: 'Publisher rate limited requests (HTTP 429)',
+        health_status: 'healthy',
+        unread_count: 3,
+        saved_count: 0,
+        visible_count: 6,
+      },
+    ]);
+
+    expect(target.textContent).toContain(
+      '2 failed crawls · Publisher rate limited requests (HTTP 429)',
+    );
+    const retryBtn = findButtonByText(target, 'Retry crawls');
+    expect(retryBtn.getAttribute('aria-label')).toBe(
+      'Retry crawls for Crawl Failure Dispatch',
+    );
+    retryBtn.click();
+    await flushUi();
+
+    expect(mocks.retryFailedCrawls).toHaveBeenCalledWith({
+      feedId: 'feed-crawl-err',
+    });
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+
+    // Switch to flat Errors sort and verify feedCard still renders Retry crawls
+    findButtonByText(target, 'Errors').click();
+    await flushUi();
+
+    expect(findButtonByText(target, 'Retry crawls')).not.toBeNull();
   });
 });

@@ -176,13 +176,25 @@
     for (const entry of pendingFeedMutations) {
       current = applyFeedStateMutationToFeeds(current, entry.mutation).map(
         (feed) => {
-          if (entry.mutation.type !== 'set_enabled') return feed;
+          if (
+            entry.mutation.type !== 'set_enabled' ||
+            !entry.mutation.feedIds.includes(feed.id)
+          ) {
+            return feed;
+          }
           if (!entry.mutation.enabled) {
             return { ...feed, health_status: 'disabled' };
           }
-          return feed.health_status === 'disabled'
-            ? { ...feed, health_status: undefined }
-            : feed;
+          return {
+            ...feed,
+            poll_suspended_reason: null,
+            last_http_status: null,
+            health_status:
+              feed.health_status === 'disabled' ||
+              feed.health_status === 'suspended'
+                ? undefined
+                : feed.health_status,
+          };
         },
       );
     }
@@ -924,7 +936,6 @@
     let mutationId: number | null = null;
     batchPending = true;
     try {
-      const targetFeedIds = [...selectedIds];
       const payload: Record<string, unknown> = {
         feedIds: targetFeedIds,
         action,
@@ -970,9 +981,6 @@
         });
       }
 
-      if (action === 'disable' || action === 'delete') {
-        cancelFeedSync(targetFeedIds);
-      }
       const deletedArticleIds =
         action === 'delete' && Array.isArray(result?.deletedArticleIds)
           ? result.deletedArticleIds.filter(
@@ -1664,9 +1672,11 @@
               >
                 {feedLabel(feed)}
               </h3>
-              <p class="truncate text-xs text-surface-300">
-                {safeHostname(feed.url)}
-              </p>
+              {#if feedHostname(feed)}
+                <p class="truncate text-xs text-surface-300">
+                  {feedHostname(feed)}
+                </p>
+              {/if}
               {#if feed.redirected_from_url}
                 <p
                   class="truncate text-[11px] text-surface-400"
@@ -1775,6 +1785,31 @@
             {feed.error_count === 1 ? 'error' : 'errors'} ·
           {/if}{feed.last_error}
         </p>
+      {/if}
+
+      {#if Number(feed.crawl_failure_count || 0) > 0}
+        <div class="mt-3 flex items-center justify-between gap-2 text-xs">
+          <p class="min-w-0 line-clamp-2 text-warning-300">
+            {feed.crawl_failure_count} failed {feed.crawl_failure_count === 1
+              ? 'crawl'
+              : 'crawls'}{feed.last_crawl_error
+              ? ` · ${feed.last_crawl_error}`
+              : ''}
+          </p>
+          <button
+            type="button"
+            class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+            aria-label={retryingCrawlFeedId === feed.id
+              ? `Retrying crawls for ${feedLabel(feed)}`
+              : `Retry crawls for ${feedLabel(feed)}`}
+            disabled={retryingCrawlFeedId !== null}
+            onclick={() => void handleRetryFeedCrawls(feed.id)}
+          >
+            {retryingCrawlFeedId === feed.id
+              ? 'Retrying crawls'
+              : 'Retry crawls'}
+          </button>
+        </div>
       {/if}
     </div>
   {/snippet}
