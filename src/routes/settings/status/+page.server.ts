@@ -8,6 +8,7 @@ import {
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_JOB_TYPE,
   getProviderCooldown,
   JEV_PROCESS_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -37,7 +38,9 @@ export const load: PageServerLoad = async ({ locals }) => {
   const now = Date.now();
   const jobCount = (
     db
-      .prepare("SELECT COUNT(*) as c FROM jobs WHERE status = 'queued'")
+      .prepare(
+        "SELECT COUNT(*) as c FROM jobs WHERE status = 'queued' OR status = 'processing'",
+      )
       .get() as { c: number }
   ).c;
   const oldestQueuedRow = db
@@ -54,6 +57,154 @@ export const load: PageServerLoad = async ({ locals }) => {
   const jevCooldownRaw = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const aiCooldownUntil = aiCooldownRaw > now ? aiCooldownRaw : null;
   const jevCooldownUntil = jevCooldownRaw > now ? jevCooldownRaw : null;
+
+  const crawlCountsRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+         COALESCE(SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END), 0) AS processing,
+         COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+         COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+       FROM jobs
+       WHERE type = 'article_crawl'`,
+    )
+    .get() as
+    | {
+        queued: number;
+        processing: number;
+        completed: number;
+        failed: number;
+      }
+    | undefined;
+  const retryableCrawlRow = db
+    .prepare(
+      `SELECT COUNT(DISTINCT a.id) AS count
+       FROM jobs j
+       JOIN articles a
+         ON a.id = CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.articleId') END
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE j.type = ?
+         AND j.status = 'failed'
+         AND f.enabled = 1
+         AND (COALESCE(f.fetch_full_text, 0) = 1 OR COALESCE(TRIM(f.css_selector), '') != '')
+         AND COALESCE(a.read, 0) = 0
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0
+         AND a.cleared_at IS NULL
+         AND (COALESCE(a.saved, 0) = 0 OR COALESCE(a.body_origin, 'empty') IN ('empty', 'summary'))
+         AND COALESCE(a.body_origin, 'empty') != 'crawled'
+         AND (
+           COALESCE(a.body_origin, 'empty') IN ('empty', 'summary')
+           OR COALESCE(TRIM(f.css_selector), '') != ''
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active
+           WHERE active.type = ?
+             AND active.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active.payload) = 1
+                      THEN json_extract(active.payload, '$.articleId') END = a.id
+         )`,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE) as
+    { count?: number | null } | undefined;
+  const recentCrawlFailureRows = db
+    .prepare(
+      `SELECT
+         j.id,
+         j.status,
+         j.payload,
+         j.result,
+         j.attempts,
+         j.max_attempts,
+         j.scheduled_at,
+         j.completed_at,
+         j.created_at,
+         j.error_message,
+         a.id AS article_id,
+         a.title AS article_title,
+         f.id AS feed_id,
+         f.title AS feed_title
+       FROM jobs j
+       LEFT JOIN articles a
+         ON a.id = CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.articleId') END
+       LEFT JOIN feeds f
+         ON f.id = COALESCE(
+           a.feed_id,
+           CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+         )
+       WHERE j.type = ?
+         AND (
+           j.status = 'failed'
+           OR (j.status = 'queued' AND COALESCE(j.attempts, 0) > 0 AND COALESCE(j.error_message, '') != '')
+         )
+       ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.id DESC
+       LIMIT 10`,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{
+    id: string;
+    status: string;
+    payload: string | null;
+    result: string | null;
+    attempts: number;
+    max_attempts: number;
+    scheduled_at: number | null;
+    completed_at: number | null;
+    created_at: number;
+    error_message: string | null;
+    article_id: string | null;
+    article_title: string | null;
+    feed_id: string | null;
+    feed_title: string | null;
+  }>;
+  const crawl = {
+    counts: {
+      queued: Number(crawlCountsRow?.queued || 0),
+      processing: Number(crawlCountsRow?.processing || 0),
+      completed: Number(crawlCountsRow?.completed || 0),
+      failed: Number(crawlCountsRow?.failed || 0),
+    },
+    retryableFailedCount: Number(retryableCrawlRow?.count || 0),
+    recentFailures: recentCrawlFailureRows.map((row) => {
+      const payload = parseDetails(row.payload);
+      const resultDetails = parseDetails(row.result);
+      const rawStatus = resultDetails.httpStatus ?? payload.httpStatus;
+      const httpStatus =
+        typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+          ? rawStatus
+          : null;
+      const rawRetryable = resultDetails.retryable ?? payload.retryable;
+      const retryable = typeof rawRetryable === 'boolean' ? rawRetryable : null;
+      const rawCooldown = resultDetails.cooldownUntil ?? payload.cooldownUntil;
+      const cooldownUntil =
+        typeof rawCooldown === 'number' &&
+        Number.isFinite(rawCooldown) &&
+        rawCooldown > now
+          ? rawCooldown
+          : null;
+      return {
+        id: row.id,
+        status: row.status,
+        attempts: row.attempts,
+        maxAttempts: row.max_attempts,
+        scheduledAt: row.scheduled_at,
+        completedAt: row.completed_at,
+        createdAt: row.created_at,
+        errorMessage: row.error_message || '',
+        httpStatus,
+        retryable,
+        cooldownUntil,
+        articleId:
+          row.article_id ||
+          (typeof payload.articleId === 'string' ? payload.articleId : null),
+        articleTitle: row.article_title || null,
+        feedId:
+          row.feed_id ||
+          (typeof payload.feedId === 'string' ? payload.feedId : null),
+        feedTitle: row.feed_title || null,
+      };
+    }),
+  };
   const jevErrors = db
     .prepare(
       `SELECT id, title, jev_error, jev_processed_at
@@ -149,6 +300,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     jobCount,
     oldestQueuedJobAt,
     aiCooldownUntil,
+    crawl,
     recentJobs,
     recentErrors,
     jev,

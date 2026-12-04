@@ -13,6 +13,7 @@
     importOpmlWithToasts,
     isErroredFeed,
     resolveFeedDisplayStatus,
+    retryFailedCrawls,
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import {
@@ -55,6 +56,9 @@
     last_error?: string | null;
     health_status?: string;
     health_stale?: boolean;
+    crawl_failure_count?: number;
+    crawl_pending_count?: number;
+    last_crawl_error?: string | null;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -84,6 +88,7 @@
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let retryingCrawlFeedId = $state<string | null>(null);
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
@@ -98,6 +103,23 @@
 
   const offlineScope = $derived(String(data.userId || 'admin'));
   const openAddFeed = getContext<() => void>('openAddFeed');
+
+  async function handleRetryFeedCrawls(feedId: string) {
+    if (retryingCrawlFeedId) return;
+    retryingCrawlFeedId = feedId;
+    try {
+      const queued = await retryFailedCrawls({ feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawlFeedId = null;
+    }
+  }
 
   function isOffline(): boolean {
     return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -1742,6 +1764,34 @@
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>
+                {/if}
+
+                {#if Number(feed.crawl_failure_count || 0) > 0}
+                  <div
+                    class="mt-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <p class="min-w-0 line-clamp-2 text-warning-300">
+                      {feed.crawl_failure_count} failed {feed.crawl_failure_count ===
+                      1
+                        ? 'crawl'
+                        : 'crawls'}{feed.last_crawl_error
+                        ? ` · ${feed.last_crawl_error}`
+                        : ''}
+                    </p>
+                    <button
+                      type="button"
+                      class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+                      aria-label={retryingCrawlFeedId === feed.id
+                        ? `Retrying crawls for ${feedLabel(feed)}`
+                        : `Retry crawls for ${feedLabel(feed)}`}
+                      disabled={retryingCrawlFeedId !== null}
+                      onclick={() => void handleRetryFeedCrawls(feed.id)}
+                    >
+                      {retryingCrawlFeedId === feed.id
+                        ? 'Retrying crawls'
+                        : 'Retry crawls'}
+                    </button>
+                  </div>
                 {/if}
               </div>
             {/each}
