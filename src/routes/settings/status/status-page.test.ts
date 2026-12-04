@@ -280,4 +280,81 @@ describe('settings status page load', () => {
       },
     });
   });
+  it('separates suspendedFeeds from active failingFeeds', async () => {
+    const queries: string[] = [];
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => {
+        queries.push(sql);
+        return {
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 3 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (
+              sql.includes('FROM feeds') &&
+              sql.includes("COALESCE(poll_suspended_reason, '') = ''")
+            ) {
+              return [
+                {
+                  id: 'active-err',
+                  title: 'Transient 503 Feed',
+                  last_error: 'HTTP error 503',
+                  error_count: 2,
+                  last_http_status: 503,
+                },
+              ];
+            }
+            if (
+              sql.includes('FROM feeds') &&
+              sql.includes("COALESCE(poll_suspended_reason, '') != ''")
+            ) {
+              return [
+                {
+                  id: 'susp-410',
+                  title: 'Retired Feed',
+                  url: 'https://retired.example/rss',
+                  last_error: 'HTTP error 410 (Gone)',
+                  error_count: 1,
+                  poll_suspended_reason: 'gone_410',
+                  last_http_status: 410,
+                  redirected_from_url: null,
+                },
+              ];
+            }
+            return [];
+          }),
+        };
+      }),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('none');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(result).toMatchObject({
+      failingFeeds: [
+        {
+          id: 'active-err',
+          title: 'Transient 503 Feed',
+          error_count: 2,
+          last_http_status: 503,
+        },
+      ],
+      suspendedFeeds: [
+        {
+          id: 'susp-410',
+          title: 'Retired Feed',
+          poll_suspended_reason: 'gone_410',
+          last_http_status: 410,
+        },
+      ],
+    });
+  });
 });
