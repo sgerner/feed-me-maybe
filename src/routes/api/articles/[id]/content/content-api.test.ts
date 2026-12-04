@@ -339,6 +339,113 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
 
+  it('allows forced shorter CSS-selector replacement over bloated RSS HTML (#170) and returns 502 on transient publisher errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-shorter-sel',
+      'https://example.com/bloated-rss',
+      'Bloated Chrome Feed',
+      'article.clean-prose',
+      now,
+      now,
+    );
+    const bloatedRss = `<div class="sidebar">${'Related link newsletter signup cookie banner '.repeat(15)}</div><p>Short teaser.</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Short teaser.', ?, 'full', ?, ?, ?)`,
+    ).run(
+      'art-shorter-sel',
+      'feed-shorter-sel',
+      'https://example.com/clean-post',
+      'Clean Post',
+      bloatedRss,
+      now,
+      now,
+      now,
+    );
+
+    const cleanSelectedHtml =
+      '<p>Clean CSS-selected article prose focused strictly on the story body with more than eighty characters of real text.</p>';
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Post',
+      content: cleanSelectedHtml,
+      selectorMatched: true,
+    });
+
+    const forcedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-shorter-sel' },
+      request: new Request(
+        'http://localhost/api/articles/art-shorter-sel/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forcedRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-shorter-sel'),
+    ).toEqual({
+      content: cleanSelectedHtml,
+      body_origin: 'crawled',
+    });
+
+    // Transient publisher HTTP 429 with Retry-After surfaces 502 with retryAt and persists Retry-After
+    // so an immediate reader open (/articles/[id]) honors the publisher deadline instead of re-fetching.
+    const retryAfterDeadline = Date.now() + 90_000;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-manual-429', 'feed-shorter-sel', 'https://example.com/rate-limited-post', 'Rate Limited Post', 'Short stub', '<p>Short stub</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now);
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: '',
+      content: '',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: retryAfterDeadline,
+      error: 'Publisher rate limited requests (HTTP 429)',
+    });
+    const transientRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-manual-429' },
+      request: new Request(
+        'http://localhost/api/articles/art-manual-429/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(transientRes.status).toBe(502);
+    const transientJson = (await transientRes.json()) as {
+      error: string;
+      retryAt?: number;
+    };
+    expect(transientJson.retryAt).toBe(retryAfterDeadline);
+
+    const { load: loadArticlePage } =
+      await import('../../../../articles/[id]/+page.server');
+    vi.mocked(fetchPublisherArticle).mockClear();
+    const pageData = (await loadArticlePage({
+      params: { id: 'art-manual-429' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-manual-429?mode=app'),
+    } as never)) as { crawlStatus: string };
+    expect(pageData.crawlStatus).toBe('failed');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+  });
+
   it('keeps ready AI on matching 1,600-char prefixes, scopes ranking refresh to the target unread article without bumping feedback revision, and skips read items', async () => {
     const routeModule = await import('./+server');
     expect(Object.keys(routeModule)).toEqual(['POST']);

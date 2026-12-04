@@ -76,6 +76,7 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
+    bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
@@ -149,13 +150,13 @@ export const articles = sqliteTable(
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
         ),
-      index('idx_articles_recovery_uncleared_order')
-        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
-      index('idx_articles_feed_recovery_uncleared_order')
-        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
