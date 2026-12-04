@@ -31,7 +31,10 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  getArticleHideReason,
+  hasExplicitHide,
+} from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -302,7 +305,8 @@ export const load: PageServerLoad = async ({
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
-           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector
+           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
+           f.remove_selector as feed_remove_selector
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?
@@ -351,11 +355,12 @@ export const load: PageServerLoad = async ({
   // any `hide_on_open` state are already committed before extraction runs.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, heuristic_score, jev_score, combined_score, state_version, updated_at, boosted FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
+  article.hide_reason = getArticleHideReason(params.id);
 
   const effectiveMode = resolveEffectiveOpenMode(
     db,

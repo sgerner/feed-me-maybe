@@ -197,11 +197,13 @@ vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
   ),
 }));
 
+import * as categoryModule from '#lib/category.ts';
 import * as articleCardModule from '#lib/client/article-card.ts';
 import * as authModule from '#lib/client/auth.ts';
 import * as csrfModule from '#lib/client/csrf.ts';
 import * as liveArticlesModule from '#lib/client/live-articles.ts';
 import * as triageModule from '#lib/client/triage.ts';
+import * as feedsModule from '#lib/feeds.ts';
 import * as offlineIndexModule from '#lib/offline/index.ts';
 import * as offlineTypesModule from '#lib/offline/types.ts';
 import * as readerQueueModule from '#lib/reader-queue.ts';
@@ -212,6 +214,7 @@ import * as disclosureMenuModule from '#lib/utils/disclosure-menu.ts';
 import * as focusModule from '#lib/utils/focus.ts';
 import * as formatModule from '#lib/utils/format.ts';
 import * as keyboardShortcutsModule from '#lib/utils/keyboard-shortcuts.ts';
+import * as sidebarStateModule from '#lib/utils/sidebar-state.ts';
 import * as toggleButtonModule from '#lib/utils/toggle-button.ts';
 
 type BuildOfflineSvelteKitDataResponse = (
@@ -551,7 +554,8 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     globalThis.__fallbackRaceBridge = {
       navigation: harness.navMocks,
       toast: harness.toastMocks,
-      feeds: { syncFeeds: vi.fn(async () => true) },
+      feeds: { ...feedsModule, syncFeeds: vi.fn(async () => true) },
+      category: categoryModule,
       articleCard: articleCardModule,
       auth: authModule,
       csrf: csrfModule,
@@ -567,6 +571,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       focus: focusModule,
       format: formatModule,
       keyboardShortcuts: keyboardShortcutsModule,
+      sidebarState: sidebarStateModule,
       toggleButton: toggleButtonModule,
     };
 
@@ -695,6 +700,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       '$app/navigation': writeBridgeModule('navigation.mjs', 'navigation'),
       '#lib/stores/toast.svelte.ts': writeBridgeModule('toast.mjs', 'toast'),
       '#lib/feeds.ts': writeBridgeModule('feeds.mjs', 'feeds'),
+      '#lib/category.ts': writeBridgeModule('category.mjs', 'category'),
       '#lib/client/article-card.ts': writeBridgeModule(
         'article-card.mjs',
         'articleCard',
@@ -739,6 +745,10 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       '#lib/utils/keyboard-shortcuts.ts': writeBridgeModule(
         'keyboard-shortcuts.mjs',
         'keyboardShortcuts',
+      ),
+      '#lib/utils/sidebar-state.ts': writeBridgeModule(
+        'sidebar-state.mjs',
+        'sidebarState',
       ),
       '#lib/utils/toggle-button.ts': writeBridgeModule(
         'toggle-button.mjs',
