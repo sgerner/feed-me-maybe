@@ -21,6 +21,13 @@ export function queryKeysetNeighbors(
   const idExpr = options.idExpr ?? 'a.id';
   const whereParams = options.whereParams ?? [];
   const ascending = Boolean(options.ascending);
+  // Prevent SQLite from picking `idx_articles_search_counts` (`WHERE read = 0`),
+  // an unordered covering count index that forces a temp B-tree sort instead of
+  // walking the chronological/saved/recovery order index for `LIMIT 1` seeks.
+  const seekWhereClause = options.whereClause.replace(
+    /\b((?:a\.)?read)\s*=\s*0\b/g,
+    '+$1 = 0',
+  );
 
   const seekNeighbor = (seekHigher: boolean): string | null => {
     const boundOp = seekHigher ? '>=' : '<=';
@@ -31,7 +38,7 @@ export function queryKeysetNeighbors(
         `
         SELECT ${idExpr} AS id
         FROM ${options.fromClause}
-        WHERE ${options.whereClause}
+        WHERE ${seekWhereClause}
           AND ${options.sortExpr} ${boundOp} ?
           AND (${options.sortExpr}, ${idExpr}) ${tupleOp} (?, ?)
         ORDER BY ${options.sortExpr} ${order}, ${idExpr} ${order}
@@ -72,7 +79,7 @@ export function queryRankedFeedKeysetNeighbors(
     }) => boolean;
   },
 ): ArticleNeighbors {
-  const unreadClause = options.unreadOnly ? 'AND a.read = 0' : '';
+  const unreadClause = options.unreadOnly ? 'AND +a.read = 0' : '';
   const row = db
     .prepare(
       `

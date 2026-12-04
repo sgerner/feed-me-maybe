@@ -142,8 +142,8 @@ const RECENT_SETTLED_SAVE_WINDOW_MS = 15_000;
 const SETTLED_SAVE_RETENTION_MS = 60_000;
 
 export type ProtectedOnlineSaveQueryOptions = {
-  snapshotRevision?: number;
-  snapshotAt?: number;
+  snapshotRevision?: number | null;
+  snapshotAt?: number | null;
   incomingIds?: ReadonlySet<string>;
 };
 
@@ -156,6 +156,11 @@ export function getProtectedOnlineSaveKeys(
   const protectedKeys = new Set<string>();
   const currentTime = Date.now();
   const snapshotRevision = normalizeRevision(options.snapshotRevision);
+  const snapshotAt =
+    typeof options.snapshotAt === 'number' &&
+    Number.isFinite(options.snapshotAt)
+      ? options.snapshotAt
+      : undefined;
 
   for (const [key, entry] of inFlightByKey.entries()) {
     if (key.startsWith(prefix) && entry.count > 0) {
@@ -185,8 +190,8 @@ export function getProtectedOnlineSaveKeys(
     if (options.incomingIds?.has(articleId)) {
       continue;
     }
-    if (options.snapshotAt !== undefined) {
-      if (entry.settledAt >= options.snapshotAt) {
+    if (snapshotAt !== undefined) {
+      if (entry.settledAt >= snapshotAt) {
         protectedKeys.add(key);
       }
     } else if (currentTime - entry.settledAt <= RECENT_SETTLED_SAVE_WINDOW_MS) {

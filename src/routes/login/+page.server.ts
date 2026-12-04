@@ -3,6 +3,7 @@ import type { Actions, PageServerLoad } from './$types';
 import { verifyPassword } from '#lib/server/auth/password.ts';
 import {
   createSession,
+  destroySession,
   getSessionCookieName,
   getSessionCookieOptions,
   validateSession,
@@ -56,7 +57,11 @@ export const actions: Actions = {
       return fail(401, { error: 'Invalid password', field: 'password' });
     }
 
+    const previousSessionId = cookies?.get?.(getSessionCookieName());
     const session = createSession();
+    if (previousSessionId && previousSessionId !== session.id) {
+      destroySession(previousSessionId);
+    }
     resetLoginAttempts(getSafeClientAddress(getClientAddress));
     cookies.set(
       getSessionCookieName(),
@@ -66,7 +71,7 @@ export const actions: Actions = {
 
     const formReturnTo = data.get('returnTo');
     const returnTo = safeReturnTo(
-      typeof formReturnTo === 'string' && formReturnTo.length > 0
+      typeof formReturnTo === 'string' && formReturnTo.trim().length > 0
         ? formReturnTo
         : url.searchParams.get('returnTo'),
     );

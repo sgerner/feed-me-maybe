@@ -1,17 +1,29 @@
 <script lang="ts">
+  import { getContext, untrack } from 'svelte';
   import { page } from '$app/state';
+  import { SvelteSet } from 'svelte/reactivity';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    advanceServerStateWatermark,
     cacheArticles,
     cacheSavedArticles,
-    getCachedArticles,
-    getProtectedOnlineSaveIds,
+    getServerStateWatermark,
     hasInFlightOnlineSaves,
-    waitForInFlightOnlineSaves,
+    hasSyntheticOfflineFallback,
+    OFFLINE_ARTICLES_CHANGED_EVENT,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    reconcileArticlesWithOfflineState,
+    refreshOfflineArticleBodies,
+    shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
+    waitForInFlightOnlineSaves,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   let { data } = $props<{
     data: {
@@ -23,89 +35,166 @@
       nextCursor?: string | null;
       snapshotAt: number;
       snapshotRevision?: number;
+      serverStateAt?: number | null;
+      offlineFallback?: boolean;
     };
   }>();
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   let articles = $state<OfflineArticle[]>([]);
   let snapshotCountDelta = $state(0);
-  let mergedProtectedCount = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
   let savedSnapshotRevision = $state<number | undefined>(undefined);
+  let liveServerSnapshot = $state<OfflineArticle[]>([]);
+  let activePage = $state(1);
+  let activeTotalPages = $state(1);
+  let activeInitialHasMore = $state(false);
+  let activeNextCursor = $state<string | null | undefined>(undefined);
+  let activeServerStateAt = $state<number | null | undefined>(undefined);
+  let privateDataCleared = $state(false);
+  let initialReconcileDone = $state(false);
+  const reconciledRemovedIds = new SvelteSet<string>();
+
+  const isFallbackPageData = $derived(hasSyntheticOfflineFallback(data));
+  const isFallbackData = $derived(hasSyntheticOfflineFallback(data, page.data));
+  const hasLiveSavedSnapshot = $derived(
+    savedSnapshotAt !== null && savedSnapshotAt > 0,
+  );
+
+  const localOnlySavedCount = $derived(
+    articles.filter((item) => item.local_only).length,
+  );
 
   const savedCount = $derived(
-    data.snapshotAt === 0
+    isFallbackPageData && !hasLiveSavedSnapshot
       ? articles.length
       : Math.max(
           0,
           (savedSnapshotAt === null
             ? (data.totalArticles ?? data.articles.length)
             : baseSavedCount) +
-            mergedProtectedCount +
-            snapshotCountDelta,
+            snapshotCountDelta +
+            localOnlySavedCount,
         ),
+  );
+
+  const effectiveSnapshotAt = $derived(
+    !isFallbackPageData && data.snapshotAt > 0
+      ? data.snapshotAt
+      : (savedSnapshotAt ?? 0),
+  );
+  const effectiveSnapshotRevision = $derived(
+    !isFallbackPageData && data.snapshotRevision !== undefined
+      ? data.snapshotRevision
+      : savedSnapshotRevision,
   );
 
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       saved: '1',
     };
-    if (data.snapshotAt > 0) {
-      params.snapshotAt = String(data.snapshotAt);
-      if (data.snapshotRevision !== undefined) {
-        params.snapshotRevision = String(data.snapshotRevision);
+    if (effectiveSnapshotAt > 0) {
+      params.snapshotAt = String(effectiveSnapshotAt);
+      if (effectiveSnapshotRevision !== undefined) {
+        params.snapshotRevision = String(effectiveSnapshotRevision);
       }
     }
     return params;
   });
 
   // Count refreshes can replace page data while reusing the loaded articles.
-  const loadedArticles = $derived(data.articles);
+  const loadedArticles = $derived<OfflineArticle[]>(data.articles);
   let lastLoadedArticles: OfflineArticle[] | null = null;
-
-  async function mergeProtectedBookmarks(
-    scope: string,
-    snapshotMeta: { snapshotRevision?: number; snapshotAt?: number },
-  ): Promise<void> {
-    const protectedIds = getProtectedOnlineSaveIds(scope, snapshotMeta);
-    if (protectedIds.size === 0) return;
-    const cachedSaved = await getCachedArticles(scope, { savedOnly: true });
-    const existingIds = new Set(articles.map((item) => item.id));
-    const missing = cachedSaved.filter(
-      (item) => protectedIds.has(item.id) && !existingIds.has(item.id),
-    );
-    if (missing.length > 0) {
-      mergedProtectedCount += missing.length;
-      articles = [...missing, ...articles];
-    }
-  }
 
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
+    if (!isFallbackPageData) {
+      privateDataCleared = false;
+      if (
+        data.snapshotAt !== savedSnapshotAt ||
+        data.snapshotRevision !== savedSnapshotRevision
+      ) {
+        savedSnapshotAt = data.snapshotAt;
+        savedSnapshotRevision = data.snapshotRevision;
+        snapshotCountDelta = 0;
+        reconciledRemovedIds.clear();
+        initialReconcileDone = false;
+      }
+      activePage = data.page;
+      activeTotalPages = data.totalPages;
+      activeInitialHasMore = data.initialHasMore;
+      activeNextCursor = data.nextCursor;
+      activeServerStateAt = data.serverStateAt;
+      liveServerSnapshot = loadedArticles;
+      baseSavedCount = data.totalArticles ?? loadedArticles.length;
+      const serverIds = new Set(
+        loadedArticles.map((item: OfflineArticle) => item.id),
+      );
+      const current = untrack(() => articles);
+      const existingLocal =
+        data.page === 1
+          ? current.filter((item) => item.local_only && !serverIds.has(item.id))
+          : [];
+      articles = [...loadedArticles, ...existingLocal];
+      return;
+    }
     if (
-      data.snapshotAt !== savedSnapshotAt ||
-      data.snapshotRevision !== savedSnapshotRevision
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: hasLiveSavedSnapshot,
+        recoveredCount: articles.length,
+      })
     ) {
-      savedSnapshotAt = data.snapshotAt;
-      savedSnapshotRevision = data.snapshotRevision;
+      return;
+    }
+    savedSnapshotAt = null;
+    savedSnapshotRevision = undefined;
+    liveServerSnapshot = [];
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    activeServerStateAt = undefined;
+    snapshotCountDelta = 0;
+    reconciledRemovedIds.clear();
+    initialReconcileDone = false;
+    baseSavedCount = 0;
+    articles = [];
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePrivateDataCleared = () => {
+      privateDataCleared = true;
+      savedSnapshotAt = null;
+      savedSnapshotRevision = undefined;
+      liveServerSnapshot = [];
+      activePage = 1;
+      activeTotalPages = 1;
+      activeInitialHasMore = false;
+      activeNextCursor = null;
+      activeServerStateAt = undefined;
       snapshotCountDelta = 0;
-    }
-    mergedProtectedCount = 0;
-    baseSavedCount = data.totalArticles ?? loadedArticles.length;
-    articles = loadedArticles;
-    if (
-      data.snapshotAt > 0 &&
-      (data.page ?? 1) === 1 &&
-      page.data.sessionId &&
-      page.data.sessionId !== 'offline' &&
-      navigator.onLine !== false
-    ) {
-      const scope = String(page.data.userId || 'admin');
-      void mergeProtectedBookmarks(scope, {
-        snapshotRevision: data.snapshotRevision,
-        snapshotAt: data.snapshotAt,
-      }).catch(() => undefined);
-    }
+      reconciledRemovedIds.clear();
+      initialReconcileDone = false;
+      baseSavedCount = 0;
+      lastLoadedArticles = null;
+      articles = [];
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
   });
 
   function applySnapshotCountDelta(delta: number): void {
@@ -114,83 +203,184 @@
 
   $effect(() => {
     if (
+      typeof window === 'undefined' ||
+      privateDataCleared ||
       !page.data.sessionId ||
-      page.data.sessionId === 'offline' ||
+      isFallbackData ||
       navigator.onLine === false ||
-      data.snapshotAt === 0
+      !hasLiveSavedSnapshot ||
+      !initialReconcileDone
     ) {
       return;
     }
-    const scope = String(page.data.userId || 'admin');
-    const snapshotArticles = data.articles;
-    const snapshotAt = data.snapshotAt;
-    const snapshotRevision = data.snapshotRevision;
-    const snapshotMeta = { snapshotRevision, snapshotAt };
-    const onFirstPage = (data.page ?? 1) === 1;
     const isFullSinglePage =
-      onFirstPage && !data.initialHasMore && data.totalPages <= 1;
-    let disposed = false;
+      activePage === 1 && !activeInitialHasMore && activeTotalPages <= 1;
+    if (isFullSinglePage) return;
 
-    if (isFullSinglePage) {
-      if (hasInFlightOnlineSaves(scope)) {
-        void (async () => {
-          await mergeProtectedBookmarks(scope, snapshotMeta);
-          await waitForInFlightOnlineSaves(scope);
-          if (disposed) return;
-          await mergeProtectedBookmarks(scope, snapshotMeta);
-          if (disposed) return;
-          await cacheSavedArticles(scope, snapshotArticles, snapshotMeta);
-        })().catch(() => undefined);
-        return () => {
-          disposed = true;
-        };
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
+    const batch = articles
+      .filter((item) => !item.local_only)
+      .slice(0, DEFAULT_OFFLINE_LIMITS.savedArticles);
+    if (batch.length > 0) {
+      void cacheArticles(scope, batch).catch(() => undefined);
+    }
+  });
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      privateDataCleared ||
+      !page.data.sessionId ||
+      isFallbackData ||
+      !hasLiveSavedSnapshot ||
+      savedSnapshotAt === null
+    ) {
+      return;
+    }
+    const scope =
+      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
+    const serverArticles = liveServerSnapshot;
+    const snapshotAt = savedSnapshotAt;
+    const snapshotRevision = savedSnapshotRevision;
+    const serverStateAt = activeServerStateAt;
+    const currentPage = activePage;
+    const currentTotalPages = activeTotalPages;
+    const currentHasMore = activeInitialHasMore;
+    const currentTotalArticles = baseSavedCount;
+    const isFullSinglePage =
+      currentPage === 1 && !currentHasMore && currentTotalPages <= 1;
+    let cancelled = false;
+
+    async function reconcileSavedView() {
+      const current = untrack(() => articles);
+      const currentNonLocal =
+        current.length > 0
+          ? current.filter((item) => !item.local_only)
+          : serverArticles;
+      const currentNonLocalIds = new Set(
+        currentNonLocal.map((item) => item.id),
+      );
+      const candidateServerArticles = [...currentNonLocal];
+      for (const serverItem of serverArticles) {
+        if (
+          reconciledRemovedIds.has(serverItem.id) &&
+          !currentNonLocalIds.has(serverItem.id)
+        ) {
+          candidateServerArticles.push(serverItem);
+        }
       }
 
-      void (async () => {
-        await cacheSavedArticles(scope, snapshotArticles, snapshotMeta);
-        if (disposed) return;
-        await mergeProtectedBookmarks(scope, snapshotMeta);
-      })().catch(() => undefined);
+      const reconciled = await reconcileArticlesWithOfflineState(
+        scope,
+        candidateServerArticles,
+        {
+          savedOnly: true,
+          includeRetainedSaved: currentPage === 1,
+          isFullSavedSnapshot: isFullSinglePage,
+          snapshotAt,
+          snapshotRevision,
+        },
+      );
+      if (cancelled || privateDataCleared) return;
 
-      return () => {
-        disposed = true;
-      };
+      const keptNonLocalIds = new Set(
+        reconciled.filter((item) => !item.local_only).map((item) => item.id),
+      );
+      let deltaAdjustment = 0;
+      for (const candidate of candidateServerArticles) {
+        if (!keptNonLocalIds.has(candidate.id)) {
+          if (!reconciledRemovedIds.has(candidate.id)) {
+            reconciledRemovedIds.add(candidate.id);
+            deltaAdjustment -= 1;
+          }
+        } else if (reconciledRemovedIds.has(candidate.id)) {
+          reconciledRemovedIds.delete(candidate.id);
+          deltaAdjustment += 1;
+        }
+      }
+      if (deltaAdjustment !== 0) {
+        snapshotCountDelta += deltaAdjustment;
+      }
+
+      const unchanged =
+        reconciled.length === current.length &&
+        reconciled.every(
+          (item, index) =>
+            current[index]?.id === item.id &&
+            Boolean(current[index]?.local_only) === Boolean(item.local_only) &&
+            Boolean(current[index]?.read) === Boolean(item.read) &&
+            Boolean(current[index]?.saved) === Boolean(item.saved) &&
+            Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
+            Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
+            Boolean(current[index]?.thumbs_down) === Boolean(item.thumbs_down),
+        );
+      if (!unchanged) {
+        articles = reconciled;
+      }
     }
 
-    const batch = (articles.length > 0 ? articles : snapshotArticles).slice(
-      0,
-      DEFAULT_OFFLINE_LIMITS.savedArticles,
+    const onOfflineArticlesChanged = () => {
+      void reconcileSavedView().catch(() => {
+        // Ignore IndexedDB errors when offline storage is unavailable.
+      });
+    };
+
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      onOfflineArticlesChanged,
     );
-    if (hasInFlightOnlineSaves(scope)) {
-      void (async () => {
-        if (onFirstPage) {
-          await mergeProtectedBookmarks(scope, snapshotMeta);
-        }
-        await waitForInFlightOnlineSaves(scope);
-        if (disposed) return;
-        if (onFirstPage) {
-          await mergeProtectedBookmarks(scope, snapshotMeta);
-        }
-        if (disposed) return;
-        if (batch.length > 0) {
-          await cacheArticles(scope, batch);
-        }
-      })().catch(() => undefined);
-      return () => {
-        disposed = true;
-      };
-    }
 
     void (async () => {
-      if (batch.length > 0) {
-        await cacheArticles(scope, batch);
+      try {
+        if (navigator.onLine !== false) {
+          if (currentPage === 1) {
+            if (hasInFlightOnlineSaves(scope)) {
+              await reconcileSavedView();
+              await waitForInFlightOnlineSaves(scope);
+              if (cancelled || privateDataCleared) return;
+            }
+            await cacheSavedArticles(scope, serverArticles, {
+              snapshotAt,
+              snapshotRevision,
+              serverStateAt,
+              offlineFallback: isFallbackData,
+              page: currentPage,
+              totalPages: currentTotalPages,
+              totalArticles: currentTotalArticles,
+              hasMore: currentHasMore,
+            });
+          } else if (
+            typeof serverStateAt === 'number' &&
+            Number.isFinite(serverStateAt)
+          ) {
+            const prevWatermark = await getServerStateWatermark(scope);
+            if (
+              prevWatermark !== null &&
+              Math.floor(serverStateAt) < prevWatermark
+            ) {
+              await refreshOfflineArticleBodies(scope);
+            } else {
+              await advanceServerStateWatermark(scope, serverStateAt);
+            }
+          }
+        }
+        await reconcileSavedView();
+      } catch {
+        // Ignore IndexedDB errors when offline storage is unavailable.
+      } finally {
+        if (!cancelled) {
+          initialReconcileDone = true;
+        }
       }
-      if (disposed || !onFirstPage) return;
-      await mergeProtectedBookmarks(scope, snapshotMeta);
-    })().catch(() => undefined);
+    })();
 
     return () => {
-      disposed = true;
+      cancelled = true;
+      window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        onOfflineArticlesChanged,
+      );
     };
   });
 </script>
@@ -206,10 +396,16 @@
   />
   <ArticleList
     bind:articles
-    initialPage={data.page}
-    initialHasMore={data.initialHasMore}
-    initialNextCursor={data.nextCursor}
-    totalPages={data.totalPages}
+    initialPage={hasLiveSavedSnapshot ? activePage : data.page}
+    initialHasMore={hasLiveSavedSnapshot
+      ? activeInitialHasMore
+      : data.initialHasMore}
+    initialNextCursor={hasLiveSavedSnapshot
+      ? activeNextCursor
+      : data.nextCursor}
+    totalPages={hasLiveSavedSnapshot ? activeTotalPages : data.totalPages}
+    hasLiveSnapshot={hasLiveSavedSnapshot}
+    isOfflineFallback={isFallbackPageData && !hasLiveSavedSnapshot}
     showInfiniteScroll={true}
     onSnapshotCountDelta={applySnapshotCountDelta}
     {loadMoreSearchParams}

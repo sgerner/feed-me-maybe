@@ -1,7 +1,9 @@
+import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { normalizeOfflineScope } from './db';
 import {
   getOfflineSyncStatus,
   getSnapshotRefreshInFlight,
+  isOfflineQueueDrained,
   onOutboxDismissed,
   refreshCachedSnapshot,
   replayOfflineMutations,
@@ -19,14 +21,32 @@ export function installOfflineSync(
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
 
+  let disposed = false;
   const normalizedScope = normalizeOfflineScope(userScope);
+  const baseFetch: typeof fetch = options.fetchImpl ?? fetch;
+  const replayFetch: typeof fetch = (input, init) => {
+    const method = init?.method?.toUpperCase() ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      return baseFetch(input, init);
+    }
+    return fetchWithCsrf(input, { ...init, timeoutMs: null }, baseFetch);
+  };
   let replaying = false;
+  let queuedReplay:
+    | {
+        forceSnapshot: boolean;
+        resumeAuth: boolean;
+        prerequisite?: Promise<unknown>;
+      }
+    | undefined;
+  let pendingSnapshotForce = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let retryExpiredSession = true;
-  let sawBlockedReplay = false;
 
-  const refreshSnapshot = (force = false) => {
-    void refreshCachedSnapshot(normalizedScope, {
+  const refreshSnapshot = (force = false): Promise<boolean> => {
+    if (disposed || navigator.onLine === false) {
+      return Promise.resolve(false);
+    }
+    return refreshCachedSnapshot(normalizedScope, {
       force,
       fetchImpl: options.fetchImpl,
     });
@@ -40,6 +60,7 @@ export function installOfflineSync(
   const scheduleRetry = (result: OfflineReplayResult) => {
     clearRetryTimer();
     if (
+      disposed ||
       !result.nextAttemptAt ||
       navigator.onLine === false ||
       document.visibilityState === 'hidden'
@@ -47,53 +68,89 @@ export function installOfflineSync(
       return;
     }
     retryTimer = setTimeout(
-      replay,
+      () => replay({ resumeAuth: false }),
       Math.max(0, result.nextAttemptAt - Date.now()),
     );
   };
 
-  const replay = (forceSnapshot = false, wakePendingBackoff = false) => {
+  const replay = (
+    replayOptions: {
+      forceSnapshot?: boolean;
+      resumeAuth?: boolean;
+      prerequisite?: Promise<unknown>;
+    } = {},
+  ) => {
+    const {
+      forceSnapshot = false,
+      resumeAuth = false,
+      prerequisite,
+    } = replayOptions;
     if (
-      replaying ||
+      disposed ||
       navigator.onLine === false ||
       document.visibilityState === 'hidden'
     ) {
       return;
     }
+    if (replaying) {
+      const prevPrerequisite = queuedReplay?.prerequisite;
+      queuedReplay = {
+        forceSnapshot: Boolean(queuedReplay?.forceSnapshot || forceSnapshot),
+        resumeAuth: Boolean(queuedReplay?.resumeAuth || resumeAuth),
+        prerequisite:
+          prevPrerequisite && prerequisite
+            ? Promise.all([prevPrerequisite, prerequisite])
+            : (prerequisite ?? prevPrerequisite),
+      };
+      return;
+    }
     replaying = true;
+    pendingSnapshotForce = pendingSnapshotForce || forceSnapshot;
     clearRetryTimer();
     void (async () => {
       try {
+        await prerequisite;
         await getSnapshotRefreshInFlight(normalizedScope);
-        if (wakePendingBackoff) {
-          await resetPendingOfflineMutations(normalizedScope);
-        }
-        const shouldRetryUnauthorized = retryExpiredSession;
-        retryExpiredSession = false;
         const result = await replayOfflineMutations(normalizedScope, {
-          fetchImpl: options.fetchImpl,
-          retryUnauthorized: shouldRetryUnauthorized,
+          fetchImpl: replayFetch,
+          resumeUnauthorized: resumeAuth,
         });
-        sawBlockedReplay = result.blocked > 0;
+        if (disposed) return;
         options.onReplay?.(result);
         scheduleRetry(result);
         const statusAfterReplay =
-          result.blocked > 0
+          result.blocked > 0 && result.needsSignIn === undefined
             ? await getOfflineSyncStatus(normalizedScope)
             : null;
-        const hasNonAuthBlocked = Boolean(
-          statusAfterReplay &&
+        const hasNonAuthBlocked =
           result.blocked > 0 &&
-          !statusAfterReplay.needsSignIn,
-        );
-        refreshSnapshot(
-          forceSnapshot ||
+          !(result.needsSignIn ?? statusAfterReplay?.needsSignIn ?? false);
+        if (result.rollbackDetected && !result.needsSignIn) {
+          pendingSnapshotForce = false;
+          await refreshSnapshot(true);
+        } else if (isOfflineQueueDrained(result) || hasNonAuthBlocked) {
+          const forceRefresh =
+            pendingSnapshotForce ||
             result.synced > 0 ||
             result.conflicts > 0 ||
-            hasNonAuthBlocked,
-        );
+            hasNonAuthBlocked;
+          pendingSnapshotForce = false;
+          void refreshSnapshot(forceRefresh);
+        }
       } finally {
         replaying = false;
+        if (
+          !disposed &&
+          queuedReplay &&
+          navigator.onLine !== false &&
+          document.visibilityState !== 'hidden'
+        ) {
+          const nextReplay = queuedReplay;
+          queuedReplay = undefined;
+          replay(nextReplay);
+        } else if (disposed) {
+          queuedReplay = undefined;
+        }
       }
     })().catch(() => {
       replaying = false;
@@ -101,24 +158,32 @@ export function installOfflineSync(
   };
   const handleOnline = () => {
     clearRetryTimer();
-    if (sawBlockedReplay) {
-      retryExpiredSession = true;
-    }
-    replay(true, true);
+    const resetPromise = resetPendingOfflineMutations(normalizedScope).catch(
+      () => 0,
+    );
+    replay({
+      forceSnapshot: true,
+      resumeAuth: true,
+      prerequisite: resetPromise,
+    });
+  };
+  const handleReplayWake = () => {
+    replay({ resumeAuth: false });
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       clearRetryTimer();
       return;
     }
-    if (sawBlockedReplay) {
-      retryExpiredSession = true;
-    }
-    replay();
+    replay({ resumeAuth: true });
+  };
+  const handleFocus = () => {
+    if (document.visibilityState === 'hidden') return;
+    replay({ resumeAuth: true });
   };
   const unsubscribeDismissed = onOutboxDismissed((detail) => {
     if (!detail.refreshed && detail.scope === normalizedScope) {
-      refreshSnapshot(true);
+      void refreshSnapshot(true);
     }
   });
   const handleWorkerMessage = (event: MessageEvent<unknown>) => {
@@ -129,33 +194,50 @@ export function installOfflineSync(
     } | null;
     if (
       message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      message.scope === normalizedScope &&
+      (message.scope === normalizedScope ||
+        message.scope === userScope ||
+        (typeof message.scope === 'string' &&
+          normalizeOfflineScope(message.scope) === normalizedScope)) &&
       message.result
     ) {
       options.onReplay?.(message.result);
       scheduleRetry(message.result);
-      if (message.result.synced > 0 || message.result.conflicts > 0) {
-        refreshSnapshot(true);
+      if (
+        (isOfflineQueueDrained(message.result) &&
+          (message.result.synced > 0 || message.result.conflicts > 0)) ||
+        message.result.rollbackDetected
+      ) {
+        void refreshSnapshot(true);
       }
       return;
     }
     if (
       message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
       (!message.scope ||
+        message.scope === normalizedScope ||
+        message.scope === userScope ||
         normalizeOfflineScope(message.scope) === normalizedScope)
     ) {
-      replay();
+      replay({ resumeAuth: false });
     }
   };
 
   window.addEventListener('online', handleOnline);
+  window.addEventListener('focus', handleFocus);
+  window.addEventListener('feed-me-maybe:new-articles', handleReplayWake);
+  window.addEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
-  replay(true);
+  replay({ forceSnapshot: true, resumeAuth: true });
   void requestOfflineBackgroundSync(normalizedScope);
 
   return () => {
+    disposed = true;
+    queuedReplay = undefined;
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('focus', handleFocus);
+    window.removeEventListener('feed-me-maybe:new-articles', handleReplayWake);
+    window.removeEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
     unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();

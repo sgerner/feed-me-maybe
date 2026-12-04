@@ -58,6 +58,7 @@ export interface OfflineArticle {
   author?: string | null;
   summary?: string | null;
   content?: string | null;
+  body_origin?: string | null;
   image_url?: string | null;
   categories?: string | null;
   published_at?: number | null;
@@ -88,17 +89,18 @@ export interface OfflineArticle {
   combined_score?: number | null;
   offline_rank_score?: number | null;
   local_only?: boolean;
+  syncedServerStateAt?: number | null;
 }
 
 export interface GetCachedArticlesOptions {
   savedOnly?: boolean;
-  limit?: number;
-  category?: string | null;
-  feedCategoryById?: Readonly<Record<string, string | null | undefined>>;
-  feedId?: string | null;
   unreadOnly?: boolean;
   visibleOnly?: boolean;
+  feedId?: string | null;
+  category?: string | null;
+  feedCategoryById?: Readonly<Record<string, string | null | undefined>>;
   sort?: OfflineArticleSort;
+  limit?: number;
 }
 
 export interface CachedArticle extends OfflineArticle {
@@ -107,6 +109,34 @@ export interface CachedArticle extends OfflineArticle {
   key: string;
   cachedAt: number;
   updatedAt: number;
+  syncedServerStateAt?: number | null;
+}
+
+export interface CachedLayoutFeedItem {
+  id: string;
+  title: string;
+  icon_url: string | null;
+  category: string | null;
+  unread_count: number;
+}
+
+export interface CachedLayoutFeedSummary {
+  totalFeeds: number;
+  pausedFeeds: number;
+  feedCategories: string[];
+  feeds?: CachedLayoutFeedItem[];
+  globalSettings?: {
+    articleOpenMode: string;
+    hideOnOpen: boolean;
+  };
+}
+
+export interface ProtectedSavedState {
+  protectedIds: Set<string>;
+  unsavedIds: Set<string>;
+  protectedArticles: CachedArticle[];
+  protectedSavedArticles: CachedArticle[];
+  pendingUnsaveIds: string[];
 }
 
 export interface OfflineDigest {
@@ -150,6 +180,18 @@ export interface OfflineStorageLimits {
   digests?: number;
 }
 
+export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
+  snapshotAt?: number | null;
+  snapshotRevision?: number;
+  offlineFallback?: boolean;
+  serverStateAt?: number | null;
+  partial?: boolean;
+  page?: number;
+  totalPages?: number;
+  totalArticles?: number;
+  hasMore?: boolean;
+}
+
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
@@ -157,6 +199,10 @@ export interface OfflineLibrarySnapshot {
   recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
   serverRevision?: number;
+  snapshotAt?: number | null;
+  offlineFallback?: boolean;
+  sessionId?: string | null;
+  serverStateAt?: number | null;
 }
 
 export interface OfflineSyncStatus {
@@ -170,6 +216,8 @@ export interface OfflineSyncStatus {
 
 export interface OfflineReplayResult {
   state: OfflineSyncStatus['state'];
+  needsSignIn?: boolean;
+  rollbackDetected?: boolean;
   synced: number;
   retried: number;
   blocked: number;

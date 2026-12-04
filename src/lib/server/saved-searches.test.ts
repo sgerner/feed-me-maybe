@@ -25,6 +25,7 @@ import {
   updateSavedSearch,
 } from './saved-searches';
 import { load as loadLayout } from '../../routes/+layout.server';
+import { load as loadSearchPage } from '../../routes/search/+page.server';
 
 describe('saved searches service, counts, and migration', () => {
   let testDb: TestDbHandle;
@@ -424,5 +425,289 @@ describe('saved searches service, counts, and migration', () => {
       { id: 'legacy-filter', sort: 'relevance' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
+  });
+
+  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v19 without extra saved-search schema changes', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    const maxMigration = db
+      .prepare(
+        "SELECT version FROM schema_migrations WHERE name = 'articles_read_order_index'",
+      )
+      .get() as { version: number };
+    expect(maxMigration.version).toBe(19);
+
+    insertTestFeed(db, {
+      id: 'feed-noise',
+      url: 'https://noise.example.org/rss',
+      title: 'Noise Wire',
+      category: 'gossip',
+      enabled: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-old-quantum',
+      feedId: 'feed-science',
+      url: 'https://archive.example.com/old-quantum',
+      title: 'Quantum archive from last month',
+      author: 'Old Chronicler',
+      summary: 'Archival quantum summary.',
+      content: 'Archival quantum content.',
+      publishedAt: now - 14 * 86_400_000,
+      fetchedAt: now - 14 * 86_400_000,
+      read: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-noise-quantum',
+      feedId: 'feed-noise',
+      url: 'https://spam.noise.example.org/quantum',
+      title: 'Quantum hype',
+      author: 'Spam Bot',
+      summary: 'Quantum summary.',
+      content: 'Quantum content.',
+      publishedAt: now - 500,
+      fetchedAt: now - 500,
+      read: 0,
+      now,
+    });
+
+    const rollingSaved = createSavedSearch({
+      name: 'Recent Clean Quantum',
+      query:
+        'title:quantum -feed:"Noise Wire" -domain:archive.example.com date:P1W/',
+      pinned: true,
+    });
+    // Matches art-unread (unread), art-read (read), art-rejected (rejected, hidden=0) within last 7 days
+    expect(rollingSaved.query).toBe(
+      'title:quantum -feed:"Noise Wire" -domain:archive.example.com date:P1W/',
+    );
+    expect(rollingSaved.unreadCount).toBe(1);
+    expect(rollingSaved.totalCount).toBe(3);
+
+    // Move art-old-quantum into the rolling 7-day window without changing domain -> still excluded by -domain:
+    db.prepare('UPDATE articles SET published_at = ? WHERE id = ?').run(
+      now - 3_600_000,
+      'art-old-quantum',
+    );
+    expect(listPinnedSavedSearches()[0]?.unreadCount).toBe(1);
+
+    // Update URL to main science domain -> dynamically enters rolling saved search unread badge
+    db.prepare('UPDATE articles SET url = ? WHERE id = ?').run(
+      'https://example.com/fresh-quantum',
+      'art-old-quantum',
+    );
+    const refreshedPinned = listPinnedSavedSearches()[0];
+    expect(refreshedPinned?.unreadCount).toBe(2);
+    expect(refreshedPinned?.totalCount).toBe(0);
+    const refreshedFull = listSavedSearches()[0];
+    expect(refreshedFull?.unreadCount).toBe(2);
+    expect(refreshedFull?.totalCount).toBe(4);
+  });
+
+  it('batches saved-search counts in <= 2 statements using covering indexes, shares request locals, and enforces parser parity on pinned badges and legacy rows', async () => {
+    const db = getDb();
+    const now = Date.now();
+
+    createSavedSearch({
+      name: 'Unread Science',
+      query: 'category:science is:read is:unread',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Read Science',
+      query: 'quantum is:unread is:read',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Saved Override',
+      query: 'quantum is:unread,saved',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Negated Clickbait',
+      query: '-hype',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Another Negated Clickbait',
+      query: '-hype category:science',
+      pinned: false,
+    });
+
+    // Reject unsupported is: tokens on create
+    for (const invalid of [
+      'quantum is:starred',
+      'quantum is:unread,starred',
+      'quantum -is:saved',
+    ]) {
+      expect(() =>
+        createSavedSearch({
+          name: 'Invalid State',
+          query: invalid,
+          pinned: true,
+        }),
+      ).toThrow(SavedSearchError);
+    }
+
+    let preparedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      preparedSql.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      const allSaved = listSavedSearches();
+      expect(preparedSql.length).toBeLessThanOrEqual(2);
+      expect(allSaved).toHaveLength(5);
+      expect(preparedSql.some((sql) => sql.includes('FROM articles a'))).toBe(
+        true,
+      );
+
+      preparedSql = [];
+      const readOnlyPinned = allSaved.find((s) => s.name === 'Read Science')!;
+      const pinnedWithReadOnly = listPinnedSavedSearches();
+      expect(preparedSql.length).toBeLessThanOrEqual(2);
+
+      // `quantum is:unread is:read` has effective state `read`: totalCount=1, unreadCount=0
+      expect(
+        pinnedWithReadOnly.find((s) => s.id === readOnlyPinned.id),
+      ).toMatchObject({
+        unreadCount: 0,
+        totalCount: 1,
+      });
+      // `category:science is:read is:unread` has effective state `unread`: unreadCount=1
+      expect(
+        pinnedWithReadOnly.find((s) => s.name === 'Unread Science')
+          ?.unreadCount,
+      ).toBe(1);
+      // `quantum is:unread,saved` has effective state `saved`: unreadCount=3 (active + hidden + paused)
+      expect(
+        pinnedWithReadOnly.find((s) => s.name === 'Saved Override')
+          ?.unreadCount,
+      ).toBe(3);
+
+      prepareSpy.mockRestore();
+      updateSavedSearch(readOnlyPinned.id, { pinned: false });
+
+      preparedSql = [];
+      const unreadSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        preparedSql.push(sql);
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+      try {
+        const pinnedUnreadOnly = listPinnedSavedSearches();
+        expect(preparedSql.length).toBeLessThanOrEqual(2);
+        expect(pinnedUnreadOnly).toHaveLength(3);
+
+        const selectPinnedSql = preparedSql[0]!;
+        const pinnedPlan = origPrepare(`EXPLAIN QUERY PLAN ${selectPinnedSql}`)
+          .all()
+          .map((r) => String((r as { detail: string }).detail))
+          .join('\n');
+        expect(pinnedPlan).toContain('idx_saved_searches_pinned_order');
+
+        unreadSpy.mockRestore();
+        const secondNeg = allSaved.find(
+          (s) => s.name === 'Another Negated Clickbait',
+        )!;
+        updateSavedSearch(secondNeg.id, { pinned: true });
+
+        const capturedPlans: Array<{ sql: string; params: unknown[] }> = [];
+        const paramSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          const origGet = stmt.get.bind(stmt);
+          stmt.get = ((...params: unknown[]) => {
+            if (sql.includes('FROM articles a')) {
+              capturedPlans.push({ sql, params });
+            }
+            return origGet(...params);
+          }) as typeof stmt.get;
+          return stmt;
+        }) as typeof db.prepare);
+        try {
+          listPinnedSavedSearches();
+          expect(capturedPlans).toHaveLength(1);
+          const { sql, params } = capturedPlans[0]!;
+          const batchPlan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all(...params)
+            .map((r) => String((r as { detail: string }).detail))
+            .join('\n');
+          expect(batchPlan).toContain(
+            'COVERING INDEX idx_articles_search_counts',
+          );
+          expect(batchPlan.match(/MATERIALIZE fts_neg_/g)?.length ?? 0).toBe(1);
+        } finally {
+          paramSpy.mockRestore();
+        }
+      } finally {
+        unreadSpy.mockRestore();
+      }
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // Verify per-request locals sharing between +layout.server.ts and /search/+page.server.ts
+    let layoutAndPageQueries = 0;
+    const countSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        sql.includes('FROM saved_searches') ||
+        sql.includes('FROM articles a')
+      ) {
+        layoutAndPageQueries++;
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const sharedLocals: Record<string, unknown> = {
+        sessionId: 'sess-shared',
+      };
+      const depends = vi.fn();
+      const pageData = (await loadSearchPage({
+        locals: sharedLocals,
+        depends,
+      } as never)) as { savedSearches: unknown[] };
+      const layoutData = (await loadLayout({
+        locals: sharedLocals,
+        depends,
+      } as never)) as { pinnedSearches: unknown[] };
+      expect(pageData.savedSearches.length).toBeGreaterThan(0);
+      expect(layoutData.pinnedSearches.length).toBeGreaterThan(0);
+      expect(layoutAndPageQueries).toBe(2);
+    } finally {
+      countSpy.mockRestore();
+    }
+
+    // Legacy invalid saved-search row allows metadata-only updates without throwing while blocking invalid query edits
+    db.prepare(
+      `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+       VALUES (?, ?, ?, '', 'relevance', 1, ?, ?)`,
+    ).run('legacy-invalid-op', 'Old Broken', 'quantum is:starred', now, now);
+
+    const renamedLegacy = updateSavedSearch('legacy-invalid-op', {
+      name: 'Old Broken Unpinned',
+      pinned: false,
+    });
+    expect(renamedLegacy).toMatchObject({
+      id: 'legacy-invalid-op',
+      name: 'Old Broken Unpinned',
+      pinned: false,
+      sort: 'recent',
+      totalCount: 0,
+      unreadCount: 0,
+    });
+    expect(() =>
+      updateSavedSearch('legacy-invalid-op', { query: 'quantum is:starred' }),
+    ).toThrow(SavedSearchError);
   });
 });

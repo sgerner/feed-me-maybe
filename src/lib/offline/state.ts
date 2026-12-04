@@ -74,6 +74,7 @@ export function buildOfflineDataEnvelope(
             sessionId: 2,
             userId: 3,
             globalSettings: 4,
+            offlineFallback: 7,
           },
           [],
           'offline',
@@ -81,6 +82,7 @@ export function buildOfflineDataEnvelope(
           { articleOpenMode: 5, hideOnOpen: 6 },
           articleOpenMode,
           Boolean(hideOnOpen),
+          true,
         ],
         uses: { dependencies: ['app:reader-counts'] },
       }
@@ -105,6 +107,7 @@ export function buildOfflineDataEnvelope(
               initialHasMore: 6,
               snapshotAt: 5,
               snapshotRevision: 5,
+              offlineFallback: 7,
             },
             category,
             sort,
@@ -112,6 +115,7 @@ export function buildOfflineDataEnvelope(
             1,
             0,
             false,
+            true,
           ],
           uses: { url: 1 },
         };
@@ -119,6 +123,61 @@ export function buildOfflineDataEnvelope(
     type: 'data',
     nodes: [layoutNode, pageNode],
   };
+}
+
+export interface OfflineFallbackDataCandidate {
+  offlineFallback?: unknown;
+  sessionId?: unknown;
+  snapshotAt?: unknown;
+}
+
+export interface StaleOfflineFallbackOptions {
+  isFallback: boolean;
+  viewChanged?: boolean;
+  hasLiveSnapshot?: boolean;
+  recoveredCount?: number;
+}
+
+export function hasSyntheticOfflineFallback(
+  ...sources: Array<
+    OfflineFallbackDataCandidate | Record<string, unknown> | null | undefined
+  >
+): boolean {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const candidate = source as OfflineFallbackDataCandidate;
+    if (candidate.offlineFallback === true) return true;
+    if (candidate.sessionId === 'offline') return true;
+    if (candidate.snapshotAt === 0) return true;
+  }
+  return false;
+}
+
+export function shouldIgnoreStaleOfflineFallback(
+  options: StaleOfflineFallbackOptions,
+): boolean;
+export function shouldIgnoreStaleOfflineFallback(
+  isFallback: boolean,
+  hasLiveSnapshot?: boolean,
+): boolean;
+export function shouldIgnoreStaleOfflineFallback(
+  optionsOrFallback: StaleOfflineFallbackOptions | boolean,
+  hasLiveSnapshot?: boolean,
+): boolean {
+  if (typeof optionsOrFallback === 'boolean') {
+    return (
+      Boolean(optionsOrFallback) &&
+      Boolean(hasLiveSnapshot) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    );
+  }
+  if (!optionsOrFallback.isFallback || optionsOrFallback.viewChanged) {
+    return false;
+  }
+  return (
+    Boolean(optionsOrFallback.hasLiveSnapshot) ||
+    (optionsOrFallback.recoveredCount ?? 0) > 0
+  );
 }
 
 export function isValidOfflineHideReason(
@@ -208,24 +267,31 @@ export function matchesOfflineVisibility(
   return !isHidden && !isRejected;
 }
 
+export type OfflineMutationGroup =
+  'open' | 'read' | 'save' | 'hide' | 'thumbs_up';
+
+export function offlineMutationGroup(
+  type: OfflineMutationType,
+): OfflineMutationGroup {
+  if (type === 'open') return 'open';
+  if (type === 'read' || type === 'unread') return 'read';
+  if (type === 'save' || type === 'unsave') return 'save';
+  if (
+    type === 'hide' ||
+    type === 'unhide' ||
+    type === 'restore' ||
+    type === 'thumbs_down'
+  ) {
+    return 'hide';
+  }
+  return 'thumbs_up';
+}
+
 export function mutationDedupeKey(
   articleId: string,
   type: OfflineMutationType,
 ): string {
-  const group =
-    type === 'open'
-      ? 'open'
-      : type === 'read' || type === 'unread'
-        ? 'read'
-        : type === 'save' || type === 'unsave'
-          ? 'save'
-          : type === 'hide' ||
-              type === 'unhide' ||
-              type === 'restore' ||
-              type === 'thumbs_down'
-            ? 'hide'
-            : 'thumbs_up';
-  return `${articleId}:${group}`;
+  return `${articleId}:${offlineMutationGroup(type)}`;
 }
 
 export function supersedesMutationType(

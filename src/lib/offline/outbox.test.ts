@@ -88,6 +88,7 @@ import {
   enqueueOfflineMutations,
   getOfflineMutations,
   getOfflineSyncStatus,
+  isOfflineQueueDrained,
   replayMutationBatch,
   replayOfflineMutations,
   requeueBlockedMutations,
@@ -1271,6 +1272,58 @@ describe('offline mutation outbox', () => {
     } finally {
       testDb.cleanup();
     }
+  });
+
+  it('coalesces conflicting cross-group reactions and clears superseded queued mutations', async () => {
+    const coalesced = coalesceMutations([
+      mutation(1, 'article-1', 'thumbs_up'),
+      mutation(2, 'article-1', 'thumbs_down'),
+      mutation(3, 'article-2', 'hide'),
+      mutation(4, 'article-2', 'boost'),
+    ]);
+    expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'article-1:thumbs_down',
+      'article-2:boost',
+    ]);
+
+    const staleSave = mutation(1, 'article-3', 'save');
+    const unrelatedRead = mutation(2, 'article-3', 'read');
+    const outboxStore = memory.stores.get('outbox')!;
+    outboxStore.set(staleSave.id, staleSave);
+    outboxStore.set(unrelatedRead.id, unrelatedRead);
+
+    await clearSupersededOfflineMutations('test-user', 'article-3', 'unsave');
+    expect(
+      [...outboxStore.values()].map((m) => (m as OfflineMutation).type),
+    ).toEqual(['read']);
+  });
+
+  it('halts strict FIFO replay when head item is backing off and reports retrying until queue drains', async () => {
+    const sent: string[] = [];
+    const batchResult = await replayMutationBatch(
+      [
+        mutation(1, 'first-backoff', 'save', { nextAttemptAt: 5_000 }),
+        mutation(2, 'second-ready', 'read', { nextAttemptAt: 0 }),
+      ],
+      async (item) => {
+        sent.push(item.articleId);
+        return { ok: true, status: 200 };
+      },
+      { now: 1_000 },
+    );
+    expect(sent).toEqual([]);
+    expect(batchResult.stopped).toBe(true);
+
+    const backingOff = mutation(1, 'article-backoff', 'save', {
+      nextAttemptAt: 5_000,
+    });
+    memory.stores.get('outbox')!.set(backingOff.id, backingOff);
+    const replayResult = await replayOfflineMutations('test-user', {
+      fetchImpl: vi.fn<typeof fetch>(),
+      now: 1_000,
+    });
+    expect(replayResult.state).toBe('retrying');
+    expect(isOfflineQueueDrained(replayResult)).toBe(false);
   });
 
   it('batches 200 offline restores across cached and uncached page-boundary IDs in 1 outbox write and 1 articles write', async () => {

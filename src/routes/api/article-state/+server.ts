@@ -4,6 +4,7 @@ import {
   applyArticleState,
   ARTICLE_STATE_ACTIONS,
   ArticleStateError,
+  getServerStateWatermark,
   type ArticleStateAction,
 } from '#lib/server/article-state.ts';
 
@@ -73,6 +74,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       throw new ArticleStateError('hideOnOpen must be a boolean', 400);
     }
     const hideOnOpen = body.hideOnOpen;
+    const previousServerStateAt = getServerStateWatermark();
     const result = applyArticleState({
       articleIds: articleIds(body),
       action,
@@ -81,20 +83,29 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       queuedAt,
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
     });
-    return Response.json(result);
+    const serverStateAt = getServerStateWatermark();
+    return Response.json({
+      ...result,
+      previousServerStateAt,
+      serverStateAt,
+    });
   } catch (error: unknown) {
     const message =
       error instanceof Error ? error.message : 'Invalid state change';
+    const status =
+      error instanceof ArticleStateError && error.status
+        ? error.status
+        : message === 'Article not found'
+          ? 404
+          : 400;
+    const serverStateAt =
+      status === 404 || status === 409 ? getServerStateWatermark() : undefined;
     return Response.json(
-      { error: message },
       {
-        status:
-          error instanceof ArticleStateError && error.status
-            ? error.status
-            : message === 'Article not found'
-              ? 404
-              : 400,
+        error: message,
+        ...(serverStateAt !== undefined ? { serverStateAt } : {}),
       },
+      { status },
     );
   }
 };

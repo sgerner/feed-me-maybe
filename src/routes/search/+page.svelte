@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
   import { beforeNavigate, goto, replaceState } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -74,6 +74,8 @@
     applyFeedStateMutationToSearches,
     FEED_STATE_SYNC_EVENT,
     type FeedStateSyncEventDetail,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   let { data: pageData }: Partial<PageProps> = $props();
@@ -170,8 +172,16 @@
     return value === 'recent' ? 'Newest' : 'Relevance';
   }
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
+  const SortLabelUnused = sortLabel;
+  void SortLabelUnused;
+
   function offlineScope(): string {
-    return String(pageStore.data?.userId || 'admin');
+    return (
+      shellFeedState?.getUserId() || String(pageStore.data?.userId || 'admin')
+    );
   }
 
   function canQueryUseRelevance(rawQuery: string): boolean {
@@ -184,6 +194,8 @@
     untrack(() => {
       const isOfflineShell = pageStore.data?.sessionId === 'offline';
       const pageItems = pageData?.savedSearches;
+      const cachedItems = shellFeedState?.getSavedSearches();
+      if (isOfflineShell && cachedItems?.length) return cachedItems;
       if (
         Array.isArray(pageItems) &&
         (!isOfflineShell || pageItems.length > 0)
@@ -194,7 +206,9 @@
         ((pageStore.data?.savedSearches ||
           pageData?.pinnedSearches ||
           pageStore.data?.pinnedSearches) as
-          Partial<SavedSearchItem>[] | undefined) || []
+          Partial<SavedSearchItem>[] | undefined) ||
+        shellFeedState?.getSavedSearches() ||
+        []
       );
     }).map(normalizeSavedSearchItem),
   );
@@ -265,14 +279,16 @@
   });
 
   const availableFeeds = $derived.by<FeedPickerOption[]>(() => {
-    const rawFeeds =
-      (pageStore.data.feeds as
-        | Array<{
-            id?: unknown;
-            title?: unknown;
-            category?: unknown;
-          }>
-        | undefined) || [];
+    const pageFeeds = pageStore.data.feeds as
+      | Array<{
+          id?: unknown;
+          title?: unknown;
+          category?: unknown;
+        }>
+      | undefined;
+    const rawFeeds = pageFeeds?.length
+      ? pageFeeds
+      : (shellFeedState?.getFeeds() ?? []);
     return rawFeeds
       .map((feed) => ({
         id: String(feed.id || '').trim(),
@@ -1368,7 +1384,7 @@
     sort = nextSort;
     showFilters = true;
     resetSearchScrollAndSnapshot();
-    void runSearch();
+    void runSearch(true, { allowIncompleteStrip: true });
   }
 
   function applyFilter(value: SearchStateFilter) {

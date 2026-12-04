@@ -292,7 +292,7 @@ describe('stream-aware reader server neighbors', () => {
       next: 'a-tech-1',
     });
 
-    // 5. `/search?q=sqlite&sort=recent` matches FTS results ordered by recent
+    // 5. `/search` matches both `sort=recent` and `sort=relevance` (text and filter-only)
     const searchLoad = (await load({
       params: { id: 'a-news-1' },
       locals: { sessionId: 'sess' },
@@ -307,6 +307,94 @@ describe('stream-aware reader server neighbors', () => {
     expect(searchLoad.neighbors).toEqual({
       previous: 'a-tech-2',
       next: 'a-tech-1',
+    });
+
+    const { searchArticles } = await import('#lib/server/search.ts');
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      95,
+      'a-tech-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      75,
+      'a-news-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      30,
+      'a-tech-2',
+    );
+    expect(
+      searchArticles({ query: 'sqlite', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+
+    const searchRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dsqlite%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(searchRelevanceLoad.returnPath).toBe(
+      '/search?q=sqlite&sort=relevance',
+    );
+    expect(searchRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
+    });
+
+    expect(
+      searchArticles({ query: 'is:saved', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+    const filterRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dis%253Asaved%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(filterRelevanceLoad.returnPath).toBe(
+      '/search?q=is%3Asaved&sort=relevance',
+    );
+    expect(filterRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
+    });
+
+    // `/history` orders read stories by `COALESCE(read_at, updated_at, fetched_at) DESC, id DESC`
+    db.prepare('UPDATE articles SET read = 1, read_at = ? WHERE id = ?').run(
+      now - 100,
+      'a-tech-1',
+    );
+    db.prepare('UPDATE articles SET read = 1, read_at = ? WHERE id = ?').run(
+      now - 200,
+      'a-news-1',
+    );
+    db.prepare('UPDATE articles SET read = 1, read_at = ? WHERE id = ?').run(
+      now - 300,
+      'a-tech-2',
+    );
+
+    const historyLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/a-news-1?from=%2Fhistory'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(historyLoad.returnPath).toBe('/history');
+    expect(historyLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
     });
 
     // 6. `/recovery` orders hidden/rejected items by `COALESCE(hidden_at, rejected_at, fetched_at) DESC`
@@ -478,6 +566,243 @@ describe('stream-aware reader server neighbors', () => {
     expect(cachedLoad.neighbors).toEqual({
       previous: null,
       next: 'dig-2',
+    });
+
+    aiSpy.mockRestore();
+  });
+
+  it('resolves exact custom-window neighbors for /digest?days=14 without leaking across windows or calling AI', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'window-feed',
+      title: 'Window Feed',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'dig-14-lead',
+      feedId,
+      title: 'Fourteen Day Top Story',
+      heuristicScore: 98,
+      publishedAt: now - 10 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 10 * 24 * 60 * 60 * 1000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'dig-shared',
+      feedId,
+      title: 'Shared Recent Story',
+      heuristicScore: 85,
+      publishedAt: now - 2 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 2 * 24 * 60 * 60 * 1000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'dig-14-tail',
+      feedId,
+      title: 'Fourteen Day Tail Story',
+      heuristicScore: 70,
+      publishedAt: now - 12 * 24 * 60 * 60 * 1000,
+      fetchedAt: now - 12 * 24 * 60 * 60 * 1000,
+      now,
+    });
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+    await getWeeklyDigestArticles({ now, windowDays: 14 });
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now);
+    aiSpy.mockClear();
+
+    // 1. Default `/digest` (7-day) must NOT leak neighbors from `weekly_digest_cache:14` when 7-day cache is absent
+    const uncachedSevenDay = (await load({
+      params: { id: 'dig-shared' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/dig-shared?mode=app&from=%2Fdigest',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(uncachedSevenDay.returnPath).toBe('/digest');
+    expect(uncachedSevenDay.neighbors).toEqual({ previous: null, next: null });
+
+    // 2. `/digest?days=14` resolves exact 14-day neighbors and preserves returnPath `/digest?days=14`
+    const fourteenDayLoad = (await load({
+      params: { id: 'dig-shared' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/dig-shared?mode=app&from=%2Fdigest%3Fdays%3D14',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(fourteenDayLoad.returnPath).toBe('/digest?days=14');
+    expect(fourteenDayLoad.neighbors).toEqual({
+      previous: 'dig-14-lead',
+      next: 'dig-14-tail',
+    });
+
+    // 3. Invalid `/digest?days=99` or `/digest?days=abc` resolves null neighbors without calling AI
+    for (const invalidDays of ['99', 'abc']) {
+      const invalidLoad = (await load({
+        params: { id: 'dig-shared' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/dig-shared?mode=app&from=${encodeURIComponent(`/digest?days=${invalidDays}`)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(invalidLoad.neighbors).toEqual({ previous: null, next: null });
+    }
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    aiSpy.mockRestore();
+  });
+
+  it('resolves scoped and historical /digest neighbors without invoking AI', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+
+    const newsFeed = insertTestFeed(db, {
+      id: 'nbr-news-feed',
+      title: 'News Feed',
+      category: 'News',
+      now,
+    });
+    const workFeed = insertTestFeed(db, {
+      id: 'nbr-work-feed',
+      title: 'Work Feed',
+      category: 'Work',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'nbr-news-1',
+      feedId: newsFeed,
+      title: 'Breaking News One',
+      heuristicScore: 95,
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'nbr-work-1',
+      feedId: workFeed,
+      title: 'Work Update One',
+      heuristicScore: 80,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'nbr-work-2',
+      feedId: workFeed,
+      title: 'Work Update Two',
+      heuristicScore: 60,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      now,
+    });
+
+    const workDigest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      category: 'Work',
+    });
+
+    insertTestArticle(db, {
+      id: 'nbr-work-3',
+      feedId: workFeed,
+      title: 'Work Update Three',
+      heuristicScore: 90,
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      now: now + 5_000,
+    });
+    await getWeeklyDigestArticles({
+      now: now + 5_000,
+      windowDays: 7,
+      category: 'Work',
+      forceRefresh: true,
+    });
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now + 6_000);
+    aiSpy.mockClear();
+
+    const scopedLoad = (await load({
+      params: { id: 'nbr-work-3' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/nbr-work-3?mode=app&from=${encodeURIComponent('/digest?category=Work')}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(scopedLoad.returnPath).toBe('/digest?category=Work');
+    expect(scopedLoad.neighbors).toEqual({
+      previous: null,
+      next: 'nbr-work-1',
+    });
+
+    const historicalFrom = `/digest?category=Work&signature=${workDigest.signature}`;
+    const historicalLoad = (await load({
+      params: { id: 'nbr-work-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/nbr-work-1?mode=app&from=${encodeURIComponent(historicalFrom)}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(historicalLoad.returnPath).toBe(historicalFrom);
+    expect(historicalLoad.neighbors).toEqual({
+      previous: null,
+      next: 'nbr-work-2',
+    });
+
+    const unknownHistorical = `/digest?category=Work&signature=expired-signature`;
+    const missingSnapshotLoad = (await load({
+      params: { id: 'nbr-work-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/nbr-work-1?mode=app&from=${encodeURIComponent(unknownHistorical)}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(missingSnapshotLoad.neighbors).toEqual({
+      previous: null,
+      next: null,
     });
 
     aiSpy.mockRestore();

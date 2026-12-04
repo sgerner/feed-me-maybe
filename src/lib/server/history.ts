@@ -44,7 +44,6 @@ const SAFE_UI_META_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 const SAFE_PRIOR_UI_META_SQL =
   "CASE WHEN json_valid(prior_ui.metadata) THEN prior_ui.metadata ELSE '{}' END";
-
 export function readOrderExpression(alias = 'a'): string {
   return `COALESCE(${alias}.read_at, ${alias}.updated_at, ${alias}.fetched_at)`;
 }

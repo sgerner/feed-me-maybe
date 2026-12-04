@@ -108,11 +108,7 @@ function encodeCursor(cursor: SearchCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
 }
 
-function decodeCursor(
-  value: string,
-  sort: SearchSort,
-  requireSnapshotAt: boolean,
-): SearchCursor {
+function decodeCursor(value: string, sort: SearchSort): SearchCursor {
   try {
     const cursor = JSON.parse(
       Buffer.from(value, 'base64url').toString('utf8'),
@@ -122,8 +118,9 @@ function decodeCursor(
       typeof cursor.id !== 'string' ||
       !cursor.id ||
       !Number.isFinite(cursor.timestamp) ||
-      (sort === 'relevance' && !Number.isFinite(cursor.rank)) ||
-      (requireSnapshotAt && !Number.isFinite(cursor.snapshotAt)) ||
+      (sort === 'relevance' &&
+        (!Number.isFinite(cursor.rank) ||
+          !Number.isFinite(cursor.snapshotAt))) ||
       (cursor.snapshotAt !== undefined && !Number.isFinite(cursor.snapshotAt))
     ) {
       throw new Error('invalid');
@@ -845,9 +842,8 @@ export function searchArticles(
   const sort = resolveSearchSort(parsed, options.sort);
   const limit = limitValue(options.limit);
   const expression = sortDateExpression(parsed);
-  const requireSnapshotAt = sort === 'relevance' && !parts.hasPositiveFts;
   const decodedCursor = options.cursor
-    ? decodeCursor(options.cursor, sort, requireSnapshotAt)
+    ? decodeCursor(options.cursor, sort)
     : null;
   const snapshotAt = decodedCursor?.snapshotAt ?? Date.now();
 

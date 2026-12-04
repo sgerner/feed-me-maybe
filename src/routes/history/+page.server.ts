@@ -10,9 +10,11 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
     1,
     parseInt(url.searchParams.get('page') || '1', 10) || 1,
   );
+  const snapshotAt = Date.now();
   const result = listHistoryArticles({
     page,
     limit: 25,
+    snapshotAt,
   });
 
   return {

@@ -21,10 +21,17 @@ const csrfMocks = vi.hoisted(() => ({
 const offlineMocks = vi.hoisted(() => ({
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => ({})),
   getCachedArticles: vi.fn(async () => []),
+  getCachedHistoryArticles: vi.fn(async () => []),
   getCachedOfflineGlobalSettings: vi.fn(() => undefined),
+  hasSyntheticOfflineFallback: vi.fn(() => false),
   matchesOfflineVisibility: vi.fn(() => true),
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
+  reconcileArticlesWithOfflineState: vi.fn(
+    async (_scope: string, items: unknown[]) => items,
+  ),
 }));
 
 const pageState = vi.hoisted(() => ({

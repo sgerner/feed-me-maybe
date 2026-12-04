@@ -8,7 +8,12 @@ import {
   type RecoveryKind,
   type RecoveryReasonFilter,
 } from '#lib/server/article-state.ts';
-import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
+import {
+  CALM_BRIEFING_MAX_DAYS,
+  CALM_BRIEFING_MIN_DAYS,
+  getCachedDigestNeighbors,
+  WEEKLY_DIGEST_WINDOW_DAYS,
+} from '#lib/server/digest.ts';
 import {
   buildAutoHiddenFeedQuery,
   HIDDEN_FEED_CONTENT_LIMIT,
@@ -1314,24 +1319,71 @@ export function resolveStreamNeighbors(
   }
 
   if (pathname === '/digest') {
-    const rawDays =
-      fromUrl.searchParams.get('days') ||
-      fromUrl.searchParams.get('windowDays');
-    const parsedDays =
-      rawDays !== null && rawDays !== '' && /^\d+$/.test(rawDays)
-        ? Number(rawDays)
-        : null;
+    const category = fromUrl.searchParams.get('category')?.trim() || null;
+    const feedId =
+      (
+        fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
+      )?.trim() || null;
+    const signature = fromUrl.searchParams.get('signature')?.trim() || null;
+    const query =
+      fromUrl.searchParams.get('q') || fromUrl.searchParams.get('query') || '';
+    const clusterId = fromUrl.searchParams.get('cluster') || '';
     const rawAll = fromUrl.searchParams.get('all')?.trim().toLowerCase();
+    const showAll = rawAll === '1' || rawAll === 'true';
+    const rawDays =
+      fromUrl.searchParams.get('days') ??
+      fromUrl.searchParams.get('windowDays');
+    if (rawDays !== null && rawDays !== '') {
+      const trimmed = rawDays.trim();
+      const parsedDays = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < CALM_BRIEFING_MIN_DAYS ||
+        parsedDays > CALM_BRIEFING_MAX_DAYS
+      ) {
+        if (!signature) {
+          return {
+            returnPath: validFrom,
+            neighbors: { previous: null, next: null },
+          };
+        }
+        return {
+          returnPath: validFrom,
+          neighbors: getCachedDigestNeighbors(article.id, {
+            windowDays: null,
+            category,
+            feedId,
+            signature,
+            query,
+            clusterId,
+            showAll,
+          }),
+        };
+      }
+      return {
+        returnPath: validFrom,
+        neighbors: getCachedDigestNeighbors(article.id, {
+          windowDays: parsedDays,
+          category,
+          feedId,
+          signature,
+          query,
+          clusterId,
+          showAll,
+        }),
+      };
+    }
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(article.id, parsedDays, {
-        query:
-          fromUrl.searchParams.get('q') ||
-          fromUrl.searchParams.get('query') ||
-          '',
-        clusterId: fromUrl.searchParams.get('cluster') || '',
-        feedId: fromUrl.searchParams.get('feedId') || '',
-        showAll: rawAll === '1' || rawAll === 'true',
+      neighbors: getCachedDigestNeighbors(article.id, {
+        windowDays:
+          signature || category || feedId ? null : WEEKLY_DIGEST_WINDOW_DAYS,
+        category,
+        feedId,
+        signature,
+        query,
+        clusterId,
+        showAll,
       }),
     };
   }

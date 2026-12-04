@@ -356,7 +356,7 @@ export function recordInteraction(
             getArticleHideReason(articleId, db) === 'hide_on_open';
           if (clearingOpenHide) {
             db.prepare(
-              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
             ).run(now, articleId);
             db.prepare(
               `UPDATE user_interactions

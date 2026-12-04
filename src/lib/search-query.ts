@@ -2559,10 +2559,31 @@ function findSearchRawTextCloseEnd(
   return -1;
 }
 
+function unwrapSearchCdataLinear(value: string): string {
+  let cdataStart = value.indexOf('<![CDATA[');
+  if (cdataStart === -1) return value;
+
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cdataStart !== -1) {
+    if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
+    const contentStart = cdataStart + 9;
+    const cdataEnd = value.indexOf(']]>', contentStart);
+    if (cdataEnd === -1) {
+      parts.push(value.slice(contentStart));
+      cursor = value.length;
+      break;
+    }
+    parts.push(value.slice(contentStart, cdataEnd));
+    cursor = cdataEnd + 3;
+    cdataStart = value.indexOf('<![CDATA[', cursor);
+  }
+  if (cursor < value.length) parts.push(value.slice(cursor));
+  return parts.join('');
+}
+
 function stripRawSearchHtmlMarkup(rawValue: string): string {
-  const source = rawValue.includes('<![CDATA[')
-    ? rawValue.replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1')
-    : rawValue;
+  const source = unwrapSearchCdataLinear(rawValue);
   let firstLt = source.indexOf('<');
   if (firstLt === -1) return source;
 

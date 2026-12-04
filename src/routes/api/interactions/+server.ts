@@ -3,6 +3,7 @@ import {
   recordInteraction,
   type InteractionType,
 } from '#lib/server/interactions.ts';
+import * as articleState from '#lib/server/article-state.ts';
 import {
   applyArticleState,
   ArticleStateError,
@@ -12,6 +13,13 @@ import {
   OFFLINE_PROTOCOL_HEADER,
   OFFLINE_PROTOCOL_VERSION,
 } from '#lib/server/auth/csrf.ts';
+
+function readServerStateWatermark(): number | undefined {
+  return 'getServerStateWatermark' in articleState &&
+    typeof articleState.getServerStateWatermark === 'function'
+    ? articleState.getServerStateWatermark()
+    : undefined;
+}
 
 const MAX_VISIBLE_ARTICLE_IDS = 30;
 const MAX_ARTICLE_ID_LENGTH = 200;
@@ -153,6 +161,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasOfflineProtocol && offlineKey
         ? `offline:${offlineKey}`
         : onlineIdempotencyKey;
+    const previousServerStateAt = readServerStateWatermark();
     try {
       const result = applyArticleState({
         articleIds: [articleId],
@@ -170,12 +179,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             : {}
           : {}),
       });
-      return Response.json({ success: true, ...result });
+      const serverStateAt = readServerStateWatermark();
+      return Response.json({
+        success: true,
+        ...result,
+        ...(previousServerStateAt !== undefined
+          ? { previousServerStateAt }
+          : {}),
+        ...(serverStateAt !== undefined ? { serverStateAt } : {}),
+      });
     } catch (caught) {
       const message =
         caught instanceof Error ? caught.message : 'State update failed';
+      const serverStateAt = readServerStateWatermark();
       return Response.json(
-        { error: message },
+        {
+          error: message,
+          ...(serverStateAt !== undefined ? { serverStateAt } : {}),
+        },
         { status: caught instanceof ArticleStateError ? caught.status : 400 },
       );
     }
