@@ -290,9 +290,9 @@ export function reconcileFeedFetchStatus(
   now = Date.now(),
   db = getDb(),
 ): number {
-  const uniqueIds = [
-    ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
-  ];
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
   if (uniqueIds.length === 0) return 0;
   const serializedIds = JSON.stringify(uniqueIds);
   return db
@@ -303,13 +303,11 @@ export function reconcileFeedFetchStatus(
               WHEN COALESCE(error_count, 0) > 0 THEN 'error'
               WHEN EXISTS (
                 SELECT 1 FROM feed_fetch_logs l
-                WHERE l.feed_id = feeds.id
-                  AND l.status = 'success'
+                WHERE l.feed_id = feeds.id AND l.status = 'success'
               ) THEN 'success'
               WHEN EXISTS (
                 SELECT 1 FROM feed_fetch_logs l
-                WHERE l.feed_id = feeds.id
-                  AND l.status = 'error'
+                WHERE l.feed_id = feeds.id AND l.status = 'error'
               ) THEN 'never'
               WHEN last_fetch_at IS NOT NULL THEN 'success'
               ELSE 'never'
@@ -332,9 +330,9 @@ export function cancelActiveFetchLogsForFeeds(
   now = Date.now(),
   db = getDb(),
 ): number {
-  const uniqueIds = [
-    ...new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
-  ];
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
   if (uniqueIds.length === 0) return 0;
   const serializedIds = JSON.stringify(uniqueIds);
   const canceled = db

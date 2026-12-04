@@ -264,8 +264,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
           )
           .all(...feedIds) as Array<{ id: string }>;
-        queuedCount = activeRows.length;
         if (activeRows.length === 0) {
+          queuedCount = 0;
           return 0;
         }
         const result = db
@@ -280,9 +280,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
+        let queued = 0;
         for (const row of activeRows) {
-          enqueueFeedFetch(row.id, { force: true, resetAttempts: true, now });
+          const job = enqueueFeedFetch(row.id, {
+            force: true,
+            resetAttempts: true,
+            now,
+          });
+          if (job.status === 'queued') queued += 1;
         }
+        queuedCount = queued;
         shouldWakePoller = activeRows.length > 0;
         return result.changes;
       }

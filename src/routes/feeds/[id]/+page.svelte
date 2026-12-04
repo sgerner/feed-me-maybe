@@ -62,8 +62,8 @@
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
-    last_fetch_status?: string | null;
     saved_count?: number;
+    last_fetch_status?: string | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;

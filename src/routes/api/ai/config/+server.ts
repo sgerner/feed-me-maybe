@@ -578,6 +578,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
       ).run();
     } else if (
+      configChanged ||
       Object.keys(safeConfig).length > 0 ||
       (previousActive &&
         (previousActive.custom_base_url ?? null) !== validatedBaseUrl)

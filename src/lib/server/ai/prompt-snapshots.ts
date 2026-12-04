@@ -209,6 +209,29 @@ export function recordPromptSnapshot(
 }
 
 /**
+ * Update an existing tracked snapshot's prompt hash when feed reconciliation
+ * intentionally updates `articles.summary` for live aggregator/comment churn
+ * without invalidating ready AI metadata (`ignoreSummaryChurn`).
+ */
+export function refreshTrackedPromptSnapshotForIgnoredChurn(
+  db: Database.Database,
+  articleId: string,
+  input: PromptEquivalenceInput,
+  now = Date.now(),
+): void {
+  const entries = getHydratedStore(db);
+  const existing = entries.get(articleId);
+  if (!existing) return;
+  const nextPromptHash = hashPromptEquivalenceInput(input);
+  if (existing.p === nextPromptHash) return;
+  entries.set(articleId, {
+    ...existing,
+    p: nextPromptHash,
+  });
+  persistStore(db, entries, now);
+}
+
+/**
  * Refresh an existing tracked snapshot's prompt and/or ranking hash when feed
  * ingestion mutates live aggregator/comment summary text that `ignoreSummaryChurn`
  * classifies as equivalent to the already-analyzed article body.

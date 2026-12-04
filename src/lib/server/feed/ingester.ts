@@ -1,10 +1,13 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
+  refreshTrackedPromptSnapshotForEquivalentChurn,
+  refreshTrackedPromptSnapshotForIgnoredChurn,
+} from '#lib/server/ai/prompt-snapshots.ts';
+import {
   areArticlePromptInputsEquivalent,
   areArticleRankingInputsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
-import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -528,11 +531,16 @@ export async function ingestFeed(
             );
             return { canceled: true as const, disabled: state.disabled };
           }
+          const updated = db
+            .prepare(
+              "UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+            )
+            .run('success', completedAt, logId);
+          if (updated.changes === 0) {
+            return { canceled: true as const, disabled: false };
+          }
           db.prepare(
-            'UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ?',
-          ).run('success', completedAt, logId);
-          db.prepare(
-            "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = ?, error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
+            "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?), error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
           ).run(
             completedAt,
             (feedRecord?.fetch_count_since_change || 0) + 1,
@@ -575,9 +583,14 @@ export async function ingestFeed(
             );
             return { canceled: true as const, disabled: state.disabled };
           }
-          db.prepare(
-            'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-          ).run('error', errorMessage, completedAt, logId);
+          const updated = db
+            .prepare(
+              "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+            )
+            .run('error', errorMessage, completedAt, logId);
+          if (updated.changes === 0) {
+            return { canceled: true as const, disabled: false };
+          }
           db.prepare(
             `UPDATE feeds
              SET last_fetch_status = 'error',
@@ -660,9 +673,14 @@ export async function ingestFeed(
           );
           return { canceled: true as const, disabled: state.disabled };
         }
-        db.prepare(
-          'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-        ).run('error', errorMessage, completedAt, logId);
+        const updated = db
+          .prepare(
+            "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+          )
+          .run('error', errorMessage, completedAt, logId);
+        if (updated.changes === 0) {
+          return { canceled: true as const, disabled: false };
+        }
         db.prepare(
           `UPDATE feeds
            SET last_fetch_status = 'error',
@@ -707,9 +725,9 @@ export function commitFetchedFeedResult(options: {
   feedId: string;
   fetchResult: FetchResult;
   logId?: string | null;
-  expectedUrl?: string;
   startedAt?: number;
   now?: number | (() => number);
+  expectedUrl?: string;
   customTitle?: boolean;
   fetchCountSinceChange?: number;
 }): IngestResult {
@@ -750,10 +768,10 @@ export function commitFetchedFeedResult(options: {
   const crawlQueuedArticleIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
+  const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
-  const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   let commitTimestamp = startedAt;
 
   const ingestTx = db.transaction(() => {
@@ -776,27 +794,27 @@ export function commitFetchedFeedResult(options: {
           batchFetchedAt,
           state.feedExists,
         );
-        return { canceled: true as const, disabled: state.disabled };
+        return {
+          canceled: true as const,
+          disabled: state.disabled,
+          articlesNew: 0,
+        };
       }
       queueFullTextCrawl = Boolean(
         fetchResult.items.length > 0 && state.fetchFullText,
       );
     } else {
-      const feedCrawlConfig = (
-        supportsFetchFullText
-          ? db
-              .prepare(
-                'SELECT url, enabled, fetch_full_text FROM feeds WHERE id = ?',
-              )
-              .get(feedId)
-          : db
-              .prepare('SELECT url, enabled FROM feeds WHERE id = ?')
-              .get(feedId)
-      ) as
+      const feedCrawlConfig = db
+        .prepare(
+          supportsFetchFullText
+            ? 'SELECT url, enabled, fetch_full_text FROM feeds WHERE id = ?'
+            : 'SELECT url, enabled, 0 AS fetch_full_text FROM feeds WHERE id = ?',
+        )
+        .get(feedId) as
         | {
             url: string;
             enabled: number | null;
-            fetch_full_text?: number | null;
+            fetch_full_text: number | null;
           }
         | undefined;
       if (
@@ -808,10 +826,13 @@ export function commitFetchedFeedResult(options: {
         return {
           canceled: true as const,
           disabled: Boolean(feedCrawlConfig && !feedCrawlConfig.enabled),
+          articlesNew: 0,
         };
       }
       queueFullTextCrawl = Boolean(
-        fetchResult.items.length > 0 && feedCrawlConfig.fetch_full_text,
+        supportsFetchFullText &&
+        fetchResult.items.length > 0 &&
+        feedCrawlConfig.fetch_full_text,
       );
     }
 
@@ -1468,6 +1489,7 @@ export function commitFetchedFeedResult(options: {
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
+      let existingCrawlEligible = false;
       if (queueFullTextCrawl && existingVisible && !existing.read) {
         const hasPriorCrawl = preloadedCrawlCheckSet.has(existing.id)
           ? priorCrawlIds.has(existing.id)
@@ -1486,6 +1508,7 @@ export function commitFetchedFeedResult(options: {
           const currentPlainLen = stripHtml(getStoredContent() || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
+            existingCrawlEligible = true;
             crawlCandidateIds.push(existing.id);
             crawlQueuedArticleIds.add(existing.id);
             priorCrawlIds.add(existing.id);
@@ -1502,7 +1525,14 @@ export function commitFetchedFeedResult(options: {
         !existing.read &&
         !existing.saved
       ) {
-        preferencesMod.applyPreferenceModelToArticle(existing.id);
+        if (options.now !== undefined) {
+          preferencesMod.applyPreferenceModelToArticle(existing.id, {
+            db,
+            now: batchFetchedAt,
+          });
+        } else {
+          preferencesMod.applyPreferenceModelToArticle(existing.id);
+        }
         const refreshedVisibility = db
           .prepare(
             'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
@@ -1561,6 +1591,11 @@ export function commitFetchedFeedResult(options: {
       );
 
       if (aiPromptChanged) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        ).run(existing.id);
         if (shouldUpgradeContent) {
           db.prepare(
             `DELETE FROM jobs
@@ -1569,11 +1604,6 @@ export function commitFetchedFeedResult(options: {
                         THEN json_extract(payload, '$.articleId') END = ?`,
           ).run(existing.id);
         }
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_error = '', processed_at = NULL
-           WHERE article_id = ? AND analysis_status = 'ready'`,
-        ).run(existing.id);
       }
 
       const existingAiMeta = readExistingAiMeta.get(existing.id) as
@@ -1667,6 +1697,19 @@ export function commitFetchedFeedResult(options: {
           },
           batchFetchedAt,
         );
+      } else if (ignoreSummaryChurn && !aiPromptChanged) {
+        refreshTrackedPromptSnapshotForIgnoredChurn(
+          db,
+          existing.id,
+          {
+            title: existing.title,
+            author: existing.author,
+            categories: existing.categories,
+            summary: existing.summary,
+            content: nextContent,
+          },
+          batchFetchedAt,
+        );
       }
 
       const canQueueExistingAi =
@@ -1676,7 +1719,7 @@ export function commitFetchedFeedResult(options: {
       const shouldQueueAi =
         willQueueAi &&
         canQueueExistingAi &&
-        !crawlQueuedArticleIds.has(existing.id) &&
+        !existingCrawlEligible &&
         (Boolean(existing.has_content) ||
           Boolean(existing.has_summary) ||
           hasArticleAnalysisText(
@@ -1867,14 +1910,21 @@ export function commitFetchedFeedResult(options: {
       ) {
         const result = preferencesMod.applyPreferenceModelToArticles(
           newArticleIds,
-          { db },
+          { db, now: batchFetchedAt },
         );
         if (result instanceof Set) {
           batchHiddenIds = result;
         }
       } else {
         for (const articleId of newArticleIds) {
-          preferencesMod.applyPreferenceModelToArticle(articleId);
+          if (options.now !== undefined) {
+            preferencesMod.applyPreferenceModelToArticle(articleId, {
+              db,
+              now: batchFetchedAt,
+            });
+          } else {
+            preferencesMod.applyPreferenceModelToArticle(articleId);
+          }
         }
       }
 
@@ -1999,13 +2049,28 @@ export function commitFetchedFeedResult(options: {
     const fetchCompletedAt = options.logId
       ? completedAt
       : (options.startedAt ?? completedAt);
-    db.prepare(
-      'UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ?',
-    ).run('success', fetchResult.items.length, articlesNew, completedAt, logId);
+    const updated = db
+      .prepare(
+        "UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+      )
+      .run(
+        'success',
+        fetchResult.items.length,
+        articlesNew,
+        completedAt,
+        logId,
+      );
+    if (updated.changes === 0) {
+      return {
+        canceled: true as const,
+        disabled: false,
+        articlesNew: 0,
+      };
+    }
 
     const feedUpdates: string[] = [
       "last_fetch_status = 'success'",
-      'last_fetch_at = ?',
+      'last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?)',
       'error_count = 0',
       "last_error = ''",
     ];
@@ -2077,6 +2142,7 @@ export function commitFetchedFeedResult(options: {
           enqueueJevProcessBatch(jevArticleIds, {
             feedId,
             now: commitTimestamp,
+            db,
           });
         } catch (err) {
           recordAppError({

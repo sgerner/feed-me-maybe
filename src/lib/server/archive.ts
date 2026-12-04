@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
@@ -14,9 +15,11 @@ import {
   stripHtmlComments,
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
+import * as fetcherModule from './feed/fetcher';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -68,11 +71,163 @@ function buildHeaders(): HeadersInit {
   };
 }
 
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  reason:
+    | 'http_error'
+    | 'timeout'
+    | 'dns_failure'
+    | 'network_error'
+    | 'challenge'
+    | 'empty_extraction'
+    | 'blocked_fetch';
+};
+
+type PublisherDiagnosticsStore = {
+  now?: number | (() => number);
+  failure?: PublisherFetchFailure;
+};
+
+const publisherFetchDiagnostics =
+  new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+function resolveDiagnosticsNow(store?: PublisherDiagnosticsStore): number {
+  if (!store || store.now === undefined) return Date.now();
+  return typeof store.now === 'function' ? store.now() : store.now;
+}
+
+export function isRetryablePublisherHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function getErrorCode(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const code = (value as { code?: unknown }).code;
+  return typeof code === 'string' ? code : '';
+}
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  const candidates = [
+    error,
+    error instanceof Error ? error.cause : undefined,
+  ].filter(Boolean);
+  for (const item of candidates) {
+    const name = item instanceof Error ? item.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    const code = getErrorCode(item).toUpperCase();
+    if (
+      code === 'ETIMEDOUT' ||
+      code === 'ESOCKETTIMEDOUT' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT' ||
+      code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      code === 'UND_ERR_BODY_TIMEOUT'
+    ) {
+      return true;
+    }
+    const msg = item instanceof Error ? item.message : String(item);
+    if (/\b(?:timed?\s*out|timeout|aborted)\b/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyPublisherFetchException(
+  error: unknown,
+): PublisherFetchFailure {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const safeFetchErr =
+    error instanceof SafeFetchError
+      ? error
+      : cause instanceof SafeFetchError
+        ? cause
+        : undefined;
+  if (safeFetchErr) {
+    if (safeFetchErr.code === 'dns_failure') {
+      return {
+        error: safeFetchErr.message || 'Unable to resolve remote host',
+        retryable: true,
+        reason: 'dns_failure',
+      };
+    }
+    return {
+      error: safeFetchErr.message || 'Blocked publisher fetch',
+      retryable: false,
+      reason: 'blocked_fetch',
+    };
+  }
+
+  if (isTimeoutOrAbortError(error)) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher request timed out';
+    return {
+      error: message,
+      retryable: true,
+      reason: 'timeout',
+    };
+  }
+
+  const code = (getErrorCode(error) || getErrorCode(cause)).toUpperCase();
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EAI_FAIL') {
+    return {
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to resolve remote host',
+      retryable: true,
+      reason: 'dns_failure',
+    };
+  }
+
+  return {
+    error:
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed',
+    retryable: true,
+    reason: 'network_error',
+  };
+}
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherFetchDiagnostics.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function withPublisherFetchDiagnostics<T>(
+  fn: () => Promise<T>,
+  options: { now?: number | (() => number) } = {},
+): Promise<{ value: T | null; failure?: PublisherFetchFailure }> {
+  const store: PublisherDiagnosticsStore = { now: options.now };
+  try {
+    const value = await publisherFetchDiagnostics.run(store, fn);
+    return { value, failure: store.failure };
+  } catch (error) {
+    return {
+      value: null,
+      failure: store.failure ?? classifyPublisherFetchException(error),
+    };
+  }
+}
+
 async function fetchPage(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
+  options: { captureDiagnostics?: boolean } = {},
 ): Promise<{ url: string; html: string } | null> {
   if (deadline?.aborted) {
     return null;
@@ -93,12 +248,36 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const status = response.status;
+      if (options.captureDiagnostics) {
+        const retryable = isRetryablePublisherHttpStatus(status);
+        const now = resolveDiagnosticsNow(publisherFetchDiagnostics.getStore());
+        const retryAt =
+          retryable &&
+          'readRetryAt' in fetcherModule &&
+          typeof fetcherModule.readRetryAt === 'function'
+            ? fetcherModule.readRetryAt(
+                response.headers.get('retry-after'),
+                now,
+              )
+            : undefined;
+        recordPublisherFailure({
+          error: `HTTP error ${status}`,
+          retryable,
+          httpStatus: status,
+          ...(retryAt !== undefined ? { retryAt } : {}),
+          reason: 'http_error',
+        });
+      }
       await response.body?.cancel();
       return null;
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
-  } catch {
+  } catch (error) {
+    if (options.captureDiagnostics) {
+      recordPublisherFailure(classifyPublisherFetchException(error));
+    }
     return null;
   }
 }
@@ -388,14 +567,6 @@ function extractImageFromLower(
   }
 }
 
-function extractImageFromHtml(
-  html: string,
-  pageUrl: string,
-): string | undefined {
-  const cleaned = cleanArchiveHtml(html);
-  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
 function stripTags(value: string): string {
   let openIndex = value.indexOf('<');
   if (openIndex === -1) {
@@ -549,9 +720,10 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
-function extractCandidateHtml(html: string): string {
-  const cleaned = cleanArchiveHtml(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
+function extractCandidateHtmlFromLower(
+  cleaned: string,
+  lowerCleaned: string,
+): string {
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
     ? cleaned.slice(bodyRange.start, bodyRange.end)
@@ -1100,13 +1272,12 @@ function extractFromDocumentWithReadability(
   }
 }
 
-function extractWithReadability(
-  html: string,
+function extractWithReadabilityFromDomHtml(
+  domHtml: string,
   pageUrl: string,
   originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
-    const domHtml = stripDoctypeDeclarations(html);
     if (!domHtml.trim()) return null;
     const { document } = parseHTML(domHtml);
     return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
@@ -1120,16 +1291,38 @@ export async function fetchPublisherArticle(
   proxyBaseUrl?: string,
   cssSelector?: string | null,
 ) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+  const page = await fetchPage(url, 12000, proxyBaseUrl, undefined, {
+    captureDiagnostics: true,
+  });
+  if (!page) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a challenge page',
+      retryable: false,
+      reason: 'challenge',
+    });
+    return null;
+  }
 
   const domHtml = stripDoctypeDeclarations(page.html);
-  if (!domHtml.trim()) return null;
+  if (!domHtml.trim()) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      reason: 'empty_extraction',
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(domHtml));
   } catch {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
@@ -1153,28 +1346,61 @@ export async function fetchPublisherArticle(
     document,
     page.url,
   );
-  if (
-    !readabilityParsed ||
-    !readabilityParsed.content.trim() ||
-    isGarbageContent(readabilityParsed.content)
-  ) {
+  if (!readabilityParsed || !readabilityParsed.content.trim()) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      reason: 'empty_extraction',
+    });
+    return null;
+  }
+  if (isCloudflareChallenge(readabilityParsed.content)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a challenge page',
+      retryable: false,
+      reason: 'challenge',
+    });
+    return null;
+  }
+  if (isGarbageContent(readabilityParsed.content)) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
   return { ...readabilityParsed, imageUrl };
 }
 
-function extractWithFallback(
-  html: string,
+export async function fetchPublisherArticleDetailed(
+  url: string,
+  proxyBaseUrl?: string,
+  cssSelector?: string | null,
+  options: { now?: number | (() => number) } = {},
+) {
+  const { value, failure } = await withPublisherFetchDiagnostics(
+    () => fetchPublisherArticle(url, proxyBaseUrl, cssSelector),
+    options,
+  );
+  return { article: value, failure };
+}
+
+function extractWithFallbackFromLower(
+  cleanedHtml: string,
+  lowerHtml: string,
   pageUrl: string,
   fallbackTitle: string,
+  imageUrl: string | undefined,
   originalUrl?: string,
+  cachedTitle?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
-  const title = extractTitleFromHtml(html, fallbackTitle);
-  const imageUrl = extractImageFromHtml(html, pageUrl);
-  const extractedHtml = extractCandidateHtml(html);
+  const extractedHtml = extractCandidateHtmlFromLower(cleanedHtml, lowerHtml);
   const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
+  const title =
+    cachedTitle ?? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
   return { title, content, imageUrl };
 }
 
@@ -1216,28 +1442,38 @@ function extractFromSnapshotPage(
   useHtmlTitleFallback = true,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const readabilityFallbackTitle = useHtmlTitleFallback
-    ? extractTitleFromHtml(html, fallbackTitle)
-    : fallbackTitle;
-  const imageUrl = extractImageFromHtml(html, pageUrl);
+  const domHtml = stripDoctypeDeclarations(html);
+  const cleanedHtml = stripHtmlComments(domHtml);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const htmlTitle = useHtmlTitleFallback
+    ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
+    : undefined;
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl, originalUrl);
+  const readability = extractWithReadabilityFromDomHtml(
+    domHtml,
+    pageUrl,
+    originalUrl,
+  );
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || readabilityFallbackTitle,
+      title: readability.title || (htmlTitle ?? fallbackTitle),
       content: readability.content,
       imageUrl,
     };
   }
 
   // Fallback to regex extraction
-  const fallback = extractWithFallback(
-    html,
+  const fallback = extractWithFallbackFromLower(
+    cleanedHtml,
+    lowerHtml,
     pageUrl,
     fallbackTitle,
+    imageUrl,
     originalUrl,
+    htmlTitle,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {

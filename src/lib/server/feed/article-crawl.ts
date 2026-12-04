@@ -5,7 +5,7 @@ import {
   areRankingExcerptsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -46,6 +46,10 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      failureReason?: archiveModule.PublisherFetchFailure['reason'];
     };
 
 export type ArticleCrawlRow = {
@@ -65,11 +69,13 @@ export type ArticleCrawlRow = {
   rejected: number | null;
   thumbs_down: number | null;
   cleared_at: number | null;
+  jev_score: number | null;
   feed_enabled: number | null;
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
   ai_analysis_status: string | null;
+  ai_processed_at: number | null;
   ai_summary: string | null;
 };
 
@@ -77,12 +83,13 @@ const ARTICLE_CRAWL_SELECT_SQL = `
   SELECT a.id, a.feed_id, a.url, a.external_url, a.title, a.author,
          a.categories, a.summary, a.content,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-         a.cleared_at,
+         a.cleared_at, a.jev_score,
          f.enabled AS feed_enabled,
          f.use_proxy AS feed_use_proxy,
          f.fetch_full_text AS feed_fetch_full_text,
          f.css_selector AS feed_css_selector,
          am.analysis_status AS ai_analysis_status,
+         am.processed_at AS ai_processed_at,
          am.summary AS ai_summary
   FROM articles a
   JOIN feeds f ON f.id = a.feed_id
@@ -139,7 +146,7 @@ export async function fetchArticlePublisherContent(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
+  const extracted = await archiveModule.fetchPublisherArticle(
     targetUrl,
     proxyBaseUrl,
     cssSelector,
@@ -154,8 +161,8 @@ export function updateArticleExtractedContent(
     imageUrl?: string | null;
     now?: number;
     clearJev?: boolean;
-    clearAiJobs?: boolean;
     deleteQueuedJevJobs?: boolean;
+    clearAiJobs?: boolean;
     expectedContent?: string | null;
     markReadyAiStale?: boolean;
   },
@@ -207,8 +214,8 @@ export function updateArticleExtractedContent(
         DELETE FROM jobs
         WHERE type = 'jev_process'
           AND status != 'processing'
-          AND json_valid(payload) = 1
-          AND json_extract(payload, '$.articleId') = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
       `,
     ).run(articleId);
   } else if (options.clearJev) {
@@ -286,15 +293,32 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
-  const extracted = await fetchArticlePublisherContent(initial);
+  const runPublisherFetch = () => fetchArticlePublisherContent(initial);
+  const { value: extracted, failure } =
+    'withPublisherFetchDiagnostics' in archiveModule &&
+    typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+      ? await archiveModule.withPublisherFetchDiagnostics(runPublisherFetch, {
+          now: options.now,
+        })
+      : {
+          value: await runPublisherFetch(),
+          failure: undefined,
+        };
   if (!extracted) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: failure?.error || 'Failed to extract full text from publisher',
+      retryable: failure?.retryable ?? false,
+      ...(failure?.httpStatus !== undefined
+        ? { httpStatus: failure.httpStatus }
+        : {}),
+      ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+      ...(failure?.reason ? { failureReason: failure.reason } : {}),
     };
   }
 
@@ -318,25 +342,71 @@ export async function crawlAndSaveArticleFullText(
           }) satisfies ArticleCrawlOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          shouldQueueUnchangedScoring: false,
-          isUnreadOrSaved: false,
-          summary: null as string | null,
           feedId: fresh?.feed_id ?? initial.feed_id,
         };
       }
 
-      const isUnreadOrSaved = !fresh.read || Boolean(fresh.saved);
+      const isRead = Boolean(fresh.read);
+      const isSaved = Boolean(fresh.saved);
+      const isUnreadOrSaved = !isRead || isSaved;
+      let isVisible =
+        Boolean(fresh.feed_enabled) &&
+        fresh.cleared_at == null &&
+        !fresh.hidden &&
+        !fresh.rejected &&
+        !fresh.thumbs_down;
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
       );
+
       if (extractedPlainLength <= previousLength) {
-        const isVisible =
-          Boolean(fresh.feed_enabled) &&
-          fresh.cleared_at == null &&
-          !fresh.hidden &&
-          !fresh.rejected &&
-          !fresh.thumbs_down;
+        let shouldQueueAiOnUnchanged = false;
+        const hasUnchangedAnalysisText = hasArticleAnalysisText(
+          fresh.summary,
+          fresh.content,
+        );
+        const eligibleForAiOnUnchanged =
+          isVisible ||
+          ((Boolean(options.interactive) || isSaved) &&
+            isArticleEligibleForInteractiveAi(articleId, db));
+        if (
+          eligibleForAiOnUnchanged &&
+          (Boolean(options.interactive) || isUnreadOrSaved) &&
+          queueAi &&
+          hasUnchangedAnalysisText
+        ) {
+          const alreadySettledAi = Boolean(
+            db
+              .prepare(
+                `SELECT 1
+                 FROM articles a
+                 LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+                 WHERE a.id = ?
+                   AND (
+                     (am.analysis_status = 'ready' AND am.processed_at IS NOT NULL)
+                     OR am.analysis_status IN ('failed', 'skipped')
+                     OR (
+                       am.article_id IS NULL
+                       AND EXISTS (
+                         SELECT 1 FROM jobs ai_done
+                         WHERE ai_done.type = 'ai_process'
+                           AND ai_done.status IN ('completed', 'failed')
+                           AND CASE WHEN json_valid(ai_done.payload) = 1
+                                    THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                           AND COALESCE(
+                             CASE WHEN json_valid(ai_done.result) = 1
+                                  THEN json_extract(ai_done.result, '$.skipped') END,
+                             0
+                           ) != 1
+                       )
+                     )
+                   )`,
+              )
+              .get(articleId),
+          );
+          shouldQueueAiOnUnchanged = !alreadySettledAi;
+        }
         return {
           outcome: {
             status: 'unchanged',
@@ -346,19 +416,18 @@ export async function crawlAndSaveArticleFullText(
             extractedLength: extractedPlainLength,
             previousLength,
           } satisfies ArticleCrawlOutcome,
-          shouldQueueAi: false,
-          shouldQueueJev: false,
-          shouldQueueUnchangedScoring: isVisible,
-          isUnreadOrSaved,
-          summary: fresh.summary,
+          shouldQueueAi: shouldQueueAiOnUnchanged,
+          shouldQueueJev:
+            !shouldQueueAiOnUnchanged &&
+            isVisible &&
+            isUnreadOrSaved &&
+            fresh.jev_score == null,
           feedId: fresh.feed_id,
         };
       }
 
       const nextImageUrl =
         fresh.image_url?.trim() || extracted.imageUrl?.trim() || '';
-      const isRead = Boolean(fresh.read);
-      const isSaved = Boolean(fresh.saved);
       const promptChanged = !areArticlePromptInputsEquivalent(
         {
           title: fresh.title,
@@ -385,12 +454,6 @@ export async function crawlAndSaveArticleFullText(
         fresh.summary,
         extracted.content,
       );
-      let isVisible =
-        Boolean(fresh.feed_enabled) &&
-        fresh.cleared_at == null &&
-        !fresh.hidden &&
-        !fresh.rejected &&
-        !fresh.thumbs_down;
       const skipOrdinaryReadArchive =
         !options.interactive && isRead && !isSaved;
       const candidateQueueAi =
@@ -405,8 +468,8 @@ export async function crawlAndSaveArticleFullText(
           imageUrl: extracted.imageUrl,
           now: commitNow,
           clearJev: shouldClearJev,
-          clearAiJobs: promptChanged,
           deleteQueuedJevJobs: Boolean(fresh.hidden),
+          clearAiJobs: promptChanged,
           markReadyAiStale: promptChanged && (!fresh.hidden || isSaved),
         },
         db,
@@ -430,8 +493,8 @@ export async function crawlAndSaveArticleFullText(
             `DELETE FROM jobs
              WHERE type = 'jev_process'
                AND status != 'processing'
-               AND json_valid(payload) = 1
-               AND json_extract(payload, '$.articleId') = ?`,
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.articleId') END = ?`,
           ).run(articleId);
         }
       }
@@ -470,16 +533,20 @@ export async function crawlAndSaveArticleFullText(
           previousLength,
         } satisfies ArticleCrawlOutcome,
         shouldQueueAi,
-        shouldQueueJev: shouldRefreshRanking && !shouldQueueAi,
-        shouldQueueUnchangedScoring: false,
-        isUnreadOrSaved,
-        summary: fresh.summary,
+        shouldQueueJev:
+          isVisible &&
+          !shouldQueueAi &&
+          (shouldRefreshRanking ||
+            (isUnreadOrSaved && fresh.jev_score == null)),
         feedId: fresh.feed_id,
       };
     })
     .immediate();
 
-  if (txResult.outcome.upgraded) {
+  if (
+    txResult.outcome.status === 'upgraded' ||
+    txResult.outcome.status === 'unchanged'
+  ) {
     if (txResult.shouldQueueAi) {
       enqueueAiProcess(articleId, {
         feedId: txResult.feedId,
@@ -487,59 +554,10 @@ export async function crawlAndSaveArticleFullText(
         ...(options.interactive ? { interactive: true } : {}),
       });
     } else if (txResult.shouldQueueJev) {
-      enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    }
-  } else if (
-    txResult.outcome.status === 'unchanged' &&
-    txResult.shouldQueueUnchangedScoring
-  ) {
-    if (
-      queueAi &&
-      txResult.isUnreadOrSaved &&
-      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
-    ) {
-      const alreadySettledAi = db
-        .prepare(
-          `SELECT 1
-           FROM articles a
-           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
-           WHERE a.id = ?
-             AND (
-               am.analysis_status IN ('ready', 'failed', 'skipped')
-               OR (
-                 am.article_id IS NULL
-                 AND EXISTS (
-                   SELECT 1 FROM jobs ai_done
-                   WHERE ai_done.type = 'ai_process'
-                     AND ai_done.status IN ('completed', 'failed')
-                     AND CASE WHEN json_valid(ai_done.payload) = 1
-                              THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
-                     AND COALESCE(
-                       CASE WHEN json_valid(ai_done.result) = 1
-                            THEN json_extract(ai_done.result, '$.skipped') END,
-                       0
-                     ) != 1
-                 )
-               )
-             )`,
-        )
-        .get(articleId);
-      if (!alreadySettledAi) {
-        enqueueAiProcess(articleId, {
-          feedId: txResult.feedId,
-          now: commitNow,
-        });
-      }
-    } else if (txResult.isUnreadOrSaved) {
-      const unscored = db
-        .prepare('SELECT 1 FROM articles WHERE id = ? AND jev_score IS NULL')
-        .get(articleId);
-      if (unscored) {
-        enqueueJevProcess(articleId, {
-          feedId: txResult.feedId,
-          now: commitNow,
-        });
-      }
+      enqueueJevProcess(articleId, {
+        feedId: txResult.feedId,
+        now: commitNow,
+      });
     }
   }
 

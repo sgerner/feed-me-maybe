@@ -370,7 +370,7 @@
 
   const selectedSet = $derived(new Set(selectedIds));
   const selectedFeeds = $derived(
-    data.feeds.filter((feed) => selectedSet.has(feed.id)),
+    effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
   const selectedActiveCount = $derived(
     selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
@@ -379,11 +379,7 @@
     selectedFeeds.filter((feed) => !feed.enabled).length,
   );
   const selectedSavedCount = $derived(
-    effectiveFeeds.reduce(
-      (sum, feed) =>
-        selectedSet.has(feed.id) ? sum + Number(feed.saved_count || 0) : sum,
-      0,
-    ),
+    selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
   );
   const allFilteredSelected = $derived(
     filteredFeeds.length > 0 &&
@@ -870,7 +866,6 @@
           category: nextBatchCategory,
         });
       }
-
       if (action === 'disable' || action === 'delete') {
         cancelFeedSync(targetFeedIds);
       }

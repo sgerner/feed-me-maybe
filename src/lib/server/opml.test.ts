@@ -913,11 +913,11 @@ describe('parseOpml', () => {
     }
 
     db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
-       VALUES ('opml-paused-resume', 'https://paused.opml.example/rss', 'Paused OPML', 0, 'success', ?, ?, ?),
-              ('opml-active-disable', 'https://disable.opml.example/rss', 'Active OPML', 1, 'fetching', ?, ?, ?),
-              ('opml-flip-active', 'https://flip-active.opml.example/rss', 'Flip Active OPML', 1, 'fetching', ?, ?, ?)`,
-    ).run(now - 5_000, now, now, now - 5_000, now, now, now - 5_000, now, now);
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, created_at, updated_at)
+       VALUES ('opml-paused-resume', 'https://paused.opml.example/rss', 'Paused OPML', 0, 'success', ?, ?),
+              ('opml-active-disable', 'https://disable.opml.example/rss', 'Active OPML', 1, 'fetching', ?, ?),
+              ('opml-flip-active', 'https://flip-active.opml.example/rss', 'Flip Active OPML', 1, 'fetching', ?, ?)`,
+    ).run(now, now, now, now, now, now);
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, hidden, fetched_at, created_at, updated_at)
        VALUES ('opml-disliked-art', 'opml-paused-resume', 'https://paused.opml.example/1', 'Sponsored Casino Promo Alert', 'Sponsored casino promo', '["gambling_promo","casino_spam"]', 0, 0, ?, ?, ?),
@@ -929,8 +929,8 @@ describe('parseOpml', () => {
     ).run(now - 1_000);
     db.prepare(
       `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
-       VALUES ('opml-prev-ok', 'opml-active-disable', 'success', ?, ?, ?),
-              ('opml-disable-inflight', 'opml-active-disable', 'fetching', ?, NULL, ?),
+       VALUES ('opml-resume-prev-ok', 'opml-active-disable', 'success', ?, ?, ?),
+              ('opml-resume-inflight', 'opml-active-disable', 'fetching', ?, NULL, ?),
               ('opml-flip-inflight', 'opml-flip-active', 'fetching', ?, NULL, ?)`,
     ).run(
       now - 5_000,
@@ -994,7 +994,7 @@ describe('parseOpml', () => {
       db
         .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
         .pluck()
-        .get('opml-disable-inflight'),
+        .get('opml-resume-inflight'),
     ).toBe('canceled');
     expect(
       db

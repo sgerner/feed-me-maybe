@@ -4074,7 +4074,7 @@ describe('feed job queue', () => {
     insertRefresh.run('art-cancel-b1', now, now);
     insertRefresh.run('art-keep-1', now, now);
 
-    // 2. cancelQueuedArticleWorkForFeeds resets failed AI metadata with queued AI jobs,
+    // 2. cancelQueuedArticleWorkForFeeds settles pending/failed AI metadata with queued AI jobs as skipped,
     // deletes queued crawl/AI/Jev jobs, and clears ranking_refresh_queue rows
     expect(
       cancelQueuedArticleWorkForFeeds(['feed-cancel-a', 'feed-cancel-b'], db),
@@ -4627,118 +4627,6 @@ describe('feed job queue', () => {
       releaseSlowFeed();
       fetchPubSpy.mockRestore();
     }
-  });
-
-  it('resets queued ai_process retry backoffs and clears provider cooldown when advanceAiConfigRevision runs', async () => {
-    const { advanceAiConfigRevision, getAiConfigRevision } =
-      await import('#lib/server/ai/config-revision.ts');
-    const { enqueueAiProcess, getJob, getNextQueuedJobAt } =
-      await import('./job-queue');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = 500_000;
-
-    const job = enqueueAiProcess('backoff-art', { now })!;
-    db.prepare(
-      'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
-    ).run(now + 120_000, 'Prior provider rate limit', job.id);
-    db.prepare(
-      "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
-    ).run(String(now + 120_000), now);
-
-    expect(getNextQueuedJobAt()).toBe(now + 120_000);
-    expect(getAiConfigRevision(db)).toBe(0);
-
-    const nextRev = advanceAiConfigRevision(now + 50, db);
-    expect(nextRev).toBe(1);
-    expect(getAiConfigRevision(db)).toBe(1);
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(getJob(job.id)).toMatchObject({
-      status: 'queued',
-      attempts: 0,
-      scheduledAt: now + 50,
-      errorMessage: '',
-    });
-    expect(getNextQueuedJobAt()).toBe(now + 50);
-  });
-
-  it('ignores stale 401/429 errors and immediately requeues interrupted ai_process jobs when ai_config_revision advances mid-flight', async () => {
-    const { advanceAiConfigRevision } =
-      await import('#lib/server/ai/config-revision.ts');
-    const { ProviderHttpError } =
-      await import('#lib/server/ai/provider-error.ts');
-    const { enqueueAiProcess, getJob, getNextQueuedJobAt, runDueJobs } =
-      await import('./job-queue');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = Date.now();
-
-    // 1. Stale 401/429 error from older revision neither sets cooldown nor fails job; requeues immediately
-    const errJob = enqueueAiProcess('stale-429-art', { now })!;
-    aiMocks.processArticle.mockImplementationOnce(async () => {
-      advanceAiConfigRevision(now + 10, db);
-      throw new Error('Stale provider failure', {
-        cause: new ProviderHttpError(
-          'Rate limited by old provider',
-          429,
-          now + 300_000,
-        ),
-      });
-    });
-
-    const firstBatch = await runDueJobs({ now, maxJobs: 1 });
-    expect(firstBatch).toMatchObject({
-      processed: 1,
-      retried: 1,
-      failed: 0,
-    });
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(getJob(errJob.id)).toMatchObject({
-      status: 'queued',
-      attempts: 0,
-      errorMessage: '',
-    });
-    expect(getNextQueuedJobAt()).toBeLessThanOrEqual(Date.now() + 1_000);
-
-    // Next tick runs cleanly under the new provider revision and completes
-    aiMocks.processArticle.mockResolvedValueOnce(undefined);
-    const secondBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
-    expect(secondBatch).toMatchObject({ processed: 1, completed: 1 });
-    expect(getJob(errJob.id)?.status).toBe('completed');
-
-    // 2. Stale 200 OK completion from older revision requeues job instead of marking completed
-    const okJob = enqueueAiProcess('stale-200-art', { now: Date.now() })!;
-    aiMocks.processArticle.mockImplementationOnce(async () => {
-      advanceAiConfigRevision(Date.now() + 10, db);
-    });
-
-    const thirdBatch = await runDueJobs({ now: Date.now(), maxJobs: 1 });
-    expect(thirdBatch).toMatchObject({
-      processed: 1,
-      completed: 0,
-      retried: 1,
-    });
-    expect(getJob(okJob.id)).toMatchObject({
-      status: 'queued',
-      attempts: 0,
-    });
-
-    aiMocks.processArticle.mockResolvedValueOnce(undefined);
-    const fourthBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
-    expect(fourthBatch).toMatchObject({ processed: 1, completed: 1 });
-    expect(getJob(okJob.id)?.status).toBe('completed');
   });
 
   it('claims crawls round-robin across feeds, caps per-feed crawls when contended, and drains a lone feed across waves', async () => {
@@ -5304,6 +5192,118 @@ describe('feed job queue', () => {
     expect(refillAiBackfillWave({ now: atAiExpiry + 20 })).toBe(0);
   });
 
+  it('resets queued ai_process retry backoffs and clears provider cooldown when advanceAiConfigRevision runs', async () => {
+    const { advanceAiConfigRevision, getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { enqueueAiProcess, getJob, getNextQueuedJobAt } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 500_000;
+
+    const job = enqueueAiProcess('backoff-art', { now })!;
+    db.prepare(
+      'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
+    ).run(now + 120_000, 'Prior provider rate limit', job.id);
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+    ).run(String(now + 120_000), now);
+
+    expect(getNextQueuedJobAt()).toBe(now + 120_000);
+    expect(getAiConfigRevision(db)).toBe(0);
+
+    const nextRev = advanceAiConfigRevision(now + 50, db);
+    expect(nextRev).toBe(1);
+    expect(getAiConfigRevision(db)).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(getJob(job.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 50,
+      errorMessage: '',
+    });
+    expect(getNextQueuedJobAt()).toBe(now + 50);
+  });
+
+  it('ignores stale 401/429 errors and immediately requeues interrupted ai_process jobs when ai_config_revision advances mid-flight', async () => {
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { enqueueAiProcess, getJob, getNextQueuedJobAt, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Stale 401/429 error from older revision neither sets cooldown nor fails job; requeues immediately
+    const errJob = enqueueAiProcess('stale-429-art', { now })!;
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      advanceAiConfigRevision(now + 10, db);
+      throw new Error('Stale provider failure', {
+        cause: new ProviderHttpError(
+          'Rate limited by old provider',
+          429,
+          now + 300_000,
+        ),
+      });
+    });
+
+    const firstBatch = await runDueJobs({ now, maxJobs: 1 });
+    expect(firstBatch).toMatchObject({
+      processed: 1,
+      retried: 1,
+      failed: 0,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(getJob(errJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      errorMessage: '',
+    });
+    expect(getNextQueuedJobAt()).toBeLessThanOrEqual(Date.now() + 1_000);
+
+    // Next tick runs cleanly under the new provider revision and completes
+    aiMocks.processArticle.mockResolvedValueOnce(undefined);
+    const secondBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
+    expect(secondBatch).toMatchObject({ processed: 1, completed: 1 });
+    expect(getJob(errJob.id)?.status).toBe('completed');
+
+    // 2. Stale 200 OK completion from older revision requeues job instead of marking completed
+    const okJob = enqueueAiProcess('stale-200-art', { now: Date.now() })!;
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      advanceAiConfigRevision(Date.now() + 10, db);
+    });
+
+    const thirdBatch = await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    expect(thirdBatch).toMatchObject({
+      processed: 1,
+      completed: 0,
+      retried: 1,
+    });
+    expect(getJob(okJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+
+    aiMocks.processArticle.mockResolvedValueOnce(undefined);
+    const fourthBatch = await runDueJobs({ now: Date.now() + 20, maxJobs: 1 });
+    expect(fourthBatch).toMatchObject({ processed: 1, completed: 1 });
+    expect(getJob(okJob.id)?.status).toBe('completed');
+  });
+
   it('preserves startup attempt refunds and expired-lease backoff schedules across batch article job helpers', async () => {
     const originalJevApiKey = process.env.JEV_API_KEY;
     process.env.JEV_API_KEY = 'test-jev-batch-lease-key';
@@ -5685,6 +5685,8 @@ describe('feed job queue', () => {
   it('discards late results and errors after lease expiry, wakes pre-queued follow-ups, and preserves bounded waves and Retry-After rules on the combined queue', async () => {
     const { ProviderHttpError } =
       await import('#lib/server/ai/provider-error.ts');
+    const { cancelActiveFetchLogsForFeeds } =
+      await import('#lib/server/feed-management.ts');
     const fetcher = await import('./fetcher');
     const { reconcileResumedFeeds } = await import('./resume');
     const {
@@ -5695,6 +5697,8 @@ describe('feed job queue', () => {
       FEED_FETCH_LEASE_MS,
       JEV_PROCESS_JOB_TYPE,
       MAX_RETRY_DELAY_MS,
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedFeedFetchJobsForFeeds,
       enqueueAiProcess,
       enqueueArticleCrawl,
       enqueueFeedFetch,
@@ -5706,6 +5710,8 @@ describe('feed job queue', () => {
       recoverAbandonedJobs,
       runDueJobs,
       setProviderCooldown,
+      settleArticleCrawlJob,
+      shouldExtractArticleCrawlInAppMode,
       wakeActiveWorker,
     } = await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -6317,6 +6323,197 @@ describe('feed job queue', () => {
       } finally {
         crawlSpy.mockRestore();
       }
+
+      // Uncapped 48h publisher Retry-After is also preserved in app-mode article extraction cooldown
+      db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+      settleArticleCrawlJob('art-crawl-48h', 'failed', {
+        feedId: 'feed-retry-rules',
+        retryable: true,
+        httpStatus: 429,
+        retryAt: fortyEightHoursLater,
+        recordIfMissing: true,
+        now: tD + 12_000,
+      });
+      expect(
+        shouldExtractArticleCrawlInAppMode(
+          'art-crawl-48h',
+          tD + 24 * 3_600_000,
+        ),
+      ).toBe('skip');
+      expect(
+        shouldExtractArticleCrawlInAppMode(
+          'art-crawl-48h',
+          fortyEightHoursLater + 1,
+        ),
+      ).toBe('extract_missing');
+
+      // Scenario E: Stale pre-pause feed_fetch lease expiring across pause + reconcileResumedFeeds resume
+      // discards its late result without overwriting resumed feed state or bounded AI wave
+      jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare('UPDATE feeds SET enabled = 0').run();
+      db.prepare(
+        `UPDATE app_settings SET value = 'false', updated_at = ? WHERE key = 'ai_enabled'`,
+      ).run(tD + 20_000);
+
+      const tE = tD + 30_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('feed-pause-resume-lease', 'https://pause-resume-lease.example/rss', 'Pause Resume Lease', 1, 0, ?, ?)`,
+      ).run(tE, tE);
+
+      let markPause1Entered!: () => void;
+      const pause1Entered = new Promise<void>((resolve) => {
+        markPause1Entered = resolve;
+      });
+      let releasePause1!: () => void;
+      const pause1Gate = new Promise<void>((resolve) => {
+        releasePause1 = resolve;
+      });
+      let markPause2Entered!: () => void;
+      const pause2Entered = new Promise<void>((resolve) => {
+        markPause2Entered = resolve;
+      });
+      let releasePause2!: () => void;
+      const pause2Gate = new Promise<void>((resolve) => {
+        releasePause2 = resolve;
+      });
+      cleanupGates.push(
+        () => releasePause1?.(),
+        () => releasePause2?.(),
+      );
+
+      const resumedWaveItems = Array.from({ length: 28 }, (_, idx) => ({
+        guid: `resumed-wave-${idx + 1}`,
+        url: `https://pause-resume-lease.example/post-${idx + 1}`,
+        title: `Resumed Post ${idx + 1}`,
+        summary: 'Summary body',
+        content: '<p>Full inline content body</p>',
+        categories: [],
+      }));
+
+      fetchSpy
+        .mockReset()
+        .mockImplementationOnce(async () => {
+          markPause1Entered();
+          await pause1Gate;
+          return {
+            success: true,
+            etag: '"v1-stale-pre-pause"',
+            items: [
+              {
+                guid: 'stale-pre-pause-1',
+                url: 'https://pause-resume-lease.example/stale-1',
+                title: 'Stale Pre-Pause Post',
+                categories: [],
+              },
+            ],
+          };
+        })
+        .mockImplementationOnce(async () => {
+          markPause2Entered();
+          await pause2Gate;
+          return {
+            success: true,
+            etag: '"v2-post-resume"',
+            items: resumedWaveItems,
+          };
+        });
+
+      const pauseLeaseJob = enqueueFeedFetch('feed-pause-resume-lease', {
+        now: tE,
+      });
+      const pauseWorker = runDueJobs({ now: tE, maxJobs: 1 });
+      activeRunsToDrain.push(pauseWorker);
+      await pause1Entered;
+
+      // Pause feed while Attempt 1 is in flight -> active fetch log is canceled
+      const tEPause = tE + 1_000;
+      db.prepare(
+        'UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?',
+      ).run(tEPause, 'feed-pause-resume-lease');
+      expect(
+        cancelActiveFetchLogsForFeeds(['feed-pause-resume-lease'], tEPause, db),
+      ).toBe(1);
+      cancelQueuedFeedFetchJobsForFeeds(
+        ['feed-pause-resume-lease'],
+        tEPause,
+        db,
+      );
+      cancelQueuedArticleWorkForFeeds(['feed-pause-resume-lease'], db);
+
+      // Lease expires while paused, then feed is re-enabled and reconciled via reconcileResumedFeeds
+      const tEExpired = tE + FEED_FETCH_LEASE_MS + 2_000;
+      recoverAbandonedJobs(tEExpired);
+      const tEResume = tEExpired + 500;
+      db.prepare(
+        'UPDATE feeds SET enabled = 1, updated_at = ? WHERE id = ?',
+      ).run(tEResume, 'feed-pause-resume-lease');
+      const resumedLease = reconcileResumedFeeds(['feed-pause-resume-lease'], {
+        now: tEResume,
+      });
+      expect(resumedLease.fetchJobsQueued).toBe(1);
+      expect(getJob(pauseLeaseJob.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: tEResume,
+      });
+
+      void runDueJobs({ now: tEResume, maxJobs: 2 });
+      await pause2Entered;
+      expect(getJob(pauseLeaseJob.id)).toMatchObject({
+        status: 'processing',
+        attempts: 1,
+        startedAt: tEResume,
+      });
+
+      // Stale pre-pause Attempt 1 resolves late while post-resume Attempt 2 owns the lease -> discarded
+      releasePause1();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('feed-pause-resume-lease'),
+      ).toBe(0);
+      expect(getJob(pauseLeaseJob.id)).toMatchObject({
+        status: 'processing',
+        attempts: 1,
+        startedAt: tEResume,
+      });
+
+      releasePause2();
+      await pauseWorker;
+      expect(getJob(pauseLeaseJob.id)).toMatchObject({
+        status: 'completed',
+        attempts: 1,
+      });
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('feed-pause-resume-lease'),
+      ).toBe(28);
+      expect(
+        db
+          .prepare(
+            'SELECT etag, last_fetch_status, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-pause-resume-lease'),
+      ).toEqual({
+        etag: '"v2-post-resume"',
+        last_fetch_status: 'success',
+        error_count: 0,
+      });
+
+      db.prepare(
+        `UPDATE app_settings SET value = 'true', updated_at = ? WHERE key = 'ai_enabled'`,
+      ).run(tEResume + 100);
+      expect(
+        reconcileResumedFeeds(['feed-pause-resume-lease'], {
+          now: tEResume + 100,
+        }).aiJobsQueued,
+      ).toBe(DEFAULT_AI_QUEUE_CAPACITY);
     } finally {
       for (const fn of cleanupGates) fn();
       await Promise.allSettled(activeRunsToDrain);
