@@ -25,6 +25,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
@@ -66,9 +67,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name?: string }>
+    ).map((col) => col.name || ''),
+  );
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, poll_suspended_reason, redirected_from_url, error_count FROM feeds WHERE id = ?',
+      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, poll_interval_mins, poll_suspended_reason, redirected_from_url, error_count FROM feeds WHERE id = ?',
     )
     .get(params.id) as
     | {
@@ -80,6 +86,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         use_proxy: number;
         fetch_full_text: number;
         css_selector: string | null;
+        remove_selector: string | null;
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
@@ -102,10 +109,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
+  const existingCssSelector = (existing.css_selector ?? '').trim();
+  const existingRemoveSelector = (existing.remove_selector ?? '').trim();
+  let nextCssSelector = existingCssSelector;
+  let nextRemoveSelector = existingRemoveSelector;
   let useProxyChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
+  let removeSelectorChanged = false;
+  let reloadArticles = false;
   let reEnabled = false;
   let resumedSuspended = false;
   let pollIntervalChanged = false;
@@ -193,11 +206,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
-  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
-        { error: 'css_selector must be a string or null' },
+        {
+          error: 'css_selector must be a string or null',
+          field: 'css_selector',
+        },
         { status: 400 },
       );
     }
@@ -209,10 +224,45 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextCssSelector = validation.normalized;
-    cssSelectorChanged =
-      validation.normalized !== (existing.css_selector ?? '').trim();
+    cssSelectorChanged = nextCssSelector !== existingCssSelector;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
+  }
+
+  if (body.remove_selector !== undefined) {
+    if (
+      body.remove_selector !== null &&
+      typeof body.remove_selector !== 'string'
+    ) {
+      return Response.json(
+        {
+          error: 'remove_selector must be a string or null',
+          field: 'remove_selector',
+        },
+        { status: 400 },
+      );
+    }
+    const validation = validateCssSelector(body.remove_selector ?? '');
+    if (!validation.valid) {
+      return Response.json(
+        { error: validation.error, field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    nextRemoveSelector = validation.normalized;
+    removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
+    updates.push('remove_selector = ?');
+    values.push(validation.normalized);
+  }
+
+  if (body.reload_articles !== undefined) {
+    if (typeof body.reload_articles !== 'boolean') {
+      return Response.json(
+        { error: 'reload_articles must be a boolean' },
+        { status: 400 },
+      );
+    }
+    reloadArticles = body.reload_articles;
   }
 
   if (body.open_mode !== undefined) {
@@ -443,19 +493,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           crossesOrigin = true;
         }
         if (crossesOrigin) {
-          const existingCols = new Set(
-            (
-              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
-                name: string;
-              }>
-            ).map((col) => col.name),
-          );
           for (const credCol of [
             'auth_username',
             'auth_password',
             'cookie_header',
           ] as const) {
-            if (existingCols.has(credCol) && body[credCol] === undefined) {
+            if (feedCols.has(credCol) && body[credCol] === undefined) {
               updates.push(`${credCol} = ''`);
             }
           }
@@ -504,6 +547,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(nextUseProxy ? 1 : 0);
   }
 
+  if (
+    !urlChanged &&
+    (reloadArticles ||
+      (fullTextEnabledNow &&
+        (cssSelectorChanged ||
+          removeSelectorChanged ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))))
+  ) {
+    updates.push('etag = NULL', 'last_modified_header = NULL');
+  }
+
   if (!urlChanged && (useProxyChanged || reEnabled || resumedSuspended)) {
     updates.push(
       'error_count = 0',
@@ -530,11 +585,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const shouldForceOverwriteBackfill =
+    nextEnabled &&
+    !disabledNow &&
+    !fullTextDisabledNow &&
+    (reloadArticles ||
+      (removeSelectorChanged &&
+        body.fetch_full_text !== false &&
+        (nextFetchFullText ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))));
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
 
-  let crawlsQueued = 0;
+  let queuedCrawls = 0;
+
   try {
     const changed = db
       .transaction(() => {
@@ -589,7 +655,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-          if (
+          if (shouldForceOverwriteBackfill) {
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+          } else if (
             nextEnabled &&
             nextFetchFullText &&
             (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
@@ -604,7 +672,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 db,
               );
             }
-            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
+            queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow || cssSelectorChanged,
@@ -637,6 +705,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         fetchCountSinceChange: 0,
       });
     }
+    if (shouldForceOverwriteBackfill && urlChanged) {
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+    }
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint')) {
       return Response.json(
@@ -659,7 +730,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       (nextFetchFullText && cssSelectorChanged) ||
-      crawlsQueued > 0) &&
+      shouldForceOverwriteBackfill ||
+      queuedCrawls > 0) &&
     nextEnabled
   ) {
     wakePoller();
@@ -667,7 +739,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     scheduleNextPoll();
   }
   const feed = readFeedWithCounts(params.id);
-  return Response.json({ feed, health: getFeedHealth(params.id) });
+  return Response.json({
+    feed,
+    health: getFeedHealth(params.id),
+    queuedCrawls,
+  });
 };
 
 export const DELETE: RequestHandler = async ({ params, locals }) => {

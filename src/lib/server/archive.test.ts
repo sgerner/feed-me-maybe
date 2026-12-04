@@ -12,6 +12,7 @@ import {
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  previewPublisherArticle,
   validateCssSelector,
 } from './archive';
 import { createTestDb } from './db/test-db';
@@ -1422,6 +1423,116 @@ describe('archive fetching safety and challenge detection', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('strips remove_selector nodes before normalization in both CSS selector and Readability modes and reports preview match counts', async () => {
+    const clutteredHtml = `<!doctype html>
+      <html>
+        <head><title>Cluttered Tech Post</title></head>
+        <body>
+          <article class="post-root">
+            <h1>Cluttered Tech Post</h1>
+            <p>First clean editorial paragraph describing the kernel subsystem design and trade-offs in full detail.</p>
+            <div class="newsletter-cta" data-widget="promo">
+              <p>Subscribe to our daily newsletter for exclusive insider updates and sponsor messages!</p>
+            </div>
+            <p>Second clean editorial paragraph walking through benchmark methodology, memory footprint, and latency results.</p>
+            <aside id="related-links">
+              <p>Read next: 10 unrelated clickbait stories you should not index.</p>
+            </aside>
+            <p>Third clean editorial paragraph summarizing the rollout lessons and operational recommendations.</p>
+          </article>
+        </body>
+      </html>`;
+
+    // 1. Direct CSS selector extraction strips remove_selector before sanitization strips classes
+    linkedomTracker.parseHtmlCalls = 0;
+    const cssCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/cluttered',
+      'article.post-root',
+      '.newsletter-cta, #related-links',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(cssCleaned?.content).toContain('First clean editorial paragraph');
+    expect(cssCleaned?.content).toContain('Second clean editorial paragraph');
+    expect(cssCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(cssCleaned?.content).not.toContain('unrelated clickbait stories');
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(clutteredHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 2. Readability mode (no cssSelector) ALSO strips remove_selector before Readability parses DOM in a single parse
+    linkedomTracker.parseHtmlCalls = 0;
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      undefined,
+      undefined,
+      '[data-widget="promo"], #related-links',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(readabilityCleaned?.content).toContain(
+      'First clean editorial paragraph',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'unrelated clickbait stories',
+    );
+
+    // 3. previewPublisherArticle returns match counts, plainTextLength, mode, fallback info, and blocks SSRF in a single parse
+    linkedomTracker.parseHtmlCalls = 0;
+    const previewCss = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      {
+        cssSelector: 'article.post-root',
+        removeSelector: '.newsletter-cta, #related-links',
+      },
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(previewCss).not.toBeNull();
+    expect(previewCss?.mode).toBe('selector');
+    expect(previewCss?.usedFallback).toBe(false);
+    expect(previewCss?.selectorMatches).toBe(1);
+    expect(previewCss?.removedMatches).toBe(2);
+    expect(previewCss?.matchCounts).toEqual({ selector: 1, removed: 2 });
+    expect(previewCss?.plainTextLength).toBeGreaterThan(150);
+    expect(previewCss?.content).not.toContain('newsletter');
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const previewFallback = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      {
+        cssSelector: '.missing-body',
+        removeSelector: '.newsletter-cta, #related-links',
+      },
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(previewFallback?.mode).toBe('readability');
+    expect(previewFallback?.usedFallback).toBe(true);
+    expect(previewFallback?.selectorMatches).toBe(0);
+    expect(previewFallback?.removedMatches).toBe(2);
+    expect(previewFallback?.content).not.toContain('newsletter');
+
+    fetchMock.mockClear();
+    const previewPrivate = await previewPublisherArticle(
+      'http://127.0.0.1/private-post',
+      {
+        cssSelector: 'article',
+        removeSelector: '.newsletter-cta',
+      },
+    );
+    expect(previewPrivate).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('returns retry metadata for HTTP 408/425/429/5xx, timeouts, and DNS errors while returning null for permanent 4xx and SSRF errors', async () => {
     const before = Date.now();
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -2291,6 +2402,108 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
+  });
+
+  it('coordinates PublisherArticleRequestOptions (#172) with removeSelector (#162), quote-safe attribute selectors, proxy bypass, and #188 selectorMatched', async () => {
+    const multiSpaceSelector = '[data-slot="sponsor   banner"], .promo-rail';
+    const validated = validateCssSelector(multiSpaceSelector);
+    expect(validated).toEqual({
+      valid: true,
+      normalized: '[data-slot="sponsor   banner"], .promo-rail',
+    });
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Authenticated Essay</title></head>
+        <body>
+          <article class="member-body">
+            <h1>Authenticated Essay</h1>
+            <p>Exclusive subscriber analysis of distributed consensus protocols and quorum read trade-offs across regions.</p>
+            <div data-slot="sponsor   banner"><p>Sponsor message with triple-spaced attribute token</p></div>
+            <aside class="promo-rail"><p>Sidebar upsell widget</p></aside>
+            <p>Second subscriber paragraph detailing leader lease durations, clock drift bounds, and recovery latency.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const seenRequests: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        seenRequests.push({
+          url: reqUrl,
+          headers: new Headers(init?.headers),
+        });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const tokenValue = Buffer.from(
+      ['member', 'dynamic-pass'].join(':'),
+      'utf8',
+    ).toString('base64');
+    const authHeader = `Basic ${tokenValue}`;
+    const cookieHeader = ['sid', 'dynamic-cookie-val'].join('=');
+
+    // 1. Same-origin request attaches Authorization, Cookie, and User-Agent while bypassing external proxyBaseUrl
+    const sameOriginResult = await fetchPublisherArticle(
+      'https://93.184.216.34/member-post',
+      'https://93.184.216.34:8443/proxy',
+      'article.member-body',
+      {
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://93.184.216.34',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(sameOriginResult?.selectorMatched).toBe(true);
+    expect(sameOriginResult?.content).toContain(
+      'Exclusive subscriber analysis',
+    );
+    expect(sameOriginResult?.content).not.toContain('Sponsor message');
+    expect(sameOriginResult?.content).not.toContain('Sidebar upsell widget');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].url).toBe('https://93.184.216.34/member-post');
+    expect(seenRequests[0].headers.get('authorization')).toBe(authHeader);
+    expect(seenRequests[0].headers.get('cookie')).toBe(cookieHeader);
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
+
+    // 2. Cross-origin publisher URL withholds Authorization and Cookie, retains User-Agent, and strips removeSelector in Readability fallback
+    seenRequests.length = 0;
+    const crossOriginPreview = await previewPublisherArticle(
+      'https://93.184.216.34/public-story',
+      {
+        cssSelector: '.non-existent-selector',
+        removeSelector: multiSpaceSelector,
+        feedOrigin: 'https://example.org',
+        authorization: authHeader,
+        cookie: cookieHeader,
+        userAgent: 'CustomFeedReader/2.0',
+      },
+    );
+    expect(crossOriginPreview?.mode).toBe('readability');
+    expect(crossOriginPreview?.usedFallback).toBe(true);
+    expect(crossOriginPreview?.removedMatches).toBe(2);
+    expect(crossOriginPreview?.content).not.toContain('Sponsor message');
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0].headers.get('authorization')).toBeNull();
+    expect(seenRequests[0].headers.get('cookie')).toBeNull();
+    expect(seenRequests[0].headers.get('user-agent')).toBe(
+      'CustomFeedReader/2.0',
+    );
   });
 
   it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {

@@ -44,6 +44,7 @@ export const JEV_PROCESS_JOB_TYPE = 'jev_process';
 export const DEFAULT_FEED_FETCH_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_FEED_FETCHES = 3;
 export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 3;
+export const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
 export const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
 export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
@@ -74,6 +75,7 @@ export type ArticleCrawlJobPayload = {
   feedId?: string;
   cssSelector?: string;
   useProxy?: boolean;
+  forceOverwrite?: boolean;
   force?: boolean;
   interactive?: boolean;
 };
@@ -138,6 +140,13 @@ export function doesCrawlPayloadMatchSettings(
       : payloadRaw && typeof payloadRaw === 'object'
         ? payloadRaw
         : {};
+  if (
+    (payload.forceOverwrite === true || payload.forceOverwrite === 1) &&
+    payload.cssSelector === undefined &&
+    payload.useProxy === undefined
+  ) {
+    return true;
+  }
   const recordedSelector =
     typeof payload.cssSelector === 'string' ? payload.cssSelector.trim() : '';
   const recordedUseProxy = Boolean(payload.useProxy);
@@ -1039,6 +1048,9 @@ function enqueueJob(
         : undefined;
     const forceRefresh = feedPayload?.force === true;
     const supersedeProcessing = feedPayload?.supersedeProcessing === true;
+    const forceArticleCrawl =
+      type === ARTICLE_CRAWL_JOB_TYPE &&
+      (payload as ArticleCrawlJobPayload).forceOverwrite === true;
     const explicitJevRefresh = type === JEV_PROCESS_JOB_TYPE;
     const interactiveAi = aiPayload?.interactive === true;
     const urgentCrawl =
@@ -1052,6 +1064,7 @@ function enqueueJob(
         scheduledAt !== null &&
         (forceRefresh ||
           supersedeProcessing ||
+          forceArticleCrawl ||
           explicitJevRefresh ||
           urgentCrawl)
       ) {
@@ -1076,6 +1089,7 @@ function enqueueJob(
         };
         if (forceRefresh) nextPayload.force = true;
         if (supersedeProcessing) nextPayload.supersedeProcessing = true;
+        if (forceArticleCrawl) nextPayload.forceOverwrite = true;
         if (explicitJevRefresh) delete nextPayload.backfill;
         if (crawlPayload?.force) nextPayload.force = true;
         if (crawlPayload?.interactive) nextPayload.interactive = true;
@@ -1160,7 +1174,11 @@ function enqueueJob(
       const existingForced =
         type === FEED_FETCH_JOB_TYPE &&
         isForcedFeedPayload(existingProcessing.payload);
-      if (!supersedeProcessing && (!forceRefresh || existingForced)) {
+      if (
+        !supersedeProcessing &&
+        !forceArticleCrawl &&
+        (!forceRefresh || existingForced)
+      ) {
         return existingProcessing;
       }
     }
@@ -1388,6 +1406,7 @@ export function enqueueArticleCrawl(
     scheduledAt?: number | null;
     force?: boolean;
     interactive?: boolean;
+    forceOverwrite?: boolean;
     allowRetryFailed?: boolean;
   } = {},
 ): JobRecord | null {
@@ -1396,6 +1415,7 @@ export function enqueueArticleCrawl(
   const scheduledAt = options.scheduledAt ?? now;
   const interactive = Boolean(options.interactive);
   const force = Boolean(options.force);
+  const forceOverwrite = Boolean(options.forceOverwrite);
   const article = db
     .prepare(
       `SELECT a.feed_id, a.read, a.saved, a.content, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
@@ -1423,6 +1443,7 @@ export function enqueueArticleCrawl(
     | undefined;
   if (
     !article ||
+    (forceOverwrite && article.saved) ||
     article.cleared_at != null ||
     article.rejected ||
     article.thumbs_down ||
@@ -1430,7 +1451,7 @@ export function enqueueArticleCrawl(
     (!force &&
       !interactive &&
       (!article.feed_enabled ||
-        !article.feed_fetch_full_text ||
+        (!article.feed_fetch_full_text && !forceOverwrite) ||
         article.hidden))
   ) {
     return null;
@@ -1445,14 +1466,22 @@ export function enqueueArticleCrawl(
     cssSelector: article.feed_css_selector,
     useProxy: article.feed_use_proxy,
   });
-  const payload: ArticleCrawlJobPayload = {
-    articleId,
-    feedId: options.feedId ?? article.feed_id,
-    cssSelector: settings.cssSelector,
-    useProxy: settings.useProxy,
-    ...(force ? { force: true } : {}),
-    ...(interactive ? { interactive: true } : {}),
-  };
+  const payload: ArticleCrawlJobPayload = forceOverwrite
+    ? {
+        articleId,
+        feedId: options.feedId ?? article.feed_id,
+        forceOverwrite: true,
+        ...(force ? { force: true } : {}),
+        ...(interactive ? { interactive: true } : {}),
+      }
+    : {
+        articleId,
+        feedId: options.feedId ?? article.feed_id,
+        cssSelector: settings.cssSelector,
+        useProxy: settings.useProxy,
+        ...(force ? { force: true } : {}),
+        ...(interactive ? { interactive: true } : {}),
+      };
 
   return db
     .transaction(() => {
@@ -1467,10 +1496,12 @@ export function enqueueArticleCrawl(
           string,
           unknown
         >;
-        const resetRetryState = !doesCrawlPayloadMatchSettings(
-          existingQueued.payload,
-          settings,
+        const forceOverwriteAdded = Boolean(
+          forceOverwrite && existingPayload.forceOverwrite !== true,
         );
+        const resetRetryState =
+          forceOverwrite ||
+          !doesCrawlPayloadMatchSettings(existingQueued.payload, settings);
         const forceAdded = Boolean(force && existingPayload.force !== true);
         const interactiveAdded = Boolean(
           interactive && existingPayload.interactive !== true,
@@ -1490,18 +1521,22 @@ export function enqueueArticleCrawl(
               activeRetryBackoffFloor,
             );
         const desiredSchedule =
-          interactive || force
+          interactive || force || forceOverwrite
             ? Math.min(existingQueued.scheduledAt ?? now, now)
             : Math.min(existingQueued.scheduledAt ?? scheduledAt, scheduledAt);
         const targetSchedule = Math.max(desiredSchedule, retryFloor);
         if (
           resetRetryState ||
+          forceOverwriteAdded ||
           forceAdded ||
           interactiveAdded ||
           targetSchedule !== existingQueued.scheduledAt
         ) {
           const mergedPayload: ArticleCrawlJobPayload = {
             ...payload,
+            ...(existingPayload.forceOverwrite === true || forceOverwrite
+              ? { forceOverwrite: true }
+              : {}),
             ...(existingPayload.force === true || force ? { force: true } : {}),
             ...(existingPayload.interactive === true || interactive
               ? { interactive: true }
@@ -1539,7 +1574,8 @@ export function enqueueArticleCrawl(
       if (
         existingProcessing &&
         doesCrawlPayloadMatchSettings(existingProcessing.payload, settings) &&
-        !force
+        !force &&
+        !forceOverwrite
       ) {
         return existingProcessing;
       }
@@ -1574,6 +1610,7 @@ export function enqueueArticleCrawl(
         const preserveRetryFloor =
           !options.allowRetryFailed &&
           !force &&
+          !forceOverwrite &&
           doesCrawlPayloadMatchSettings(reusable.payload, settings);
         const settledRetryFloor = preserveRetryFloor
           ? (parseRetryAt(reusableResult.retryAt) ?? 0)
@@ -2127,6 +2164,11 @@ export function enqueueArticleCrawlBackfill(
                         AND prev.status = 'completed'
                         AND CASE WHEN json_valid(prev.payload) = 1
                                  THEN json_extract(prev.payload, '$.articleId') END = a.id
+                        AND NOT (
+                          json_valid(prev.payload) = 1
+                          AND json_extract(prev.payload, '$.forceOverwrite') IN (1, true)
+                          AND json_type(prev.payload, '$.cssSelector') IS NULL
+                        )
                         AND TRIM(COALESCE(
                               CASE WHEN json_valid(prev.payload) = 1
                                    THEN json_extract(prev.payload, '$.cssSelector') END,
@@ -2150,16 +2192,26 @@ export function enqueueArticleCrawlBackfill(
                     ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
                     LIMIT 1
                   )
-                    AND TRIM(COALESCE(
-                          CASE WHEN json_valid(latest.payload) = 1
-                               THEN json_extract(latest.payload, '$.cssSelector') END,
-                          ''
-                        )) = TRIM(COALESCE(f.css_selector, ''))
-                    AND CASE
-                          WHEN json_valid(latest.payload) = 1
-                           AND json_extract(latest.payload, '$.useProxy') IN (1, true)
-                          THEN 1 ELSE 0
-                        END = CASE WHEN COALESCE(f.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+                    AND (
+                      (
+                        json_valid(latest.payload) = 1
+                        AND json_extract(latest.payload, '$.forceOverwrite') IN (1, true)
+                        AND json_type(latest.payload, '$.cssSelector') IS NULL
+                        AND json_type(latest.payload, '$.useProxy') IS NULL
+                      )
+                      OR (
+                        TRIM(COALESCE(
+                              CASE WHEN json_valid(latest.payload) = 1
+                                   THEN json_extract(latest.payload, '$.cssSelector') END,
+                              ''
+                            )) = TRIM(COALESCE(f.css_selector, ''))
+                        AND CASE
+                              WHEN json_valid(latest.payload) = 1
+                               AND json_extract(latest.payload, '$.useProxy') IN (1, true)
+                              THEN 1 ELSE 0
+                            END = CASE WHEN COALESCE(f.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+                      )
+                    )
                 )
             ) ranked
             ORDER BY ranked.feed_rank ASC,
@@ -2490,6 +2542,49 @@ export function retryFailedArticleCrawlsForFeed(
     now: options.now,
     includePermanent: true,
   });
+}
+
+export function enqueueFeedCrawlBackfill(
+  feedId: string,
+  options: { limit?: number; now?: number } = {},
+): number {
+  const db = getDb();
+  const limit = Math.max(
+    1,
+    Math.min(
+      DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+      Math.floor(options.limit ?? DEFAULT_FEED_CRAWL_BACKFILL_LIMIT),
+    ),
+  );
+  const candidateIds = db
+    .prepare(
+      `
+        SELECT id
+        FROM articles
+        WHERE feed_id = ?
+          AND COALESCE(read, 0) = 0
+          AND COALESCE(saved, 0) = 0
+          AND COALESCE(hidden, 0) = 0
+          AND COALESCE(rejected, 0) = 0
+          AND COALESCE(thumbs_down, 0) = 0
+          AND cleared_at IS NULL
+        ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC, id DESC
+        LIMIT ?
+      `,
+    )
+    .pluck()
+    .all(feedId, limit) as string[];
+
+  let queued = 0;
+  for (const articleId of candidateIds) {
+    const job = enqueueArticleCrawl(articleId, {
+      feedId,
+      forceOverwrite: true,
+      now: options.now,
+    });
+    if (job) queued += 1;
+  }
+  return queued;
 }
 
 const BATCH_ARTICLE_SELECT_CHUNK_SIZE = 400;
@@ -5260,8 +5355,11 @@ async function executeJob(
     }
     const { crawlAndSaveArticleFullText } =
       await import('#lib/server/feed/article-crawl.ts');
+    const forceOverwrite =
+      payload.forceOverwrite === true || payload.forceOverwrite === 1;
     const outcome = await crawlAndSaveArticleFullText(articleId, {
       now,
+      ...(forceOverwrite ? { forceOverwrite: true } : {}),
       ...(payload.interactive === true || payload.interactive === 1
         ? { interactive: true }
         : {}),

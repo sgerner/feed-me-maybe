@@ -2546,4 +2546,284 @@ describe('parseOpml', () => {
     ]);
     expect(badCredImport.errors.join(' ')).not.toContain('s3cr3t-tok');
   });
+  it('round-trips fmmRemoveSelector and imports Miniflux rewrite_rules remove(...) directives', () => {
+    const db = getDb();
+    const now = Date.now();
+    const roundTripUrl = 'https://remove-opml.example/feed.xml';
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)`,
+      ).run(
+        'remove-opml-feed',
+        roundTripUrl,
+        'Remove Selector Feed',
+        'article .story-body',
+        '.ad-slot, [data-widget="newsletter"]',
+        now,
+        now,
+      );
+
+      const exported = exportOpml();
+      expect(exported).toContain(
+        'fmmRemoveSelector=".ad-slot, [data-widget=&quot;newsletter&quot;]"',
+      );
+
+      db.prepare('DELETE FROM feeds WHERE id = ?').run('remove-opml-feed');
+      const item = exported
+        .split('\n')
+        .find((line) => line.includes(roundTripUrl));
+      expect(item).toBeDefined();
+      expect(
+        importOpml(`<opml version="2.0"><body>${item}</body></opml>`),
+      ).toMatchObject({
+        imported: 1,
+        added: 1,
+        errors: [],
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+          )
+          .get(roundTripUrl),
+      ).toEqual({
+        fetch_full_text: 1,
+        css_selector: 'article .story-body',
+        remove_selector: '.ad-slot, [data-widget="newsletter"]',
+      });
+
+      const minifluxRewriteOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Miniflux Remove Single" xmlUrl="https://miniflux-remove-1.example/rss" crawler="true" scraper_rules="article" rewrite_rules='remove(".ads, #sidebar")' />
+    <outline text="Miniflux Remove Multi" xmlUrl="https://miniflux-remove-2.example/rss" crawler="true" rewrite_rules='add_image_title|remove(".newsletter-box")|remove(".share-links")' />
+    <outline text="Miniflux Invalid Remove" xmlUrl="https://miniflux-remove-bad.example/rss" rewrite_rules='remove("div[")' />
+  </body>
+</opml>`;
+      expect(importOpml(minifluxRewriteOpml)).toEqual({
+        imported: 3,
+        added: 3,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+        updatedFeeds: [],
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+          )
+          .get('https://miniflux-remove-1.example/rss'),
+      ).toEqual({
+        fetch_full_text: 1,
+        css_selector: 'article',
+        remove_selector: '.ads, #sidebar',
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get('https://miniflux-remove-2.example/rss'),
+      ).toEqual({
+        remove_selector: '.newsletter-box, .share-links',
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get('https://miniflux-remove-bad.example/rss'),
+      ).toEqual({
+        remove_selector: '',
+      });
+
+      // Re-importing with updated fmmRemoveSelector merges into existing feed (#263)
+      const mergeRemoveOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Remove Selector Feed" xmlUrl="${roundTripUrl}" fmmRemoveSelector=".promo-banner" />
+  </body>
+</opml>`;
+      expect(importOpml(mergeRemoveOpml)).toMatchObject({
+        imported: 1,
+        added: 0,
+        updated: 1,
+        unchanged: 0,
+        errors: [],
+        updatedFeeds: [
+          expect.objectContaining({
+            enabled: true,
+            title: 'Remove Selector Feed',
+            category: '',
+            openMode: null,
+          }),
+        ],
+      });
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+          .get(roundTripUrl),
+      ).toEqual({
+        remove_selector: '.promo-banner',
+      });
+    } finally {
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?, ?)').run(
+        roundTripUrl,
+        'https://miniflux-remove-1.example/rss',
+        'https://miniflux-remove-2.example/rss',
+        'https://miniflux-remove-bad.example/rss',
+      );
+    }
+  });
+
+  it('preserves a single atomic importOpml export (#272) and coordinates Miniflux rewrite_rules backfill with #222 redirected_from_url and poll_suspended_reason', async () => {
+    const opmlMod = await import('./opml');
+    expect(typeof opmlMod.importOpml).toBe('function');
+    expect('importOpmlDetailed' in opmlMod).toBe(false);
+
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector,
+        poll_suspended_reason, last_http_status, redirected_from_url, created_at, updated_at
+      ) VALUES (
+        'migrated-miniflux-feed',
+        'https://canonical.example/feed.xml',
+        'Migrated Miniflux Feed',
+        1,
+        1,
+        '',
+        '',
+        'error_limit',
+        503,
+        'https://legacy-redirect.example/rss',
+        ?,
+        ?
+      )`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES (
+        'migrated-unread-1',
+        'migrated-miniflux-feed',
+        'https://canonical.example/posts/1',
+        'Migrated Unread',
+        'Summary',
+        '<p>Old body</p>',
+        0,
+        0,
+        0,
+        ?,
+        ?,
+        ?
+      )`,
+    ).run(now, now, now);
+
+    // 1. Importing Miniflux OPML referencing pre-redirect xmlUrl updates canonical feed's remove_selector, preserves poll_suspended_reason on third-party OPML, and queues forced backfill
+    vi.mocked(wakePoller).mockClear();
+    const minifluxImport = importOpml(
+      `<opml version="2.0"><body>
+        <outline text="Migrated Miniflux Feed" xmlUrl="https://legacy-redirect.example/rss" crawler="true" scraper_rules="article.post" rewrite_rules='remove(".cookie-banner")|remove("#promo")'/>
+      </body></opml>`,
+    );
+    expect(minifluxImport).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'migrated-miniflux-feed',
+          enabled: true,
+          title: 'Migrated Miniflux Feed',
+          category: '',
+          openMode: null,
+        },
+      ],
+    });
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          'SELECT url, css_selector, remove_selector, poll_suspended_reason, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('migrated-miniflux-feed'),
+    ).toEqual({
+      url: 'https://canonical.example/feed.xml',
+      css_selector: 'article.post',
+      remove_selector: '.cookie-banner, #promo',
+      poll_suspended_reason: 'error_limit',
+      last_http_status: 503,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'migrated-unread-1' AND json_extract(payload, '$.forceOverwrite') = 1",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 2. Explicit fmmEnabled="true" on a suspended feed clears poll_suspended_reason and queues forced feed_fetch
+    vi.mocked(wakePoller).mockClear();
+    const resumeSuspended = importOpml(
+      `<opml version="1.0"><body>
+        <outline text="Migrated Miniflux Feed" xmlUrl="https://canonical.example/feed.xml" fmmEnabled="true"/>
+      </body></opml>`,
+    );
+    expect(resumeSuspended.updated).toBe(1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, last_http_status FROM feeds WHERE id = ?',
+        )
+        .get('migrated-miniflux-feed'),
+    ).toEqual({
+      poll_suspended_reason: null,
+      last_http_status: null,
+    });
+
+    // 3. Atomic transaction rollback: if post-outline job reconciliation fails inside importTx, zero new feeds or updated selectors persist
+    db.exec(`
+      CREATE TEMP TRIGGER abort_opml_crawl_enqueue
+      BEFORE INSERT ON jobs
+      WHEN NEW.type = 'feed_fetch' AND json_extract(NEW.payload, '$.feedId') != 'migrated-miniflux-feed'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated jobs table failure');
+      END;
+    `);
+    vi.mocked(wakePoller).mockClear();
+    expect(() =>
+      importOpml(
+        `<opml version="1.0"><body>
+          <outline text="Migrated Miniflux Feed" xmlUrl="https://canonical.example/feed.xml" fmmRemoveSelector=".should-rollback"/>
+          <outline text="Atomic Rollback Feed" xmlUrl="https://atomic-rollback.example/rss.xml"/>
+        </body></opml>`,
+      ),
+    ).toThrow('simulated jobs table failure');
+    db.exec('DROP TRIGGER abort_opml_crawl_enqueue;');
+
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM feeds WHERE url = ?')
+        .pluck()
+        .get('https://atomic-rollback.example/rss.xml'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT remove_selector FROM feeds WHERE id = ?')
+        .get('migrated-miniflux-feed'),
+    ).toEqual({
+      remove_selector: '.cookie-banner, #promo',
+    });
+  });
 });
