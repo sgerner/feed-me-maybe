@@ -438,6 +438,51 @@ describe('parseRedditPost', () => {
     );
   });
 
+  it('decodes selftext_html and body_html once before sanitizeHtml and keeps >500-char escaped code summaries valid', () => {
+    const post = parseRedditPost({
+      id: 'codepost1',
+      author: 'dave',
+      subreddit: 'rust',
+      title: 'Generics in Rust',
+      permalink: '/r/rust/comments/codepost1/generics_in_rust/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;pre&gt;&lt;code&gt;fn collect() -&amp;gt; Vec&amp;lt;String&amp;gt; {\n  if a &amp;lt; b &amp;amp;&amp;amp; c &amp;gt; d {}\n}&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;' +
+        'y'.repeat(520) +
+        '&amp;lt;Tail&amp;gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+    });
+
+    expect(post.content).not.toContain('script');
+    expect(post.content).toContain('<pre tabindex="0"><code>');
+    expect(post.content).toContain('Vec&lt;String&gt;');
+    expect(post.content).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary).toBeDefined();
+    expect(post.summary).toContain('Vec&lt;String&gt;');
+    expect(post.summary).toContain('a &lt; b &amp;&amp; c &gt; d');
+    expect(post.summary!.length).toBeLessThanOrEqual(500);
+    expect(post.summary).not.toMatch(/&[^;]*$/);
+
+    const commentFromHtml = parseRedditPost(
+      {
+        id: 'comhtml1',
+        author: 'erin',
+        subreddit: 'reactjs',
+        link_title: 'JSX Patterns',
+        permalink: '/r/reactjs/comments/jsx/comhtml1/',
+        body_html:
+          '&lt;div class="md"&gt;&lt;p&gt;Render &lt;code&gt;&amp;lt;Button variant="primary" /&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(commentFromHtml.content).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
+    );
+    expect(commentFromHtml.summary).toContain(
+      '<code>&lt;Button variant="primary" /&gt;</code>',
+    );
+  });
+
   it('populates commentsUrl on posts and omits externalUrl when URL matches thread permalink', () => {
     const linkPost = parseRedditPost({
       id: 'lp1',
@@ -1582,23 +1627,25 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
 
     const linkArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_link101') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
     const selfArticle = db
       .prepare(
-        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+        'SELECT id, url, external_url, comments_url, body_origin FROM articles WHERE guid = ?',
       )
       .get('t3_self102') as {
       id: string;
       url: string;
       external_url: string;
       comments_url: string;
+      body_origin: string;
     };
 
     expect(linkArticle.external_url).toBe(
@@ -1607,10 +1654,12 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(linkArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/link101/async_await_2026/',
     );
+    expect(linkArticle.body_origin).toBe('summary');
     expect(selfArticle.external_url).toBe('');
     expect(selfArticle.comments_url).toBe(
       'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
     );
+    expect(selfArticle.body_origin).toBe('full');
 
     const crawlRow = getArticleCrawlRow(linkArticle.id, db)!;
     expect(getArticlePublisherTargetUrl(crawlRow)).toBe(
@@ -1655,10 +1704,9 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(archiveMocks.fetchArchivedArticle).not.toHaveBeenCalled();
 
     // Reset to the original ingested Reddit .rss link-post stub to verify archive mode fetches external_url
-    db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
-      crawlRow.content,
-      linkArticle.id,
-    );
+    db.prepare(
+      'UPDATE articles SET content = ?, body_origin = ? WHERE id = ?',
+    ).run(crawlRow.content, crawlRow.body_origin ?? 'summary', linkArticle.id);
 
     archiveMocks.fetchArchivedArticle.mockResolvedValueOnce({
       title: 'Archived Async & Await',

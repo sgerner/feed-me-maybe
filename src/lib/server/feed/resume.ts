@@ -9,12 +9,17 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  isArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  getArticleCrawlBatchDelayMs,
   MAX_RETRY_DELAY_MS,
   normalizeCrawlSettings,
   type AiProcessJobPayload,
@@ -78,6 +83,7 @@ type ResumeArticleCandidateRow = {
   allow_enrichment: number;
   summary: string | null;
   content: string | null;
+  body_origin: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
@@ -303,6 +309,7 @@ export function reconcileResumedFeeds(
                s.allow_enrichment,
                a.summary,
                a.content,
+               a.body_origin,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
@@ -447,23 +454,27 @@ export function reconcileResumedFeeds(
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0
       ) {
+        const crawlSettings = normalizeCrawlSettings({
+          cssSelector: row.css_selector,
+          useProxy: row.use_proxy,
+        });
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-        const shouldCrawl = !olderThanJobRetention
-          ? true
-          : (() => {
-              const contentLen = stripHtml(row.content || '').length;
-              const summaryLen = stripHtml(row.summary || '').length;
-              return (
-                contentLen <= summaryLen ||
-                contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-              );
-            })();
+        const shouldCrawl = isArticleBodyOrigin(row.body_origin)
+          ? shouldCrawlArticleBody(row.body_origin, crawlSettings.cssSelector)
+          : !olderThanJobRetention
+            ? true
+            : (() => {
+                const contentLen = stripHtml(row.content || '').length;
+                const summaryLen = stripHtml(row.summary || '').length;
+                return (
+                  contentLen <= summaryLen ||
+                  contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
+                );
+              })();
         if (shouldCrawl) {
-          const crawlSettings = normalizeCrawlSettings({
-            cssSelector: row.css_selector,
-            useProxy: row.use_proxy,
-          });
+          const scheduledAt =
+            now + getArticleCrawlBatchDelayMs(crawlJobsQueued);
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
             type: ARTICLE_CRAWL_JOB_TYPE,
@@ -472,9 +483,12 @@ export function reconcileResumedFeeds(
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
               useProxy: crawlSettings.useProxy,
+              ...(crawlSettings.cssSelector && row.body_origin === 'full'
+                ? { force: true }
+                : {}),
             } satisfies ArticleCrawlJobPayload),
             maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-            scheduledAt: now,
+            scheduledAt,
             createdAt: now,
           });
           crawlJobsQueued += 1;

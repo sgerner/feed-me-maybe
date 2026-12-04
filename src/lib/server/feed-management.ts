@@ -19,6 +19,8 @@ import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   isClaimableFeedFetchJob,
+  MAX_CONCURRENT_ARTICLE_CRAWLS,
+  retryFailedArticleCrawlsForFeed,
   runDueJobs,
   type JobRecord,
 } from '#lib/server/feed/job-queue.ts';
@@ -50,6 +52,9 @@ export type FeedHealth = {
   lastFetchAt: number | null;
   lastSuccessAt: number | null;
   lastError: string;
+  crawlFailureCount: number;
+  crawlPendingCount: number;
+  lastCrawlError: string;
   activeJob: {
     id: string;
     status: string;
@@ -137,6 +142,9 @@ type GroupedFeedHealthRow = FeedHealthRow & {
   job_max_attempts: number | null;
   job_scheduled_at: number | null;
   job_started_at: number | null;
+  crawl_failure_count: number | null;
+  crawl_pending_count: number | null;
+  last_crawl_error: string | null;
 };
 
 const GROUPED_FEED_HEALTH_SELECT = `
@@ -157,7 +165,10 @@ const GROUPED_FEED_HEALTH_SELECT = `
     j.job_attempts,
     j.job_max_attempts,
     j.job_scheduled_at,
-    j.job_started_at
+    j.job_started_at,
+    COALESCE(c.crawl_failure_count, 0) AS crawl_failure_count,
+    COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
+    c.last_crawl_error
   FROM feeds f
   LEFT JOIN (
     SELECT
@@ -197,6 +208,59 @@ const GROUPED_FEED_HEALTH_SELECT = `
     )
     WHERE rn = 1
   ) j ON j.feed_id = f.id
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      COUNT(DISTINCT CASE WHEN status = 'failed' THEN article_id END) AS crawl_failure_count,
+      COUNT(DISTINCT CASE WHEN status IN ('queued', 'processing') THEN article_id END) AS crawl_pending_count,
+      MAX(CASE WHEN err_rn = 1 THEN error_message END) AS last_crawl_error
+    FROM (
+      SELECT
+        COALESCE(
+          a.feed_id,
+          CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
+        ) AS feed_id,
+        CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END AS article_id,
+        cj.status,
+        cj.error_message,
+        ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(
+            a.feed_id,
+            CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
+          )
+          ORDER BY
+            CASE WHEN cj.status = 'failed' AND COALESCE(cj.error_message, '') != '' THEN 0 ELSE 1 END,
+            COALESCE(cj.completed_at, cj.created_at) DESC,
+            cj.id DESC
+        ) AS err_rn
+      FROM jobs cj
+      LEFT JOIN articles a
+        ON a.id = CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END
+      WHERE cj.type = 'article_crawl'
+        AND (
+          cj.status IN ('queued', 'processing')
+          OR (
+            cj.status = 'failed'
+            AND a.id IS NOT NULL
+            AND COALESCE(a.read, 0) = 0
+            AND COALESCE(a.hidden, 0) = 0
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+            AND a.cleared_at IS NULL
+            AND COALESCE(a.body_origin, 'empty') != 'crawled'
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs active
+              WHERE active.type = 'article_crawl'
+                AND active.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(active.payload) = 1
+                         THEN json_extract(active.payload, '$.articleId') END = a.id
+            )
+          )
+        )
+    )
+    WHERE feed_id IS NOT NULL
+    GROUP BY feed_id
+  ) c ON c.feed_id = f.id
 `;
 
 function buildFeedHealthFromRow(
@@ -273,6 +337,9 @@ function buildFeedHealthFromRow(
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt: feed.last_success_at ?? null,
     lastError: feed.last_error || '',
+    crawlFailureCount: Number(feed.crawl_failure_count || 0),
+    crawlPendingCount: Number(feed.crawl_pending_count || 0),
+    lastCrawlError: feed.last_crawl_error || '',
     activeJob,
   };
 }
@@ -511,11 +578,61 @@ export function getFeedExists(feedId: string): { id: string } | undefined {
     { id: string } | undefined;
 }
 
+export async function parseRefreshOptions(request: Request): Promise<{
+  force: boolean;
+  retryCrawls: boolean;
+}> {
+  const body = await readJsonObject(request);
+  return {
+    force: body?.force !== false,
+    retryCrawls: body?.retryCrawls === true,
+  };
+}
+
 export async function parseRefreshForceFlag(
   request: Request,
 ): Promise<boolean> {
-  const body = await readJsonObject(request);
-  return body?.force !== false;
+  return (await parseRefreshOptions(request)).force;
+}
+
+export function dispatchFeedCrawlRetry(
+  feedId: string,
+  options: { path?: string } = {},
+): {
+  success: true;
+  queued: boolean;
+  retriedCrawls: number;
+  job: null;
+  fetch: FeedFetchLogSummary | null;
+  health: FeedHealth | null;
+} {
+  const retriedCrawls = retryFailedArticleCrawlsForFeed(feedId);
+  if (retriedCrawls > 0) {
+    void runDueJobs({
+      maxJobs: Math.min(retriedCrawls, MAX_CONCURRENT_ARTICLE_CRAWLS),
+    })
+      .catch((error) => {
+        recordAppError({
+          source: 'api.feed.crawl-retry.worker',
+          error,
+          details: { feedId, retriedCrawls },
+          path: options.path || `/api/feeds/${feedId}/refresh`,
+          method: 'POST',
+        });
+      })
+      .finally(() => scheduleNextPoll());
+  } else {
+    wakePoller();
+  }
+
+  return {
+    success: true,
+    queued: retriedCrawls > 0,
+    retriedCrawls,
+    job: null,
+    fetch: getLatestFeedFetchLog(feedId),
+    health: getFeedHealth(feedId),
+  };
 }
 
 export function dispatchFeedRefresh(

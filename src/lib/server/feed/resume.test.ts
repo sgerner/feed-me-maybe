@@ -43,7 +43,14 @@ vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
     ...fetcherMocks,
   };
 });
-vi.mock('#lib/server/archive.ts', () => archiveMocks);
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    ...archiveMocks,
+  };
+});
 vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('#lib/server/ai/runtime.ts')>();
