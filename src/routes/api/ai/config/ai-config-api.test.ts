@@ -567,6 +567,128 @@ describe('AI configuration API', () => {
     );
   });
 
+  it('queues visible and saved articles stranded at pending without active jobs on retryFailed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ TEST_API_KEY: 'secret-key' }));
+
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('pending-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('pending-feed', 'https://example.com/pending', now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES (?, 'pending-feed', ?, ?, 'Readable text', ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'pending-visible',
+      'https://example.com/pv',
+      'Visible Stranded',
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-saved-hidden',
+      'https://example.com/psh',
+      'Saved Hidden Stranded',
+      1,
+      1,
+      now - 1,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-unsaved-hidden',
+      'https://example.com/puh',
+      'Unsaved Hidden',
+      1,
+      0,
+      now - 2,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-active-job',
+      'https://example.com/paj',
+      'Already Queued',
+      0,
+      0,
+      now - 3,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-active-crawl',
+      'https://example.com/pac',
+      'Crawl Queued',
+      0,
+      0,
+      now - 4,
+      now,
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES (?, ?, 'pending', ?)`,
+    );
+    for (const id of [
+      'pending-visible',
+      'pending-saved-hidden',
+      'pending-unsaved-hidden',
+      'pending-active-job',
+      'pending-active-crawl',
+    ]) {
+      insertMeta.run(`meta-${id}`, id, now);
+    }
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('existing-ai', 'ai_process', 'queued', ?, 0, 3, ?),
+              ('existing-crawl', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'pending-active-job',
+        feedId: 'pending-feed',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'pending-active-crawl',
+        feedId: 'pending-feed',
+      }),
+      now,
+    );
+
+    const retryResponse = await post({ retryFailed: true });
+    expect(retryResponse.status).toBe(200);
+    expect(await retryResponse.json()).toMatchObject({ queued: 2, limit: 25 });
+
+    const queuedIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(queuedIds).toEqual([
+      'pending-active-job',
+      'pending-saved-hidden',
+      'pending-visible',
+    ]);
+  });
+
   it('removes stale legacy apiKey entries on named key rotation and sends the newest credential', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
@@ -745,6 +867,131 @@ describe('AI configuration API', () => {
     expect(
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
+  });
+
+  it('retryFailed preserves current ready metadata despite old failed jobs while recovering upgrade-stale ready rows and interactive hide_on_open articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const saveCfg = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-retry-test' },
+    });
+    expect(saveCfg.status).toBe(200);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-retry',
+      'https://example.com/retry.xml',
+      'Retry Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('retry-current-ready', 'feed-retry', 'https://example.com/rcr', 'Current Ready', 'Body', 0, 0, ?, ?, ?),
+              ('retry-stale-ready', 'feed-retry', 'https://example.com/rsr', 'Upgrade Stale Ready', 'Full Body', 0, 0, ?, ?, ?),
+              ('retry-ho-failed', 'feed-retry', 'https://example.com/rhf', 'Opened Unanalyzed Failed', 'Full Body', 0, 1, ?, ?, ?),
+              ('retry-exp-hide', 'feed-retry', 'https://example.com/reh', 'Explicit Hide Failed', 'Full Body', 0, 1, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('m-rcr', 'retry-current-ready', 'Up-to-date summary', '["go"]', 0.85, 'ready', ?, ?),
+              ('m-rsr', 'retry-stale-ready', 'Pre-upgrade summary', '["go"]', 0.75, 'ready', ?, ?),
+              ('m-rhf', 'retry-ho-failed', '', '[]', 0, 'failed', NULL, ?),
+              ('m-reh', 'retry-exp-hide', '', '[]', 0, 'failed', NULL, ?)`,
+    ).run(now, now, now - 500, now - 500, now - 100, now - 100);
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('i-rhf-open', 'retry-ho-failed', 'open', ?, '{}'),
+              ('i-rhf-hide', 'retry-ho-failed', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}'),
+              ('i-reh-open', 'retry-exp-hide', 'open', ?, '{}'),
+              ('i-reh-hide', 'retry-exp-hide', 'hide', ?, '{}')`,
+    ).run(now - 200, now - 200, now - 200, now - 150);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('fail-rcr', 'ai_process', 'failed', ?, NULL, 3, 3, ?, ?),
+              ('fail-rsr', 'ai_process', 'failed', ?, NULL, 3, 3, ?, ?),
+              ('crawl-rsr', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"manual","contentLength":900}', 1, 3, ?, ?),
+              ('crawl-rhf', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"app_open","contentLength":900}', 1, 3, ?, ?),
+              ('crawl-reh', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"app_open","contentLength":900}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'retry-current-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 300,
+      now - 400,
+      JSON.stringify({
+        articleId: 'retry-stale-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 50,
+      now - 80,
+      JSON.stringify({
+        articleId: 'retry-stale-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+      JSON.stringify({
+        articleId: 'retry-ho-failed',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+      JSON.stringify({
+        articleId: 'retry-exp-hide',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+    );
+
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    const payload = (await retryRes.json()) as { queued: number };
+    expect(payload.queued).toBe(2);
+
+    const queued = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY article_id",
+      )
+      .all() as Array<{ article_id: string; interactive: number | null }>;
+    expect(queued).toEqual([
+      { article_id: 'retry-ho-failed', interactive: 1 },
+      { article_id: 'retry-stale-ready', interactive: null },
+    ]);
+
+    // Current ready metadata is untouched; upgrade-stale ready metadata stays 'ready' with processed_at = null
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('retry-current-ready'),
+    ).toEqual({
+      summary: 'Up-to-date summary',
+      analysis_status: 'ready',
+      processed_at: now,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('retry-stale-ready'),
+    ).toEqual({
+      summary: 'Pre-upgrade summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
   });
 
   it('advances non-secret ai_config_revision monotonically across save, credential rotation, toggle, and clear', async () => {

@@ -2110,12 +2110,15 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const isHidden = Boolean(
-      article.hidden || article.thumbs_down || article.rejected,
+    const canRestore = Boolean(
+      article.thumbs_down ||
+      article.rejected ||
+      (article.hidden &&
+        (path === '/recovery' || article.hide_reason !== 'hide_on_open')),
     );
-    hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
+    hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
-      const nextType = isHidden ? 'restore' : 'hide';
+      const nextType = canRestore ? 'restore' : 'hide';
       queueOfflineAction(database, scope, article, nextType).then((queued) => {
         if (!queued) return;
         if (status) {
@@ -2411,7 +2414,13 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (autoRead && !article.read) {
+    if (
+      autoRead &&
+      !article.read &&
+      !article.hidden &&
+      !article.rejected &&
+      !article.thumbs_down
+    ) {
       if (scope) {
         article.read = true;
       }
