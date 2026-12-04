@@ -9,9 +9,21 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
+const { fetchFeedMock } = vi.hoisted(() => ({
+  fetchFeedMock: vi.fn(),
+}));
+
 vi.mock('#lib/server/webhooks.ts', () => ({
   dispatchWebhookEvent: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    fetchFeed: fetchFeedMock,
+  };
+});
 vi.mock('#lib/server/poller.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
   return {
@@ -557,7 +569,8 @@ describe('article state foundation', () => {
       read: true,
     });
 
-    // Newer server mutation in the same domain blocks older offline replay with 409
+    // Newer server mutation in the matching domain blocks older offline replay with 409,
+    // while independent state domains do not falsely block each other.
     const serverTime = Date.now();
     applyArticleState({
       articleIds: ['state-a'],
@@ -572,6 +585,29 @@ describe('article state foundation', () => {
       }),
     ).toThrow(ArticleStateError);
     expect(getArticleState('state-a')?.saved).toBe(false);
+
+    // Cross-domain offline hide still succeeds after unsave, and subsequent unhide blocks stale hide
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'hide',
+      idempotencyKey: 'offline:cross-group-hide',
+      queuedAt: serverTime - 5000,
+    });
+    expect(getArticleState('state-a')?.hidden).toBe(true);
+    const unhideTime = Date.now();
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unhide',
+    });
+    expect(() =>
+      applyArticleState({
+        articleIds: ['state-a'],
+        action: 'hide',
+        idempotencyKey: 'offline:stale-hide',
+        queuedAt: unhideTime - 5000,
+      }),
+    ).toThrow(ArticleStateError);
+    expect(getArticleState('state-a')?.hidden).toBe(false);
 
     // Recovery kind=all excludes visible items and honors cursor pagination
     const now = Date.now();
@@ -772,6 +808,31 @@ describe('article state foundation', () => {
         ?.hideReason,
     ).toBe('preference_model');
 
+    // Same-millisecond explicit hide over auto-hide breaks ties by rowid DESC and reverts cleanly when undone
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-pref-same-ms-hide',
+      'pref-false-positive',
+      'hide',
+      now - 100_000,
+      '{}',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('manual_hide');
+    db.prepare('UPDATE user_interactions SET metadata = ? WHERE id = ?').run(
+      JSON.stringify({ undone_at: now }),
+      'i-pref-same-ms-hide',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('preference_model');
+
     // Open-hidden filter paginates all 55 hide_on_open articles cleanly
     const openPage1 = listRecoveryArticles({
       reason: 'hide_on_open',
@@ -783,6 +844,7 @@ describe('article state foundation', () => {
     ).toBe(true);
     expect(openPage1.nextCursor).toBeTruthy();
 
+    // Direct callers omitting includeCounts still receive reasonCounts and feeds
     const openPage2 = listRecoveryArticles({
       reason: 'hide_on_open',
       limit: 50,
@@ -790,6 +852,108 @@ describe('article state foundation', () => {
     });
     expect(openPage2.articles).toHaveLength(5);
     expect(openPage2.nextCursor).toBeNull();
+    expect(openPage2.reasonCounts.hide_on_open).toBe(55);
+    expect(openPage2.feeds.map((f) => f.id)).toEqual(['feed-state']);
+
+    // Cursor requests with includeCounts=0 omit reasonCounts and feeds while returning identical page items
+    const openPage2NoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=hide_on_open&limit=50&includeCounts=0&cursor=${encodeURIComponent(openPage1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(openPage2NoCountsRes.status).toBe(200);
+    const openPage2NoCounts = (await openPage2NoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(openPage2NoCounts.articles.map((a) => a.id)).toEqual(
+      openPage2.articles.map((a) => a.id),
+    );
+    expect(openPage2NoCounts.nextCursor).toBeNull();
+    expect('reasonCounts' in openPage2NoCounts).toBe(false);
+    expect('feeds' in openPage2NoCounts).toBe(false);
+
+    // Multi-page append requests with includeCounts=0 preserve exact cursor ordering and id DESC tie-breaking
+    const tiedTimestamp = now - 500;
+    for (const [id, reasonMeta] of [
+      ['tie-rec-c', '{"auto":true,"reason":"preference_model"}'],
+      ['tie-rec-b', '{"auto":true,"reason":"hide_on_open"}'],
+      ['tie-rec-a', '{}'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, hidden, hidden_at, rejected, thumbs_down, rejected_at,
+           fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 1, ?, 0, 0, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Tie ${id}`,
+        tiedTimestamp,
+        tiedTimestamp,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`i-${id}`, id, 'hide', tiedTimestamp, reasonMeta);
+    }
+
+    for (const reasonFilter of ['actionable', 'all', 'hide_on_open'] as const) {
+      const withCountsIds: string[] = [];
+      const withCountsCursors: Array<string | null> = [];
+      let cursorWithCounts: string | undefined;
+      do {
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${cursorWithCounts ? `&cursor=${encodeURIComponent(cursorWithCounts)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        withCountsIds.push(...body.articles.map((a) => a.id));
+        withCountsCursors.push(body.nextCursor);
+        cursorWithCounts = body.nextCursor ?? undefined;
+      } while (cursorWithCounts && withCountsCursors.length < 6);
+
+      const appendIds: string[] = [];
+      const appendCursors: Array<string | null> = [];
+      let cursorAppend: string | undefined;
+      let pageIndex = 0;
+      do {
+        const isAppend = pageIndex > 0;
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${isAppend ? '&includeCounts=0' : ''}${cursorAppend ? `&cursor=${encodeURIComponent(cursorAppend)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Record<string, unknown> & {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        if (isAppend) {
+          expect('reasonCounts' in body).toBe(false);
+          expect('feeds' in body).toBe(false);
+        }
+        appendIds.push(...body.articles.map((a) => a.id));
+        appendCursors.push(body.nextCursor);
+        cursorAppend = body.nextCursor ?? undefined;
+        pageIndex += 1;
+      } while (cursorAppend && appendCursors.length < 6);
+
+      expect(appendIds).toEqual(withCountsIds);
+      expect(appendCursors).toEqual(withCountsCursors);
+    }
   });
 
   it('filters recovery by paused feeds and normalized FTS5 search queries with cursor pagination', async () => {
@@ -954,21 +1118,28 @@ describe('article state foundation', () => {
 
     const searchPage2Res = await getStateRecovery({
       url: new URL(
-        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
+        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&includeCounts=0&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
       ),
       locals: { sessionId: 'sess' },
     } as never);
-    const searchPage2 = (await searchPage2Res.json()) as {
+    const searchPage2 = (await searchPage2Res.json()) as Record<
+      string,
+      unknown
+    > & {
       articles: Array<{ id: string }>;
       nextCursor: string | null;
+      reasonCounts?: unknown;
+      feeds?: unknown;
     };
     expect(searchPage2.articles.map((a) => a.id)).toEqual([
       'rec-author-content',
       'rec-open',
     ]);
     expect(searchPage2.nextCursor).toBeNull();
+    expect('reasonCounts' in searchPage2).toBe(false);
+    expect('feeds' in searchPage2).toBe(false);
 
-    // Search matches author, summary, feed_title, and category
+    // Search matches author, summary, feed_title, and category (with and without includeCounts=0)
     for (const [query, expectedIds] of [
       ['Chandrasekhar', ['rec-author-content']],
       ['magnetosphere', ['rec-author-content']],
@@ -988,14 +1159,35 @@ describe('article state foundation', () => {
       expect(res.status).toBe(200);
       const data = (await res.json()) as { articles: Array<{ id: string }> };
       expect(data.articles.map((a) => a.id)).toEqual(expectedIds);
+
+      const noCountsRes = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?feedId=feed-paused&includeCounts=0&q=${encodeURIComponent(query)}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(noCountsRes.status).toBe(200);
+      const noCountsData = (await noCountsRes.json()) as Record<
+        string,
+        unknown
+      > & { articles: Array<{ id: string }> };
+      expect(noCountsData.articles.map((a) => a.id)).toEqual(expectedIds);
+      expect('reasonCounts' in noCountsData).toBe(false);
+      expect('feeds' in noCountsData).toBe(false);
     }
 
-    // Invalid reason returns 400
+    // Invalid reason or empty state list returns 400
     const badReason = await getStateRecovery({
       url: new URL('http://localhost/api/article-state/recovery?reason=bogus'),
       locals: { sessionId: 'sess' },
     } as never);
     expect(badReason.status).toBe(400);
+
+    const emptyStateList = await getStateRecovery({
+      url: new URL('http://localhost/api/article-state/recovery?q=is%3A,,,'),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(emptyStateList.status).toBe(400);
   });
 
   it('atomically restores 500 articles in one batch and reverts the entire batch on undo', async () => {
@@ -1182,6 +1374,378 @@ describe('article state foundation', () => {
     expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toEqual(
       beforeCounts,
     );
+  });
+
+  it('replays offline save with HTTP 200 after hide_on_open open and preference_model auto-hide, and resolves clearFeedArticles and manual 409 conflict retries in one request', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { buildInteractionRequest, requeueBlockedMutations } =
+      await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+    const db = getDb();
+    const baseNow = Date.now();
+    const offlineQueuedAt = baseNow - 60_000;
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(baseNow);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-clear-test',
+      'https://example.com/clear-test.xml',
+      'Clear Test Feed',
+      baseNow,
+      baseNow,
+    );
+
+    const insertArticle = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const [id, feedId] of [
+      ['save-after-open', 'feed-state'],
+      ['save-after-pref-hide', 'feed-state'],
+      ['save-after-clear', 'feed-clear-test'],
+      ['conflict-retry-art', 'feed-state'],
+    ] as const) {
+      insertArticle.run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        'Noisy Author',
+        JSON.stringify(['spam_cat_a', 'spam_cat_b', 'spam_cat_c']),
+        baseNow - 120_000,
+        baseNow - 120_000,
+        baseNow - 120_000,
+      );
+    }
+
+    // 1. Open with hide_on_open=true sets read_at and hidden_at after offlineQueuedAt
+    recordInteraction('save-after-open', 'open');
+    expect(getArticleState('save-after-open')).toMatchObject({
+      read: true,
+      hidden: true,
+      saved: false,
+    });
+
+    // 2. Preference model auto-hide sets hidden_at after offlineQueuedAt
+    const insertPref = db.prepare(
+      'INSERT OR REPLACE INTO user_preference_memory (id, type, label, polarity, strength, evidence_count, last_reinforced, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const [idx, [fType, label]] of [
+      ['topic', 'topic:spam_cat_a'],
+      ['topic', 'topic:spam_cat_b'],
+      ['topic', 'topic:spam_cat_c'],
+    ].entries()) {
+      insertPref.run(
+        `pref-neg-${idx}`,
+        fType,
+        label,
+        'negative',
+        1.0,
+        5,
+        baseNow,
+        baseNow,
+      );
+    }
+    applyPreferenceModelToArticle('save-after-pref-hide');
+    expect(getArticleState('save-after-pref-hide')).toMatchObject({
+      hidden: true,
+      saved: false,
+    });
+
+    // Replay passive-hide offline save mutations through POST /api/interactions -> 200 OK
+    for (const [idx, articleId] of [
+      'save-after-open',
+      'save-after-pref-hide',
+    ].entries()) {
+      const reqInit = buildInteractionRequest({
+        id: `mut-save-${idx}`,
+        idempotencyKey: `idem-save-${idx}`,
+        scope: 'admin',
+        articleId,
+        type: 'save',
+        dedupeKey: mutationDedupeKey(articleId, 'save'),
+        sequence: idx + 1,
+        queuedAt: offlineQueuedAt,
+        attempts: 0,
+        nextAttemptAt: offlineQueuedAt,
+        state: 'pending',
+      });
+      const res = await postInteraction({
+        request: new Request('http://localhost/api/interactions', reqInit),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+      const savedRow = db
+        .prepare('SELECT saved FROM articles WHERE id = ?')
+        .get(articleId) as { saved: number };
+      expect(savedRow.saved).toBe(1);
+    }
+
+    // 3. Explicit clearFeedArticles flags stale save with 409 and resolves in one Retry request
+    clearFeedArticles('feed-clear-test');
+    const clearedRow = db
+      .prepare('SELECT read, hidden, cleared_at FROM articles WHERE id = ?')
+      .get('save-after-clear') as {
+      read: number;
+      hidden: number;
+      cleared_at: number | null;
+    };
+    expect(clearedRow.read).toBe(1);
+    expect(clearedRow.hidden).toBe(1);
+    expect(clearedRow.cleared_at).not.toBeNull();
+
+    const staleClearedSave = {
+      id: 'mut-save-clear',
+      idempotencyKey: 'idem-save-clear',
+      scope: 'admin',
+      articleId: 'save-after-clear',
+      type: 'save' as const,
+      dedupeKey: mutationDedupeKey('save-after-clear', 'save'),
+      sequence: 3,
+      queuedAt: offlineQueuedAt,
+      attempts: 0,
+      nextAttemptAt: offlineQueuedAt,
+      state: 'pending' as const,
+    };
+    const clearedConflictRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(staleClearedSave),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(clearedConflictRes.status).toBe(409);
+
+    const [requeuedCleared] = requeueBlockedMutations(
+      [
+        {
+          ...staleClearedSave,
+          state: 'conflict',
+          blockedStatus: 409,
+          lastError: 'Article state changed more recently on the server',
+        },
+      ],
+      Date.now() + 10,
+    );
+    const clearedRetryRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(requeuedCleared),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(clearedRetryRes.status).toBe(200);
+    expect(getArticleState('save-after-clear')?.saved).toBe(true);
+
+    // Genuine same-group conflict (server explicit save -> unsave newer than queuedAt) returns 409,
+    // and clicking Retry refreshes queuedAt and resolves in a single request.
+    applyArticleState({
+      articleIds: ['conflict-retry-art'],
+      action: 'save',
+    });
+    applyArticleState({
+      articleIds: ['conflict-retry-art'],
+      action: 'unsave',
+    });
+
+    const staleConflictSave = {
+      id: 'mut-conflict-1',
+      idempotencyKey: 'idem-conflict-1',
+      scope: 'admin',
+      articleId: 'conflict-retry-art',
+      type: 'save' as const,
+      dedupeKey: mutationDedupeKey('conflict-retry-art', 'save'),
+      sequence: 10,
+      queuedAt: offlineQueuedAt,
+      attempts: 0,
+      nextAttemptAt: offlineQueuedAt,
+      state: 'pending' as const,
+    };
+    const firstConflictRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(staleConflictSave),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(firstConflictRes.status).toBe(409);
+
+    const retryNow = Date.now() + 10;
+    const [requeued] = requeueBlockedMutations(
+      [
+        {
+          ...staleConflictSave,
+          state: 'conflict',
+          blockedStatus: 409,
+          lastError: 'Article state changed more recently on the server',
+        },
+      ],
+      retryNow,
+    );
+    expect(requeued.queuedAt).toBe(retryNow);
+    expect(requeued.idempotencyKey).not.toBe(staleConflictSave.idempotencyKey);
+
+    const retryRes = await postInteraction({
+      request: new Request(
+        'http://localhost/api/interactions',
+        buildInteractionRequest(requeued),
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(retryRes.status).toBe(200);
+    expect(getArticleState('conflict-retry-art')?.saved).toBe(true);
+  });
+
+  it('exposes monotonic serverStateAt watermark and regenerates deterministic IDs for post-restore saves via ingestFeed', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getServerStateWatermark } =
+      await import('./article-state');
+    const { generateArticleId, ingestFeed } = await import('./feed/ingester');
+    const { GET: getOfflineSnapshot } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = getDb();
+
+    const initialWatermark = getServerStateWatermark();
+    applyArticleState({ articleIds: ['state-a'], action: 'read' });
+    const backupWatermark = getServerStateWatermark();
+    expect(backupWatermark).toBeGreaterThanOrEqual(initialWatermark);
+    expect(backupWatermark).toBeGreaterThan(0);
+
+    // Take a disposable SQLite backup before post-backup saves and ingestions
+    const backupPath = path.join(
+      os.tmpdir(),
+      `fmm-restore-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`,
+    );
+    try {
+      await db.backup(backupPath);
+
+      // Perform post-backup online save on pre-backup article + ingest post-backup articles
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      applyArticleState({ articleIds: ['state-a'], action: 'save' });
+      const expectedRegenId = generateArticleId(
+        'feed-state',
+        'https://example.com/post-regen',
+        'Post Backup Regenerated',
+        'guid-post-regen',
+      );
+      fetchFeedMock.mockResolvedValueOnce({
+        success: true,
+        title: 'State Feed',
+        items: [
+          {
+            guid: 'guid-post-regen',
+            title: 'Post Backup Regenerated',
+            url: 'https://example.com/post-regen',
+            content: '<p>Full post-backup HTML body 1</p>',
+            categories: [],
+          },
+          {
+            guid: 'guid-post-aged',
+            title: 'Post Backup Aged Out',
+            url: 'https://example.com/post-aged',
+            content: '<p>Full post-backup HTML body 2</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({
+        feedId: 'feed-state',
+        force: true,
+      });
+      applyArticleState({ articleIds: [expectedRegenId], action: 'save' });
+
+      const preRestoreRes = await getOfflineSnapshot({
+        locals: { sessionId: 'sess' },
+      } as never);
+      const preRestoreSnapshot = (await preRestoreRes.json()) as {
+        serverStateAt: number;
+        savedArticles: Array<{ id: string }>;
+      };
+      expect(preRestoreSnapshot.serverStateAt).toBeGreaterThan(backupWatermark);
+      expect(preRestoreSnapshot.savedArticles.map((a) => a.id)).toEqual(
+        expect.arrayContaining(['state-a', expectedRegenId]),
+      );
+
+      // Simulate restoring the earlier SQLite snapshot into the test DB
+      const backupDb = new Database(backupPath, { readonly: true });
+      try {
+        db.exec('PRAGMA foreign_keys = OFF');
+        for (const table of [
+          'article_state_history',
+          'user_interactions',
+          'articles',
+          'feeds',
+        ]) {
+          db.exec(`DELETE FROM ${table}`);
+          const rows = backupDb
+            .prepare(`SELECT * FROM ${table}`)
+            .all() as Array<Record<string, unknown>>;
+          if (rows.length > 0) {
+            const cols = Object.keys(rows[0]);
+            const stmt = db.prepare(
+              `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+            );
+            for (const row of rows) {
+              stmt.run(...cols.map((c) => row[c]));
+            }
+          }
+        }
+        db.exec('PRAGMA foreign_keys = ON');
+      } finally {
+        backupDb.close();
+      }
+
+      const postRestoreRes = await getOfflineSnapshot({
+        locals: { sessionId: 'sess' },
+      } as never);
+      const postRestoreSnapshot = (await postRestoreRes.json()) as {
+        serverStateAt: number;
+        savedArticles: Array<{ id: string }>;
+      };
+      expect(postRestoreSnapshot.serverStateAt).toBe(backupWatermark);
+      expect(postRestoreSnapshot.serverStateAt).toBeLessThan(
+        preRestoreSnapshot.serverStateAt,
+      );
+      expect(postRestoreSnapshot.savedArticles).toEqual([]);
+
+      // Subsequent feed poll re-ingests the non-aged-out post-backup item with the exact same ID
+      fetchFeedMock.mockResolvedValueOnce({
+        success: true,
+        title: 'State Feed',
+        items: [
+          {
+            guid: 'guid-post-regen',
+            title: 'Post Backup Regenerated',
+            url: 'https://example.com/post-regen',
+            content: '<p>Short RSS summary</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({
+        feedId: 'feed-state',
+        force: true,
+      });
+      const regeneratedRow = db
+        .prepare('SELECT id, saved FROM articles WHERE id = ?')
+        .get(expectedRegenId) as { id: string; saved: number } | undefined;
+      expect(regeneratedRow).toEqual({ id: expectedRegenId, saved: 0 });
+    } finally {
+      fs.rmSync(backupPath, { force: true });
+    }
   });
 
   it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {
@@ -1508,6 +2072,1090 @@ describe('article state foundation', () => {
     });
     expect(manualConflictUndo.restoredArticleIds).toEqual([]);
     expect(manualConflictUndo.conflicts).toEqual(['undo-manual-conflict']);
+  });
+
+  it('clears pure hide_on_open hides on unread and state_change read:false, supports undo without negative preference deltas, and preserves manual/model/rejected hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      "UPDATE articles SET author = 'Ada Reader' WHERE id = 'state-a'",
+    ).run();
+
+    // Open state-a so it is marked read=1 and hidden=1 via hide_on_open
+    recordInteraction('state-a', 'open');
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    // Default recovery view ('actionable') continues to exclude pure hide_on_open items
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.map((a) => a.id),
+    ).not.toContain('state-a');
+
+    // Marking unread clears pure hide_on_open in a single action
+    const unreadMutation = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unread',
+    });
+    expect(unreadMutation.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Undoing that unread restores read=true, hidden=true and pure hide_on_open reason without negative preference memory
+    const undone = undoArticleState({
+      operationId: unreadMutation.operationId,
+    });
+    expect(undone.restoredArticleIds).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      listRecoveryArticles({ reason: 'hide_on_open' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('state-a');
+
+    // Quoted NOT inside negated phrase in listRecoveryArticles stays valid FTS
+    expect(() =>
+      listRecoveryArticles({ reason: 'hide_on_open', q: '-"do NOT merge"' }),
+    ).not.toThrow();
+
+    // state_change { read: false } also clears pure hide_on_open
+    const stateChangeUnread = applyArticleState(['state-a'], { read: false });
+    expect(stateChangeUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Opened-then-manually-hidden story preserves hidden = true on unread
+    recordInteraction('state-b', 'open');
+    applyArticleState({ articleIds: ['state-b'], action: 'hide' });
+    const manualUnread = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unread',
+    });
+    expect(manualUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+  });
+
+  it('scopes feed selector counts to active reason and search operators, keeps recovery constrained to hidden/rejected items, and paginates 65 preference_model restores cleanly', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { GET: getStateRecovery } =
+      await import('../../routes/api/article-state/recovery/+server');
+    const { GET: getOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-alpha',
+      'https://alpha.example/rss.xml',
+      'Alpha Tech',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-open-only',
+      'https://open.example/rss.xml',
+      'Open Only Feed',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-culture',
+      'https://culture.example/rss.xml',
+      'Culture Weekly',
+      'Culture',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, categories, published_at, read, saved,
+         hidden, hidden_at, rejected, thumbs_down, rejected_at,
+         fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    // Non-hidden unread and saved articles in Tech must NEVER leak into recovery search
+    insertArticle.run(
+      'visible-unread-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-unread',
+      'Visible Unread Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      0,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'visible-saved-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-saved',
+      'Visible Saved Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      1,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+
+    // 65 preference_model items in feed-alpha (Tech)
+    db.transaction(() => {
+      for (let i = 0; i < 65; i += 1) {
+        const id = `alpha-pref-${i.toString().padStart(2, '0')}`;
+        const ts = now - i * 100;
+        insertArticle.run(
+          id,
+          'feed-alpha',
+          `https://alpha.example/${id}`,
+          `Alpha Compiler Note ${i}`,
+          '["Systems"]',
+          Date.parse('2026-05-15T00:00:00Z') - i * 1000,
+          0,
+          i === 0 ? 1 : 0,
+          1,
+          ts,
+          0,
+          0,
+          null,
+          ts,
+          now,
+          now,
+        );
+        insertInteraction.run(
+          `i-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    })();
+
+    // 3 hide_on_open items in feed-open-only (Tech)
+    for (let i = 0; i < 3; i += 1) {
+      const id = `open-only-${i}`;
+      const ts = now - 10_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-open-only',
+        `https://open.example/${id}`,
+        `Opened Tech Brief ${i}`,
+        '["Briefs"]',
+        Date.parse('2026-04-10T00:00:00Z'),
+        1,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(
+        `i-${id}`,
+        id,
+        'hide',
+        ts,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+    }
+
+    // 2 manual_hide items in feed-culture (Culture)
+    for (let i = 0; i < 2; i += 1) {
+      const id = `culture-manual-${i}`;
+      const ts = now - 20_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-culture',
+        `https://culture.example/${id}`,
+        `Culture Essay ${i}`,
+        '["Essays"]',
+        Date.parse('2026-03-01T00:00:00Z'),
+        0,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(`i-${id}`, id, 'hide', ts, '{}');
+    }
+
+    // Feed counts match active reason: feed-open-only shows 0 under actionable and 3 under hide_on_open/all
+    const actionableList = listRecoveryArticles({
+      reason: 'actionable',
+      limit: 50,
+    });
+    expect(actionableList.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      { id: 'feed-culture', title: 'Culture Weekly', enabled: true, count: 2 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const openOnlyUnderActionable = listRecoveryArticles({
+      reason: 'actionable',
+      feedId: 'feed-open-only',
+    });
+    expect(openOnlyUnderActionable.articles).toEqual([]);
+    expect(openOnlyUnderActionable.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+
+    // Search operators: category:, feed:, from:, before:, after:, is:unread, is:saved
+    const categoryTech = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'category:Tech',
+      limit: 50,
+    });
+    expect(categoryTech.reasonCounts).toEqual({
+      actionable: 65,
+      all: 68,
+      preference_model: 65,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+    expect(categoryTech.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const feedAlpha = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'feed:Alpha',
+      limit: 50,
+    });
+    expect(feedAlpha.reasonCounts.actionable).toBe(65);
+    expect(feedAlpha.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+    ]);
+
+    const savedHidden = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:saved',
+    });
+    expect(savedHidden.articles.map((a) => a.id)).toEqual(['alpha-pref-00']);
+
+    const unreadAfterMay = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:unread after:2026-05-01',
+      limit: 100,
+    });
+    expect(unreadAfterMay.articles).toHaveLength(65);
+    expect(
+      unreadAfterMay.articles.some((a) => a.id === 'visible-unread-tech'),
+    ).toBe(false);
+
+    const badOperator = await getStateRecovery({
+      url: new URL('http://localhost/api/article-state/recovery?q=is%3Abogus'),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(badOperator.status).toBe(400);
+
+    // Offline snapshot endpoint preserves hide_reason across savedArticles and recoveryArticles
+    const offlineRes = await getOfflineArticles({
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(offlineRes.status).toBe(200);
+    const offlineJson = (await offlineRes.json()) as {
+      savedArticles: Array<{ id: string; hide_reason: string | null }>;
+      recoveryArticles: Array<{ id: string; hide_reason: string | null }>;
+    };
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'alpha-pref-00')
+        ?.hide_reason,
+    ).toBe('preference_model');
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'visible-saved-tech')
+        ?.hide_reason,
+    ).toBeNull();
+    expect(
+      offlineJson.recoveryArticles.some(
+        (a) => a.hide_reason === 'preference_model',
+      ),
+    ).toBe(true);
+
+    // Restoring the first 50 of 65 preference_model items allows nextCursor to load the remaining 15
+    const page1 = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+    });
+    expect(page1.articles).toHaveLength(50);
+    expect(page1.nextCursor).toBeTruthy();
+
+    applyArticleState({
+      articleIds: page1.articles.map((a) => a.id),
+      action: 'restore',
+    });
+
+    const refilledNoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=preference_model&limit=50&includeCounts=0&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(refilledNoCountsRes.status).toBe(200);
+    const refilledNoCounts = (await refilledNoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    const refilled = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+      cursor: page1.nextCursor!,
+    });
+    expect(refilled.articles).toHaveLength(15);
+    expect(refilled.nextCursor).toBeNull();
+    expect(refilled.reasonCounts!.preference_model).toBe(15);
+    expect(refilledNoCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.map((a) => a.id),
+    );
+    expect(refilledNoCounts.nextCursor).toBe(refilled.nextCursor);
+    expect('reasonCounts' in refilledNoCounts).toBe(false);
+    expect('feeds' in refilledNoCounts).toBe(false);
+
+    // Operator + keyword search append pages with includeCounts=0 match includeCounts=1 cursor ordering
+    const operatorWithCountsIds: string[] = [];
+    const operatorWithCountsCursors: Array<string | null> = [];
+    let operatorCursor: string | undefined;
+    do {
+      const page = listRecoveryArticles({
+        reason: 'preference_model',
+        q: 'category:Tech Compiler',
+        limit: 4,
+        cursor: operatorCursor,
+      });
+      operatorWithCountsIds.push(...page.articles.map((a) => a.id));
+      operatorWithCountsCursors.push(page.nextCursor);
+      operatorCursor = page.nextCursor ?? undefined;
+    } while (operatorCursor);
+
+    const operatorAppendIds: string[] = [];
+    const operatorAppendCursors: Array<string | null> = [];
+    let operatorAppendCursor: string | undefined;
+    let operatorPageIdx = 0;
+    do {
+      const res = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?reason=preference_model&q=${encodeURIComponent('category:Tech Compiler')}&limit=4${operatorPageIdx > 0 ? '&includeCounts=0' : ''}${operatorAppendCursor ? `&cursor=${encodeURIComponent(operatorAppendCursor)}` : ''}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown> & {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      if (operatorPageIdx > 0) {
+        expect('reasonCounts' in body).toBe(false);
+        expect('feeds' in body).toBe(false);
+      }
+      operatorAppendIds.push(...body.articles.map((a) => a.id));
+      operatorAppendCursors.push(body.nextCursor);
+      operatorAppendCursor = body.nextCursor ?? undefined;
+      operatorPageIdx += 1;
+    } while (operatorAppendCursor);
+    expect(operatorAppendIds).toEqual(operatorWithCountsIds);
+    expect(operatorAppendCursors).toEqual(operatorWithCountsCursors);
+
+    // Lightweight cursor pagination with includeCounts: false omits facet counts while returning identical page items
+    const pageWithoutCounts = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 10,
+      includeCounts: false,
+    });
+    expect(pageWithoutCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.slice(0, 10).map((a) => a.id),
+    );
+    expect(pageWithoutCounts.nextCursor).toBeTruthy();
+    expect(pageWithoutCounts.reasonCounts).toBeUndefined();
+    expect(pageWithoutCounts.feeds).toBeUndefined();
+
+    // Zero-count reason short-circuits cleanly while still returning scoped facets
+    const zeroRejectedInOpenFeed = listRecoveryArticles({
+      reason: 'rejected',
+      feedId: 'feed-open-only',
+    });
+    expect(zeroRejectedInOpenFeed.articles).toEqual([]);
+    expect(zeroRejectedInOpenFeed.nextCursor).toBeNull();
+    expect(zeroRejectedInOpenFeed.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses MATERIALIZE classified_query and the v16 partial B-tree indexes
+    const origPrepare = db.prepare.bind(db);
+    const queryPlans: Array<{ kind: string; details: string[] }> = [];
+    const eqpSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      if (
+        !trimmed.startsWith('EXPLAIN') &&
+        (trimmed.includes('classified_query') ||
+          trimmed.includes('LIMIT -1 OFFSET 0'))
+      ) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        const kind = trimmed.includes('classified_query') ? 'facets' : 'rows';
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all' || prop === 'get') {
+              return (...args: unknown[]) => {
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                queryPlans.push({ kind, details });
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      listRecoveryArticles({ reason: 'actionable', limit: 5 });
+      listRecoveryArticles({
+        reason: 'actionable',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+      listRecoveryArticles({
+        reason: 'actionable',
+        feedId: 'feed-alpha',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+    } finally {
+      eqpSpy.mockRestore();
+    }
+
+    const facetPlan = queryPlans.find((entry) => entry.kind === 'facets');
+    expect(facetPlan?.details.join('\n')).toContain(
+      'MATERIALIZE classified_query',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_articles_recovery_uncleared_order',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_manual',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_active',
+    );
+
+    const rowPlans = queryPlans.filter((entry) => entry.kind === 'rows');
+    expect(rowPlans).toHaveLength(3);
+    // Global cursor page range-seeks idx_articles_recovery_uncleared_order (<expr><?) with co-routine streaming and no full ORDER BY temp sort
+    expect(rowPlans[1].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[1].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_recovery_uncleared_order (<expr><?)',
+    );
+    expect(rowPlans[1].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
+    // Feed-scoped cursor page range-seeks idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?) with no full ORDER BY temp sort
+    expect(rowPlans[2].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[2].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?)',
+    );
+    expect(rowPlans[2].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
+  });
+
+  it('maintains 100% query parity across listRecoveryArticles, projectOfflineRecovery, and #163/#211 searchCachedArticles while preserving v16 partial indexes and 500-item bulk restore Undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles, undoArticleState } =
+      await import('./article-state');
+    const { GET: getOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const { projectOfflineRecovery } = await import('#lib/client/recovery.ts');
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+
+    const db = getDb();
+    const now = Date.parse('2026-06-15T12:00:00Z');
+
+    // Verify v16 partial recovery & visibility indexes are present on articles and user_interactions
+    const indexRows = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('articles', 'user_interactions')",
+      )
+      .all() as Array<{ name: string }>;
+    const indexNames = indexRows.map((row) => row.name);
+    expect(indexNames).toContain('idx_articles_recovery_uncleared_order');
+    expect(indexNames).toContain('idx_articles_feed_recovery_uncleared_order');
+    expect(indexNames).toContain('idx_user_interactions_visibility_manual');
+    expect(indexNames).toContain('idx_user_interactions_visibility_active');
+
+    // Verify EXPLAIN QUERY PLAN uses v16 uncleared partial recovery indexes across all reason filters with zero temp B-tree sort
+    const stateChangedExpr =
+      'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
+    const indexPred = '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
+    const planCases: Array<{
+      label: string;
+      where: string;
+      params: Array<string | number>;
+      expectedIndex: string;
+    }> = [
+      {
+        label: 'actionable',
+        where: `a.cleared_at IS NULL AND ${indexPred}`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
+      },
+      {
+        label: 'preference_model',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.hidden = 1 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0)`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
+      },
+      {
+        label: 'rejected',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1)`,
+        params: [],
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
+      },
+      {
+        label: 'feed_scoped_rejected',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND (a.rejected = 1 OR a.thumbs_down = 1) AND a.feed_id = ?`,
+        params: ['feed-sys'],
+        expectedIndex: 'idx_articles_feed_recovery_uncleared_order',
+      },
+      {
+        label: 'cursor_seek',
+        where: `a.cleared_at IS NULL AND ${indexPred} AND ${stateChangedExpr} <= ? AND (${stateChangedExpr} < ? OR a.id < ?)`,
+        params: [now, now, 'rec-50'],
+        expectedIndex: 'idx_articles_recovery_uncleared_order',
+      },
+    ];
+
+    for (const planCase of planCases) {
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id FROM (
+             SELECT a.id, ${stateChangedExpr} AS state_changed_at
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE ${planCase.where}
+             ORDER BY ${stateChangedExpr} DESC, a.id DESC
+             LIMIT -1 OFFSET 0
+           )
+           LIMIT 51`,
+        )
+        .all(...planCase.params) as Array<{ detail: string }>;
+      const details = plan.map((step) => step.detail).join(' | ');
+      expect(details, planCase.label).toContain(planCase.expectedIndex);
+      expect(details, planCase.label).not.toContain('USE TEMP B-TREE');
+    }
+
+    // Seed diverse corpus for side-by-side search parity across SQLite FTS5, offline recovery, and #163/#211 searchCachedArticles
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, site_url, category, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertFeed.run(
+      'feed-sys',
+      'https://systems.example/feed.xml',
+      'Systems Café',
+      'https://systems.example',
+      'Distributed Systems',
+      1,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-paused-ml',
+      'https://ml.example/rss.xml',
+      'Paused ML Digest',
+      'https://ml.example',
+      'Machine Learning',
+      0,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-untitled',
+      'https://untitled.example/atom.xml',
+      '',
+      'https://untitled.example',
+      null,
+      1,
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, hidden_at,
+         rejected, thumbs_down, rejected_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Auto-hidden unread article with HTML entities, <script> noise, and diacritics
+    insertArticle.run(
+      'par-1',
+      'feed-sys',
+      'https://systems.example/1',
+      'Naïve Raft &amp; Paxos latency',
+      'Leslie Lamport',
+      '<script>window.secret = "ghosttoken";</script><p>Résumé of <strong>zero&mdash;copy</strong> consensus.</p>',
+      '<p>Detailed quorum analysis.</p>',
+      '["Consensus","Storage"]',
+      Date.parse('2026-05-20T00:00:00Z'),
+      Date.parse('2026-05-20T01:00:00Z'),
+      0,
+      0,
+      1,
+      now - 100,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run(
+      'int-par-1',
+      'par-1',
+      'hide',
+      now - 100,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // 2. Paused-feed saved manual-hidden article
+    insertArticle.run(
+      'par-2',
+      'feed-paused-ml',
+      'https://ml.example/2',
+      'Transformer quantization benchmark',
+      'Ada Lovelace',
+      '<style>.ad{content:"ghosttoken"}</style><p>FP8 inference kernels.</p>',
+      '<p>GPU memory bandwidth notes.</p>',
+      '["GPUs","Inference"]',
+      Date.parse('2026-04-05T00:00:00Z'),
+      Date.parse('2026-04-05T02:00:00Z'),
+      0,
+      1,
+      1,
+      now - 200,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run('int-par-2', 'par-2', 'hide', now - 200, '{}');
+
+    // 3. Standalone rejected (rejected=1, thumbs_down=0, hidden=0) read article on untitled feed
+    insertArticle.run(
+      'par-3',
+      'feed-untitled',
+      'https://untitled.example/3',
+      'Cryptographic hash constructions',
+      'Satoshi',
+      '<p>Merkle tree proofs &amp; benchmarks.</p>',
+      null,
+      '["Security"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      Date.parse('2026-06-01T00:00:00Z'),
+      1,
+      0,
+      0,
+      null,
+      1,
+      0,
+      now - 300,
+      now,
+      now,
+    );
+
+    // 4. Hidden-on-open read article
+    insertArticle.run(
+      'par-4',
+      'feed-sys',
+      'https://systems.example/4',
+      'Daily systems changelog',
+      'Ops Team',
+      '<p>Routine maintenance notes.</p>',
+      null,
+      '["Changelog"]',
+      Date.parse('2026-03-10T00:00:00Z'),
+      Date.parse('2026-03-10T00:00:00Z'),
+      1,
+      0,
+      1,
+      now - 400,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+    insertInteraction.run(
+      'int-par-4',
+      'par-4',
+      'hide',
+      now - 400,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    // 5. Visible unread article (must NEVER appear in recovery, even for broad queries)
+    insertArticle.run(
+      'par-visible',
+      'feed-sys',
+      'https://systems.example/visible',
+      'Visible Raft Paxos story',
+      'Leslie Lamport',
+      '<p>Visible summary</p>',
+      null,
+      '["Consensus"]',
+      Date.parse('2026-06-10T00:00:00Z'),
+      Date.parse('2026-06-10T00:00:00Z'),
+      0,
+      0,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+    );
+
+    const offlineRes = await getOfflineArticles({
+      locals: { sessionId: 'sess-parity' },
+    } as never);
+    const snapshot = (await offlineRes.json()) as {
+      articles: import('#lib/offline/types.ts').OfflineArticle[];
+      savedArticles: import('#lib/offline/types.ts').OfflineArticle[];
+      recoveryArticles: import('#lib/offline/types.ts').OfflineArticle[];
+    };
+    const cachedCorpus = [
+      ...snapshot.savedArticles,
+      ...snapshot.recoveryArticles,
+      ...snapshot.articles,
+    ];
+
+    // Also test layout feedMetadata fallback when feed_category/feed_title/feed_url are stripped from cached records
+    const strippedFeedCorpus = cachedCorpus.map((item) => ({
+      ...item,
+      feed_title: undefined,
+      feed_category: undefined,
+      feed_url: undefined,
+      feed_site_url: undefined,
+    }));
+
+    const layoutFeedMetadata = [
+      {
+        id: 'feed-sys',
+        title: 'Systems Café',
+        category: 'Distributed Systems',
+        url: 'https://systems.example/feed.xml',
+        site_url: 'https://systems.example',
+        enabled: true,
+      },
+      {
+        id: 'feed-paused-ml',
+        title: 'Paused ML Digest',
+        category: 'Machine Learning',
+        url: 'https://ml.example/rss.xml',
+        site_url: 'https://ml.example',
+        enabled: false,
+      },
+      {
+        id: 'feed-untitled',
+        title: '',
+        category: null,
+        url: 'https://untitled.example/atom.xml',
+        site_url: 'https://untitled.example',
+        enabled: true,
+      },
+    ];
+
+    const parityQueries = [
+      'naive "zero copy"',
+      'cafe',
+      'ghosttoken',
+      '(quorum OR quantization) -changelog',
+      'NOT maintenance',
+      'category:"Distributed Systems"',
+      'category:"Machine Learning"',
+      'category:Security',
+      '-category:Changelog',
+      'feed:"Systems Café"',
+      '-feed:"Paused ML Digest"',
+      'from:https://ml.example',
+      'from:https://untitled.example/atom.xml',
+      'domain:systems.example',
+      '-domain:ml.example',
+      'title:quantization',
+      'author:Lamport',
+      'content:quorum',
+      'url:/2',
+      '-url:/4',
+      'Unknown',
+      'feed:unknown',
+      'before:2026-05-01',
+      'after:2026-05-01',
+      'after:2026-04-01 before:2026-06-01',
+      'is:unread',
+      'is:read',
+      '-is:unread',
+      'is:saved',
+      'is:hidden',
+      'is:rejected',
+      'is:unread,rejected',
+    ];
+
+    const recoveryOnlyCached = cachedCorpus.filter(
+      (item) =>
+        item.cleared_at == null &&
+        Boolean(item.hidden || item.rejected || item.thumbs_down),
+    );
+
+    for (const q of parityQueries) {
+      const online = listRecoveryArticles({
+        reason: 'all',
+        q,
+        limit: 50,
+      });
+      const offlineFull = projectOfflineRecovery(
+        cachedCorpus,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        layoutFeedMetadata,
+      );
+      const offlineFallbackMeta = projectOfflineRecovery(
+        strippedFeedCorpus,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        layoutFeedMetadata,
+      );
+      const sharedEvaluator = searchCachedArticles(recoveryOnlyCached, {
+        query: q,
+        sort: 'recent',
+        feeds: layoutFeedMetadata,
+        constrainToVisibleStream: false,
+      });
+
+      const onlineIds = online.articles.map((item) => item.id);
+      expect(
+        offlineFull.articles.map((item) => item.id),
+        `offlineFull parity for q=${q}`,
+      ).toEqual(onlineIds);
+      expect(
+        offlineFallbackMeta.articles.map((item) => item.id),
+        `feedMetadata fallback parity for q=${q}`,
+      ).toEqual(onlineIds);
+      expect(
+        new Set(sharedEvaluator.articles.map((item) => String(item.id))),
+        `#163/#211 searchCachedArticles set parity for q=${q}`,
+      ).toEqual(new Set(onlineIds));
+      expect(online.reasonCounts, `reasonCounts parity for q=${q}`).toEqual(
+        offlineFull.reasonCounts,
+      );
+    }
+
+    // Unsupported is: token throws 400 error in SQLite and reports identical errorMessage offline
+    expect(() =>
+      listRecoveryArticles({ reason: 'all', q: 'is:starred' }),
+    ).toThrow('Unsupported is:starred filter');
+    const offlineInvalid = projectOfflineRecovery(cachedCorpus, {
+      reason: 'all',
+      feedId: '',
+      appliedQuery: 'is:starred',
+    });
+    expect(offlineInvalid.articles).toEqual([]);
+    expect(offlineInvalid.errorMessage).toBe('Unsupported is:starred filter');
+
+    // Punctuation-only query returns empty results on both online and offline recovery without error
+    expect(listRecoveryArticles({ reason: 'all', q: '???' }).articles).toEqual(
+      [],
+    );
+    const punctOffline = projectOfflineRecovery(cachedCorpus, {
+      reason: 'all',
+      feedId: '',
+      appliedQuery: '???',
+    });
+    expect(punctOffline.articles).toEqual([]);
+    expect(punctOffline.errorMessage).toBeUndefined();
+
+    // 500-article server bulk restore + Undo preserves exact hide_reason classification across all 4 reasons
+    const bulkIds: string[] = [];
+    db.transaction(() => {
+      for (let i = 1; i <= 500; i += 1) {
+        const id = `bulk-500-${String(i).padStart(3, '0')}`;
+        bulkIds.push(id);
+        const ts = now - 50_000 - i * 10;
+        const mod = i % 4;
+        const isRejected = mod === 2;
+        insertArticle.run(
+          id,
+          'feed-sys',
+          `https://systems.example/${id}`,
+          `Bulk Item ${id}`,
+          'Bulk Author',
+          '<p>Bulk summary</p>',
+          null,
+          '["Consensus"]',
+          ts,
+          ts,
+          mod === 3 ? 1 : 0,
+          0,
+          isRejected ? 0 : 1,
+          isRejected ? null : ts,
+          isRejected ? 1 : 0,
+          0,
+          isRejected ? ts : null,
+          now,
+          now,
+        );
+        if (mod === 0) {
+          insertInteraction.run(
+            `int-${id}`,
+            id,
+            'hide',
+            ts,
+            '{"auto":true,"reason":"preference_model"}',
+          );
+        } else if (mod === 1) {
+          insertInteraction.run(`int-${id}`, id, 'hide', ts, '{}');
+        } else if (mod === 3) {
+          insertInteraction.run(
+            `int-${id}`,
+            id,
+            'hide',
+            ts,
+            '{"auto":true,"reason":"hide_on_open"}',
+          );
+        }
+      }
+    })();
+
+    const beforeBulk = listRecoveryArticles({ reason: 'all', limit: 1 });
+    expect(beforeBulk.reasonCounts).toEqual({
+      actionable: 378, // 3 seeded + 375 bulk actionable
+      all: 504, // 4 seeded + 500 bulk
+      preference_model: 126, // 1 seeded + 125 bulk
+      manual_hide: 126, // 1 seeded + 125 bulk
+      rejected: 126, // 1 seeded + 125 bulk
+      hide_on_open: 126, // 1 seeded + 125 bulk
+    });
+
+    const bulkRestoreResult = applyArticleState({
+      articleIds: bulkIds,
+      action: 'restore',
+    });
+    expect(bulkRestoreResult.changes).toHaveLength(500);
+    expect(bulkRestoreResult.changes.every((c) => c.changed)).toBe(true);
+    expect(
+      listRecoveryArticles({ reason: 'all', limit: 1 }).reasonCounts?.all,
+    ).toBe(4);
+
+    const bulkUndoResult = undoArticleState(bulkRestoreResult.operationId);
+    expect(bulkUndoResult.restoredArticleIds).toHaveLength(500);
+    expect(bulkUndoResult.conflicts).toEqual([]);
+    expect(
+      listRecoveryArticles({ reason: 'all', limit: 1 }).reasonCounts,
+    ).toEqual(beforeBulk.reasonCounts);
   });
 
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {

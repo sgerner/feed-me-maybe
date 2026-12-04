@@ -19,10 +19,11 @@ import { recordAppError } from '#lib/server/logging.ts';
 import { closeRealtimeClients } from '#lib/server/realtime.ts';
 import {
   CSRF_COOKIE_NAME,
-  CSRF_MAX_AGE_SECONDS,
   createCsrfToken,
+  getCsrfCookieOptions,
   isCsrfProtectedMutation,
   isValidMutationCsrf,
+  setCsrfCookie,
 } from '#lib/server/auth/csrf.ts';
 
 if (!building) {
@@ -92,39 +93,94 @@ function isPwaAssetPath(pathname: string): boolean {
 
 export const handle: Handle = async ({ event, resolve }) => {
   const secureCookie = shouldUseSecureCookies(event);
-  const csrfToken = event.cookies.get(CSRF_COOKIE_NAME) || createCsrfToken();
-  if (!event.cookies.get(CSRF_COOKIE_NAME)) {
-    event.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
-      path: '/',
-      httpOnly: false,
-      sameSite: 'strict',
-      secure: secureCookie,
-      maxAge: CSRF_MAX_AGE_SECONDS,
-    });
+  const stagedSetCookies: string[] = [];
+  const stageCookieHeader = (
+    name: string,
+    value: string,
+    options: Parameters<typeof event.cookies.serialize>[2],
+  ) => {
+    if (typeof event.cookies.serialize === 'function') {
+      stagedSetCookies.push(event.cookies.serialize(name, value, options));
+    }
+  };
+
+  const isApiAuthEndpoint =
+    event.url.pathname === '/api/login' || event.url.pathname === '/api/logout';
+  const isLoginMutation =
+    event.request.method === 'POST' &&
+    (event.url.pathname === '/api/login' || event.url.pathname === '/login');
+
+  const csrfCookieOptions = getCsrfCookieOptions(event);
+  const existingCsrfCookie = event.cookies.get(CSRF_COOKIE_NAME);
+  let csrfToken = existingCsrfCookie || createCsrfToken();
+  const issueCsrfCookie = (
+    token: string,
+    persistOnEvent = !isApiAuthEndpoint,
+  ) => {
+    if (persistOnEvent) {
+      event.cookies.set(CSRF_COOKIE_NAME, token, csrfCookieOptions);
+    }
+    if (event.url.pathname !== '/api/login') {
+      stageCookieHeader(CSRF_COOKIE_NAME, token, csrfCookieOptions);
+    }
+  };
+  if (!existingCsrfCookie) {
+    issueCsrfCookie(csrfToken);
   }
 
   // Session validation
-  const sessionId = event.cookies.get(getSessionCookieName());
+  const sessionCookieName = getSessionCookieName();
+  const sessionId = event.cookies.get(sessionCookieName);
   if (sessionId) {
     const session = validateSession(sessionId);
     if (session) {
       event.locals.sessionId = session.id;
-      if (session.renewed && event.url.pathname !== '/api/logout') {
-        event.cookies.set(
-          getSessionCookieName(),
-          session.id,
-          getSessionCookieOptions(event),
-        );
+      event.locals.userId = session.userId || 'admin';
+      if (
+        session.renewed &&
+        !isLoginMutation &&
+        event.url.pathname !== '/api/logout'
+      ) {
+        const sessionCookieOptions = getSessionCookieOptions(event);
+        event.cookies.set(sessionCookieName, session.id, sessionCookieOptions);
+        stageCookieHeader(sessionCookieName, session.id, sessionCookieOptions);
       }
     } else {
-      event.cookies.delete(getSessionCookieName(), {
+      const clearSessionOptions = {
         path: '/',
         httpOnly: true,
-        sameSite: 'lax',
+        sameSite: 'lax' as const,
         secure: secureCookie,
-      });
+      };
+      if (!isApiAuthEndpoint) {
+        event.cookies.delete(sessionCookieName, clearSessionOptions);
+      }
+      if (event.url.pathname !== '/api/login') {
+        stageCookieHeader(sessionCookieName, '', {
+          ...clearSessionOptions,
+          maxAge: 0,
+        });
+      }
+      if (existingCsrfCookie) {
+        csrfToken = createCsrfToken();
+        issueCsrfCookie(csrfToken);
+      }
     }
   }
+
+  const buildAuthErrorResponse = (
+    body: Record<string, string>,
+    status: 401 | 403,
+  ): Response => {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    for (const cookieHeader of stagedSetCookies) {
+      headers.append('Set-Cookie', cookieHeader);
+    }
+    return new Response(JSON.stringify(body), { status, headers });
+  };
 
   // Mutations must originate from this app or carry the double-submit
   // token. Login is intentionally exempt because it creates the session.
@@ -134,13 +190,7 @@ export const handle: Handle = async ({ event, resolve }) => {
     event.url.pathname !== '/api/login'
   ) {
     if (!isValidMutationCsrf(event.request, event.url.origin, csrfToken)) {
-      return new Response(JSON.stringify({ error: 'CSRF validation failed' }), {
-        status: 403,
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return buildAuthErrorResponse({ error: 'CSRF validation failed' }, 403);
     }
   }
 
@@ -152,10 +202,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   if (!event.locals.sessionId && !isPublicPath) {
     if (isApiRoute) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return buildAuthErrorResponse({ error: 'Unauthorized' }, 401);
     }
     throw redirect(
       302,
@@ -175,7 +222,34 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   }
 
-  return resolve(event);
+  const response = await resolve(event);
+  if (
+    event.url.pathname === '/login' &&
+    event.request.method === 'POST' &&
+    response.status >= 300 &&
+    response.status < 400 &&
+    !response.headers
+      .getSetCookie()
+      .some((header) => header.startsWith(`${CSRF_COOKIE_NAME}=`))
+  ) {
+    const rotatedCsrf = setCsrfCookie(
+      existingCsrfCookie ? createCsrfToken() : csrfToken,
+      event,
+    );
+    try {
+      response.headers.append('Set-Cookie', rotatedCsrf);
+      return response;
+    } catch {
+      const headers = new Headers(response.headers);
+      headers.append('Set-Cookie', rotatedCsrf);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+  }
+  return response;
 };
 
 export const handleError: HandleServerError = ({ kind, error, event }) => {

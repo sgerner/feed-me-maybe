@@ -1,10 +1,20 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
-import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
+import {
+  CALM_BRIEFING_MAX_DAYS,
+  CALM_BRIEFING_MIN_DAYS,
+  getCachedDigestNeighbors,
+  WEEKLY_DIGEST_WINDOW_DAYS,
+} from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
   HIDDEN_FEED_CONTENT_LIMIT,
 } from '#lib/server/feed/articles.ts';
+import {
+  buildHistoryVisibleWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
 import {
   parseArticleSort,
   rankingOrderExpression,
@@ -72,9 +82,10 @@ function queryGlobalStreamNeighbors(
     whereParts.push('(a.read = 0 OR a.id = ?)');
     whereParams.push(articleId);
   }
-  if (options.category) {
-    whereParts.push('TRIM(f.category) = ?');
-    whereParams.push(options.category);
+  const normalizedCategory = normalizeCategory(options.category);
+  if (normalizedCategory) {
+    whereParts.push('normalize_category(f.category) = ?');
+    whereParams.push(normalizedCategory);
   }
 
   const whereClause = whereParts.join(' AND ');
@@ -263,6 +274,38 @@ function querySavedNeighbors(
   };
 }
 
+function queryHistoryNeighbors(
+  db: Database.Database,
+  articleId: string,
+): ArticleNeighbors {
+  const readExpr = readOrderExpression('a');
+  const row = db
+    .prepare(
+      `
+      WITH ordered AS (
+        SELECT a.id,
+               LAG(a.id) OVER (
+                 ORDER BY ${readExpr} DESC, a.id DESC
+               ) AS previous_id,
+               LEAD(a.id) OVER (
+                 ORDER BY ${readExpr} DESC, a.id DESC
+               ) AS next_id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${buildHistoryVisibleWhereClause('a')}
+      )
+      SELECT previous_id, next_id FROM ordered WHERE id = ?
+    `,
+    )
+    .get(articleId) as
+    { previous_id: string | null; next_id: string | null } | undefined;
+
+  return {
+    previous: row?.previous_id ?? null,
+    next: row?.next_id ?? null,
+  };
+}
+
 function queryRecoveryNeighbors(
   db: Database.Database,
   articleId: string,
@@ -371,6 +414,13 @@ export function resolveStreamNeighbors(
     };
   }
 
+  if (pathname === '/history') {
+    return {
+      returnPath: validFrom,
+      neighbors: queryHistoryNeighbors(db, article.id),
+    };
+  }
+
   if (pathname === '/recovery') {
     const rawKind = (fromUrl.searchParams.get('kind') || 'all').toLowerCase();
     return {
@@ -391,21 +441,64 @@ export function resolveStreamNeighbors(
           fromUrl.searchParams.get('query') ||
           '',
         sort: fromUrl.searchParams.get('sort'),
+        db,
       }),
     };
   }
 
   if (pathname === '/digest') {
+    const category = fromUrl.searchParams.get('category')?.trim() || null;
+    const feedId =
+      (
+        fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
+      )?.trim() || null;
+    const signature = fromUrl.searchParams.get('signature')?.trim() || null;
     const rawDays =
-      fromUrl.searchParams.get('days') ||
+      fromUrl.searchParams.get('days') ??
       fromUrl.searchParams.get('windowDays');
-    const parsedDays =
-      rawDays !== null && rawDays !== '' && /^\d+$/.test(rawDays)
-        ? Number(rawDays)
-        : null;
+    if (rawDays !== null && rawDays !== '') {
+      const trimmed = rawDays.trim();
+      const parsedDays = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < CALM_BRIEFING_MIN_DAYS ||
+        parsedDays > CALM_BRIEFING_MAX_DAYS
+      ) {
+        if (!signature) {
+          return {
+            returnPath: validFrom,
+            neighbors: { previous: null, next: null },
+          };
+        }
+        return {
+          returnPath: validFrom,
+          neighbors: getCachedDigestNeighbors(article.id, {
+            windowDays: null,
+            category,
+            feedId,
+            signature,
+          }),
+        };
+      }
+      return {
+        returnPath: validFrom,
+        neighbors: getCachedDigestNeighbors(article.id, {
+          windowDays: parsedDays,
+          category,
+          feedId,
+          signature,
+        }),
+      };
+    }
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+      neighbors: getCachedDigestNeighbors(article.id, {
+        windowDays:
+          signature || category || feedId ? null : WEEKLY_DIGEST_WINDOW_DAYS,
+        category,
+        feedId,
+        signature,
+      }),
     };
   }
 

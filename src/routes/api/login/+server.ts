@@ -1,6 +1,12 @@
 import type { RequestHandler } from './$types';
 import { verifyPassword } from '#lib/server/auth/password.ts';
-import { createSession, setSessionCookie } from '#lib/server/auth/session.ts';
+import { createCsrfToken, setCsrfCookie } from '#lib/server/auth/csrf.ts';
+import {
+  createSession,
+  destroySession,
+  getSessionCookieName,
+  setSessionCookie,
+} from '#lib/server/auth/session.ts';
 import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 import {
   consumeLoginAttempt,
@@ -10,6 +16,7 @@ import {
 
 export const POST: RequestHandler = async ({
   request,
+  cookies,
   getClientAddress,
   url,
 }) => {
@@ -44,19 +51,26 @@ export const POST: RequestHandler = async ({
     return Response.json({ error: 'Invalid password' }, { status: 401 });
   }
 
+  const previousSessionId = cookies?.get?.(getSessionCookieName());
   const session = createSession();
+  if (previousSessionId && previousSessionId !== session.id) {
+    destroySession(previousSessionId);
+  }
   resetLoginAttempts(getSafeClientAddress(getClientAddress));
-  const cookieHeader = setSessionCookie(session.id, { url, request });
+  const sessionCookieHeader = setSessionCookie(session.id, { url, request });
+  const csrfCookieHeader = setCsrfCookie(createCsrfToken(), { url, request });
   const returnTo = safeReturnTo(
     body.returnTo ?? url.searchParams.get('returnTo'),
   );
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  });
+  headers.append('Set-Cookie', sessionCookieHeader);
+  headers.append('Set-Cookie', csrfCookieHeader);
 
   return new Response(JSON.stringify({ success: true, returnTo }), {
     status: 200,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store',
-      'Set-Cookie': cookieHeader,
-    },
+    headers,
   });
 };

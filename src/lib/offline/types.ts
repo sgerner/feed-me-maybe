@@ -11,6 +11,8 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  historyArticles: 50,
+  recoveryArticles: 100,
   digests: 8,
 } as const;
 
@@ -36,6 +38,11 @@ export type OfflineJsonValue =
   | OfflineJsonValue[]
   | { [key: string]: OfflineJsonValue };
 
+export type OfflineHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
+
+export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
+
 export interface OfflineArticle {
   id: string;
   url: string;
@@ -45,24 +52,47 @@ export interface OfflineArticle {
   author?: string | null;
   summary?: string | null;
   content?: string | null;
+  body_origin?: string | null;
   image_url?: string | null;
+  categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
+  updated_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;
   feed_url?: string | null;
   feed_site_url?: string | null;
+  feed_category?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
+  read_at?: number | null;
   saved?: boolean | null;
+  saved_at?: number | null;
   hidden?: boolean | null;
+  hide_on_open?: boolean | null;
+  history_cached?: boolean | null;
+  rejected?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
+  state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  local_only?: boolean;
+}
+
+export interface GetCachedArticlesOptions {
+  savedOnly?: boolean;
+  unreadOnly?: boolean;
+  visibleOnly?: boolean;
+  feedId?: string | null;
+  category?: string | null;
+  feedCategoryById?: Readonly<Record<string, string | null | undefined>>;
+  sort?: OfflineArticleSort;
+  limit?: number;
 }
 
 export interface CachedArticle extends OfflineArticle {
@@ -71,6 +101,34 @@ export interface CachedArticle extends OfflineArticle {
   key: string;
   cachedAt: number;
   updatedAt: number;
+  syncedServerStateAt?: number | null;
+}
+
+export interface CachedLayoutFeedItem {
+  id: string;
+  title: string;
+  icon_url: string | null;
+  category: string | null;
+  unread_count: number;
+}
+
+export interface CachedLayoutFeedSummary {
+  totalFeeds: number;
+  pausedFeeds: number;
+  feedCategories: string[];
+  feeds?: CachedLayoutFeedItem[];
+  globalSettings?: {
+    articleOpenMode: string;
+    hideOnOpen: boolean;
+  };
+}
+
+export interface ProtectedSavedState {
+  protectedIds: Set<string>;
+  unsavedIds: Set<string>;
+  protectedArticles: CachedArticle[];
+  protectedSavedArticles: CachedArticle[];
+  pendingUnsaveIds: string[];
 }
 
 export interface OfflineDigest {
@@ -108,13 +166,32 @@ export interface OfflineMutation {
 export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
+  historyArticles?: number;
+  recoveryArticles?: number;
   digests?: number;
+}
+
+export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
+  snapshotAt?: number | null;
+  offlineFallback?: boolean;
+  serverStateAt?: number | null;
+  partial?: boolean;
+  page?: number;
+  totalPages?: number;
+  totalArticles?: number;
+  hasMore?: boolean;
 }
 
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  historyArticles?: OfflineArticle[];
+  recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
+  snapshotAt?: number | null;
+  offlineFallback?: boolean;
+  sessionId?: string | null;
+  serverStateAt?: number | null;
 }
 
 export interface OfflineSyncStatus {
@@ -128,6 +205,8 @@ export interface OfflineSyncStatus {
 
 export interface OfflineReplayResult {
   state: OfflineSyncStatus['state'];
+  needsSignIn?: boolean;
+  rollbackDetected?: boolean;
   synced: number;
   retried: number;
   blocked: number;

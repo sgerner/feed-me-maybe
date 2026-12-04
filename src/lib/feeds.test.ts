@@ -17,8 +17,16 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  buildFeedFirstPageHref,
+  cancelFeedSync,
+  formatClearFeedResultToast,
+  formatSavedBookmarkDeleteWarning,
+  getFeedSyncAnnouncement,
   importOpmlWithToasts,
+  isErroredFeed,
   openOpmlImportPicker,
+  reconcileOpmlOfflineCache,
+  resolveFeedDisplayStatus,
   syncFeed,
   syncFeeds,
 } from './feeds';
@@ -154,11 +162,11 @@ describe('shared OPML import client helpers', () => {
       expect(busy).toBe(false);
     };
 
-    // Added + updated success -> reconciles updated feed in IndexedDB, refreshes offline bodies, then calls onImported
+    // Added + updated success -> reconciles updated feeds (including category & Unsorted reset) in IndexedDB, refreshes offline bodies, then calls onImported
     await runScenario({
-      imported: 2,
+      imported: 3,
       added: 1,
-      updated: 1,
+      updated: 2,
       unchanged: 4,
       errors: [],
       updatedFeeds: [
@@ -166,7 +174,15 @@ describe('shared OPML import client helpers', () => {
           id: 'feed-updated-1',
           enabled: true,
           title: 'Updated Feed Title',
+          category: 'Security',
           openMode: 'tab',
+        },
+        {
+          id: 'feed-updated-unsorted',
+          enabled: false,
+          title: 'Paused Unsorted Feed',
+          category: '',
+          openMode: null,
         },
       ],
     });
@@ -176,23 +192,38 @@ describe('shared OPML import client helpers', () => {
       body: JSON.stringify({ opml: '<opml version="1.0"/>' }),
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'OPML imported: 1 added, 1 updated, 4 unchanged.',
+      'OPML imported: 1 added, 2 updated, 4 unchanged.',
       'success',
       3000,
       undefined,
     );
-    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
       'admin',
       'feed-updated-1',
       {
         type: 'update',
         enabled: true,
         title: 'Updated Feed Title',
+        category: 'Security',
         openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-updated-unsorted',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Paused Unsorted Feed',
+        category: '',
+        openMode: null,
       },
     );
     expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
     expect(callOrder).toEqual([
+      'reconcileCachedFeed',
       'reconcileCachedFeed',
       'refreshOfflineArticleBodies',
       'onImported',
@@ -265,6 +296,68 @@ describe('shared OPML import client helpers', () => {
       { label: 'View errors', run: onInspectErrors },
     );
     expect(onImported).toHaveBeenCalledTimes(2);
+
+    // Sequential re-enable -> re-disable OPML imports reconcile the same feed's enabled + category state in IndexedDB
+    mocks.reconcileCachedFeed.mockClear();
+    mocks.refreshOfflineArticleBodies.mockClear();
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: true,
+          title: 'Flip Client Feed',
+          category: 'Security',
+          openMode: 'tab',
+        },
+      ],
+    });
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: false,
+          title: 'Flip Client Feed',
+          category: '',
+          openMode: 'tab',
+        },
+      ],
+    });
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: true,
+        title: 'Flip Client Feed',
+        category: 'Security',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Flip Client Feed',
+        category: '',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledTimes(2);
+    expect(onImported).toHaveBeenCalledTimes(4);
   });
 
   it('handles HTTP JSON errors, non-JSON HTTP errors, 401 redirects, and network failures in toast mode', async () => {
@@ -579,9 +672,169 @@ describe('shared OPML import client helpers', () => {
   });
 });
 
+describe('syncFeed status reporting', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mocks.addToast.mockReset();
+    mocks.fetchWithCsrf.mockReset();
+    mocks.goto.mockReset();
+    mocks.goto.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('reports first-attempt retry failures with an error toast and failed result', async () => {
+    const now = Date.now();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          success: true,
+          queued: true,
+          job: {
+            id: 'job-retry-1',
+            status: 'queued',
+            attempts: 0,
+            errorMessage: '',
+            scheduledAt: now,
+            result: {},
+          },
+        },
+        { status: 202 },
+      ),
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json({
+          job: {
+            id: 'job-retry-1',
+            status: 'queued',
+            attempts: 1,
+            errorMessage: 'HTTP error 503',
+            scheduledAt: now + 30_000,
+            result: {},
+          },
+          fetch: { errorMessage: 'HTTP error 503' },
+        }),
+      ),
+    );
+
+    const promise = syncFeed('feed-1');
+    await vi.advanceTimersByTimeAsync(750);
+    const result = await promise;
+
+    expect(result).toBe('failed');
+    expect(mocks.addToast).toHaveBeenCalledWith('HTTP error 503', 'error');
+  });
+
+  it('keeps active Retry-After locks as pending info deferrals when no new attempt failed', async () => {
+    const retryAt = Date.now() + 120_000;
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          success: true,
+          queued: true,
+          job: {
+            id: 'job-rate-locked',
+            status: 'queued',
+            attempts: 1,
+            errorMessage: '',
+            scheduledAt: retryAt,
+            result: { retryAt },
+          },
+        },
+        { status: 202 },
+      ),
+    );
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await syncFeed('feed-locked');
+    expect(result).toBe('pending');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync is deferred by upstream rate limit',
+      'info',
+    );
+  });
+
+  it('never emits Feed sync finished on paused or skipped feeds', async () => {
+    // 409 response from POST /api/feeds/[id]/refresh when paused
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: 'Feed is paused. Enable it before refreshing.',
+          queued: false,
+          skipped: true,
+          reason: 'feed_disabled',
+          job: null,
+        },
+        { status: 409 },
+      ),
+    );
+
+    const pausedResult = await syncFeed('feed-paused');
+    expect(pausedResult).toBe('skipped');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed is paused. Enable it before refreshing.',
+      'info',
+    );
+
+    // Mid-flight pause completing job with skipped: true
+    mocks.addToast.mockReset();
+    const now = Date.now();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          success: true,
+          queued: true,
+          job: {
+            id: 'job-midpause',
+            status: 'queued',
+            attempts: 0,
+            errorMessage: '',
+            scheduledAt: now,
+            result: {},
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json({
+          job: {
+            id: 'job-midpause',
+            status: 'completed',
+            attempts: 0,
+            errorMessage: '',
+            scheduledAt: null,
+            result: { skipped: true, reason: 'feed_disabled' },
+          },
+        }),
+      ),
+    );
+
+    const midPausePromise = syncFeed('feed-paused');
+    await vi.advanceTimersByTimeAsync(750);
+    expect(await midPausePromise).toBe('skipped');
+    expect(mocks.addToast).not.toHaveBeenCalledWith(
+      'Feed sync finished',
+      'success',
+    );
+  });
+});
+
 describe('feed sync 401 redirect handling', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.goto.mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { onLine: true });
     vi.stubGlobal('window', {
       location: { pathname: '/inbox', search: '?category=Tech', hash: '' },
@@ -650,5 +903,382 @@ describe('feed sync 401 redirect handling', () => {
     expect(ok).toBe(false);
     expect(mocks.addToast).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
+  });
+});
+
+describe('unified feed sync, URL, dialog, and health helpers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('returns skipped with an info toast when POST /api/feeds/[id]/refresh returns a completed skipped job', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-skipped-1',
+            status: 'completed',
+            result: {
+              skipped: true,
+              reason: 'feed_disabled',
+              error: 'Feed is disabled',
+            },
+          },
+        },
+        { status: 202 },
+      ),
+    );
+
+    const outcome = await syncFeed('feed-paused');
+    expect(outcome).toBe('skipped');
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync skipped because this feed is paused',
+      'info',
+    );
+  });
+
+  it('returns skipped with an info toast when polling resolves a queued job with skipped: true', async () => {
+    vi.useFakeTimers();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-skipped-poll',
+            status: 'queued',
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    const pollFetch = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        job: {
+          id: 'job-skipped-poll',
+          status: 'completed',
+          result: {
+            skipped: true,
+            reason: 'feed_disabled',
+          },
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', pollFetch);
+
+    const pending = syncFeed('feed-paused');
+    await vi.advanceTimersByTimeAsync(800);
+    const outcome = await pending;
+
+    expect(outcome).toBe('skipped');
+    expect(pollFetch).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync skipped because this feed is paused',
+      'info',
+    );
+  });
+
+  it('builds first-page feed href preserving unread, non-default sort, and showHidden while dropping page', () => {
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        unreadOnly: true,
+        sort: 'newest',
+        showHiddenContent: true,
+        currentSearch: '?page=3&unread=1&sort=newest&showHidden=1',
+      }),
+    ).toBe('/feeds/feed-1?unread=1&sort=newest&showHidden=1');
+
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        unreadOnly: false,
+        sort: 'ranked',
+        showHiddenContent: false,
+        currentSearch: '?page=4',
+      }),
+    ).toBe('/feeds/feed-1');
+
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        currentSearch: '?page=2&unread=1&sort=oldest&showHidden=1',
+      }),
+    ).toBe('/feeds/feed-1?unread=1&sort=oldest&showHidden=1');
+  });
+
+  it('formats saved bookmark delete warnings, clear item toasts, sync announcements, and active-only errored feeds', () => {
+    expect(formatSavedBookmarkDeleteWarning(0, 1)).toBe('');
+    expect(formatSavedBookmarkDeleteWarning(1, 1)).toBe(
+      'Warning: This will permanently delete 1 saved bookmark stored in this feed.',
+    );
+    expect(formatSavedBookmarkDeleteWarning(3, 2)).toBe(
+      'Warning: This will permanently delete 3 saved bookmarks stored in these feeds.',
+    );
+
+    expect(
+      formatClearFeedResultToast({ cleared: 0, preservedSaved: 0 }),
+    ).toEqual({
+      message: 'No unsaved stories to clear',
+      type: 'info',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 0, preservedSaved: 2 }),
+    ).toEqual({
+      message: 'No unsaved stories to clear · 2 saved bookmarks preserved',
+      type: 'info',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 1, preservedSaved: 1 }),
+    ).toEqual({
+      message: 'Cleared 1 story · 1 saved bookmark preserved',
+      type: 'success',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 5, preservedSaved: 0 }),
+    ).toEqual({
+      message: 'Cleared 5 stories',
+      type: 'success',
+    });
+
+    expect(getFeedSyncAnnouncement('completed')).toBe('Feed sync finished.');
+    expect(getFeedSyncAnnouncement('skipped')).toBe(
+      'Feed sync skipped because this feed is paused.',
+    );
+    expect(getFeedSyncAnnouncement('pending')).toBe('Feed sync is queued.');
+    expect(getFeedSyncAnnouncement('failed')).toBe('Feed sync failed.');
+    expect(getFeedSyncAnnouncement(false)).toBe('Feed sync failed.');
+
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        error_count: 2,
+        health_status: 'error',
+      }),
+    ).toBe(true);
+    expect(
+      isErroredFeed({
+        enabled: 0,
+        error_count: 5,
+        health_status: 'error',
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
+
+    expect(getFeedSyncAnnouncement('canceled')).toBe('Feed sync canceled.');
+
+    expect(
+      resolveFeedDisplayStatus({ enabled: 0, health_status: 'error' }),
+    ).toBe('paused');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'fetching' }),
+    ).toBe('fetching');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'queued' }),
+    ).toBe('queued');
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'stale' }),
+    ).toBe('stale');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 1,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('error');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('healthy');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'never',
+      }),
+    ).toBe('never');
+  });
+
+  it('aborts syncFeed cleanly without stale toasts when signal aborts and reports fetch_canceled server outcomes', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-abort-1', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+
+    const abortedSync = syncFeed('feed-abort', { signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await expect(abortedSync).resolves.toBe('canceled');
+    expect(mocks.addToast).not.toHaveBeenCalled();
+
+    // Centralized cancelFeedSync aborts any in-flight syncFeed for that feed without needing an external signal
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-cancel-helper', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const canceledViaHelper = syncFeed('feed-cancel-helper');
+    await vi.advanceTimersByTimeAsync(100);
+    cancelFeedSync('feed-cancel-helper');
+    await expect(canceledViaHelper).resolves.toBe('canceled');
+    expect(mocks.addToast).not.toHaveBeenCalled();
+
+    // Server-side fetch_canceled outcome emits info toast and returns 'canceled'
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-server-canceled',
+            status: 'completed',
+            result: { skipped: true, reason: 'fetch_canceled' },
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    await expect(syncFeed('feed-changed')).resolves.toBe('canceled');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync canceled because this feed changed',
+      'info',
+    );
+  });
+
+  it('aborts in-flight syncFeed when OPML import disables a feed and reconciles offline cache', async () => {
+    vi.useFakeTimers();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-opml-disabled', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const inFlightDisabled = syncFeed('feed-disabled-by-opml');
+    await vi.advanceTimersByTimeAsync(100);
+
+    await reconcileOpmlOfflineCache('admin', {
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-disabled-by-opml',
+          enabled: false,
+          title: 'Disabled via OPML',
+          openMode: 'reader',
+        },
+      ],
+    });
+
+    await expect(inFlightDisabled).resolves.toBe('canceled');
+    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+      'admin',
+      'feed-disabled-by-opml',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Disabled via OPML',
+        openMode: 'reader',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
+  });
+
+  it('leaves in-flight syncFeed and offline cache untouched when OPML import rolls back with HTTP 500', async () => {
+    vi.useFakeTimers();
+    const inputs: Array<{
+      files: Array<{ text: () => Promise<string> }> | null;
+      onchange: (() => Promise<void> | void) | null;
+      click: ReturnType<typeof vi.fn>;
+    }> = [];
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: {},
+      createElement: vi.fn(() => {
+        const input = {
+          type: '',
+          accept: '',
+          files: null,
+          onchange: null,
+          click: vi.fn(),
+        };
+        inputs.push(input);
+        return input;
+      }),
+    });
+
+    // Start an in-flight syncFeed before triggering OPML import
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-survives-opml-rollback', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const pollFetch = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        job: { id: 'job-survives-opml-rollback', status: 'completed' },
+      }),
+    );
+    vi.stubGlobal('fetch', pollFetch);
+    const inFlightSync = syncFeed('feed-active-1');
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Simulate atomic server rollback (500) on POST /api/opml/import
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Failed to import OPML' }, { status: 500 }),
+    );
+    const onError = vi.fn();
+    const onImported = vi.fn();
+    const onResult = vi.fn();
+
+    importOpmlWithToasts({
+      userScope: 'admin',
+      onError,
+      onImported,
+      onResult,
+    });
+    const picker = inputs.at(-1)!;
+    picker.files = [{ text: async () => '<opml version="2.0"><body/></opml>' }];
+    await picker.onchange?.();
+
+    expect(onError).toHaveBeenCalledWith('Failed to import OPML');
+    expect(onResult).not.toHaveBeenCalled();
+    expect(onImported).not.toHaveBeenCalled();
+    expect(mocks.reconcileCachedFeed).not.toHaveBeenCalled();
+    expect(mocks.refreshOfflineArticleBodies).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Failed to import OPML',
+      'error',
+    );
+
+    // In-flight syncFeed was NOT canceled by the rolled-back OPML import
+    await vi.advanceTimersByTimeAsync(800);
+    await expect(inFlightSync).resolves.toBe('completed');
   });
 });

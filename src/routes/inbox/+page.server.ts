@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   parseArticleSort,
@@ -10,9 +11,9 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const category = url.searchParams.get('category')?.trim() || '';
+  const category = normalizeCategory(url.searchParams.get('category'));
   const sort = parseArticleSort(url.searchParams.get('sort'));
-  const conditions = category ? ' AND TRIM(f.category) = ?' : '';
+  const conditions = category ? ' AND normalize_category(f.category) = ?' : '';
   const snapshotAt = Date.now();
   const parameters = category ? [category, snapshotAt] : [snapshotAt];
   const whereClause =

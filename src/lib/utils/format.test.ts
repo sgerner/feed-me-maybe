@@ -7,19 +7,35 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
+  decodeHtmlEntities,
+  escapeHtmlAttribute,
   extractArticleHeadings,
   extractSameDocumentFragment,
+  findDoctypeEnd,
+  findTagEnd,
   formatContent,
+  isDoctypeDeclarationAt,
+  isHtmlOpenTagDelimiter,
+  isHtmlWhitespace,
+  isUsableImageSrc,
   normalizeComparablePathname,
   normalizeFragmentHref,
   normalizeUserContentId,
+  parseOpeningTagAttributes,
   parseSrcsetCandidates,
   renderContent,
   resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
   sanitizeHtml,
+  scanNamedOpeningTags,
+  scanOpeningTagEnd,
+  serializeSrcsetCandidates,
   shouldToggleReaderOutline,
+  skipHtmlProlog,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
   stripHtmlToText,
+  toAsciiLowerCase,
 } from './format';
 
 describe('formatContent', () => {
@@ -105,6 +121,14 @@ describe('formatContent', () => {
     expect(html).toBe(
       '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">example</a></p>',
     );
+    expect(decodeHtmlEntities('Plain ASCII without ampersands')).toBe(
+      'Plain ASCII without ampersands',
+    );
+    expect(
+      decodeHtmlEntities(
+        '&ldquo;Smart&rdquo; &lsquo;quotes&rsquo; &ndash; &mdash; &hellip;',
+      ),
+    ).toBe('“Smart” ‘quotes’ – — …');
   });
 
   it('preserves table structure, prefixed header IDs, fragment links, details/summary, focusable pre, and image link aria-labels', () => {
@@ -165,12 +189,19 @@ describe('formatContent', () => {
       },
     ]);
 
+    expect(
+      serializeSrcsetCandidates(
+        'javascript:alert(1) 1x, https://example.com/a.webp 400w, https://example.com/b.webp 2x',
+      ),
+    ).toBe('https://example.com/a.webp 400w, https://example.com/b.webp 2x');
+
     const mixedHtml = [
       '<a href="https://example.com/full.jpg" aria-label="Author label"><picture><source srcset="/img/pic.webp 800w" type="image/webp"><img src="/img/pic.jpg" alt="Pic"></picture></a>',
       '<a href="https://example.com/article" data-image-link="true"><img src="/img/icon.png" alt=""> Read article</a>',
       '<a href="#section-1"><img src="/img/jump.png" alt="Jump"></a>',
       '<a href="mailto:test@example.com"><img src="/img/mail.png" alt="Email"></a>',
       '<a href="https://example.com/broken"><img src="javascript:alert(1)" alt="Broken"></a>',
+      '<a name="fig-1" data-image-link="true"><img src="/img/fig-1.png" alt="Figure 1"></a>',
       '<a href="https://example.com/text" data-image-link="true">Plain link</a>',
     ].join('');
 
@@ -192,6 +223,9 @@ describe('formatContent', () => {
     );
     expect(once).not.toContain(
       'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" aria-label="Broken" data-image-link',
+    );
+    expect(once).toContain(
+      '<a id="user-content-fig-1"><img src="https://example.com/img/fig-1.png" alt="Figure 1" /></a>',
     );
     expect(once).toContain(
       '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer">Plain link</a>',
@@ -589,7 +623,7 @@ describe('formatContent', () => {
     );
   });
 
-  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+  it('strips closed and repeated unclosed DOCTYPE declarations and subsets in bounded linear time', () => {
     expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
       '<p>Standard document</p>',
     );
@@ -598,18 +632,74 @@ describe('formatContent', () => {
         '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
       ),
     ).toBe('<p>Legacy document</p>');
+    expect(
+      sanitizeHtml(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <!-- ] > --> ]><p>Subset document</p>',
+      ),
+    ).toBe('<p>Subset document</p>');
+    expect(
+      sanitizeHtml(
+        '<p>Before unclosed subset</p><!DOCTYPE html [ <!ENTITY cmp "a > b"> <p>Dropped tail</p>',
+      ),
+    ).toBe('<p>Before unclosed subset</p>');
 
     const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
     const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+    const subsetHtml =
+      '<p>Subset marker check</p>' +
+      '<!DOCTYPE html [ <!ENTITY x "a > b"> '.repeat(4000);
 
     expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
 
     const start = performance.now();
     const sanitizedLarge = sanitizeHtml(largeHtml);
+    const sanitizedSubset = sanitizeHtml(subsetHtml);
     const elapsedMs = performance.now() - start;
 
     expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(sanitizedSubset).toBe('<p>Subset marker check</p>');
     expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it('keeps the first duplicate attribute, decodes entities once, and exports shared HTML scanners', () => {
+    const html = sanitizeHtml(
+      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" href="https://second.example/override" title="2 &gt; 1" title="ignored">Compare</a></p>',
+    );
+
+    expect(html).toBe(
+      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" title="2 &gt; 1" target="_blank" rel="noopener noreferrer">Compare</a></p>',
+    );
+
+    expect(escapeHtmlAttribute('a & "b" <c>')).toBe(
+      'a &amp; &quot;b&quot; &lt;c&gt;',
+    );
+    expect(decodeHtmlEntities('&amp;lt;x&amp;gt; &#8212; &apos;ok&apos;')).toBe(
+      "&lt;x&gt; — 'ok'",
+    );
+    expect(
+      parseOpeningTagAttributes(
+        ' href="https://a.example/?x=1&amp;y=2" HREF="https://b.example" data-cmp="2 > 1" disabled / ',
+      ),
+    ).toEqual({
+      href: 'https://a.example/?x=1&y=2',
+      'data-cmp': '2 > 1',
+      disabled: '',
+    });
+
+    const prologDoc =
+      '\uFEFF <!-- pre --> <?pi test?> <!DOCTYPE html [ <!ENTITY n "x > y"> ]> <html data-cmp="1 > 0">';
+    const rootStart = skipHtmlProlog(prologDoc);
+    expect(prologDoc.slice(rootStart)).toBe('<html data-cmp="1 > 0">');
+    expect(findDoctypeEnd('<!DOCTYPE html [ <!ENTITY n "x > y"> ]>', 9)).toBe(
+      38,
+    );
+    expect(findTagEnd('<meta content="a > b">', 5)).toBe(21);
+    expect(findTagEnd('<meta content="unclosed><meta>', 5)).toBe(-1);
+    expect(
+      findTagEnd('<meta content="unclosed><meta content="ok">', 5, {
+        recoverUnclosedQuotes: true,
+      }),
+    ).toBe(23);
   });
 
   it('handles mismatched closing tags and interleaved tags with balanced output', () => {
@@ -960,5 +1050,193 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     );
     expect(parentBlockResolved?.tagName).toBe('P');
     expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const { document: imageAnchorDoc } = parseHTML(
+      '<div id="reader"><figure><a id="user-content-fig-1"><img src="https://cdn.example/fig.png" alt="Figure 1"></a></figure></div>',
+    );
+    const imageAnchor = imageAnchorDoc.getElementById('user-content-fig-1')!;
+    // Chromium reports HTMLAnchorElement.tabIndex === 0 even without href,
+    // while still refusing focus() unless tabindex="-1" is explicitly set.
+    Object.defineProperty(imageAnchor, 'tabIndex', {
+      configurable: true,
+      get: () => 0,
+    });
+    const imageAnchorResolved = resolveReaderAnchorFocusTarget(
+      imageAnchor,
+      imageAnchorDoc.getElementById('reader'),
+    );
+    expect(imageAnchorResolved).toBe(imageAnchor);
+    expect(imageAnchorResolved?.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('drops interactive form, button, select, label, and textarea chrome while preserving open dialog callouts and escaped code literals', () => {
+    const sanitized = sanitizeHtml(
+      '<article>' +
+        '<p>Lead story paragraph.</p>' +
+        '<button type="button">Share article</button>' +
+        '<form><label>Subscribe</label><select><option>Weekly</option><option>Daily</option></select><textarea>Comment draft</textarea><input value="reader@example.com"></form>' +
+        '<dialog open><p>Open callout note.</p><button>Dismiss</button></dialog>' +
+        '<pre><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>' +
+        '</article>',
+    );
+
+    expect(sanitized).toContain('<p>Lead story paragraph.</p>');
+    expect(sanitized).toContain('<p>Open callout note.</p>');
+    expect(sanitized).not.toContain('Share article');
+    expect(sanitized).not.toContain('Subscribe');
+    expect(sanitized).not.toContain('Weekly');
+    expect(sanitized).not.toContain('Comment draft');
+    expect(sanitized).not.toContain('Dismiss');
+    expect(sanitized).toContain(
+      '<pre tabindex="0"><code>&lt;button type="submit"&gt;Save&lt;/button&gt; &amp;&amp; &lt;form&gt;</code></pre>',
+    );
+
+    const renderedWithCopyButton = renderContent(
+      '<div class="code-wrapper"><button class="copy-btn">Copy snippet</button><pre><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre></div>',
+    );
+    expect(renderedWithCopyButton).toContain(
+      '<pre tabindex="0"><code>const answer = 42;\n// &lt;button&gt;escaped code sample&lt;/button&gt;</code></pre>',
+    );
+    expect(renderedWithCopyButton).not.toContain('Copy snippet');
+  });
+});
+
+describe('shared HTML scanner and entity helpers', () => {
+  it('decodes typographic named entities and preserves plain strings', () => {
+    expect(decodeHtmlEntities('Plain ASCII text')).toBe('Plain ASCII text');
+    expect(
+      decodeHtmlEntities(
+        '&ldquo;Smart&rdquo; &mdash; &lsquo;quotes&rsquo; &ndash; wait&hellip;',
+      ),
+    ).toBe('“Smart” — ‘quotes’ – wait…');
+  });
+
+  it('exports srcset, ASCII lowercasing, delimiter, comment, and DOCTYPE helpers', () => {
+    expect(toAsciiLowerCase('İSTANBUL <IMG SRC="X">')).toHaveLength(
+      'İSTANBUL <IMG SRC="X">'.length,
+    );
+    expect(isHtmlWhitespace(' ')).toBe(true);
+    expect(isHtmlWhitespace('A')).toBe(false);
+    expect(isHtmlOpenTagDelimiter('/')).toBe(true);
+    expect(isHtmlOpenTagDelimiter('>')).toBe(true);
+    expect(isHtmlOpenTagDelimiter('x')).toBe(false);
+    expect(isUsableImageSrc('https://example.com/a.jpg')).toBe(true);
+    expect(isUsableImageSrc('data:image/gif;base64,R0lGODlhAQABAAAAACw=')).toBe(
+      false,
+    );
+    expect(isUsableImageSrc('\u0001#frag')).toBe(false);
+
+    expect(
+      parseSrcsetCandidates(
+        'https://example.com/1x.jpg 1x, https://example.com/2x.jpg?a=1,2 2x, javascript:alert(1) 3x',
+      ),
+    ).toEqual([
+      { url: 'https://example.com/1x.jpg', descriptor: '1x', density: 1 },
+      {
+        url: 'https://example.com/2x.jpg?a=1,2',
+        descriptor: '2x',
+        density: 2,
+      },
+    ]);
+    expect(
+      serializeSrcsetCandidates(
+        ' /1x.jpg 1x, https://example.com/2x.jpg 2x, javascript:alert(1) 3x ',
+        (u) => (u ? new URL(u, 'https://example.com/posts/1').href : undefined),
+      ),
+    ).toBe('https://example.com/1x.jpg 1x, https://example.com/2x.jpg 2x');
+
+    expect(
+      stripHtmlComments(
+        stripDoctypeDeclarations(
+          '<!-- <p>hidden</p> --><!DOCTYPE html [ <!ENTITY x "a > b"> <!ENTITY cmt "<!--"> ]><p>visible</p>',
+        ),
+      ),
+    ).toBe('<p>visible</p>');
+    expect(
+      stripDoctypeDeclarations(
+        '<!DOCTYPE html [ <!ENTITY x "a > b"> <p>inside unclosed subset</p>',
+      ),
+    ).toBe('');
+    expect(
+      stripDoctypeDeclarations('<!-- <!DOCTYPE html [ --><p>preserved</p>'),
+    ).toBe('<!-- <!DOCTYPE html [ --><p>preserved</p>');
+    expect(findDoctypeEnd('<!DOCTYPE html [ <!ENTITY x "a > b"> ', 0)).toBe(-1);
+    expect(isDoctypeDeclarationAt('<!doctype html>', 0)).toBe(true);
+    expect(isDoctypeDeclarationAt('<!bogus>', 0)).toBe(false);
+    expect(
+      skipHtmlProlog('<!-- comment --><!DOCTYPE html [ <!ENTITY x "a > b"> '),
+    ).toBe(-1);
+    expect(
+      parseOpeningTagAttributes(
+        ' =src="https://bad.example/eq.jpg" "stray" = constructor="safe" src="https://good.example/ok.jpg" ',
+      ),
+    ).toEqual({
+      '=src': 'https://bad.example/eq.jpg',
+      '=': '',
+      constructor: 'safe',
+      src: 'https://good.example/ok.jpg',
+    });
+  });
+
+  it('scans opening tags with quoted >, malformed < recovery, unclosed quotes, and acceptValue filtering', () => {
+    expect(scanOpeningTagEnd('<img alt="a > b" src="ok.jpg">', 4)).toEqual({
+      tagEnd: 29,
+      nextIndex: 30,
+    });
+    expect(
+      scanOpeningTagEnd('<img src="unclosed.jpg" <img src="ok.jpg">', 4),
+    ).toEqual({
+      tagEnd: -1,
+      nextIndex: 24,
+    });
+    expect(scanOpeningTagEnd('<img src="unclosed', 4)).toEqual({
+      tagEnd: -1,
+      nextIndex: 18,
+    });
+    expect(
+      scanOpeningTagEnd(
+        '<meta content="unclosed><meta content="recovered">',
+        5,
+        {
+          recoverUnclosedQuotes: true,
+        },
+      ),
+    ).toEqual({
+      tagEnd: 23,
+      nextIndex: 24,
+    });
+    expect(findTagEnd('<div data-cmp="2 > 1">ok</div>', 4)).toBe(21);
+
+    const seen: string[] = [];
+    scanNamedOpeningTags(
+      '<imgx src="bad"><p>İstanbul</p><img src="drop" <IMG/alt="2 > 1" src="" src="good.jpg" src="later.jpg">',
+      'img',
+      (rawAttrs) => {
+        const parsed = parseOpeningTagAttributes(rawAttrs, {
+          acceptValue: (_name, value) => isUsableImageSrc(value),
+        });
+        if (parsed.src) seen.push(parsed.src);
+      },
+    );
+    expect(seen).toEqual(['good.jpg']);
+  });
+
+  it('preserves quoted >, first-wins duplicate attributes, and strips incomplete DOCTYPE subsets through sanitizeHtml and renderContent', () => {
+    const html = renderContent(
+      '<!DOCTYPE html [ <!ENTITY x "a > b"> <!ENTITY cmt "<!--"> ]>' +
+        '<p title="a > b\nc < d="><a title="2 > 1" data-x=1"2 3" href="https://example.com/first" href="https://example.com/second">Link</a>' +
+        '<img alt="3 > 2\n4 < 5=" data-x=1\'2 3\' src="https://example.com/one.jpg" src="https://example.com/two.jpg"></p>',
+    );
+    expect(html).toContain('href="https://example.com/first"');
+    expect(html).not.toContain('https://example.com/second');
+    expect(html).toContain('src="https://example.com/one.jpg"');
+    expect(html).not.toContain('https://example.com/two.jpg');
+    expect(html).toContain('>Link</a>');
+
+    expect(
+      sanitizeHtml(
+        '<!DOCTYPE html [ <!ENTITY broken "a > b"> <p>Should be stripped</p><script>alert(1)</script>',
+      ),
+    ).toBe('');
   });
 });

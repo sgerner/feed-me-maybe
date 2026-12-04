@@ -26,9 +26,40 @@ const csrfMocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
 }));
 
+const offlineMocks = vi.hoisted(() => ({
+  activateOfflineUser: vi.fn(async () => undefined),
+  applyMutationToArticle: vi.fn((a) => a),
+  cacheLayoutFeedSummary: vi.fn(async () => undefined),
+  OFFLINE_ARTICLES_CHANGED_EVENT: 'offline-articles-changed',
+  OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
+  dismissBlockedOfflineMutations: vi.fn(async () => ({
+    dismissed: 0,
+    remaining: 0,
+  })),
+  clearOfflinePrivateData: vi.fn(async () => undefined),
+  enqueueOfflineMutation: vi.fn(async () => undefined),
+  getOfflineSyncStatus: vi.fn(async () => ({
+    pendingCount: 0,
+    state: 'online',
+    needsSignIn: false,
+  })),
+  getCachedArticles: vi.fn(async () => []),
+  getCachedLayoutFeedSummary: vi.fn(async () => null),
+  installOfflineSync: vi.fn(() => () => undefined),
+  retryBlockedOfflineMutations: vi.fn(async () => ({
+    remaining: 0,
+    blocked: 0,
+    conflicts: 0,
+    synced: 0,
+  })),
+  reconcileCachedFeed: vi.fn(async () => undefined),
+}));
+
 const pageState = vi.hoisted(() => ({
   page: {
     url: new URL('http://localhost/'),
+    route: { id: '/' as string | null },
+    error: null as unknown,
     data: {
       userId: 'admin',
       feedCategories: ['Tech'],
@@ -44,35 +75,26 @@ vi.mock('#lib/client/csrf.ts', () => ({
   DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
-vi.mock('#lib/feeds.ts', () => ({
-  importOpmlWithToasts: vi.fn(),
-  reconcileOpmlOfflineCache: vi.fn(async () => undefined),
-  openOpmlImportPicker: vi.fn(),
-  syncFeeds: vi.fn(async () => undefined),
-  syncFeed: vi.fn(async () => 'completed'),
-}));
-vi.mock('#lib/offline/index.ts', () => ({
-  activateOfflineUser: vi.fn(async () => undefined),
-  applyMutationToArticle: vi.fn((a) => a),
-  OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
-  dismissBlockedOfflineMutations: vi.fn(async () => undefined),
-  clearOfflinePrivateData: vi.fn(async () => undefined),
-  enqueueOfflineMutation: vi.fn(async () => undefined),
-  getOfflineSyncStatus: vi.fn(async () => ({
-    pendingCount: 0,
-    state: 'online',
-    needsSignIn: false,
-  })),
-  getCachedArticles: vi.fn(async () => []),
-  installOfflineSync: vi.fn(() => () => undefined),
-  retryBlockedOfflineMutations: vi.fn(async () => ({
-    remaining: 0,
-    blocked: 0,
-    conflicts: 0,
-    synced: 0,
-  })),
-  reconcileCachedFeed: vi.fn(async () => undefined),
-}));
+vi.mock('#lib/feeds.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
+  return {
+    ...actual,
+    cancelFeedSync: vi.fn(),
+    importOpmlWithToasts: vi.fn(),
+    reconcileOpmlOfflineCache: vi.fn(async () => undefined),
+    openOpmlImportPicker: vi.fn(),
+    syncFeeds: vi.fn(async () => undefined),
+    syncFeed: vi.fn(async () => 'completed'),
+    retryFailedCrawls: vi.fn(async () => ({ queuedCount: 0 })),
+  };
+});
+vi.mock('#lib/offline/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/index.ts')>();
+  return {
+    ...actual,
+    ...offlineMocks,
+  };
+});
 vi.mock('#lib/components/PWABanner.svelte', () => ({
   default: () => {},
 }));
@@ -117,10 +139,32 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     navMocks.goto.mockClear();
     navMocks.refreshAll.mockReset();
     navMocks.refreshAll.mockResolvedValue(undefined);
+    offlineMocks.getOfflineSyncStatus.mockReset();
+    offlineMocks.getOfflineSyncStatus.mockResolvedValue({
+      pendingCount: 0,
+      state: 'online',
+      needsSignIn: false,
+    });
+    offlineMocks.retryBlockedOfflineMutations.mockReset();
+    offlineMocks.retryBlockedOfflineMutations.mockResolvedValue({
+      remaining: 0,
+      blocked: 0,
+      conflicts: 0,
+      synced: 0,
+    });
+    offlineMocks.dismissBlockedOfflineMutations.mockReset();
+    offlineMocks.dismissBlockedOfflineMutations.mockResolvedValue({
+      dismissed: 0,
+      remaining: 0,
+    });
+    offlineMocks.getCachedArticles.mockReset();
+    offlineMocks.getCachedArticles.mockResolvedValue([]);
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
     pageState.page.url = new URL('http://localhost/');
+    pageState.page.route = { id: '/' };
+    pageState.page.error = null;
     pageState.page.data = { userId: 'admin', feedCategories: ['Tech'] };
     env = setupDomTestEnv();
   });
@@ -244,8 +288,10 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     ).find((btn) => btn.textContent?.trim() === 'Cancel')!;
     const backdrop = busyDialog.parentElement as HTMLDivElement;
 
-    expect(busyCloseBtn.disabled).toBe(true);
-    expect(cancelBtn.disabled).toBe(true);
+    expect(busyCloseBtn.hasAttribute('disabled')).toBe(false);
+    expect(busyCloseBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(cancelBtn.hasAttribute('disabled')).toBe(false);
+    expect(cancelBtn.getAttribute('aria-disabled')).toBe('true');
 
     // Escape key blocked while busy
     env.document.dispatchEvent(
@@ -278,7 +324,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     );
     await vi.waitFor(() => {
       flushSync();
-      expect(busyCloseBtn.disabled).toBe(false);
+      expect(busyCloseBtn.getAttribute('aria-disabled')).not.toBe('true');
     });
 
     env.document.dispatchEvent(
@@ -792,5 +838,235 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
         type: 'warning',
       },
     ]);
+  });
+
+  it('positions reader offline status strip and toasts, handles Retry/Dismiss transitions, and scrolls cached-reader anchors via shared helpers', async () => {
+    pageState.page.url = new URL('http://localhost/articles/art-42');
+    pageState.page.route = { id: '/articles/[id]' };
+    offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+      pendingCount: 2,
+      state: 'blocked',
+      needsSignIn: false,
+    });
+
+    let openCachedArticle:
+      ((article: Record<string, unknown>) => Promise<void>) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<article id="reader-slot">Reader content</article>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelector('.mobile-status-strip')?.textContent,
+      ).toContain('Sync needs attention');
+    });
+
+    const statusStrip = env.container.querySelector(
+      '.mobile-status-strip',
+    ) as HTMLElement;
+    expect(statusStrip.className).toContain('--fmm-reader-bar-height');
+    const toastContainer = env.container.querySelector(
+      '.app-toasts',
+    ) as HTMLElement;
+    expect(toastContainer.classList.contains('app-toasts-reader')).toBe(true);
+    expect(toastContainer.className).toContain('--fmm-mobile-status-height');
+
+    // Retry keeps blocked state when a mutation remains blocked, then Dismiss clears status strip
+    offlineMocks.retryBlockedOfflineMutations.mockResolvedValueOnce({
+      remaining: 1,
+      blocked: 1,
+      conflicts: 0,
+      synced: 1,
+    });
+    offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+      pendingCount: 1,
+      state: 'blocked',
+      needsSignIn: false,
+    });
+
+    const retryBtn = Array.from(
+      statusStrip.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((b) => b.textContent?.trim() === 'Retry')!;
+    retryBtn.focus();
+    retryBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(offlineMocks.retryBlockedOfflineMutations).toHaveBeenCalledWith(
+        'admin',
+        { fetchImpl: expect.any(Function) },
+      );
+      expect(
+        env.container.querySelector('.mobile-status-strip')?.textContent,
+      ).toContain('Sync needs attention');
+    });
+
+    offlineMocks.dismissBlockedOfflineMutations.mockResolvedValueOnce({
+      dismissed: 1,
+      remaining: 0,
+    });
+    offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+      pendingCount: 0,
+      state: 'online',
+      needsSignIn: false,
+    });
+
+    const dismissBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>(
+        '.mobile-status-strip button',
+      ),
+    ).find((b) => b.textContent?.trim() === 'Dismiss')!;
+    dismissBtn.focus();
+    dismissBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.querySelector('.mobile-status-strip')).toBeNull();
+    });
+
+    // Cached-reader modal anchor navigation expands closed <details> and scrolls via scrollElementIntoContainer
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+    });
+    const dialogScrollTo = vi.fn();
+    dialog.scrollTo = dialogScrollTo;
+    dialog.scrollTop = 40;
+    dialog.getBoundingClientRect = () =>
+      ({ top: 20, bottom: 620, height: 600 }) as DOMRect;
+
+    const stickyForm = dialog.querySelector('form') as HTMLElement;
+    Object.defineProperty(stickyForm, 'offsetHeight', {
+      configurable: true,
+      value: 52,
+    });
+
+    expect(openCachedArticle).toBeTypeOf('function');
+    await openCachedArticle!({
+      id: 'cached-1',
+      title: 'Cached Deep Dive',
+      url: 'https://example.com/post',
+      content:
+        '<p><a id="toc-link" href="#deep-section">Jump to deep section</a></p>' +
+        '<p><a id="fig-link" href="#fig-note">Jump to figure note</a></p>' +
+        '<details id="closed-wrap"><summary>Expandable</summary>' +
+        '<h2 id="deep-section">Deep Section</h2><p>Body</p></details>' +
+        '<details id="closed-fig"><summary>Figures</summary>' +
+        '<p><a name="fig-note">Figure 2 annotation</a></p></details>',
+      summary: '',
+      read: true,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    });
+    flushSync();
+
+    const closedDetails = dialog.querySelector(
+      '#user-content-closed-wrap',
+    ) as HTMLDetailsElement;
+    const headingTarget = dialog.querySelector(
+      '#user-content-deep-section',
+    ) as HTMLElement;
+    const tocLink = dialog.querySelector(
+      '#user-content-toc-link',
+    ) as HTMLAnchorElement;
+    const figLink = dialog.querySelector(
+      '#user-content-fig-link',
+    ) as HTMLAnchorElement;
+    const closedFigDetails = dialog.querySelector(
+      '#user-content-closed-fig',
+    ) as HTMLDetailsElement;
+    const namedFigAnchor = dialog.querySelector(
+      '#user-content-fig-note',
+    ) as HTMLElement;
+    expect(closedDetails.hasAttribute('open')).toBe(false);
+    expect(closedFigDetails.hasAttribute('open')).toBe(false);
+    expect(namedFigAnchor.hasAttribute('href')).toBe(false);
+
+    // Clicking a linkless <a name> target inside cachedReader is ignored via a[href]
+    namedFigAnchor.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    expect(dialogScrollTo).not.toHaveBeenCalled();
+
+    headingTarget.getBoundingClientRect = () =>
+      ({ top: 380, bottom: 420, height: 40 }) as DOMRect;
+
+    const clickEvent = Object.assign(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+      { button: 0 },
+    );
+    tocLink.dispatchEvent(clickEvent);
+    flushSync();
+
+    expect(closedDetails.hasAttribute('open')).toBe(true);
+    // nextTop = 40 + (380 - 20) - (52 + 12) = 336
+    expect(dialogScrollTo).toHaveBeenCalledWith({
+      top: 336,
+      behavior: 'smooth',
+    });
+    expect(env.document.activeElement).toBe(headingTarget);
+
+    // Jumping to a linkless <a name> target under prefers-reduced-motion: reduce expands <details>, sets tabindex="-1", scrolls with 'auto', and syncs scrollTop
+    dialogScrollTo.mockClear();
+    dialog.scrollTop = 100;
+    const prevMatchMedia = env.window.matchMedia;
+    env.window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      media: '(prefers-reduced-motion: reduce)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    namedFigAnchor.getBoundingClientRect = () =>
+      ({ top: 520, bottom: 550, height: 30 }) as DOMRect;
+
+    figLink.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    env.window.matchMedia = prevMatchMedia;
+
+    expect(closedFigDetails.hasAttribute('open')).toBe(true);
+    expect(namedFigAnchor.getAttribute('tabindex')).toBe('-1');
+    // nextTop = 100 + (520 - 20) - (52 + 12) = 536
+    expect(dialogScrollTo).toHaveBeenCalledWith({
+      top: 536,
+      behavior: 'auto',
+    });
+    expect(dialog.scrollTop).toBe(536);
+    expect(env.document.activeElement).toBe(namedFigAnchor);
   });
 });

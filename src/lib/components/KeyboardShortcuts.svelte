@@ -22,12 +22,18 @@
     title: 'Global & Navigation',
     items: [
       { key: '?', description: 'Show keyboard shortcuts' },
+      {
+        key: 'Cmd+K / Ctrl+K',
+        description: 'Quick jump to category, feed, or view',
+      },
+      { key: 'g c', description: 'Quick jump to category or feed' },
       { key: '/', description: 'Search library' },
       { key: '+', description: 'Add new feed' },
       { key: 'R', description: 'Sync feeds now' },
       { key: 'g a', description: 'Go to All' },
       { key: 'g u', description: 'Go to Unread' },
       { key: 'g b', description: 'Go to Saved' },
+      { key: 'g h', description: 'Go to History' },
       { key: 'g d', description: 'Go to Briefing' },
       { key: 'g f', description: 'Go to Feeds' },
       { key: 'g s', description: 'Go to Settings' },
@@ -37,6 +43,7 @@
   const listSection: ShortcutSection = {
     title: 'Article List',
     items: [
+      { key: '\\', description: 'Toggle All / Unread view' },
       { key: 'j', description: 'Focus next article' },
       { key: 'k', description: 'Focus previous article' },
       { key: 'o', description: 'Open focused article' },

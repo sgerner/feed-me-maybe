@@ -5,11 +5,12 @@ import {
   getLatestFeedFetchJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
+  dispatchFeedCrawlRetry,
   dispatchFeedRefresh,
   getFeedExists,
   getFeedHealth,
   getLatestFeedFetchLog,
-  parseRefreshForceFlag,
+  parseRefreshOptions,
 } from '#lib/server/feed-management.ts';
 
 export const GET: RequestHandler = async ({ params, locals, url }) => {
@@ -60,8 +61,30 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   if (!feed) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
+  if (!feed.enabled) {
+    return Response.json(
+      {
+        error: 'Feed is paused. Enable it before refreshing.',
+        queued: false,
+        skipped: true,
+        reason: 'feed_disabled',
+        job: null,
+        fetch: getLatestFeedFetchLog(feed.id),
+        health: getFeedHealth(feed.id),
+      },
+      { status: 409 },
+    );
+  }
 
-  const force = await parseRefreshForceFlag(request);
+  const { force, retryCrawls } = await parseRefreshOptions(request);
+  if (retryCrawls) {
+    return Response.json(
+      dispatchFeedCrawlRetry(feed.id, {
+        path: `/api/feeds/${feed.id}/refresh`,
+      }),
+      { status: 202 },
+    );
+  }
   return Response.json(
     dispatchFeedRefresh(feed.id, {
       force,

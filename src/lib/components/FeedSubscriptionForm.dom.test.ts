@@ -251,7 +251,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     const submitBtn = env.container.querySelector(
       'button[type="submit"]',
     ) as HTMLButtonElement;
-    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.hasAttribute('disabled')).toBe(false);
+    expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
     expect(env.container.textContent).toContain('already subscribed to every');
 
     const buttons = Array.from(
@@ -383,6 +384,11 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(
       env.container.querySelectorAll('input[type="checkbox"]'),
     ).toHaveLength(0);
+    const resetFullTextSwitch = env.document.getElementById(
+      'modal-feed-fetch-full-text',
+    ) as HTMLButtonElement;
+    expect(resetFullTextSwitch).toBeTruthy();
+    expect(resetFullTextSwitch.getAttribute('aria-checked')).toBe('false');
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.querySelector('[role="alert"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
@@ -412,11 +418,12 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       }),
     ]);
 
-    // Submit button is disabled and resubmitting does not retry the POST
+    // Submit button is aria-disabled (focusable) and resubmitting does not retry the POST
     const submitBtn = env.container.querySelector(
       'button[type="submit"]',
     ) as HTMLButtonElement;
-    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.hasAttribute('disabled')).toBe(false);
+    expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
     submitBtn.click();
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
@@ -646,7 +653,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       const submitBtn = env.container.querySelector(
         'button[type="submit"]',
       ) as HTMLButtonElement;
-      expect(submitBtn.disabled).toBe(true);
+      expect(submitBtn.hasAttribute('disabled')).toBe(false);
+      expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
 
       // 3. Unmounting while POST /api/feeds is settling does not abort the mutation
       // and late 201 resolution still delivers onSuccess cleanly without DOM errors
@@ -719,5 +727,126 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('submits fetch_full_text and css_selector when configured, surfaces css_selector validation errors, and resets both on success', async () => {
+    const submittedBodies: Array<Record<string, unknown>> = [];
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://publisher.example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://publisher.example.com/rss.xml',
+              title: 'Publisher Dispatch',
+            }),
+          ],
+        }),
+      )
+      .mockImplementationOnce(
+        async (_url: string, init?: { body?: string }) => {
+          submittedBodies.push(JSON.parse(String(init?.body)));
+          return Response.json(
+            {
+              error: 'Invalid CSS selector syntax',
+              field: 'css_selector',
+            },
+            { status: 400 },
+          );
+        },
+      )
+      .mockImplementationOnce(
+        async (_url: string, init?: { body?: string }) => {
+          submittedBodies.push(JSON.parse(String(init?.body)));
+          return Response.json(
+            {
+              feed: {
+                id: 'feed-fulltext-1',
+                url: 'https://publisher.example.com/rss.xml',
+                title: 'Publisher Dispatch',
+                fetch_full_text: 1,
+                css_selector: 'article .entry-content',
+              },
+            },
+            { status: 201 },
+          );
+        },
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: { idPrefix: 'modal-feed' },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    const fullTextSwitch = env.document.getElementById(
+      'modal-feed-fetch-full-text',
+    ) as HTMLButtonElement;
+    const cssInput = env.document.getElementById(
+      'modal-feed-css-selector',
+    ) as HTMLInputElement;
+
+    expect(fullTextSwitch.getAttribute('role')).toBe('switch');
+    expect(fullTextSwitch.getAttribute('aria-checked')).toBe('false');
+    fullTextSwitch.click();
+    setInputValue(urlInput, 'publisher.example.com/rss.xml');
+    setInputValue(cssInput, 'article [broken');
+    flushSync();
+    expect(fullTextSwitch.getAttribute('aria-checked')).toBe('true');
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // First confirm triggers 400 css_selector field error
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(cssInput.getAttribute('aria-invalid')).toBe('true');
+    });
+    expect(submittedBodies[0]).toEqual({
+      url: 'https://publisher.example.com/rss.xml',
+      title: '',
+      category: '',
+      fetch_full_text: true,
+      css_selector: 'article [broken',
+      discover: false,
+    });
+
+    // Editing css_selector clears aria-invalid and second confirm succeeds
+    setInputValue(cssInput, '  article .entry-content  ');
+    flushSync();
+    expect(cssInput.getAttribute('aria-invalid')).toBeNull();
+
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(submittedBodies).toHaveLength(2);
+      expect(fullTextSwitch.getAttribute('aria-checked')).toBe('false');
+    });
+    expect(submittedBodies[1]).toEqual({
+      url: 'https://publisher.example.com/rss.xml',
+      title: '',
+      category: '',
+      fetch_full_text: true,
+      css_selector: 'article .entry-content',
+      discover: false,
+    });
+    expect(cssInput.value).toBe('');
   });
 });

@@ -72,7 +72,11 @@ export function stopPolling(): void {
 }
 
 export function wakePoller(): void {
-  wakeActiveWorker({ maxJobs: DEFAULT_JOB_BATCH_SIZE });
+  wakeActiveWorker(
+    pollStarted || activePollCycles > 0
+      ? { maxJobs: DEFAULT_JOB_BATCH_SIZE }
+      : {},
+  );
   if (activePollCycles > 0) {
     wakeRequested = true;
   }
@@ -122,7 +126,7 @@ function getPollableFeeds() {
   return getDb()
     .prepare(
       `
-        SELECT id, last_fetch_at, poll_interval_mins, fetch_count_since_change, error_count
+        SELECT id, last_fetch_at, poll_interval_mins, fetch_count_since_change, error_count, last_fetch_status
         FROM feeds
         WHERE enabled = 1
       `,
@@ -133,6 +137,7 @@ function getPollableFeeds() {
     poll_interval_mins: number | null;
     fetch_count_since_change: number | null;
     error_count: number | null;
+    last_fetch_status: string | null;
   }>;
 }
 
@@ -159,6 +164,7 @@ async function runPollCycle(
       feed.fetch_count_since_change,
       globalIntervalMins,
       feed.error_count ?? 0,
+      feed.last_fetch_status,
     );
     const lastFetch = feed.last_fetch_at || 0;
     if (now - lastFetch < intervalMins * 60 * 1000) continue;

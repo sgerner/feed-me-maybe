@@ -3,8 +3,23 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
+  import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import {
+    cancelFeedSync,
+    formatSavedBookmarkDeleteWarning,
+    importOpmlWithToasts,
+    isErroredFeed,
+    resolveFeedDisplayStatus,
+    retryFailedCrawls,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
+  import {
+    syncOfflineFeedAction,
+    type ReconcileCachedFeedAction,
+  } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     createFocusGuard,
@@ -18,6 +33,16 @@
     isEditableTarget,
     isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    applyFeedStateMutationToFeeds,
+    completeFeedStateMutation,
+    emitFeedStateMutation,
+    type FeedStateMutation,
+    removeSidebarCategory,
+    renameSidebarCategory,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   type Feed = {
     id: string;
@@ -33,6 +58,9 @@
     last_error?: string | null;
     health_status?: string;
     health_stale?: boolean;
+    crawl_failure_count?: number;
+    crawl_pending_count?: number;
+    last_crawl_error?: string | null;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -40,7 +68,7 @@
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[]; userId?: string } } = $props();
+  let { data }: { data: { feeds: Feed[]; userId?: string | null } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);
@@ -54,7 +82,6 @@
   let bulkActionsEl = $state<HTMLDivElement | null>(null);
   let batchConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
-  let batchCancelButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
   let opmlImportResult = $state<OpmlImportResult | null>(null);
   let opmlImportError = $state('');
@@ -63,11 +90,138 @@
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let retryingCrawlFeedId = $state<string | null>(null);
+  let renamingGroupCategory = $state<string | null>(null);
+  let renamingGroupValue = $state('');
+  let groupActionPending = $state<string | null>(null);
+  type PendingLocalFeedMutation = {
+    id: number;
+    mutation: FeedStateMutation;
+    baseFeedsRef: Feed[];
+    pruneOnNextServerData: boolean;
+  };
+  let pendingFeedMutations = $state.raw<PendingLocalFeedMutation[]>([]);
+  let lastObservedServerFeeds: Feed[] | undefined = undefined;
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
+  const offlineScope = $derived(
+    shellFeedState?.getUserId() || String(data.userId || 'admin'),
+  );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  $effect(() => {
-    const validIds = new Set(data.feeds.map((feed) => feed.id));
+  async function handleRetryFeedCrawls(feedId: string) {
+    if (retryingCrawlFeedId) return;
+    retryingCrawlFeedId = feedId;
+    try {
+      const queued = await retryFailedCrawls({ feedId });
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast if background reload fails.
+        }
+      }
+    } finally {
+      retryingCrawlFeedId = null;
+    }
+  }
+
+  function isOffline(): boolean {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  }
+
+  function groupDomKey(category: string): string {
+    return encodeURIComponent(category);
+  }
+
+  const baseFeeds = $derived.by((): Feed[] => {
+    if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
+      return data.feeds;
+    }
+    return shellFeedState.getFeeds().map((feed) => ({
+      id: feed.id,
+      url: feed.url ?? '',
+      title: feed.title ?? null,
+      category: feed.category ?? null,
+      icon_url: feed.icon_url ?? null,
+      enabled: feed.enabled ?? 1,
+      error_count: Number(feed.error_count ?? 0),
+      last_fetch_status: feed.last_fetch_status ?? null,
+      last_fetch_at: feed.last_fetch_at ?? null,
+      last_error: feed.last_error ?? null,
+      health_status: feed.health_status,
+      health_stale: feed.health_stale,
+      unread_count: Number(feed.unread_count ?? 0),
+      saved_count: Number(feed.saved_count ?? 0),
+      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+    }));
+  });
+
+  const effectiveFeeds = $derived.by(() => {
+    let current: Feed[] = baseFeeds;
+    for (const entry of pendingFeedMutations) {
+      current = applyFeedStateMutationToFeeds(current, entry.mutation).map(
+        (feed) => {
+          if (entry.mutation.type !== 'set_enabled') return feed;
+          if (!entry.mutation.enabled) {
+            return { ...feed, health_status: 'disabled' };
+          }
+          return feed.health_status === 'disabled'
+            ? { ...feed, health_status: undefined }
+            : feed;
+        },
+      );
+    }
+    return current;
+  });
+
+  function beginLocalFeedMutation(mutation: FeedStateMutation): number {
+    const id = emitFeedStateMutation(mutation);
+    pendingFeedMutations = [
+      ...pendingFeedMutations,
+      {
+        id,
+        mutation,
+        baseFeedsRef: data.feeds,
+        pruneOnNextServerData: false,
+      },
+    ];
+    return id;
+  }
+
+  function finishLocalFeedMutation(id: number, refreshSucceeded: boolean) {
+    completeFeedStateMutation(id, { refreshSucceeded });
+    pendingFeedMutations = pendingFeedMutations.flatMap((entry) => {
+      if (entry.id !== id) return [entry];
+      if (refreshSucceeded && data.feeds !== entry.baseFeedsRef) {
+        return [];
+      }
+      return [{ ...entry, pruneOnNextServerData: true }];
+    });
+  }
+
+  $effect.pre(() => {
+    if (data.feeds !== lastObservedServerFeeds) {
+      lastObservedServerFeeds = data.feeds;
+      if (pendingFeedMutations.length > 0) {
+        const remaining = pendingFeedMutations
+          .filter((entry) => !entry.pruneOnNextServerData)
+          .map((entry) =>
+            entry.baseFeedsRef === data.feeds
+              ? entry
+              : { ...entry, baseFeedsRef: data.feeds },
+          );
+        if (remaining.length !== pendingFeedMutations.length) {
+          pendingFeedMutations = remaining;
+        }
+      }
+    }
+  });
+
+  $effect.pre(() => {
+    const validIds = new Set(effectiveFeeds.map((feed) => feed.id));
     const pruned = selectedIds.filter((id) => validIds.has(id));
     if (pruned.length !== selectedIds.length) {
       selectedIds = pruned;
@@ -76,13 +230,45 @@
       }
     }
     if (editingCategoryFeedId && !validIds.has(editingCategoryFeedId)) {
+      const editInput = findElementById(
+        `feed-category-input-${editingCategoryFeedId}`,
+      );
+      const lostFocus = isFocusWithin(
+        editInput?.closest?.('form') ?? editInput,
+      );
       editingCategoryFeedId = null;
       editingCategoryValue = '';
+      if (lostFocus) {
+        void tick().then(() => {
+          focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+        });
+      }
+    }
+    if (
+      renamingGroupCategory &&
+      groupActionPending !== renamingGroupCategory &&
+      !effectiveFeeds.some(
+        (feed) => normalizeCategory(feed.category) === renamingGroupCategory,
+      )
+    ) {
+      const renameInput = findElementById(
+        `feed-group-rename-input-${groupDomKey(renamingGroupCategory)}`,
+      );
+      const lostFocus = isFocusWithin(
+        renameInput?.closest?.('form') ?? renameInput,
+      );
+      renamingGroupCategory = null;
+      renamingGroupValue = '';
+      if (lostFocus) {
+        void tick().then(() => {
+          focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+        });
+      }
     }
   });
 
   $effect(() => {
-    if (!confirmingBatchDelete && !editingCategoryFeedId) return;
+    if (!editingCategoryFeedId && !renamingGroupCategory) return;
 
     const handleKeydown = (event: KeyboardEvent) => {
       if (
@@ -94,15 +280,30 @@
       }
       if (isModalTargetOrOpen(event.target)) return;
 
+      const groupRenameInput = renamingGroupCategory
+        ? document.getElementById(
+            `feed-group-rename-input-${groupDomKey(renamingGroupCategory)}`,
+          )
+        : null;
       const categoryInput = editingCategoryFeedId
         ? document.getElementById(
             `feed-category-input-${editingCategoryFeedId}`,
           )
         : null;
       const activeEl = document.activeElement;
+      const isRenamingGroupInput =
+        groupRenameInput !== null &&
+        (event.target === groupRenameInput || activeEl === groupRenameInput);
       const isEditingCategoryInput =
         categoryInput !== null &&
         (event.target === categoryInput || activeEl === categoryInput);
+
+      if (isRenamingGroupInput) {
+        if (groupActionPending) return;
+        event.preventDefault();
+        void cancelGroupRename();
+        return;
+      }
 
       if (isEditingCategoryInput) {
         if (savingCategory) return;
@@ -112,16 +313,17 @@
       }
 
       if (
+        confirmingBatchDelete ||
         isEditableTarget(event.target) ||
         (activeEl && isEditableTarget(activeEl))
       ) {
         return;
       }
 
-      if (confirmingBatchDelete) {
-        if (batchPending) return;
+      if (renamingGroupCategory) {
+        if (groupActionPending) return;
         event.preventDefault();
-        void cancelBatchDelete();
+        void cancelGroupRename();
         return;
       }
 
@@ -138,14 +340,6 @@
     };
   });
 
-  function isErroredFeed(feed: Feed): boolean {
-    return (
-      feed.health_status === 'error' ||
-      Number(feed.error_count || 0) > 0 ||
-      feed.last_fetch_status === 'error'
-    );
-  }
-
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active') return Boolean(feed.enabled);
     if (filter === 'paused') return !feed.enabled;
@@ -154,24 +348,24 @@
   }
 
   const statusCounts = $derived({
-    all: data.feeds.length,
-    active: data.feeds.filter((feed) => Boolean(feed.enabled)).length,
-    paused: data.feeds.filter((feed) => !feed.enabled).length,
-    errored: data.feeds.filter((feed) => isErroredFeed(feed)).length,
+    all: effectiveFeeds.length,
+    active: effectiveFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    paused: effectiveFeeds.filter((feed) => !feed.enabled).length,
+    errored: effectiveFeeds.filter((feed) => isErroredFeed(feed)).length,
   });
 
   const existingCategories = $derived(
     Array.from(
       new Set(
-        data.feeds
-          .map((feed) => feed.category?.trim() || '')
+        effectiveFeeds
+          .map((feed) => normalizeCategory(feed.category))
           .filter((value) => value.length > 0),
       ),
     ).sort((a, b) => a.localeCompare(b)),
   );
 
   const filteredFeeds = $derived(
-    data.feeds.filter((feed) => {
+    effectiveFeeds.filter((feed) => {
       if (!matchesStatusFilter(feed, statusFilter)) return false;
       const needle = query.trim().toLowerCase();
       if (!needle) return true;
@@ -184,15 +378,24 @@
   const groupedFeeds = $derived.by(() => {
     const groups: Record<string, Feed[]> = Object.create(null);
     for (const feed of filteredFeeds) {
-      const name = feed.category?.trim() || 'Unsorted';
+      const name = normalizeCategory(feed.category) || 'Unsorted';
       const group = groups[name] || (groups[name] = []);
       group.push(feed);
     }
     return Object.entries(groups);
   });
 
+  const totalCategoryCounts = $derived.by(() => {
+    const counts: Record<string, number> = Object.create(null);
+    for (const feed of effectiveFeeds) {
+      const name = normalizeCategory(feed.category) || 'Unsorted';
+      counts[name] = (counts[name] || 0) + 1;
+    }
+    return counts;
+  });
+
   const totalUnread = $derived(
-    data.feeds.reduce(
+    effectiveFeeds.reduce(
       (sum, feed) =>
         feed.enabled ? sum + Number(feed.unread_count || 0) : sum,
       0,
@@ -208,7 +411,7 @@
 
   const selectedSet = $derived(new Set(selectedIds));
   const selectedFeeds = $derived(
-    data.feeds.filter((feed) => selectedSet.has(feed.id)),
+    effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
   const selectedActiveCount = $derived(
     selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
@@ -245,6 +448,338 @@
     }
   }
 
+  function areAllGroupFeedsSelected(feeds: Feed[]): boolean {
+    return feeds.length > 0 && feeds.every((feed) => selectedSet.has(feed.id));
+  }
+
+  function toggleSelectCategoryFeeds(feeds: Feed[]) {
+    confirmingBatchDelete = false;
+    if (areAllGroupFeedsSelected(feeds)) {
+      const groupSet = new Set(feeds.map((feed) => feed.id));
+      selectedIds = selectedIds.filter((id) => !groupSet.has(id));
+    } else {
+      const merged = new SvelteSet(selectedIds);
+      for (const feed of feeds) merged.add(feed.id);
+      selectedIds = [...merged];
+    }
+  }
+
+  async function startGroupRename(category: string) {
+    if (groupActionPending || savingCategory || batchPending) return;
+    renamingGroupCategory = category;
+    renamingGroupValue = category;
+    await tick();
+    focusElement(() =>
+      findElementById(`feed-group-rename-input-${groupDomKey(category)}`),
+    );
+  }
+
+  async function cancelGroupRename() {
+    if (groupActionPending) return;
+    const previousCategory = renamingGroupCategory;
+    renamingGroupCategory = null;
+    renamingGroupValue = '';
+    if (!previousCategory) return;
+    await tick();
+    if (
+      !focusElement(() =>
+        findElementById(
+          `feed-group-rename-btn-${groupDomKey(previousCategory)}`,
+        ),
+      )
+    ) {
+      focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+    }
+  }
+
+  async function saveGroupRename(category: string, event: SubmitEvent) {
+    event.preventDefault();
+    if (groupActionPending || savingCategory || batchPending) return;
+    const form =
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const activeControl =
+      form && isFocusWithin(form)
+        ? (document.activeElement as HTMLElement | null)
+        : 'submitter' in event && event.submitter instanceof HTMLElement
+          ? event.submitter
+          : null;
+    const focusGuard = createFocusGuard(form ?? activeControl);
+
+    const sourceCategory = normalizeCategory(category);
+    const nextCategory = normalizeCategory(renamingGroupValue);
+    if (!nextCategory) {
+      addToast('Enter a category name, or use Ungroup to clear it.', 'error');
+      await tick();
+      focusGuard.restore([
+        () =>
+          findElementById(`feed-group-rename-input-${groupDomKey(category)}`),
+        activeControl,
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+      return;
+    }
+    if (nextCategory === sourceCategory) {
+      await cancelGroupRename();
+      return;
+    }
+    if (isOffline()) {
+      addToast(
+        'Cannot rename category while offline. Reconnect and try again.',
+        'error',
+      );
+      await tick();
+      focusGuard.restore([
+        activeControl,
+        () =>
+          findElementById(`feed-group-rename-input-${groupDomKey(category)}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+      return;
+    }
+
+    let renamed = false;
+    let closedNoop = false;
+    groupActionPending = category;
+    try {
+      const fallbackFeedIds = effectiveFeeds
+        .filter((feed) => normalizeCategory(feed.category) === sourceCategory)
+        .map((feed) => feed.id);
+      const res = await fetchWithCsrf('/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'rename_category',
+          category: sourceCategory,
+          nextCategory,
+        }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Failed to rename category');
+      }
+      const hasExplicitUpdated = typeof result?.updated === 'number';
+      const affectedFeedIds = Array.isArray(result?.feedIds)
+        ? result.feedIds.filter(
+            (id: unknown): id is string => typeof id === 'string',
+          )
+        : hasExplicitUpdated && result.updated === 0
+          ? []
+          : fallbackFeedIds;
+      const count = hasExplicitUpdated
+        ? Number(result.updated)
+        : affectedFeedIds.length;
+      if (count === 0) {
+        renamingGroupCategory = null;
+        renamingGroupValue = '';
+        closedNoop = true;
+        addToast(`No feeds found in ${sourceCategory} to rename.`, 'info');
+        try {
+          await refreshAll();
+        } catch {
+          // Keep current view and focus restoration if background refresh fails.
+        }
+      } else {
+        const mutationId = beginLocalFeedMutation({
+          type: 'rename_category',
+          category: sourceCategory,
+          nextCategory,
+          feedIds: affectedFeedIds,
+        });
+        await syncOfflineFeedAction(offlineScope, affectedFeedIds, {
+          type: 'update',
+          category: nextCategory,
+        }).catch(() => undefined);
+        renameSidebarCategory(sourceCategory, nextCategory);
+        addToast(
+          `Renamed ${sourceCategory} to ${nextCategory} (${count} ${count === 1 ? 'feed' : 'feeds'})`,
+          'success',
+        );
+        renamingGroupCategory = null;
+        renamingGroupValue = '';
+        renamed = true;
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep post-rename state and focus restoration if background refresh fails.
+        } finally {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
+    } catch (error) {
+      addToast(
+        isOffline()
+          ? 'Cannot rename category while offline. Reconnect and try again.'
+          : error instanceof Error
+            ? error.message
+            : 'Failed to rename category',
+        'error',
+      );
+    } finally {
+      groupActionPending = null;
+    }
+
+    await tick();
+    if (renamed) {
+      focusGuard.restore([
+        () =>
+          findElementById(`feed-group-rename-btn-${groupDomKey(nextCategory)}`),
+        () => feedsHeadingEl,
+        () => searchInputEl,
+      ]);
+    } else if (closedNoop) {
+      focusGuard.restore([
+        () => findElementById(`feed-group-rename-btn-${groupDomKey(category)}`),
+        () => feedsHeadingEl,
+        () => searchInputEl,
+      ]);
+    } else {
+      focusGuard.restore([
+        activeControl,
+        () =>
+          findElementById(`feed-group-rename-input-${groupDomKey(category)}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+    }
+  }
+
+  async function ungroupCategory(
+    category: string,
+    triggerEl?: HTMLElement | null,
+  ) {
+    if (groupActionPending || savingCategory || batchPending) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ??
+        findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+    );
+    if (isOffline()) {
+      addToast(
+        'Cannot ungroup category while offline. Reconnect and try again.',
+        'error',
+      );
+      await tick();
+      focusGuard.restore([
+        triggerEl,
+        () =>
+          findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+      return;
+    }
+
+    const sourceCategory = normalizeCategory(category);
+    let ungrouped = false;
+    let closedNoop = false;
+    groupActionPending = category;
+    try {
+      const fallbackFeedIds = effectiveFeeds
+        .filter((feed) => normalizeCategory(feed.category) === sourceCategory)
+        .map((feed) => feed.id);
+      const res = await fetchWithCsrf('/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'clear_category',
+          category: sourceCategory,
+        }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Failed to ungroup category');
+      }
+      const hasExplicitUpdated = typeof result?.updated === 'number';
+      const affectedFeedIds = Array.isArray(result?.feedIds)
+        ? result.feedIds.filter(
+            (id: unknown): id is string => typeof id === 'string',
+          )
+        : hasExplicitUpdated && result.updated === 0
+          ? []
+          : fallbackFeedIds;
+      const count = hasExplicitUpdated
+        ? Number(result.updated)
+        : affectedFeedIds.length;
+      if (count === 0) {
+        if (renamingGroupCategory === category) {
+          renamingGroupCategory = null;
+          renamingGroupValue = '';
+        }
+        closedNoop = true;
+        addToast(`No feeds found in ${sourceCategory} to ungroup.`, 'info');
+        try {
+          await refreshAll();
+        } catch {
+          // Keep current view and focus restoration if background refresh fails.
+        }
+      } else {
+        const mutationId = beginLocalFeedMutation({
+          type: 'clear_category',
+          category: sourceCategory,
+          feedIds: affectedFeedIds,
+        });
+        await syncOfflineFeedAction(offlineScope, affectedFeedIds, {
+          type: 'update',
+          category: '',
+        }).catch(() => undefined);
+        removeSidebarCategory(sourceCategory);
+        if (renamingGroupCategory === category) {
+          renamingGroupCategory = null;
+          renamingGroupValue = '';
+        }
+        addToast(
+          `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${sourceCategory}`,
+          'success',
+        );
+        ungrouped = true;
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep post-ungroup state and focus restoration if background refresh fails.
+        } finally {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
+    } catch (error) {
+      addToast(
+        isOffline()
+          ? 'Cannot ungroup category while offline. Reconnect and try again.'
+          : error instanceof Error
+            ? error.message
+            : 'Failed to ungroup category',
+        'error',
+      );
+    } finally {
+      groupActionPending = null;
+    }
+
+    await tick();
+    if (ungrouped) {
+      focusGuard.restore([() => feedsHeadingEl, () => searchInputEl]);
+    } else if (closedNoop) {
+      focusGuard.restore([
+        triggerEl,
+        () =>
+          findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+        () => feedsHeadingEl,
+        () => searchInputEl,
+      ]);
+    } else {
+      focusGuard.restore([
+        triggerEl,
+        () =>
+          findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+    }
+  }
+
   function resetSelectionState() {
     selectedIds = [];
     batchCategory = '';
@@ -270,18 +805,41 @@
     focusGuard.restore([() => searchInputEl, () => feedsHeadingEl]);
   }
 
-  async function requestBatchDelete() {
+  function requestBatchDelete() {
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = true;
-    await tick();
-    batchCancelButtonEl?.focus();
   }
 
   async function cancelBatchDelete() {
     if (batchPending) return;
     confirmingBatchDelete = false;
-    await tick();
-    batchDeleteButtonEl?.focus();
+    try {
+      await tick();
+      batchDeleteButtonEl?.focus();
+    } catch {
+      // Ignore focus restoration errors.
+    }
+  }
+
+  function resolveBatchOfflineAction(
+    action: string,
+    category: string,
+    deletedArticleIds?: string[],
+  ): ReconcileCachedFeedAction | null {
+    switch (action) {
+      case 'enable':
+        return { type: 'update', enabled: true };
+      case 'disable':
+        return { type: 'update', enabled: false };
+      case 'set_category':
+        return { type: 'update', category };
+      case 'delete':
+        return deletedArticleIds?.length
+          ? { type: 'delete', articleIds: deletedArticleIds }
+          : { type: 'delete' };
+      default:
+        return null;
+    }
   }
 
   async function runBatchAction(
@@ -289,7 +847,7 @@
       'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete',
     triggerEl?: HTMLElement | null,
   ) {
-    if (selectedIds.length === 0 || batchPending) return;
+    if (selectedIds.length === 0 || batchPending || groupActionPending) return;
     const activeTrigger = isFocusWithin(bulkActionsEl)
       ? (document.activeElement as HTMLElement | null)
       : (triggerEl ?? null);
@@ -300,15 +858,25 @@
     const focusGuard = createFocusGuard(guardOrigin);
     confirmingBatchDelete = false;
 
+    const targetFeedIds = [...selectedIds];
+    const targetFeedIdSet = new Set(targetFeedIds);
+    const hadPausedSelection =
+      action === 'enable' &&
+      effectiveFeeds.some(
+        (feed) => targetFeedIdSet.has(feed.id) && !feed.enabled,
+      );
+    const nextBatchCategory = normalizeCategory(batchCategory);
     let succeeded = false;
+    let mutationId: number | null = null;
     batchPending = true;
     try {
+      const targetFeedIds = [...selectedIds];
       const payload: Record<string, unknown> = {
-        feedIds: selectedIds,
+        feedIds: targetFeedIds,
         action,
       };
       if (action === 'set_category') {
-        payload.category = batchCategory.trim();
+        payload.category = nextBatchCategory;
       }
       const res = await fetchWithCsrf('/api/feeds/batch', {
         method: 'POST',
@@ -319,12 +887,62 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+
+      if (action === 'delete') {
+        mutationId = beginLocalFeedMutation({
+          type: 'delete_feeds',
+          feedIds: targetFeedIds,
+        });
+      } else if (action === 'disable') {
+        mutationId = beginLocalFeedMutation({
+          type: 'set_enabled',
+          feedIds: targetFeedIds,
+          enabled: false,
+        });
+      } else if (action === 'enable') {
+        mutationId = beginLocalFeedMutation({
+          type: 'set_enabled',
+          feedIds: targetFeedIds,
+          enabled: true,
+        });
+      } else if (action === 'set_category') {
+        mutationId = beginLocalFeedMutation({
+          type: 'set_category',
+          feedIds: targetFeedIds,
+          category: nextBatchCategory,
+        });
+      }
+      if (action === 'disable' || action === 'delete') {
+        cancelFeedSync(targetFeedIds);
+      }
+      const deletedArticleIds =
+        action === 'delete' && Array.isArray(result?.deletedArticleIds)
+          ? result.deletedArticleIds.filter(
+              (id: unknown): id is string => typeof id === 'string',
+            )
+          : undefined;
+      const offlineAction = resolveBatchOfflineAction(
+        action,
+        nextBatchCategory,
+        deletedArticleIds,
+      );
+      if (offlineAction) {
+        await syncOfflineFeedAction(
+          offlineScope,
+          targetFeedIds,
+          offlineAction,
+          {
+            resumed: hadPausedSelection,
+          },
+        ).catch(() => undefined);
+      }
+
       const count = Number(
         (action === 'retry' || action === 'refresh'
           ? result?.queued
           : undefined) ??
           result?.updated ??
-          selectedIds.length,
+          targetFeedIds.length,
       );
       const label =
         action === 'retry' || action === 'refresh'
@@ -339,11 +957,6 @@
       addToast(label, 'success');
       resetSelectionState();
       succeeded = true;
-      try {
-        await refreshAll();
-      } catch {
-        // Keep post-mutation state and focus restoration if background refresh fails.
-      }
     } catch (error) {
       addToast(
         error instanceof Error ? error.message : 'Batch update failed',
@@ -351,6 +964,20 @@
       );
     } finally {
       batchPending = false;
+    }
+
+    if (succeeded) {
+      let refreshSucceeded = false;
+      try {
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-mutation refresh failures from batch status and focus restoration.
+      } finally {
+        if (mutationId !== null) {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
     }
 
     await tick();
@@ -377,7 +1004,7 @@
   async function startCategoryEdit(feed: Feed) {
     if (savingCategory) return;
     editingCategoryFeedId = feed.id;
-    editingCategoryValue = feed.category?.trim() || '';
+    editingCategoryValue = normalizeCategory(feed.category);
     await tick();
     focusElement(() => findElementById(`feed-category-input-${feed.id}`));
   }
@@ -396,7 +1023,7 @@
 
   async function saveCategoryEdit(feedId: string, event: SubmitEvent) {
     event.preventDefault();
-    if (savingCategory) return;
+    if (savingCategory || groupActionPending || batchPending) return;
     const form =
       event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const activeControl =
@@ -407,27 +1034,33 @@
           : null;
     const focusGuard = createFocusGuard(form ?? activeControl);
 
+    const nextCategoryValue = normalizeCategory(editingCategoryValue);
     let saved = false;
+    let mutationId: number | null = null;
     savingCategory = true;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${feedId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category: editingCategoryValue.trim() }),
+        body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      mutationId = beginLocalFeedMutation({
+        type: 'update_feed',
+        feedId,
+        category: nextCategoryValue,
+      });
+      await syncOfflineFeedAction(offlineScope, [feedId], {
+        type: 'update',
+        category: nextCategoryValue,
+      }).catch(() => undefined);
       addToast('Category updated', 'success');
       editingCategoryFeedId = null;
       editingCategoryValue = '';
       saved = true;
-      try {
-        await refreshAll();
-      } catch {
-        // Keep post-save state and focus restoration if background refresh fails.
-      }
     } catch (error) {
       addToast(
         error instanceof Error ? error.message : 'Failed to update category',
@@ -435,6 +1068,20 @@
       );
     } finally {
       savingCategory = false;
+    }
+
+    if (saved) {
+      let refreshSucceeded = false;
+      try {
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-mutation refresh failures from save status and focus restoration.
+      } finally {
+        if (mutationId !== null) {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
+      }
     }
 
     await tick();
@@ -480,7 +1127,7 @@
     }
     const triggerButton = event.currentTarget;
     importOpmlWithToasts({
-      userScope: String(data.userId || 'admin'),
+      userScope: offlineScope,
       isBusy: () => importingOpml,
       setBusy: (busy) => {
         importingOpml = busy;
@@ -521,13 +1168,22 @@
     });
   }
 
+  function feedHostname(feed: Feed): string {
+    if (!feed.url) return '';
+    try {
+      return new URL(feed.url).hostname;
+    } catch {
+      return feed.url;
+    }
+  }
+
   function feedLabel(feed: Feed): string {
-    return feed.title?.trim() || new URL(feed.url).hostname;
+    return feed.title?.trim() || feedHostname(feed) || feed.id;
   }
 
   function statusLabel(feed: Feed): string {
-    switch (feed.health_status) {
-      case 'disabled':
+    switch (resolveFeedDisplayStatus(feed)) {
+      case 'paused':
         return 'Paused';
       case 'error':
         return 'Needs attention';
@@ -537,24 +1193,16 @@
         return 'Syncing';
       case 'stale':
         return 'Stale';
-      case 'never':
-        return 'Waiting for first sync';
       case 'healthy':
         return 'Healthy';
-      default:
-        if (!feed.enabled) return 'Paused';
-        if (feed.error_count > 0 || feed.last_fetch_status === 'error')
-          return 'Needs attention';
-        if (feed.last_fetch_status === 'fetching') return 'Syncing';
-        if (feed.health_stale) return 'Stale';
-        if (feed.last_fetch_status === 'success') return 'Healthy';
+      case 'never':
         return 'Waiting for first sync';
     }
   }
 
   function statusClass(feed: Feed): string {
-    switch (feed.health_status) {
-      case 'disabled':
+    switch (resolveFeedDisplayStatus(feed)) {
+      case 'paused':
         return 'text-surface-300 bg-surface-200/10';
       case 'error':
         return 'text-error-300 bg-error-500/10';
@@ -566,17 +1214,6 @@
       case 'stale':
         return 'text-warning-300 bg-warning-500/10';
       case 'never':
-        return 'text-surface-300 bg-white/10';
-      default:
-        if (!feed.enabled) return 'text-surface-300 bg-surface-200/10';
-        if (feed.error_count > 0 || feed.last_fetch_status === 'error') {
-          return 'text-error-300 bg-error-500/10';
-        }
-        if (feed.last_fetch_status === 'fetching')
-          return 'text-primary-300 bg-primary-500/10';
-        if (feed.health_stale) return 'text-warning-300 bg-warning-500/10';
-        if (feed.last_fetch_status === 'success')
-          return 'text-success-300 bg-success-500/10';
         return 'text-surface-300 bg-white/10';
     }
   }
@@ -631,10 +1268,10 @@
         aria-atomic="true"
       >
         {#if query.trim() || statusFilter !== 'all'}
-          {filteredFeeds.length} of {data.feeds.length} feeds match · {filteredUnread}
+          {filteredFeeds.length} of {effectiveFeeds.length} feeds match · {filteredUnread}
           unread stories.
         {:else}
-          {data.feeds.length} feeds · {totalUnread} unread stories.
+          {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
     </div>
@@ -770,7 +1407,7 @@
     </div>
   {/if}
 
-  {#if data.feeds.length > 0}
+  {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
       <div
         class="flex flex-wrap items-center gap-2"
@@ -894,66 +1531,25 @@
     </div>
 
     {#if confirmingBatchDelete}
-      <div
-        bind:this={batchConfirmDialogEl}
-        class="glass-card mb-6 flex flex-col gap-3 border border-error-500/30 bg-error-500/10 p-4 md:flex-row md:items-center md:justify-between"
-        role="alertdialog"
-        aria-labelledby="confirm-batch-delete-heading"
-        aria-describedby={selectedSavedCount > 0
-          ? 'confirm-batch-delete-description confirm-batch-delete-warning'
-          : 'confirm-batch-delete-description'}
-      >
-        <div class="text-sm text-surface-100">
-          <h2
-            id="confirm-batch-delete-heading"
-            class="text-sm font-semibold text-error-300"
-          >
-            Confirm feed deletion
-          </h2>
-          <p id="confirm-batch-delete-description" class="mt-1">
-            Delete {selectedIds.length} selected {selectedIds.length === 1
-              ? 'feed'
-              : 'feeds'}? All of their articles will be removed.
-          </p>
-          {#if selectedSavedCount > 0}
-            <p
-              id="confirm-batch-delete-warning"
-              class="mt-1 text-xs font-medium text-warning-300"
-            >
-              Warning: This will permanently delete {selectedSavedCount} saved {selectedSavedCount ===
-              1
-                ? 'bookmark'
-                : 'bookmarks'} stored in {selectedIds.length === 1
-                ? 'this feed'
-                : 'these feeds'}.
-            </p>
-          {/if}
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="btn preset-tonal-error px-3 py-1.5 text-xs"
-            onclick={(event) =>
-              void runBatchAction('delete', event.currentTarget)}
-            disabled={batchPending}
-          >
-            Confirm delete
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal px-3 py-1.5 text-xs"
-            bind:this={batchCancelButtonEl}
-            onclick={cancelBatchDelete}
-            disabled={batchPending}
-          >
-            Cancel
-          </button>
-        </div>
-      </div>
+      <FeedConfirmDialog
+        bind:element={batchConfirmDialogEl}
+        idPrefix="confirm-batch-delete"
+        tone="danger"
+        heading="Confirm feed deletion"
+        description={`Delete ${selectedIds.length} selected ${selectedIds.length === 1 ? 'feed' : 'feeds'}? All of their articles will be removed.`}
+        warning={formatSavedBookmarkDeleteWarning(
+          selectedSavedCount,
+          selectedIds.length,
+        )}
+        confirmLabel="Confirm delete"
+        busy={batchPending}
+        onConfirm={(triggerEl) => void runBatchAction('delete', triggerEl)}
+        onCancel={cancelBatchDelete}
+      />
     {/if}
   {/if}
 
-  {#if data.feeds.length === 0}
+  {#if effectiveFeeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
       <p class="text-lg font-semibold text-surface-100">No feeds yet</p>
       <p class="section-subtitle mt-2">Add a feed to start reading.</p>
@@ -973,29 +1569,111 @@
   {:else}
     <div class="space-y-10">
       {#each groupedFeeds as [category, feeds], groupIndex (category)}
+        {@const isNamedCategory = feeds.some((feed) =>
+          Boolean(normalizeCategory(feed.category)),
+        )}
+        {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
+        {@const totalInCategory = totalCategoryCounts[category] ?? feeds.length}
         <section
+          data-feed-category-section={category}
           in:fly={{
             y: 10,
             duration: 320,
             delay: Math.min(groupIndex * 45, 240),
           }}
         >
-          <div class="mb-3 flex items-center justify-between">
-            <div>
+          <div
+            class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between"
+          >
+            <div class="min-w-0 flex-1">
               <p class="eyebrow text-surface-300">Category</p>
-              <h2 class="text-xl font-semibold text-surface-100">
-                {#if feeds.some((feed) => Boolean(feed.category?.trim()))}
-                  <a href="/?category={encodeURIComponent(category)}"
-                    >{category}</a
+              {#if isNamedCategory && renamingGroupCategory === category}
+                <form
+                  class="mt-1 flex flex-wrap items-center gap-2"
+                  onsubmit={(event) => void saveGroupRename(category, event)}
+                >
+                  <input
+                    id="feed-group-rename-input-{groupDomKey(category)}"
+                    type="text"
+                    class="input glass-input w-56 max-w-full py-1.5 text-sm"
+                    list="feed-categories"
+                    bind:value={renamingGroupValue}
+                    placeholder="Category name"
+                    aria-label="Category name for {category}"
+                    disabled={groupActionPending === category}
+                  />
+                  <button
+                    type="submit"
+                    class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+                    disabled={groupActionPending === category}
                   >
-                {:else}
-                  {category}
-                {/if}
-              </h2>
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    class="btn preset-tonal px-3 py-1.5 text-xs"
+                    onclick={() => void cancelGroupRename()}
+                    disabled={groupActionPending === category}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              {:else}
+                <h2 class="text-xl font-semibold text-surface-100">
+                  {#if isNamedCategory}
+                    <a href="/?category={encodeURIComponent(category)}"
+                      >{category}</a
+                    >
+                  {:else}
+                    {category}
+                  {/if}
+                </h2>
+              {/if}
             </div>
-            <span class="text-xs uppercase tracking-[0.18em] text-surface-300"
-              >{feeds.length} feeds</span
-            >
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="mr-1 text-xs uppercase tracking-[0.18em] text-surface-300"
+              >
+                {#if totalInCategory > feeds.length}
+                  {feeds.length} of {totalInCategory} feeds
+                {:else}
+                  {feeds.length} {feeds.length === 1 ? 'feed' : 'feeds'}
+                {/if}
+              </span>
+              <button
+                type="button"
+                class="btn preset-tonal px-2.5 py-1 text-xs"
+                onclick={() => toggleSelectCategoryFeeds(feeds)}
+                aria-label="{allInGroupSelected
+                  ? 'Deselect all'
+                  : 'Select all'} in {category}"
+              >
+                {allInGroupSelected ? 'Deselect all' : 'Select all'}
+              </button>
+              {#if isNamedCategory && renamingGroupCategory !== category}
+                <button
+                  id="feed-group-rename-btn-{groupDomKey(category)}"
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={() => void startGroupRename(category)}
+                  disabled={groupActionPending === category}
+                  aria-label="Rename {category}"
+                >
+                  Rename
+                </button>
+                <button
+                  id="feed-group-ungroup-btn-{groupDomKey(category)}"
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={(event) =>
+                    void ungroupCategory(category, event.currentTarget)}
+                  disabled={groupActionPending === category}
+                  aria-label="Ungroup {category}"
+                >
+                  Ungroup
+                </button>
+              {/if}
+            </div>
           </div>
 
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -1021,30 +1699,18 @@
                       href="/feeds/{feed.id}"
                       class="flex min-w-0 items-center gap-3 no-underline"
                     >
-                      <span
-                        class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 ring-1 ring-white/10"
-                      >
-                        {#if feed.icon_url}
-                          <img
-                            src={feed.icon_url}
-                            alt=""
-                            class="h-full w-full object-contain"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        {:else}
-                          <span class="text-lg text-primary-300">✦</span>
-                        {/if}
-                      </span>
+                      <FeedIcon src={feed.icon_url} variant="card" />
                       <div class="min-w-0">
                         <h3
                           class="truncate font-semibold text-surface-100 transition-colors group-hover:text-primary-300"
                         >
                           {feedLabel(feed)}
                         </h3>
-                        <p class="truncate text-xs text-surface-300">
-                          {new URL(feed.url).hostname}
-                        </p>
+                        {#if feedHostname(feed)}
+                          <p class="truncate text-xs text-surface-300">
+                            {feedHostname(feed)}
+                          </p>
+                        {/if}
                       </div>
                     </a>
                   </div>
@@ -1093,7 +1759,7 @@
                       class="flex items-center justify-between gap-2 text-xs"
                     >
                       <span class="min-w-0 truncate text-surface-300">
-                        Category: {feed.category?.trim() ||
+                        Category: {normalizeCategory(feed.category) ||
                           'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                           · {feed.saved_count} saved{/if}
                       </span>
@@ -1145,10 +1811,38 @@
                   </div>
                 </a>
 
-                {#if feed.last_error}
+                {#if Boolean(feed.enabled) && feed.last_error}
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>
+                {/if}
+
+                {#if Number(feed.crawl_failure_count || 0) > 0}
+                  <div
+                    class="mt-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <p class="min-w-0 line-clamp-2 text-warning-300">
+                      {feed.crawl_failure_count} failed {feed.crawl_failure_count ===
+                      1
+                        ? 'crawl'
+                        : 'crawls'}{feed.last_crawl_error
+                        ? ` · ${feed.last_crawl_error}`
+                        : ''}
+                    </p>
+                    <button
+                      type="button"
+                      class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
+                      aria-label={retryingCrawlFeedId === feed.id
+                        ? `Retrying crawls for ${feedLabel(feed)}`
+                        : `Retry crawls for ${feedLabel(feed)}`}
+                      disabled={retryingCrawlFeedId !== null}
+                      onclick={() => void handleRetryFeedCrawls(feed.id)}
+                    >
+                      {retryingCrawlFeedId === feed.id
+                        ? 'Retrying crawls'
+                        : 'Retry crawls'}
+                    </button>
+                  </div>
                 {/if}
               </div>
             {/each}

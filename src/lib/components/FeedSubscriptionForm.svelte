@@ -7,6 +7,17 @@
   } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
+    createFocusGuard,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+    handoffFocus,
+    isBodyOrMissingFocus,
+    isFocusWithin,
+    type FocusCandidate,
+    type FocusGuard,
+    type HandoffFocusOptions,
+  } from '#lib/utils/focus.ts';
+  import {
     formatDisplaySiteUrl,
     formatPreviewPostDate,
     formatWeeklyPostRate,
@@ -87,10 +98,13 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -98,9 +112,13 @@
   let submittedSiteUrl = $state(seededUrl);
   let addAnother = $state(false);
   let sessionAddedCount = $state(0);
+  let formEl = $state<HTMLFormElement | null>(null);
   let urlInputEl = $state<HTMLInputElement | null>(null);
+  let cssSelectorInputEl = $state<HTMLInputElement | null>(null);
   let previewContainerEl = $state<HTMLElement | null>(null);
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
+  let cancelButtonEl = $state<HTMLButtonElement | null>(null);
+  let submitButtonEl = $state<HTMLButtonElement | null>(null);
   let unmounted = false;
   let activePreviewController: AbortController | null = null;
 
@@ -173,6 +191,31 @@
     onBusyChange?.(nextBusy);
   }
 
+  function captureFormFocusGuard(): FocusGuard | null {
+    return isFocusWithin(() => formEl) ? createFocusGuard(() => formEl) : null;
+  }
+
+  async function handoffFormFocus(
+    targets: readonly FocusCandidate[],
+    focusGuard: FocusGuard | null,
+    options: Omit<HandoffFocusOptions, 'guard'> = {},
+  ) {
+    if (unmounted) return null;
+    if (
+      !focusGuard &&
+      !isBodyOrMissingFocus(
+        typeof document !== 'undefined' ? document.activeElement : null,
+      )
+    ) {
+      return null;
+    }
+    return handoffFocus(targets, {
+      flush: tick,
+      ...options,
+      ...(focusGuard ? { guard: focusGuard } : {}),
+    });
+  }
+
   function formatBadgeLabel(format: FeedPreviewFormat | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
@@ -199,6 +242,7 @@
 
   function toggleCandidateSelection(url: string, checked: boolean) {
     if (
+      formDisabled ||
       candidates.some(
         (candidate) => candidate.url === url && candidate.alreadySubscribed,
       )
@@ -217,7 +261,20 @@
     }
   }
 
+  function handleGuardedCheckboxClick(
+    event: MouseEvent & { currentTarget: HTMLInputElement },
+  ) {
+    guardAriaDisabledClick(event, formDisabled);
+  }
+
+  function handleGuardedCheckboxKeydown(
+    event: KeyboardEvent & { currentTarget: HTMLInputElement },
+  ) {
+    guardAriaDisabledKeydown(event, formDisabled);
+  }
+
   async function handleChangeUrl() {
+    if (formDisabled) return;
     activePreviewController?.abort();
     activePreviewController = null;
     candidates = [];
@@ -226,11 +283,14 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
-    await tick();
-    urlInputEl?.focus();
+    cssSelectorInvalid = false;
+    await handoffFocus([() => urlInputEl, () => submitButtonEl], {
+      flush: tick,
+    });
   }
 
   async function handleCancelAction() {
+    if (formDisabled) return;
     activePreviewController?.abort();
     activePreviewController = null;
     if (onCancel) {
@@ -239,14 +299,18 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
-    await tick();
-    urlInputEl?.focus();
+    cssSelectorInvalid = false;
+    await handoffFocus([() => urlInputEl, () => submitButtonEl], {
+      flush: tick,
+    });
   }
 
   function normalizeDiscoveredToPreviewCandidate(
@@ -277,6 +341,7 @@
   }
 
   async function requestFeedPreview(targetUrl: string) {
+    const focusGuard = captureFormFocusGuard();
     activePreviewController?.abort();
     const controller = new AbortController();
     activePreviewController = controller;
@@ -290,6 +355,7 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     try {
       const response = await fetchWithCsrf('/api/feeds/preview', {
@@ -313,8 +379,15 @@
         | null;
 
       if (!response.ok) {
+        if (unmounted) return;
         feedError = payload?.error || 'Failed to preview feed';
-        feedUrlInvalid = payload?.field === 'url';
+        feedUrlInvalid =
+          payload?.field === 'url' || [400, 409, 422].includes(response.status);
+        setBusy(false);
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
+        );
         return;
       }
 
@@ -322,36 +395,65 @@
         ? payload.candidates
         : [];
       if (previewCandidates.length === 0) {
+        if (unmounted) return;
         feedError = 'No readable feeds were found at this URL';
         feedUrlInvalid = true;
+        setBusy(false);
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
+        );
         return;
       }
 
+      if (unmounted) return;
       candidates = previewCandidates;
       submittedSiteUrl = payload?.requestedUrl || targetUrl;
       selectedCandidateUrls = buildInitialSelectedUrls(previewCandidates);
+      if (
+        previewCandidates.length === 1 &&
+        previewCandidates[0]?.alreadySubscribed
+      ) {
+        feedError = 'You already follow this feed.';
+      }
       setBusy(false);
-      await tick();
-
-      const focusTarget =
-        previewContainerEl?.querySelector<HTMLInputElement>(
-          'input[type="checkbox"]:checked:not(:disabled)',
-        ) ??
-        previewContainerEl?.querySelector<HTMLInputElement>(
-          'input[type="checkbox"]:not(:disabled)',
-        ) ??
-        changeUrlButtonEl ??
-        previewContainerEl?.querySelector<HTMLButtonElement>(
-          'button:not(:disabled)',
-        );
-      focusTarget?.focus();
+      await handoffFormFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:checked:not(:disabled)',
+            ),
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:not(:disabled)',
+            ),
+          () =>
+            previewCandidates.length === 1 &&
+            !previewCandidates[0]?.alreadySubscribed
+              ? submitButtonEl
+              : null,
+          () => changeUrlButtonEl,
+          () => submitButtonEl,
+        ],
+        focusGuard,
+      );
     } catch {
       if (unmounted) return;
+      let shouldRefocus = false;
       if (timedOut) {
         feedError = 'Feed discovery timed out. Check the URL and try again.';
+        shouldRefocus = true;
       } else if (!controller.signal.aborted) {
         feedError =
           'Failed to preview feed. Check your connection and try again.';
+        shouldRefocus = true;
+      }
+      setBusy(false);
+      if (shouldRefocus) {
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
+        );
       }
     } finally {
       clearTimeout(timeoutId);
@@ -378,6 +480,7 @@
         : [];
     if (targetUrls.length === 0) return;
 
+    const focusGuard = captureFormFocusGuard();
     activePreviewController?.abort();
     activePreviewController = null;
 
@@ -385,12 +488,14 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     let createdFeeds: Array<Record<string, unknown>>;
     let keepOpen: boolean;
 
     try {
       const trimmedTitle = feedTitle.trim();
+      const trimmedCssSelector = cssSelector.trim();
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -400,6 +505,8 @@
           url: targetUrl,
           title: trimmedTitle,
           category: feedCategory.trim(),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
@@ -418,6 +525,8 @@
         requestBody = {
           urls: targetUrls,
           category: feedCategory.trim(),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }
@@ -450,6 +559,20 @@
       if (!response.ok) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
+          cssSelectorInvalid = payload?.field === 'css_selector';
+          setBusy(false);
+          await handoffFormFocus(
+            [
+              () => (cssSelectorInvalid ? cssSelectorInputEl : null),
+              () =>
+                previewContainerEl?.querySelector<HTMLInputElement>(
+                  'input[type="checkbox"]:not(:disabled)',
+                ),
+              () => submitButtonEl,
+              () => changeUrlButtonEl,
+            ],
+            focusGuard,
+          );
         }
         return;
       }
@@ -462,20 +585,33 @@
         candidates = discoveredCandidates;
         submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
         selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
+        if (
+          discoveredCandidates.length === 1 &&
+          discoveredCandidates[0]?.alreadySubscribed
+        ) {
+          feedError = 'You already follow this feed.';
+        }
         setBusy(false);
-        await tick();
-        const focusTarget =
-          previewContainerEl?.querySelector<HTMLInputElement>(
-            'input[type="checkbox"]:checked:not(:disabled)',
-          ) ??
-          previewContainerEl?.querySelector<HTMLInputElement>(
-            'input[type="checkbox"]:not(:disabled)',
-          ) ??
-          changeUrlButtonEl ??
-          previewContainerEl?.querySelector<HTMLButtonElement>(
-            'button:not(:disabled)',
-          );
-        focusTarget?.focus();
+        await handoffFormFocus(
+          [
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:checked:not(:disabled)',
+              ),
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:not(:disabled)',
+              ),
+            () =>
+              discoveredCandidates.length === 1 &&
+              !discoveredCandidates[0]?.alreadySubscribed
+                ? submitButtonEl
+                : null,
+            () => changeUrlButtonEl,
+            () => submitButtonEl,
+          ],
+          focusGuard,
+        );
         return;
       }
 
@@ -491,6 +627,18 @@
       if (response.status !== 201 || createdFeeds.length === 0) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
+          setBusy(false);
+          await handoffFormFocus(
+            [
+              () =>
+                previewContainerEl?.querySelector<HTMLInputElement>(
+                  'input[type="checkbox"]:not(:disabled)',
+                ),
+              () => submitButtonEl,
+              () => changeUrlButtonEl,
+            ],
+            focusGuard,
+          );
         }
         return;
       }
@@ -501,9 +649,14 @@
         feedUrl = '';
         feedTitle = '';
         feedCategory = '';
+        fetchFullText = false;
+        cssSelector = '';
+        cssSelectorInvalid = false;
         candidates = [];
         selectedCandidateUrls = [];
         submittedSiteUrl = '';
+        feedError = '';
+        feedUrlInvalid = false;
         if (keepOpen) {
           sessionAddedCount += Math.max(1, createdFeeds.length);
         }
@@ -512,6 +665,18 @@
     } catch {
       if (unmounted) return;
       feedError = 'Failed to add feed. Check your connection and try again.';
+      setBusy(false);
+      await handoffFormFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:not(:disabled)',
+            ),
+          () => submitButtonEl,
+          () => changeUrlButtonEl,
+        ],
+        focusGuard,
+      );
       return;
     } finally {
       if (!unmounted && loading) setBusy(false);
@@ -533,11 +698,13 @@
       }
     }
 
-    if (!unmounted) {
-      await tick();
-      if (urlInputEl?.isConnected) {
-        urlInputEl.focus();
-      }
+    const formRemainsActive =
+      Boolean(formEl?.isConnected) && !formEl?.closest?.('[inert]');
+    if (!unmounted && (keepOpen || !onCancel || formRemainsActive)) {
+      await handoffFormFocus(
+        [() => urlInputEl, () => submitButtonEl],
+        focusGuard,
+      );
     }
   }
 
@@ -547,8 +714,35 @@
 
     if (!isPreviewing) {
       const targetUrl = feedUrl.trim();
-      if (!targetUrl) return;
+      if (!targetUrl) {
+        feedError = 'Feed URL is required';
+        feedUrlInvalid = true;
+        await handoffFocus([() => urlInputEl, () => submitButtonEl], {
+          flush: tick,
+        });
+        return;
+      }
       await requestFeedPreview(targetUrl);
+      return;
+    }
+
+    if (selectedCount === 0) {
+      feedError = candidates.every((candidate) => candidate.alreadySubscribed)
+        ? candidates.length > 1
+          ? 'You already follow every feed discovered at this URL.'
+          : 'You already follow this feed.'
+        : 'Select at least one feed to subscribe.';
+      await handoffFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:not(:disabled)',
+            ),
+          () => changeUrlButtonEl,
+          () => cancelButtonEl,
+        ],
+        { flush: tick },
+      );
       return;
     }
 
@@ -657,8 +851,11 @@
 {/snippet}
 
 <form
+  bind:this={formEl}
   class="space-y-4"
-  aria-describedby={feedError && !feedUrlInvalid
+  novalidate
+  aria-busy={loading || undefined}
+  aria-describedby={feedError && !feedUrlInvalid && !cssSelectorInvalid
     ? `${idPrefix}-error`
     : postSaveError
       ? `${idPrefix}-post-save-status`
@@ -701,17 +898,26 @@
         </div>
         <button
           bind:this={changeUrlButtonEl}
+          id="{idPrefix}-change-url"
           type="button"
           class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-          onclick={handleChangeUrl}
-          disabled={formDisabled}
+          aria-disabled={formDisabled}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, formDisabled)) return;
+            void handleChangeUrl();
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
         >
           Change URL
         </button>
       </div>
 
       {#if isMultiStream}
-        <fieldset class="space-y-2" disabled={formDisabled}>
+        <fieldset
+          class="space-y-2"
+          aria-busy={loading || undefined}
+          aria-disabled={formDisabled ? 'true' : undefined}
+        >
           <legend
             class="mb-1 flex w-full items-center justify-between text-xs font-medium text-surface-200"
           >
@@ -736,14 +942,18 @@
                     id={checkboxId}
                     type="checkbox"
                     checked={isSelected && !candidate.alreadySubscribed}
+                    onclick={handleGuardedCheckboxClick}
+                    onkeydown={handleGuardedCheckboxKeydown}
                     onchange={(event) =>
                       toggleCandidateSelection(
                         candidate.url,
                         (event.currentTarget as HTMLInputElement).checked,
                       )}
                     class="mt-0.5 shrink-0 accent-primary-500"
-                    disabled={formDisabled ||
-                      Boolean(candidate.alreadySubscribed)}
+                    disabled={Boolean(candidate.alreadySubscribed)}
+                    aria-disabled={!candidate.alreadySubscribed && formDisabled
+                      ? 'true'
+                      : undefined}
                   />
                   <div class="min-w-0 flex-1">
                     <label
@@ -854,11 +1064,14 @@
         autocomplete="url"
         class="input glass-input w-full"
         aria-invalid={feedUrlInvalid ? 'true' : undefined}
-        aria-describedby={feedUrlInvalid
+        aria-describedby={feedUrlInvalid && feedError
           ? `${idPrefix}-url-help ${idPrefix}-error`
           : `${idPrefix}-url-help`}
         required
-        disabled={formDisabled}
+        readonly={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
       />
       <span
         id="{idPrefix}-url-help"
@@ -888,7 +1101,12 @@
             : "Use the feed's title"}
         autocomplete="off"
         class="input glass-input w-full"
-        disabled={customTitleDisabled}
+        readonly={customTitleDisabled}
+        aria-disabled={customTitleDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, customTitleDisabled, {
+            keys: ['Enter'],
+          })}
       />
     </label>
 
@@ -905,7 +1123,10 @@
         list="{idPrefix}-categories"
         autocomplete="off"
         class="input glass-input w-full"
-        disabled={formDisabled}
+        readonly={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
       />
     </label>
   </div>
@@ -916,6 +1137,79 @@
     {/each}
   </datalist>
 
+  <div class="space-y-1">
+    <button
+      id="{idPrefix}-fetch-full-text"
+      type="button"
+      role="switch"
+      aria-checked={fetchFullText}
+      aria-describedby="{idPrefix}-fetch-full-text-help"
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, formDisabled)) return;
+        fetchFullText = !fetchFullText;
+      }}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+    >
+      <span class="text-sm font-medium text-surface-200">
+        Fetch full text automatically
+      </span>
+      <span
+        aria-hidden="true"
+        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+          ? 'bg-primary-500'
+          : 'bg-white/20'}"
+      >
+        <span
+          class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+            ? 'translate-x-4'
+            : 'translate-x-0'}"
+        ></span>
+      </span>
+    </button>
+    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
+      Queue background publisher extraction for summary-only articles.
+    </p>
+  </div>
+
+  <label class="label block">
+    <span class="mb-1 block text-sm font-medium text-surface-200">
+      CSS selector <span class="font-normal text-surface-300">(optional)</span>
+    </span>
+    <input
+      bind:this={cssSelectorInputEl}
+      id="{idPrefix}-css-selector"
+      name="cssSelector"
+      type="text"
+      bind:value={cssSelector}
+      oninput={() => {
+        if (cssSelectorInvalid) {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }
+      }}
+      placeholder="e.g. article .post-body, .entry-content"
+      autocomplete="off"
+      spellcheck="false"
+      class="input glass-input w-full font-mono text-sm"
+      aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+      aria-describedby={cssSelectorInvalid
+        ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+        : `${idPrefix}-css-selector-help`}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
+    />
+    <span
+      id="{idPrefix}-css-selector-help"
+      class="mt-1 block text-xs text-surface-300"
+    >
+      Tried before Readability when extracting publisher pages.
+    </span>
+  </label>
+
   {#if allowAddAnother}
     <label
       class="flex cursor-pointer items-center gap-2.5 text-xs text-surface-200"
@@ -924,8 +1218,10 @@
         id="{idPrefix}-add-another"
         type="checkbox"
         bind:checked={addAnother}
+        onclick={handleGuardedCheckboxClick}
+        onkeydown={handleGuardedCheckboxKeydown}
         class="accent-primary-500"
-        disabled={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
       />
       <span>Add another feed after subscribing</span>
     </label>
@@ -974,15 +1270,23 @@
   >
     {#if onCancel || isPreviewing}
       <button
+        bind:this={cancelButtonEl}
+        id="{idPrefix}-cancel"
         type="button"
         class="btn preset-tonal min-h-11"
-        onclick={handleCancelAction}
-        disabled={formDisabled}
+        aria-disabled={formDisabled}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, formDisabled)) return;
+          void handleCancelAction();
+        }}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
       >
         {!isPreviewing && sessionAddedCount > 0 ? 'Done' : 'Cancel'}
       </button>
     {/if}
     <SpinnerButton
+      bind:buttonEl={submitButtonEl}
+      id="{idPrefix}-submit"
       type="submit"
       class={onCancel || isPreviewing ? '' : 'w-full'}
       busy={loading}

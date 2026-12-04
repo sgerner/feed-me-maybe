@@ -2,6 +2,7 @@ import dns from 'node:dns/promises';
 import { performance } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PublisherFetchError,
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
@@ -1095,6 +1096,36 @@ describe('archive fetching safety and challenge detection', () => {
         '#EEEEEE',
       ),
     ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> ]><html data-cmp="2 > 1" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" title="unclosed><body></body></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" style="color:red"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="color:red" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    const unclosedDoctypeChallenge =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <html style="background-color:#EEEEEE"></html>Just a moment... Verify you are a human';
+    expect(
+      hasRootHtmlBackgroundColor(unclosedDoctypeChallenge, '#EEEEEE'),
+    ).toBe(false);
+    expect(isCloudflareChallenge(unclosedDoctypeChallenge)).toBe(true);
   });
 
   it('completes root style checks and POST /api/articles/[id]/content in linear time on repeated unclosed <html tokens without stalling GET /login', async () => {
@@ -1217,6 +1248,12 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
     });
+    expect(
+      validateCssSelector(' .beiträge , .übersicht > .--custom#--main-entry '),
+    ).toEqual({
+      valid: true,
+      normalized: '.beiträge , .übersicht > .--custom#--main-entry',
+    });
 
     for (const invalid of [
       'div[',
@@ -1235,6 +1272,8 @@ describe('archive fetching safety and challenge detection', () => {
       'a[title="escaped\\"]',
       'div:not([title="unclosed\\"])',
       'a[data-x=foo\\]',
+      '.bad\u009fident',
+      '.bad\u00a1ident',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
@@ -1381,6 +1420,90 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns retry metadata for HTTP 408/425/429/5xx, timeouts, and DNS errors while returning null for permanent 4xx and SSRF errors', async () => {
+    const before = Date.now();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.endsWith('/429')) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'content-type': 'text/html', 'retry-after': '45' },
+        });
+      }
+      if (target.endsWith('/503')) {
+        return new Response('Service Unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/408')) {
+        return new Response('Request Timeout', {
+          status: 408,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/425')) {
+        return new Response('Too Early', {
+          status: 425,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/404')) {
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/410')) {
+        return new Response('Gone', {
+          status: 410,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      throw new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rateLimited = await fetchPublisherArticle(
+      'https://93.184.216.34/429',
+    );
+    expect(rateLimited).toMatchObject({
+      content: '',
+      retryable: true,
+      httpStatus: 429,
+    });
+    expect(rateLimited?.retryAt).toBeGreaterThanOrEqual(before + 44_000);
+
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/503'),
+    ).toMatchObject({ retryable: true, httpStatus: 503 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/408'),
+    ).toMatchObject({ retryable: true, httpStatus: 408 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/425'),
+    ).toMatchObject({ retryable: true, httpStatus: 425 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/timeout'),
+    ).toMatchObject({ retryable: true });
+
+    // DNS lookup failure is transient and retryable
+    vi.spyOn(dns, 'lookup').mockRejectedValueOnce(new Error('EAI_AGAIN'));
+    expect(
+      await fetchPublisherArticle('https://transient-dns.example.com/post'),
+    ).toMatchObject({ retryable: true });
+
+    // Permanent failures return null
+    expect(await fetchPublisherArticle('https://93.184.216.34/404')).toBeNull();
+    expect(await fetchPublisherArticle('https://93.184.216.34/410')).toBeNull();
+    expect(
+      await fetchPublisherArticle('http://private.example.com/secret'),
+    ).toBeNull();
   });
 
   it('rewrites same-article #fragment links to local #user-content-* anchors in publisher and archive extraction', async () => {
@@ -1980,6 +2103,127 @@ describe('archive fetching safety and challenge detection', () => {
       '.story',
     );
     expect(singleQuoteResult?.title).toBe('Single Quoted Title');
+
+    // Quoted '>' comparisons, double-quoted unclosed quote recovery, decoded '&amp;' in og:image, and numeric/named entities in fallback <title>
+    const quotedGtAndCoverEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="unclosed double quote>
+          <meta property="og:title" content="Why 2 > 1 &amp; Array&lt;T&gt; Wins">
+          <meta property="og:image" content="https://93.184.216.34/covers/hero.jpg?w=1200&amp;h=630&amp;fit=crop">
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(quotedGtAndCoverEntitiesHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const quotedMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/quoted-gt',
+      undefined,
+      '.story',
+    );
+    expect(quotedMetaPublisher?.title).toBe('Why 2 > 1 & Array<T> Wins');
+    expect(quotedMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/hero.jpg?w=1200&h=630&fit=crop',
+    );
+
+    const quotedTitleAndEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <title data-broken="unclosed><title data-cmp="3 > 2">Fallback &#8212; &apos;Clean&apos;&nbsp;&amp; &#x2713;</title>
+        </head>
+        <body>
+          <article class="story" data-cmp="1 > 0"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const fallbackTitleExtracted = extractWithCssSelector(
+      quotedTitleAndEntitiesHtml,
+      'https://93.184.216.34/posts/fallback-entities',
+      '.story',
+    );
+    expect(fallbackTitleExtracted?.title).toBe("Fallback — 'Clean' & ✓");
+
+    // Duplicate attributes (first-wins), unquoted '<' malformed-tag recovery, and closed/incomplete DOCTYPE subsets
+    const doctypeAndDuplicateMetaHtml =
+      "<!DOCTYPE html [ <!ENTITY fake \"<meta property='og:title' content='Spoofed Doctype Title'>\"> ]>" +
+      '<html><head>' +
+      '<meta property="og:title" content="Unclosed Meta" <meta property="og:title" property="twitter:card" content="First Duplicate Wins" content="Second Duplicate Ignored">' +
+      '<meta property="og:image" content="https://93.184.216.34/covers/first.jpg" content="https://93.184.216.34/covers/second.jpg">' +
+      `</head><body><article class="story"><p>${body}</p></article></body></html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(doctypeAndDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const duplicateMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/duplicate-meta',
+      undefined,
+      '.story',
+    );
+    expect(duplicateMetaPublisher?.title).toBe('First Duplicate Wins');
+    expect(duplicateMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/first.jpg',
+    );
+
+    const emptyFirstDuplicateMetaHtml =
+      '<!DOCTYPE html [ <!ENTITY cmt "<!--"> ]><html><head>' +
+      '<meta property="og:title" content="   " content="Recovered After Empty" content="Ignored Third">' +
+      '<meta property="og:image" content="" content="/covers/after-empty.jpg" content="/covers/ignored.jpg">' +
+      '</head><body><article class="story"><p>' +
+      body +
+      '</p></article></body></html>';
+    const emptyFirstExtracted = extractWithCssSelector(
+      emptyFirstDuplicateMetaHtml,
+      'https://93.184.216.34/posts/empty-first-meta',
+      '.story',
+    );
+    expect(emptyFirstExtracted?.title).toBe('Recovered After Empty');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(emptyFirstDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const emptyFirstPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/empty-first-meta',
+      undefined,
+      '.story',
+    );
+    expect(emptyFirstPublisher?.title).toBe('Recovered After Empty');
+    expect(emptyFirstPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/after-empty.jpg',
+    );
+
+    const incompleteDoctypeHtml =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <meta property="og:title" content="Leaked"><article class="story"><p>' +
+      body +
+      '</p></article>';
+    expect(
+      extractWithCssSelector(
+        incompleteDoctypeHtml,
+        'https://93.184.216.34/posts/incomplete-doctype',
+        '.story',
+      ),
+    ).toBeNull();
   });
 
   it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {
@@ -2047,5 +2291,243 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
+  });
+
+  it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {
+    const storyParagraph =
+      'Clean editorial paragraph with substantive reporting on compiler design and memory layouts. '.repeat(
+        4,
+      );
+    const bloatedHtml = `<!doctype html><html><head><title>Compiler Notes</title></head><body>
+      <article class="post-body">
+        <dialog><p>Closed modal subscriber gate that must be pruned.</p></dialog>
+        <aside aria-hidden="true"><p>Hidden screen-reader duplicate sidebar text that must not appear.</p></aside>
+        <div hidden><p>Hidden modal promo text that must be stripped.</p></div>
+        <nav><a href="#s1">Jump to section</a></nav>
+        <div role="navigation">Docs / Compilers</div>
+        <button type="button">Copy article link</button>
+        <h1>Compiler Notes</h1>
+        <p>${storyParagraph}</p>
+        <dialog open><p>Open callout note retained for readers.</p></dialog>
+        <table><thead><tr><th>Pass</th><th>Time</th></tr></thead><tbody><tr><td>SSA</td><td>1.2ms</td></tr></tbody></table>
+        <div class="newsletter-signup" style="display: none"><p>Subscribe to our daily newsletter for exclusive updates.</p></div>
+      </article>
+    </body></html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bloatedHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      'https://93.184.216.34/compiler-notes',
+      undefined,
+      'article.post-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.content).toContain(
+      'Clean editorial paragraph with substantive reporting',
+    );
+    expect(selectorResult?.content).toContain(
+      'Open callout note retained for readers.',
+    );
+    expect(selectorResult?.content).toContain('<table>');
+    expect(selectorResult?.content).not.toContain(
+      'Closed modal subscriber gate',
+    );
+    expect(selectorResult?.content).not.toContain(
+      'Hidden screen-reader duplicate',
+    );
+    expect(selectorResult?.content).not.toContain('Hidden modal promo');
+    expect(selectorResult?.content).not.toContain('Jump to section');
+    expect(selectorResult?.content).not.toContain('Docs / Compilers');
+    expect(selectorResult?.content).not.toContain('Copy article link');
+    expect(selectorResult?.content).not.toContain('daily newsletter');
+  });
+
+  it('supports optional removeSelector in CSS selector and Readability extraction, prunes descendants of hidden ancestors, and scopes Retry-After to retryable HTTP statuses', async () => {
+    const clutteredHtml = `<!doctype html><html><head><title>Selector Compatibility</title></head><body>
+      <article class="post-root">
+        <h1>Selector Compatibility</h1>
+        <p>${'Substantive technical paragraph about feed extraction and DOM pruning behavior. '.repeat(3)}</p>
+        <div class="promo-banner" data-widget="sponsor">
+          <p>Sponsor promo copy that removeSelector strips before normalization.</p>
+        </div>
+        <div hidden>
+          <p class="story-chunk">Hidden ancestor paragraph that must stay pruned even when matched directly.</p>
+        </div>
+        <p class="story-chunk">${'Second substantive editorial paragraph retained by direct child selector. '.repeat(2)}</p>
+      </article>
+    </body></html>`;
+
+    const directCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/selector-compat',
+      '.story-chunk, article.post-root > h1',
+      '.promo-banner',
+    );
+    expect(directCleaned?.content).toContain(
+      'Second substantive editorial paragraph retained',
+    );
+    expect(directCleaned?.content).not.toContain('Hidden ancestor paragraph');
+    expect(directCleaned?.content).not.toContain('Sponsor promo copy');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(clutteredHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-compat',
+      undefined,
+      undefined,
+      '[data-widget="sponsor"]',
+    );
+    expect(readabilityCleaned?.removedSelectorMatched).toBe(true);
+    expect(readabilityCleaned?.content).toContain(
+      'Substantive technical paragraph about feed extraction',
+    );
+    expect(readabilityCleaned?.content).not.toContain('Sponsor promo copy');
+
+    // Permanent 404 ignores stray Retry-After header while 429 preserves multi-hour Retry-After (#196)
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Not Found', {
+            status: 404,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: {
+              'content-type': 'text/html',
+              'retry-after': '7200',
+            },
+          }),
+        ),
+    );
+    const { capturePublisherFetchFailure } = await import('./archive');
+    const notFound = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/missing'),
+    );
+    expect(notFound.value).toBeNull();
+    expect(notFound.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      httpStatus: 404,
+      reason: 'http_error',
+    });
+    expect(notFound.failure?.retryAt).toBeUndefined();
+
+    const before429 = Date.now();
+    const throttled = await fetchPublisherArticle(
+      'https://93.184.216.34/throttled',
+    );
+    expect(throttled?.retryable).toBe(true);
+    expect(throttled?.httpStatus).toBe(429);
+    expect(throttled?.retryAt).toBeGreaterThanOrEqual(
+      before429 + 7_195 * 1_000,
+    );
+
+    const retryAt = Date.now() + 45_000;
+    const publisherErr = new PublisherFetchError(
+      'Publisher rate limited requests (HTTP 429)',
+      {
+        retryable: true,
+        httpStatus: 429,
+        retryAt,
+      },
+    );
+    expect(publisherErr).toBeInstanceOf(Error);
+    expect(publisherErr.name).toBe('PublisherFetchError');
+    expect(publisherErr.retryable).toBe(true);
+    expect(publisherErr.httpStatus).toBe(429);
+    expect(publisherErr.retryAt).toBe(retryAt);
+  });
+
+  it('drops button, form, label, select, and closed dialog elements during CSS selector extraction and sets selectorMatched accurately', async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Selector Story</title></head>
+        <body>
+          <div class="post-body">
+            <button class="share">Share this story</button>
+            <p>Concise clean paragraph extracted via custom CSS selector without surrounding newsletter bloat.</p>
+            <form><label>Subscribe</label><select><option>Weekly</option></select><button>Join</button></form>
+            <dialog><p>Popup subscribe prompt</p></dialog>
+            <dialog open><p>Editorial callout note.</p><button>Dismiss</button></dialog>
+            <pre><button>Copy</button><code>let ok = true;</code></pre>
+          </div>
+          <article>
+            <h1>Selector Story</h1>
+            <p>${'Fallback Readability paragraph one with plenty of editorial prose to score highest. '.repeat(3)}</p>
+            <p>${'Fallback Readability paragraph two continuing the article narrative cleanly. '.repeat(3)}</p>
+            <p>${'Fallback Readability paragraph three concluding the full story text. '.repeat(3)}</p>
+          </article>
+        </body>
+      </html>`;
+
+    const matched = extractWithCssSelector(
+      html,
+      'https://93.184.216.34/selector-post',
+      '.post-body',
+    );
+    expect(matched?.selectorMatched).toBe(true);
+    expect(matched?.content).toContain(
+      'Concise clean paragraph extracted via custom CSS selector',
+    );
+    expect(matched?.content).toContain('Editorial callout note.');
+    expect(matched?.content).toContain('let ok = true;');
+    expect(matched?.content).not.toContain('Share this story');
+    expect(matched?.content).not.toContain('Subscribe');
+    expect(matched?.content).not.toContain('Weekly');
+    expect(matched?.content).not.toContain('Popup subscribe prompt');
+    expect(matched?.content).not.toContain('Dismiss');
+    expect(matched?.content).not.toContain('Copy');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        ),
+      ),
+    );
+
+    const directHit = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-post',
+      undefined,
+      '.post-body',
+    );
+    expect(directHit?.selectorMatched).toBe(true);
+
+    const fallbackHit = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-post',
+      undefined,
+      '.missing-selector',
+    );
+    expect(fallbackHit?.selectorMatched).toBe(false);
+    expect(fallbackHit?.content).toContain('Fallback Readability paragraph');
   });
 });

@@ -598,6 +598,7 @@ describe('Reader speech and toolbar focus retention', () => {
                   export const cacheArticles = async () => {};
                   export const getCachedArticles = async () => [];
                   export const applyMutationToCachedArticle = async () => {};
+                  export const clearSupersededOfflineMutations = async () => {};
                   export const enqueueOfflineMutation = async () => {};
                 `,
                 loader: 'js',
@@ -1649,5 +1650,90 @@ describe('Reader speech and toolbar focus retention', () => {
     );
     await tabAwayCtx.flushUi();
     expect(tabAwayCtx.document.activeElement).toBe(tabSaveBtn);
+  });
+
+  it('preserves #fragment focus for linkless <a name> anchors while keeping enclosed and standalone linked images zoomable', async () => {
+    const ctx = await mountReader({
+      article: {
+        content: [
+          '<p><a href="#fig-1">Jump to Figure 1</a></p>',
+          '<p><a name="fig-1"><img src="/img/fig-1.png" alt="Figure 1"></a></p>',
+          '<p><a href="https://example.com/interactive"><img src="/img/dashboard.png" alt="Dashboard"></a></p>',
+        ].join(''),
+      },
+    });
+    await ctx.flushUi();
+
+    const namedAnchor = ctx.target.querySelector('#user-content-fig-1');
+    expect(namedAnchor).not.toBeNull();
+    expect(namedAnchor?.hasAttribute('href')).toBe(false);
+    expect(namedAnchor?.hasAttribute('data-image-link')).toBe(false);
+
+    const zoomButton = namedAnchor?.querySelector(
+      'button[aria-label="Enlarge image: Figure 1"]',
+    ) as HTMLButtonElement | null;
+    expect(zoomButton).not.toBeNull();
+
+    function dispatchLeftClick(el: HTMLElement) {
+      el.focus();
+      const ev = Object.assign(
+        new ctx.Event('click', {
+          bubbles: true,
+          cancelable: true,
+        }),
+        {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      );
+      el.dispatchEvent(ev);
+      return ev;
+    }
+
+    const jumpLink = ctx.target.querySelector(
+      'a[href="#user-content-fig-1"]',
+    ) as HTMLAnchorElement | null;
+    expect(jumpLink).not.toBeNull();
+    dispatchLeftClick(jumpLink!);
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(ctx.document.activeElement).toBe(namedAnchor);
+
+    ctx.clickAndFocus(zoomButton!);
+    await ctx.flushUi();
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).not.toBeNull();
+
+    const closeBtn = ctx.target.querySelector(
+      'button[aria-label="Close image viewer"]',
+    ) as HTMLButtonElement;
+    ctx.clickAndFocus(closeBtn);
+    await ctx.flushUi();
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    const linkedImageAnchor = ctx.target.querySelector(
+      'a[data-image-link="true"]',
+    ) as HTMLAnchorElement | null;
+    expect(linkedImageAnchor).not.toBeNull();
+    dispatchLeftClick(linkedImageAnchor!);
+    await ctx.flushUi();
+
+    const dialog = ctx.target.querySelector(
+      '[aria-label="Article image viewer"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(
+      dialog?.querySelector('a[href="https://example.com/interactive"]')
+        ?.textContent,
+    ).toContain('Open link');
   });
 });

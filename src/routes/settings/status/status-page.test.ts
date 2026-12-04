@@ -199,4 +199,141 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('includes enabled feeds with last_fetch_status = error in failingFeeds', async () => {
+    const capturedQueries: string[] = [];
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => {
+        capturedQueries.push(sql);
+        return {
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 1 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (sql.includes("last_fetch_status = 'error'")) {
+              return [
+                {
+                  id: 'feed-err-status',
+                  title: 'Status Error Feed',
+                  last_error: 'HTTP error 502',
+                  error_count: 0,
+                },
+              ];
+            }
+            return [];
+          }),
+        };
+      }),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(
+      capturedQueries.some(
+        (sql) =>
+          sql.includes('FROM feeds') &&
+          sql.includes("last_fetch_status = 'error'"),
+      ),
+    ).toBe(true);
+    expect(result).toMatchObject({
+      failingFeeds: [
+        {
+          id: 'feed-err-status',
+          title: 'Status Error Feed',
+          last_error: 'HTTP error 502',
+          error_count: 0,
+        },
+      ],
+    });
+  });
+
+  it('exposes article_crawl counts, retryableFailedCount, and recentFailures for status controls (#215)', async () => {
+    const futureCooldown = Date.now() + 90_000;
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn((param?: string) => {
+          if (
+            sql.includes("WHERE type = 'article_crawl'") &&
+            sql.includes('SUM(CASE')
+          ) {
+            return { queued: 3, processing: 1, completed: 18, failed: 2 };
+          }
+          if (param === 'article_crawl' && sql.includes('AS count')) {
+            return { count: 1 };
+          }
+          if (sql.includes('FROM feeds')) return { c: 4 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 10, scored: 10, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 10 };
+          if (sql.includes("status = 'queued'")) return { c: 4 };
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (param === 'article_crawl') {
+            return [
+              {
+                id: 'crawl-fail-429',
+                status: 'failed',
+                payload: JSON.stringify({
+                  articleId: 'art-429',
+                  feedId: 'feed-1',
+                }),
+                result: JSON.stringify({
+                  retryable: true,
+                  httpStatus: 429,
+                  cooldownUntil: futureCooldown,
+                }),
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                completed_at: 80_000,
+                created_at: 70_000,
+                error_message: 'Publisher rate limited requests (HTTP 429)',
+                article_id: 'art-429',
+                article_title: 'Rate Limited Story',
+                feed_id: 'feed-1',
+                feed_title: 'Systems Dispatch',
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(result).toMatchObject({
+      jobCount: 4,
+      crawl: {
+        counts: { queued: 3, processing: 1, completed: 18, failed: 2 },
+        retryableFailedCount: 1,
+        recentFailures: [
+          {
+            id: 'crawl-fail-429',
+            status: 'failed',
+            httpStatus: 429,
+            retryable: true,
+            cooldownUntil: futureCooldown,
+            articleId: 'art-429',
+            articleTitle: 'Rate Limited Story',
+            feedTitle: 'Systems Dispatch',
+          },
+        ],
+      },
+    });
+  });
 });

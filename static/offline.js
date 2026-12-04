@@ -1,73 +1,104 @@
-(() => {
+(function () {
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutation} OfflineMutation */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutationType} OfflineMutationType */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineReplayResult} OfflineReplayResult */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineSyncStatus} OfflineSyncStatus */
+  /** @typedef {ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }} SyncCapableRegistration */
   /** @typedef {[string, string | string[], IDBIndexParameters | undefined]} StoreIndexDefinition */
   /** @typedef {{ key: string, value?: string | number }} OfflineMetaEntry */
   /**
    * @typedef {{
-   *   database: IDBDatabase;
-   *   scope: string | null;
-   *   articles: CachedArticle[];
-   *   digests: CachedDigest[];
+   *   database: IDBDatabase,
+   *   scope: string | null,
+   *   articles: CachedArticle[],
+   *   digests: CachedDigest[]
    * }} OfflineLibraryData
    */
 
   const databaseName = 'feed-me-maybe-offline';
   const cacheVersion = 'v1';
+  const syncTag = 'feed-me-maybe-outbox-v1';
+  const processingLeaseMs = 2 * 60 * 1000;
+  const retryBaseMs = 1000;
+  const retryMaxMs = 5 * 60 * 1000;
   const heading = document.getElementById('heading');
   const status = document.getElementById('status');
   const reconnect = document.getElementById('reconnect');
+  /** @type {IDBDatabase | null} */
+  let activeDatabase = null;
+  /** @type {string | null} */
+  let activeScope = null;
+  let syncedSinceOnline = 0;
+  let retryExpiredSession = true;
+  let sawBlockedReplay = false;
+  /** @type {Promise<OfflineReplayResult>} */
+  let directReplayQueue = Promise.resolve({
+    state: 'idle',
+    synced: 0,
+    retried: 0,
+    blocked: 0,
+    conflicts: 0,
+    remaining: 0,
+    nextAttemptAt: null,
+    lastError: null,
+  });
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let retryTimer;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== undefined) clearTimeout(retryTimer);
+    retryTimer = undefined;
+  };
+
+  /**
+   * @returns {string | null}
+   */
+  function getCsrfToken() {
+    if (
+      typeof document === 'undefined' ||
+      typeof document.cookie !== 'string'
+    ) {
+      return null;
+    }
+    const prefix = 'feed-me-maybe-csrf=';
+    const cookie = document.cookie
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(prefix));
+    if (!cookie) return null;
+    try {
+      return decodeURIComponent(cookie.slice(prefix.length));
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * @param {Element | null | undefined} activeElement
    * @returns {boolean}
    */
-  function isBodyOrMissingFocus(activeElement) {
-    if (!activeElement || typeof activeElement !== 'object') return true;
-    if (
+  function isActiveElementUnfocused(activeElement) {
+    return (
+      !activeElement ||
       activeElement === document.body ||
       activeElement === document.documentElement
-    ) {
-      return true;
-    }
-    if (activeElement.isConnected === false) return true;
-    if (
-      typeof document.contains === 'function' &&
-      !document.contains(activeElement)
-    ) {
-      return true;
-    }
-    if (typeof activeElement.tagName === 'string') {
-      const upper = activeElement.tagName.toUpperCase();
-      if (upper === 'BODY' || upper === 'HTML') return true;
-    }
-    return false;
-  }
-
-  /**
-   * @param {Element | null | undefined} container
-   * @param {Element | null | undefined} [candidate]
-   * @returns {boolean}
-   */
-  function isNodeWithin(container, candidate) {
-    if (!container || !candidate) return false;
-    if (candidate === container) return true;
-    return (
-      typeof container.contains === 'function' &&
-      Boolean(container.contains(candidate))
     );
   }
 
   /**
-   * @param {Element | null | undefined} origin
+   * @param {Node | null | undefined} container
+   * @param {Node | null | undefined} target
    * @returns {boolean}
    */
-  function isFocusWithin(origin) {
-    const active = document.activeElement;
-    if (isBodyOrMissingFocus(active)) return false;
-    return isNodeWithin(origin, active);
+  function isNodeWithin(container, target) {
+    let current = target || null;
+    while (current) {
+      if (current === container) return true;
+      current = current.parentNode;
+    }
+    return false;
   }
 
   /**
@@ -79,88 +110,857 @@
     if (target.isConnected === false || target.hidden) return false;
     if ('disabled' in target && Boolean(target.disabled)) return false;
     target.focus({ preventScroll: true });
-    return true;
+    return document.activeElement === target;
   }
 
   /**
-   * @param {Element | null | undefined} origin
-   */
-  function createFocusGuard(origin) {
-    const hadFocus = isFocusWithin(origin);
-    return {
-      hadFocus,
-      shouldRestore() {
-        if (!hadFocus) return false;
-        const active = document.activeElement;
-        if (isBodyOrMissingFocus(active)) return true;
-        return isFocusWithin(origin);
-      },
-      /**
-       * @param {ReadonlyArray<Element | null | undefined>} targets
-       * @returns {boolean}
-       */
-      restore(targets) {
-        if (!this.shouldRestore()) return false;
-        for (const target of targets) {
-          if (focusElement(target)) {
-            return true;
-          }
-        }
-        return false;
-      },
-    };
-  }
-
-  /**
-   * @param {Element | null | undefined} active
-   * @param {Element | null | undefined} boundary
-   * @returns {string | null}
-   */
-  function findActionName(active, boundary) {
-    /** @type {Element | null} */
-    let current = active instanceof Element ? active : null;
-    while (current && current !== boundary) {
-      const action = current.getAttribute('data-action');
-      if (action) return action;
-      current = current.parentElement;
-    }
-    return null;
-  }
-
-  /**
-   * @param {ParentNode} root
+   * @param {ParentNode | null | undefined} root
    * @param {string} selector
    * @param {string} attribute
-   * @param {string | null} value
+   * @param {string | null | undefined} expected
    * @returns {HTMLElement | null}
    */
-  function findByAttribute(root, selector, attribute, value) {
-    if (!value) return null;
-    for (const element of root.querySelectorAll(selector)) {
+  function findByAttribute(root, selector, attribute, expected) {
+    if (!root || !expected) return null;
+    for (const candidate of root.querySelectorAll(selector)) {
       if (
-        element instanceof HTMLElement &&
-        element.getAttribute(attribute) === value
+        candidate instanceof HTMLElement &&
+        candidate.getAttribute(attribute) === expected
       ) {
-        return element;
+        return candidate;
       }
     }
     return null;
   }
 
+  /**
+   * @param {Node | null | undefined} target
+   * @param {Node | null | undefined} stopAt
+   * @returns {string | null}
+   */
+  function findActionName(target, stopAt) {
+    let current = target || null;
+    while (current && current !== stopAt) {
+      if (current instanceof HTMLElement) {
+        const action = current.getAttribute('data-action');
+        if (action) return action;
+      }
+      current = current.parentNode;
+    }
+    return null;
+  }
+
+  /**
+   * @param {HTMLElement | null} container
+   */
+  function createFocusGuard(container) {
+    const active = document.activeElement;
+    const hadFocus = Boolean(container && isNodeWithin(container, active));
+    return {
+      hadFocus,
+      shouldRestore() {
+        if (!hadFocus) return false;
+        const current = document.activeElement;
+        return (
+          isActiveElementUnfocused(current) ||
+          Boolean(container && isNodeWithin(container, current))
+        );
+      },
+      /**
+       * @param {Array<Element | null | undefined>} candidates
+       */
+      restore(candidates) {
+        if (!this.shouldRestore()) return;
+        for (const candidate of candidates) {
+          if (focusElement(candidate)) return;
+        }
+      },
+    };
+  }
+
   const updateConnection = () => {
     if (!reconnect) return;
-    const shouldHide = !navigator.onLine;
-    const reconnectHadFocus = isFocusWithin(reconnect);
+    const shouldHide = navigator.onLine === false;
+    const reconnectHadFocus = isNodeWithin(reconnect, document.activeElement);
     reconnect.hidden = shouldHide;
     if (shouldHide && reconnectHadFocus) {
       focusElement(heading);
     }
   };
+
+  /**
+   * @returns {Promise<SyncCapableRegistration | null>}
+   */
+  async function getWorkerRegistration() {
+    if (typeof navigator === 'undefined' || !navigator.serviceWorker) {
+      return null;
+    }
+    if (typeof navigator.serviceWorker.getRegistration === 'function') {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration) {
+        return /** @type {SyncCapableRegistration} */ (registration);
+      }
+      if (!navigator.serviceWorker.controller) return null;
+    }
+    return navigator.serviceWorker.ready
+      ? /** @type {Promise<SyncCapableRegistration>} */ (
+          navigator.serviceWorker.ready
+        )
+      : null;
+  }
+
+  /**
+   * @template T
+   * @param {string | null} scope
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withOutboxLock(scope, fn) {
+    if (scope && typeof navigator !== 'undefined' && navigator.locks) {
+      return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, fn);
+    }
+    return fn();
+  }
+
+  /**
+   * @param {string} scope
+   * @returns {Promise<boolean>}
+   */
+  async function requestOfflineSync(scope) {
+    let registeredSync = false;
+    try {
+      const registration = await getWorkerRegistration();
+      if (
+        registration?.sync &&
+        typeof registration.sync.register === 'function'
+      ) {
+        await registration.sync.register(syncTag);
+        registeredSync = true;
+      }
+      if (navigator.onLine === false) {
+        return registeredSync;
+      }
+      const worker =
+        registration?.active || navigator.serviceWorker?.controller || null;
+      if (worker) {
+        worker.postMessage({
+          type: 'FEED_ME_MAYBE_REPLAY_OUTBOX',
+          scope,
+        });
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  /**
+   * @param {OfflineMetaEntry | undefined} entry
+   * @param {string | null | undefined} expectedScope
+   * @returns {boolean}
+   */
+  function isMetaScopeMatching(entry, expectedScope) {
+    if (!expectedScope) return false;
+    const raw = entry && entry.value;
+    const current = typeof raw === 'string' ? raw.trim() : '';
+    return current === expectedScope;
+  }
+
+  /**
+   * @param {IDBDatabase | null} database
+   * @param {string | null} scope
+   * @param {boolean} [retryUnauthorized]
+   * @returns {Promise<number>}
+   */
+  function prepareOutboxForOnlineReplay(
+    database,
+    scope,
+    retryUnauthorized = false,
+  ) {
+    return withOutboxLock(
+      scope,
+      () =>
+        new Promise((resolve) => {
+          if (
+            !database ||
+            !scope ||
+            !database.objectStoreNames.contains('outbox')
+          ) {
+            resolve(0);
+            return;
+          }
+          const hasMeta = database.objectStoreNames.contains('meta');
+          const tx = database.transaction(
+            hasMeta ? ['meta', 'outbox'] : 'outbox',
+            'readwrite',
+          );
+          const store = tx.objectStore('outbox');
+          let pendingCount = 0;
+          /**
+           * @param {IDBRequest<OfflineMutation[]>} req
+           */
+          const processItems = (req) => {
+            const now = Date.now();
+            for (const item of req.result || []) {
+              if (item.scope !== scope) continue;
+              if (
+                retryUnauthorized &&
+                item.state === 'blocked' &&
+                item.blockedStatus === 401
+              ) {
+                pendingCount += 1;
+                store.put({
+                  ...item,
+                  attempts: 0,
+                  state: 'pending',
+                  processingAt: undefined,
+                  nextAttemptAt: now,
+                  lastError: undefined,
+                  blockedStatus: undefined,
+                });
+              } else if (
+                item.state === 'processing' &&
+                (item.processingAt || 0) + processingLeaseMs <= now
+              ) {
+                pendingCount += 1;
+                store.put({
+                  ...item,
+                  state: 'pending',
+                  processingAt: undefined,
+                  nextAttemptAt: now,
+                });
+              } else if (item.state === 'pending') {
+                pendingCount += 1;
+                if (item.nextAttemptAt > now) {
+                  store.put({ ...item, nextAttemptAt: now });
+                }
+              }
+            }
+          };
+          if (hasMeta) {
+            const scopeReq =
+              /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                tx.objectStore('meta').get('active-scope')
+              );
+            scopeReq.onsuccess = () => {
+              if (!isMetaScopeMatching(scopeReq.result, scope)) {
+                if (activeScope === scope) activeScope = null;
+                return;
+              }
+              const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+                store.getAll()
+              );
+              req.onsuccess = () => processItems(req);
+            };
+          } else {
+            const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+              store.getAll()
+            );
+            req.onsuccess = () => processItems(req);
+          }
+          tx.oncomplete = () => resolve(pendingCount);
+          tx.onerror = () => resolve(0);
+        }),
+    );
+  }
+
+  /**
+   * @param {OfflineMutation} a
+   * @param {OfflineMutation} b
+   * @returns {number}
+   */
+  function compareMutations(a, b) {
+    return (
+      (a.sequence || 0) - (b.sequence || 0) ||
+      (a.queuedAt || 0) - (b.queuedAt || 0) ||
+      String(a.id || '').localeCompare(String(b.id || ''))
+    );
+  }
+
+  /**
+   * @param {number} attempt
+   * @returns {number}
+   */
+  function retryDelayForAttempt(attempt) {
+    const exponent = Math.max(0, Math.min(9, attempt - 1));
+    return Math.min(retryBaseMs * 2 ** exponent, retryMaxMs);
+  }
+
+  /**
+   * @param {OfflineMutation} mutation
+   * @returns {Promise<Response>}
+   */
+  async function postInteractionWithCsrf(mutation) {
+    const body = JSON.stringify({
+      articleId: mutation.articleId,
+      type: mutation.type,
+      queuedAt: mutation.queuedAt,
+      ...(Array.isArray(mutation.visibleArticleIds) &&
+      mutation.visibleArticleIds.length
+        ? { visibleArticleIds: mutation.visibleArticleIds }
+        : {}),
+      ...(String(mutation.type) === 'open' &&
+      'hideOnOpen' in mutation &&
+      typeof mutation.hideOnOpen === 'boolean'
+        ? { hideOnOpen: mutation.hideOnOpen }
+        : {}),
+    });
+    const sendAttempt = (/** @type {string | null} */ csrfToken) =>
+      fetch('/api/interactions', {
+        method: 'POST',
+        credentials: 'include',
+        ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? { signal: AbortSignal.timeout(15_000) }
+          : {}),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Offline-Mutation-Id': mutation.id,
+          'X-Offline-Idempotency-Key': mutation.idempotencyKey,
+          'X-Offline-Protocol': cacheVersion,
+          'X-Offline-Queued-At': String(mutation.queuedAt),
+          ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
+        },
+        body,
+      });
+
+    const initialToken = getCsrfToken();
+    const response = await sendAttempt(initialToken);
+    if (response.status !== 403) {
+      return response;
+    }
+    const refreshedToken = getCsrfToken();
+    if (!refreshedToken || refreshedToken === initialToken) {
+      return response;
+    }
+    return sendAttempt(refreshedToken);
+  }
+
+  /**
+   * @param {IDBDatabase | null} database
+   * @param {string | null} scope
+   * @returns {Promise<OfflineReplayResult>}
+   */
+  async function replayOutboxDirectly(database, scope) {
+    const runReplay = async () => {
+      if (
+        !database ||
+        !scope ||
+        !database.objectStoreNames.contains('outbox')
+      ) {
+        /** @type {OfflineReplayResult} */
+        const emptyResult = {
+          state: 'idle',
+          synced: 0,
+          retried: 0,
+          blocked: 0,
+          conflicts: 0,
+          remaining: 0,
+          nextAttemptAt: null,
+          lastError: null,
+        };
+        return emptyResult;
+      }
+
+      let synced = 0;
+      let retried = 0;
+      let blocked = 0;
+      let conflicts = 0;
+      let newlyRetainedSaves = 0;
+      /** @type {Set<string>} */
+      const attempted404SaveIds = new Set();
+      /** @type {string | null} */
+      let lastError = null;
+      /** @type {OfflineMutation[]} */
+      let remaining;
+
+      while (true) {
+        const now = Date.now();
+        const batchState =
+          /** @type {{ validScope: boolean, items: OfflineMutation[] }} */ (
+            await new Promise((resolve) => {
+              const hasMeta = database.objectStoreNames.contains('meta');
+              const tx = database.transaction(
+                hasMeta ? ['meta', 'outbox'] : 'outbox',
+                'readonly',
+              );
+              const scopeReq = hasMeta
+                ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    tx.objectStore('meta').get('active-scope')
+                  )
+                : null;
+              const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+                tx.objectStore('outbox').getAll()
+              );
+              tx.oncomplete = () => {
+                if (scopeReq && !isMetaScopeMatching(scopeReq.result, scope)) {
+                  if (activeScope === scope) activeScope = null;
+                  resolve({ validScope: false, items: [] });
+                  return;
+                }
+                resolve({
+                  validScope: true,
+                  items: (req.result || [])
+                    .filter((item) => item.scope === scope)
+                    .map((item) =>
+                      item.state === 'processing' &&
+                      (item.processingAt || 0) + processingLeaseMs <= now
+                        ? {
+                            ...item,
+                            state: /** @type {const} */ ('pending'),
+                            processingAt: undefined,
+                            nextAttemptAt: now,
+                          }
+                        : item,
+                    )
+                    .sort(compareMutations),
+                });
+              };
+              tx.onerror = () => resolve({ validScope: false, items: [] });
+            })
+          );
+        if (!batchState.validScope) {
+          return /** @type {OfflineReplayResult} */ ({
+            state: 'idle',
+            synced: 0,
+            retried: 0,
+            blocked: 0,
+            conflicts: 0,
+            remaining: 0,
+            nextAttemptAt: null,
+            lastError: null,
+          });
+        }
+        const all = batchState.items;
+
+        /** @type {OfflineMutation[]} */
+        const ready = [];
+        let haltedBeforeReady = false;
+        for (const item of all) {
+          if (attempted404SaveIds.has(item.id)) continue;
+          if (item.state === 'processing') {
+            haltedBeforeReady = true;
+            break;
+          }
+          if (
+            item.state === 'blocked' &&
+            (item.blockedStatus === 401 || item.blockedStatus === 403)
+          ) {
+            haltedBeforeReady = true;
+            break;
+          }
+          if (item.state !== 'pending') continue;
+          if (item.nextAttemptAt > now && item.blockedStatus !== 404) {
+            haltedBeforeReady = true;
+            break;
+          }
+          ready.push(item);
+        }
+
+        if (ready.length === 0) {
+          remaining = all;
+          break;
+        }
+
+        /** @type {string[]} */
+        const removedIds = [];
+        /** @type {OfflineMutation[]} */
+        const updated = [];
+        let batchSynced = 0;
+        let stopped = haltedBeforeReady;
+
+        for (const mutation of ready) {
+          /** @type {number} */
+          let statusCode;
+          /** @type {boolean} */
+          let ok;
+          let errorText = '';
+          try {
+            const response = await postInteractionWithCsrf(mutation);
+            ok = response.ok;
+            statusCode = response.status;
+            if (!ok) {
+              errorText = await response.text().catch(() => '');
+            }
+          } catch (err) {
+            ok = false;
+            statusCode = 0;
+            errorText =
+              err instanceof Error ? err.message : 'Network request failed';
+          }
+
+          if (ok || (statusCode >= 200 && statusCode < 300)) {
+            removedIds.push(mutation.id);
+            batchSynced += 1;
+            continue;
+          }
+
+          if (statusCode === 404) {
+            if (mutation.type === 'save') {
+              const attempts = (mutation.attempts || 0) + 1;
+              attempted404SaveIds.add(mutation.id);
+              if (mutation.blockedStatus !== 404) {
+                newlyRetainedSaves += 1;
+              }
+              updated.push({
+                ...mutation,
+                attempts,
+                state: 'pending',
+                processingAt: undefined,
+                blockedStatus: 404,
+                nextAttemptAt: Date.now() + retryDelayForAttempt(attempts),
+                lastError: undefined,
+              });
+            } else {
+              removedIds.push(mutation.id);
+            }
+            continue;
+          }
+
+          const message = errorText || `Sync failed with HTTP ${statusCode}`;
+          lastError = message;
+          if (statusCode === 409 || statusCode === 412) {
+            updated.push({
+              ...mutation,
+              state: 'conflict',
+              processingAt: undefined,
+              lastError: message,
+              blockedStatus: statusCode,
+            });
+            conflicts += 1;
+            continue;
+          }
+
+          if (
+            statusCode === 0 ||
+            statusCode === 408 ||
+            statusCode === 425 ||
+            statusCode === 429 ||
+            statusCode >= 500
+          ) {
+            const attempts = (mutation.attempts || 0) + 1;
+            updated.push({
+              ...mutation,
+              attempts,
+              state: 'pending',
+              processingAt: undefined,
+              nextAttemptAt: Date.now() + retryDelayForAttempt(attempts),
+              lastError: message,
+            });
+            retried += 1;
+            stopped = true;
+            break;
+          }
+
+          updated.push({
+            ...mutation,
+            state: 'blocked',
+            processingAt: undefined,
+            lastError: message,
+            blockedStatus: statusCode,
+          });
+          blocked += 1;
+          if (statusCode === 401 || statusCode === 403) {
+            stopped = true;
+            break;
+          }
+        }
+
+        const settledBatch =
+          /** @type {{ validScope: boolean, items: OfflineMutation[] }} */ (
+            await new Promise((resolve) => {
+              const hasMeta = database.objectStoreNames.contains('meta');
+              const stores = hasMeta ? ['outbox', 'meta'] : ['outbox'];
+              const tx = database.transaction(stores, 'readwrite');
+              const outboxStore = tx.objectStore('outbox');
+              const metaStore = hasMeta ? tx.objectStore('meta') : null;
+              let validScope = true;
+              /** @type {IDBRequest<OfflineMutation[]> | null} */
+              let allReq = null;
+              const commitWrites = () => {
+                for (const id of removedIds) outboxStore.delete(id);
+                for (const item of updated) outboxStore.put(item);
+                if (metaStore) {
+                  if (batchSynced > 0) {
+                    metaStore.put({
+                      key: `outbox-last-synced:${scope}`,
+                      value: Date.now(),
+                    });
+                  }
+                  if (newlyRetainedSaves > 0) {
+                    metaStore.put({
+                      key: `save-404-rollback:${scope}`,
+                      value: 1,
+                    });
+                  }
+                }
+                allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+                  outboxStore.getAll()
+                );
+              };
+              if (metaStore) {
+                const scopeReq =
+                  /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    metaStore.get('active-scope')
+                  );
+                scopeReq.onsuccess = () => {
+                  if (!isMetaScopeMatching(scopeReq.result, scope)) {
+                    validScope = false;
+                    if (activeScope === scope) activeScope = null;
+                    return;
+                  }
+                  commitWrites();
+                };
+              } else {
+                commitWrites();
+              }
+              tx.oncomplete = () =>
+                resolve({
+                  validScope,
+                  items: validScope
+                    ? ((allReq && allReq.result) || [])
+                        .filter((item) => item.scope === scope)
+                        .sort(compareMutations)
+                    : [],
+                });
+              tx.onerror = () => resolve({ validScope: false, items: [] });
+            })
+          );
+        if (!settledBatch.validScope) {
+          return /** @type {OfflineReplayResult} */ ({
+            state: 'idle',
+            synced: 0,
+            retried: 0,
+            blocked: 0,
+            conflicts: 0,
+            remaining: 0,
+            nextAttemptAt: null,
+            lastError: null,
+          });
+        }
+        synced += batchSynced;
+        remaining = settledBatch.items;
+
+        if (stopped || removedIds.length + updated.length === 0) {
+          break;
+        }
+      }
+
+      const activePending = remaining.filter(
+        (item) => item.state === 'pending' && item.blockedStatus !== 404,
+      );
+      const hasAuthBlock = remaining.some(
+        (item) =>
+          item.state === 'blocked' &&
+          (item.blockedStatus === 401 || item.blockedStatus === 403),
+      );
+      const hasAnyBlocked = remaining.some((item) => item.state === 'blocked');
+      const hasAnyConflict = remaining.some(
+        (item) => item.state === 'conflict',
+      );
+      const nextAttemptAt = hasAuthBlock
+        ? null
+        : (activePending
+            .map((item) => item.nextAttemptAt)
+            .sort((a, b) => a - b)[0] ?? null);
+      /** @type {OfflineSyncStatus['state']} */
+      let state = 'idle';
+      if (hasAuthBlock) state = 'blocked';
+      else if (retried > 0 || activePending.length > 0) state = 'retrying';
+      else if (blocked > 0 || conflicts > 0 || hasAnyBlocked || hasAnyConflict)
+        state = 'blocked';
+
+      return {
+        state,
+        ...(newlyRetainedSaves > 0 ? { rollbackDetected: true } : {}),
+        synced,
+        retried,
+        blocked,
+        conflicts,
+        remaining: remaining.length,
+        nextAttemptAt,
+        lastError,
+      };
+    };
+
+    const runLocked = () => withOutboxLock(scope, runReplay);
+    const next = directReplayQueue.then(runLocked, runLocked);
+    directReplayQueue = next;
+    return next;
+  }
+
+  /**
+   * @param {Partial<OfflineReplayResult> | null | undefined} result
+   */
+  function applyReplayResultStatus(result) {
+    if (!result) return;
+    syncedSinceOnline += Number(result.synced) || 0;
+    sawBlockedReplay = Boolean(
+      result.state === 'blocked' || (result.blocked || 0) > 0,
+    );
+    clearRetryTimer();
+    if (
+      result.state === 'blocked' ||
+      (result.blocked || 0) > 0 ||
+      (result.conflicts || 0) > 0
+    ) {
+      if (status) {
+        status.textContent =
+          'Some offline actions need attention. Reload online to review.';
+      }
+      return;
+    }
+    if (result.state === 'retrying' || result.nextAttemptAt) {
+      if (status) {
+        status.textContent = 'Back online — retrying queued actions…';
+      }
+      if (navigator.onLine !== false && result.nextAttemptAt) {
+        const nextAttemptAt = result.nextAttemptAt;
+        retryTimer = setTimeout(
+          () => void syncOnReconnect(false),
+          Math.max(0, nextAttemptAt - Date.now()),
+        );
+      }
+      return;
+    }
+    if (syncedSinceOnline > 0) {
+      if (status) {
+        status.textContent = `${syncedSinceOnline} offline ${syncedSinceOnline === 1 ? 'action' : 'actions'} synced. Reload online to refresh your feeds.`;
+      }
+      return;
+    }
+    if (navigator.onLine !== false && status) {
+      status.textContent = 'Back online. Reload online to refresh your feeds.';
+    }
+  }
+
+  /**
+   * @param {boolean} [resetTimers]
+   * @param {boolean} [announceIdleOnline]
+   */
+  async function syncOnReconnect(
+    resetTimers = true,
+    announceIdleOnline = false,
+  ) {
+    if (navigator.onLine === false) return;
+    const database = activeDatabase || (await openDatabase().catch(() => null));
+    if (!database) return;
+    activeDatabase = database;
+    let scope = activeScope;
+    if (!scope && database.objectStoreNames.contains('meta')) {
+      scope = await new Promise((resolve) => {
+        const tx = database.transaction('meta', 'readonly');
+        const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+          tx.objectStore('meta').get('active-scope')
+        );
+        tx.oncomplete = () => {
+          const raw = req.result && req.result.value;
+          const trimmed = typeof raw === 'string' ? raw.trim() : '';
+          resolve(trimmed || null);
+        };
+        tx.onerror = () => resolve(null);
+      });
+      activeScope = scope;
+    }
+    if (!scope) return;
+    const shouldRetryUnauthorized = resetTimers && retryExpiredSession;
+    if (resetTimers) {
+      retryExpiredSession = false;
+    }
+    const pendingCount = resetTimers
+      ? await prepareOutboxForOnlineReplay(
+          database,
+          scope,
+          shouldRetryUnauthorized,
+        )
+      : 1;
+    if (pendingCount > 0) {
+      if (status) {
+        status.textContent = 'Back online — syncing queued actions…';
+      }
+    } else if (announceIdleOnline && syncedSinceOnline === 0 && status) {
+      status.textContent = 'Back online. Reload online to refresh your feeds.';
+    }
+    const delegatedToWorker = await requestOfflineSync(scope);
+    if (!delegatedToWorker && pendingCount > 0) {
+      const result = await replayOutboxDirectly(database, scope);
+      applyReplayResultStatus(result);
+    }
+  }
+
+  const handleOnline = () => {
+    syncedSinceOnline = 0;
+    clearRetryTimer();
+    retryExpiredSession = true;
+    updateConnection();
+    void syncOnReconnect(true, true);
+  };
+  const handleOffline = () => {
+    clearRetryTimer();
+    updateConnection();
+    if (status) {
+      status.textContent =
+        'Showing cached content. Reconnect to refresh your feeds.';
+    }
+  };
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      clearRetryTimer();
+      return;
+    }
+    if (navigator.onLine === false) return;
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+      void syncOnReconnect(true, false);
+    }
+  };
+  const handleWindowFocus = () => {
+    if (navigator.onLine === false || document.visibilityState === 'hidden') {
+      return;
+    }
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+      void syncOnReconnect(true, false);
+    }
+  };
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const message =
+        /** @type {{ type?: string, scope?: string, result?: OfflineReplayResult } | null} */ (
+          event.data
+        );
+      if (
+        message &&
+        message.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
+        (!activeScope || message.scope === activeScope) &&
+        message.result
+      ) {
+        applyReplayResultStatus(message.result);
+        return;
+      }
+      if (
+        message &&
+        message.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
+        (!message.scope || !activeScope || message.scope === activeScope) &&
+        navigator.onLine !== false &&
+        activeDatabase &&
+        activeScope
+      ) {
+        void replayOutboxDirectly(activeDatabase, activeScope).then(
+          applyReplayResultStatus,
+        );
+      }
+    });
+  }
   if (reconnect) {
     reconnect.addEventListener('click', () => location.reload());
   }
-  window.addEventListener('online', updateConnection);
-  window.addEventListener('offline', updateConnection);
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
+  window.addEventListener('focus', handleWindowFocus);
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
   updateConnection();
 
   /**
@@ -235,9 +1035,11 @@
       );
       transaction.oncomplete = () => {
         const rawScope = scopeRequest.result && scopeRequest.result.value;
+        const trimmedScope =
+          typeof rawScope === 'string' ? rawScope.trim() : '';
         resolve({
           database,
-          scope: typeof rawScope === 'string' ? rawScope : null,
+          scope: trimmedScope || null,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
         });
@@ -679,12 +1481,48 @@
 
   /**
    * @param {OfflineMutationType} type
-   * @returns {'read' | 'save' | 'hide'}
+   * @returns {'read' | 'save' | 'hide' | 'thumbs_up'}
    */
   function dedupeGroupForType(type) {
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
-    return 'hide';
+    if (
+      type === 'hide' ||
+      type === 'unhide' ||
+      type === 'restore' ||
+      type === 'thumbs_down'
+    ) {
+      return 'hide';
+    }
+    return 'thumbs_up';
+  }
+
+  /**
+   * @param {OfflineMutationType} incoming
+   * @param {OfflineMutationType} prior
+   * @returns {boolean}
+   */
+  function supersedesOfflineType(incoming, prior) {
+    if (dedupeGroupForType(incoming) === dedupeGroupForType(prior)) {
+      return true;
+    }
+    if (incoming === 'boost') {
+      return (
+        prior === 'hide' ||
+        prior === 'unhide' ||
+        prior === 'restore' ||
+        prior === 'thumbs_down'
+      );
+    }
+    if (incoming === 'thumbs_down') {
+      return (
+        prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+      );
+    }
+    if (incoming === 'thumbs_up') {
+      return prior === 'thumbs_down';
+    }
+    return false;
   }
 
   /**
@@ -692,14 +1530,55 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
-    if (type === 'read') article.read = true;
-    else if (type === 'unread') article.read = false;
-    else if (type === 'save') article.saved = true;
+    if (type === 'read') {
+      article.read = true;
+      article.read_at = article.read_at || Date.now();
+    } else if (type === 'unread') {
+      article.read = false;
+      article.read_at = null;
+      if (
+        (article.hide_on_open || article.hide_reason === 'hide_on_open') &&
+        !article.thumbs_down &&
+        !article.rejected
+      ) {
+        article.hidden = false;
+        article.hide_on_open = false;
+        article.hide_reason = null;
+      }
+    } else if (type === 'save') article.saved = true;
     else if (type === 'unsave') article.saved = false;
-    else if (type === 'hide') article.hidden = true;
-    else if (type === 'restore') {
+    else if (type === 'hide') {
+      article.hidden = true;
+      article.hide_on_open = false;
+      article.hide_reason =
+        article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
+    } else if (type === 'unhide' || type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
+      article.rejected = false;
+      article.hide_on_open = false;
+      article.hide_reason = null;
+    } else if (type === 'thumbs_up') {
+      article.thumbs_up = true;
+      article.thumbs_down = false;
+      article.rejected = false;
+      if (article.hide_reason === 'rejected') {
+        article.hide_reason = article.hidden ? 'manual_hide' : null;
+      }
+    } else if (type === 'unthumbs_up') {
+      article.thumbs_up = false;
+    } else if (type === 'boost') {
+      article.thumbs_up = true;
+      article.thumbs_down = false;
+      article.rejected = false;
+      article.hidden = false;
+      article.hide_reason = null;
+    } else if (type === 'thumbs_down') {
+      article.thumbs_down = true;
+      article.rejected = true;
+      article.thumbs_up = false;
+      article.hidden = true;
+      article.hide_reason = 'rejected';
     }
     article.updatedAt = Date.now();
   }
@@ -726,6 +1605,8 @@
         resolve(false);
         return;
       }
+      let hasAuthBlock = false;
+      let queued = false;
       const tx = database.transaction(
         ['meta', 'articles', 'outbox'],
         'readwrite',
@@ -734,52 +1615,101 @@
       const articleStore = tx.objectStore('articles');
       const outboxStore = tx.objectStore('outbox');
       const seqKey = `outbox-sequence:${scope}`;
-      const seqReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        metaStore.get(seqKey)
-      );
-      const allOutboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-        outboxStore.getAll()
+      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get('active-scope')
       );
 
-      seqReq.onsuccess = () => {
-        allOutboxReq.onsuccess = () => {
-          const existing = (allOutboxReq.result || []).filter(
-            (item) => item.scope === scope,
+      scopeReq.onsuccess = () => {
+        if (!isMetaScopeMatching(scopeReq.result, scope)) {
+          if (activeScope === scope) activeScope = null;
+          return;
+        }
+        const seqReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+          metaStore.get(seqKey)
+        );
+        seqReq.onsuccess = () => {
+          const allOutboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+            outboxStore.getAll()
           );
-          const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
-          for (const item of existing) {
-            if (item.dedupeKey === dedupeKey) {
-              outboxStore.delete(item.id);
+          allOutboxReq.onsuccess = () => {
+            queued = true;
+            const existing = (allOutboxReq.result || [])
+              .filter((item) => item.scope === scope)
+              .sort(compareMutations);
+            const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
+            /** @type {OfflineMutation | undefined} */
+            let previousSameGroup;
+            for (let index = existing.length - 1; index >= 0; index -= 1) {
+              const item = existing[index];
+              if (item.articleId !== article.id) continue;
+              if (!previousSameGroup && item.dedupeKey === dedupeKey) {
+                previousSameGroup = item;
+              }
+              if (
+                item.dedupeKey === dedupeKey ||
+                supersedesOfflineType(type, item.type)
+              ) {
+                outboxStore.delete(item.id);
+                existing.splice(index, 1);
+              }
             }
-          }
-          const nextSeq =
-            Math.max(
-              Number((seqReq.result && seqReq.result.value) || 0),
-              0,
-              ...existing.map((item) => Number(item.sequence) || 0),
-            ) + 1;
-          const now = Date.now();
-          /** @type {OfflineMutation} */
-          const mutation = {
-            id: createId('offline-mutation'),
-            idempotencyKey: createId('offline-idempotency'),
-            scope,
-            articleId: article.id,
-            type,
-            dedupeKey,
-            sequence: nextSeq,
-            queuedAt: now,
-            attempts: 0,
-            nextAttemptAt: now,
-            state: 'pending',
+            const nextSeq =
+              Math.max(
+                Number((seqReq.result && seqReq.result.value) || 0),
+                0,
+                ...existing.map((item) => Number(item.sequence) || 0),
+              ) + 1;
+            const now = Date.now();
+            const inheritAuthBlock =
+              previousSameGroup?.state === 'blocked' &&
+              previousSameGroup.blockedStatus === 401;
+            /** @type {OfflineMutation} */
+            const mutation = {
+              id: createId('offline-mutation'),
+              idempotencyKey: createId('offline-idempotency'),
+              scope,
+              articleId: article.id,
+              type,
+              dedupeKey,
+              sequence: nextSeq,
+              queuedAt: now,
+              attempts: 0,
+              nextAttemptAt: now,
+              state: inheritAuthBlock ? 'blocked' : 'pending',
+              ...(inheritAuthBlock
+                ? {
+                    blockedStatus: 401,
+                    lastError: previousSameGroup?.lastError || 'Unauthorized',
+                  }
+                : {}),
+            };
+            hasAuthBlock =
+              inheritAuthBlock ||
+              existing.some(
+                (item) =>
+                  item.state === 'blocked' &&
+                  (item.blockedStatus === 401 || item.blockedStatus === 403),
+              );
+            outboxStore.put(mutation);
+            metaStore.put({ key: seqKey, value: nextSeq });
+            applyActionToRecord(article, type);
+            articleStore.put(article);
           };
-          outboxStore.put(mutation);
-          metaStore.put({ key: seqKey, value: nextSeq });
-          applyActionToRecord(article, type);
-          articleStore.put(article);
         };
       };
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        if (queued && !hasAuthBlock) {
+          void requestOfflineSync(scope).then((delegated) => {
+            if (!delegated && navigator.onLine !== false) {
+              return replayOutboxDirectly(database, scope).then(
+                applyReplayResultStatus,
+              );
+            }
+            return undefined;
+          });
+        }
+        resolve(queued);
+      };
       tx.onerror = () => reject(tx.error);
     });
   }
@@ -806,7 +1736,8 @@
     readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
     readBtn.addEventListener('click', () => {
       const nextType = article.read ? 'unread' : 'read';
-      queueOfflineAction(database, scope, article, nextType).then(() => {
+      queueOfflineAction(database, scope, article, nextType).then((queued) => {
+        if (!queued) return;
         if (status) {
           status.textContent = 'Action queued for sync when online.';
         }
@@ -820,7 +1751,8 @@
     saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
     saveBtn.addEventListener('click', () => {
       const nextType = article.saved ? 'unsave' : 'save';
-      queueOfflineAction(database, scope, article, nextType).then(() => {
+      queueOfflineAction(database, scope, article, nextType).then((queued) => {
+        if (!queued) return;
         if (status) {
           status.textContent = 'Action queued for sync when online.';
         }
@@ -831,11 +1763,14 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const isHidden = Boolean(article.hidden || article.thumbs_down);
+    const isHidden = Boolean(
+      article.hidden || article.thumbs_down || article.rejected,
+    );
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = isHidden ? 'restore' : 'hide';
-      queueOfflineAction(database, scope, article, nextType).then(() => {
+      queueOfflineAction(database, scope, article, nextType).then((queued) => {
+        if (!queued) return;
         if (status) {
           status.textContent = 'Action queued for sync when online.';
         }
@@ -856,6 +1791,7 @@
   const titles = {
     '/inbox': 'Offline inbox',
     '/saved': 'Saved articles',
+    '/history': 'Reading history',
     '/digest': 'Offline digest',
     '/search': 'Search offline articles',
     '/recovery': 'Offline recovery',
@@ -893,7 +1829,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1132,9 +2068,13 @@
       if (scope) {
         article.read = true;
       }
-      queueOfflineAction(database, scope, article, 'read').catch(
-        () => undefined,
-      );
+      queueOfflineAction(database, scope, article, 'read')
+        .then((queued) => {
+          if (!queued && scope) {
+            article.read = false;
+          }
+        })
+        .catch(() => undefined);
     }
     const body = document.createElement('div');
     body.className = 'article-body';
@@ -1157,7 +2097,7 @@
         isElementNode(/** @type {Node} */ (event.target))
           ? event.target
           : null;
-      const anchor = target ? target.closest('a') : null;
+      const anchor = target ? target.closest('a[href]') : null;
       if (!anchor) return;
       const href = anchor.getAttribute('href') || '';
       if (extractSameDocumentFragment(href, article.url) !== null) {
@@ -1181,12 +2121,132 @@
   }
 
   /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isAiDigestEntry(entry) {
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+    );
+  }
+
+  /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isAuthoritativeDigestEntry(entry) {
+    if (isAiDigestEntry(entry)) return true;
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload.synthesisStatus === 'heuristic' ||
+        (payload.aiEnabled === false && payload.synthesisStatus !== 'fallback'))
+    );
+  }
+
+  /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isHistoricalDigestEntry(entry) {
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      payload.isHistorical === true
+    );
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
-    )[0]?.payload;
+    const sorted = digests.sort(
+      (left, right) =>
+        Number(isAuthoritativeDigestEntry(right)) -
+          Number(isAuthoritativeDigestEntry(left)) ||
+        Number(!isHistoricalDigestEntry(right)) -
+          Number(!isHistoricalDigestEntry(left)) ||
+        right.updatedAt - left.updatedAt,
+    );
+    const searchParams = new URLSearchParams(location.search);
+    const rawDays = searchParams.get('days');
+    const requestedDays =
+      rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
+    const requestedCategory = (searchParams.get('category') || '').trim();
+    const requestedFeedId = !requestedCategory
+      ? (searchParams.get('feedId') || '').trim()
+      : '';
+    const requestedSignature = (searchParams.get('signature') || '').trim();
+    const signatureMatch = requestedSignature
+      ? sorted.find((entry) => {
+          const payload = entry.payload;
+          return (
+            payload !== null &&
+            typeof payload === 'object' &&
+            !Array.isArray(payload) &&
+            payload.signature === requestedSignature
+          );
+        })
+      : null;
+    const liveCandidates = sorted.filter(
+      (entry) => !isHistoricalDigestEntry(entry),
+    );
+    const windowMatches = liveCandidates.filter((entry) => {
+      const payload = entry.payload;
+      if (
+        payload !== null &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload)
+      ) {
+        const entryCat =
+          typeof payload.category === 'string' ? payload.category : '';
+        const entryFeed =
+          typeof payload.feedId === 'string' ? payload.feedId : '';
+        if (entryCat !== requestedCategory || entryFeed !== requestedFeedId) {
+          return false;
+        }
+        return payload.windowDays === requestedDays;
+      }
+      return (
+        !requestedCategory &&
+        !requestedFeedId &&
+        entry.id === 'briefing-' + requestedDays
+      );
+    });
+    const sameScopeFallbacks =
+      requestedCategory || requestedFeedId
+        ? liveCandidates.filter((entry) => {
+            const payload = entry.payload;
+            if (
+              payload === null ||
+              typeof payload !== 'object' ||
+              Array.isArray(payload)
+            ) {
+              return false;
+            }
+            const entryCat =
+              typeof payload.category === 'string' ? payload.category : '';
+            const entryFeed =
+              typeof payload.feedId === 'string' ? payload.feedId : '';
+            return (
+              entryCat === requestedCategory && entryFeed === requestedFeedId
+            );
+          })
+        : liveCandidates;
+    const matched = requestedSignature
+      ? signatureMatch
+      : windowMatches.find(isAuthoritativeDigestEntry) ||
+        windowMatches[0] ||
+        sameScopeFallbacks[0];
+    const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
         ? rawPayload
@@ -1250,6 +2310,8 @@
   openDatabase()
     .then(readLibrary)
     .then(({ database, scope, articles, digests }) => {
+      activeDatabase = database;
+      activeScope = scope;
       /**
        * @template {{ scope: string, cacheVersion: string }} T
        * @param {T} item
@@ -1259,15 +2321,32 @@
         Boolean(scope) &&
         item.scope === scope &&
         item.cacheVersion === cacheVersion;
-      const ownArticles = articles
-        .filter(isOwned)
-        .sort(
-          (left, right) =>
-            (right.offline_rank_score ?? -Infinity) -
-              (left.offline_rank_score ?? -Infinity) ||
-            (right.published_at || right.fetched_at || 0) -
-              (left.published_at || left.fetched_at || 0),
+      const rawSearchParams = new URLSearchParams(location.search);
+      const rawSort = rawSearchParams.get('sort');
+      const ownArticles = articles.filter(isOwned).sort((left, right) => {
+        if (rawSort === 'newest') {
+          return (
+            (right.published_at || right.fetched_at || right.updatedAt || 0) -
+              (left.published_at || left.fetched_at || left.updatedAt || 0) ||
+            right.id.localeCompare(left.id)
+          );
+        }
+        if (rawSort === 'oldest') {
+          return (
+            (left.published_at || left.fetched_at || left.updatedAt || 0) -
+              (right.published_at ||
+                right.fetched_at ||
+                right.updatedAt ||
+                0) || left.id.localeCompare(right.id)
+          );
+        }
+        return (
+          (right.offline_rank_score ?? -Infinity) -
+            (left.offline_rank_score ?? -Infinity) ||
+          (right.published_at || right.fetched_at || 0) -
+            (left.published_at || left.fetched_at || 0)
         );
+      });
       if (status) {
         status.textContent =
           'Showing cached content. Reconnect to refresh your feeds.';
@@ -1283,22 +2362,263 @@
           if (searchLabel) {
             searchLabel.hidden = false;
           }
-          const needle = query ? query.value.trim().toLowerCase() : '';
-          const filtered = visible.filter((article) =>
-            [
-              article.title,
-              article.feed_title,
-              readableText(article.content || article.summary),
-            ].some((value) =>
-              String(value || '')
-                .toLowerCase()
-                .includes(needle),
+          const rawSearch = query ? query.value.trim() : '';
+          /**
+           * @param {string} raw
+           * @returns {string}
+           */
+          const unquoteToken = (raw) => {
+            const trimmed = raw.trim();
+            if (
+              trimmed.length >= 2 &&
+              trimmed.startsWith('"') &&
+              trimmed.endsWith('"')
+            ) {
+              return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+            }
+            return trimmed;
+          };
+          /** @type {string[]} */
+          const searchTerms = [];
+          /** @type {string[]} */
+          const excludeTerms = [];
+          /** @type {string | null} */
+          let categoryOperator = null;
+          /** @type {string[]} */
+          const excludeCategories = [];
+          /** @type {'unread' | 'saved' | 'read' | 'hidden' | 'rejected' | null} */
+          let stateOperator = null;
+          let excludeHidden = false;
+          /** @type {string | null} */
+          let queryError = null;
+          const rawTokens = Array.from(
+            rawSearch.matchAll(
+              /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g,
             ),
+            (match) => match[0],
           );
-          if (status) {
-            status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
+          for (let i = 0; i < rawTokens.length; i += 1) {
+            const rawToken = rawTokens[i];
+            if (rawToken === 'OR') continue;
+
+            let negated = false;
+            let candidate = rawToken;
+            if (rawToken === 'NOT') {
+              if (i + 1 < rawTokens.length) {
+                const next = rawTokens[i + 1];
+                if (next !== 'OR' && next !== 'NOT') {
+                  negated = true;
+                  i += 1;
+                  candidate = next;
+                  if (candidate.startsWith('-') && candidate.length > 1) {
+                    candidate = candidate.slice(1);
+                  }
+                } else {
+                  continue;
+                }
+              } else {
+                continue;
+              }
+            } else if (rawToken.startsWith('-') && rawToken.length > 1) {
+              negated = true;
+              candidate = rawToken.slice(1);
+            }
+
+            if (!candidate.startsWith('"')) {
+              const opMatch = /^([a-z][a-z_]*)\s*:(.*)$/i.exec(candidate);
+              if (opMatch) {
+                const opName = opMatch[1].toLowerCase();
+                if (opName === 'category') {
+                  const normalizedCat = unquoteToken(opMatch[2])
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .toLowerCase();
+                  if (!normalizedCat) {
+                    queryError = 'category requires a value';
+                    break;
+                  }
+                  if (negated) {
+                    excludeCategories.push(normalizedCat);
+                  } else {
+                    categoryOperator = normalizedCat;
+                  }
+                  continue;
+                }
+                if (opName === 'is' || opName === 'status') {
+                  const unquotedState = unquoteToken(opMatch[2]);
+                  if (!unquotedState) {
+                    queryError = `${opName} requires a value`;
+                    break;
+                  }
+                  const stateParts = unquotedState.toLowerCase().split(',');
+                  for (const rawPart of stateParts) {
+                    const state = rawPart.trim();
+                    if (!state) {
+                      queryError = `${opName} requires a value`;
+                      break;
+                    }
+                    if (
+                      state !== 'unread' &&
+                      state !== 'read' &&
+                      state !== 'saved' &&
+                      state !== 'hidden' &&
+                      state !== 'rejected'
+                    ) {
+                      queryError = `Unsupported ${opName}:${state} filter`;
+                      break;
+                    }
+                    if (negated) {
+                      if (state === 'unread') {
+                        stateOperator = 'read';
+                        excludeHidden = false;
+                      } else if (state === 'read') {
+                        stateOperator = 'unread';
+                        excludeHidden = false;
+                      } else if (state === 'hidden') {
+                        stateOperator = null;
+                        excludeHidden = true;
+                      } else {
+                        queryError = `Unsupported -${opName}:${state} filter`;
+                        break;
+                      }
+                    } else {
+                      stateOperator = state;
+                      excludeHidden = false;
+                    }
+                  }
+                  if (queryError) break;
+                  continue;
+                }
+              }
+            }
+
+            const cleanedTerm = unquoteToken(candidate).toLowerCase();
+            if (cleanedTerm) {
+              if (negated) {
+                excludeTerms.push(cleanedTerm);
+              } else {
+                searchTerms.push(cleanedTerm);
+              }
+            }
           }
-          renderArticles(filtered, database, scope, renderCurrentRoute);
+
+          if (queryError) {
+            if (status) {
+              status.textContent = queryError;
+            }
+            renderArticles([], database, scope, renderCurrentRoute);
+          } else {
+            const needle = searchTerms.join(' ').trim().toLowerCase();
+            const filtered = ownArticles.filter((article) => {
+              const isRead = Boolean(article.read);
+              const isSaved = Boolean(article.saved);
+              const isHidden = Boolean(article.hidden);
+              const isRejected = Boolean(
+                article.rejected || article.thumbs_down,
+              );
+              const isPureHideOnOpenRead =
+                isRead &&
+                article.cleared_at == null &&
+                Boolean(
+                  article.hide_on_open ||
+                  article.hide_reason === 'hide_on_open',
+                ) &&
+                article.hide_reason !== 'manual_hide' &&
+                article.hide_reason !== 'preference_model' &&
+                article.hide_reason !== 'rejected' &&
+                !isRejected;
+
+              if (article.cleared_at != null && !isSaved) return false;
+              const isFeedEnabled =
+                article.feed_enabled !== false && article.feed_enabled !== 0;
+              if (
+                stateOperator !== 'saved' &&
+                stateOperator !== 'hidden' &&
+                stateOperator !== 'rejected' &&
+                !isFeedEnabled
+              ) {
+                return false;
+              }
+
+              if (excludeHidden) {
+                if (
+                  isHidden ||
+                  (stateOperator !== 'rejected' &&
+                    stateOperator !== 'saved' &&
+                    isRejected)
+                ) {
+                  return false;
+                }
+              } else if (
+                stateOperator !== 'hidden' &&
+                stateOperator !== 'rejected' &&
+                stateOperator !== 'saved'
+              ) {
+                if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+                  return false;
+                }
+              }
+
+              if (stateOperator === 'unread' && isRead) return false;
+              if (stateOperator === 'read' && !isRead) return false;
+              if (stateOperator === 'saved' && !isSaved) return false;
+              if (stateOperator === 'hidden' && !isHidden) return false;
+              if (stateOperator === 'rejected' && !isRejected) return false;
+
+              const articleCat = String(article.feed_category || '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+              if (categoryOperator && articleCat !== categoryOperator) {
+                return false;
+              }
+              if (
+                excludeCategories.length > 0 &&
+                excludeCategories.includes(articleCat)
+              ) {
+                return false;
+              }
+
+              const searchableFields = [
+                article.title,
+                article.feed_title,
+                article.feed_category,
+                readableText(article.content || article.summary),
+              ].map((value) => String(value || '').toLowerCase());
+
+              if (
+                excludeTerms.some((term) =>
+                  searchableFields.some((field) => field.includes(term)),
+                )
+              ) {
+                return false;
+              }
+              if (!needle) return true;
+              return searchableFields.some((field) => field.includes(needle));
+            });
+
+            if (stateOperator === 'read' && !needle) {
+              filtered.sort(
+                (left, right) =>
+                  (right.read_at ||
+                    right.updated_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) -
+                    (left.read_at ||
+                      left.updated_at ||
+                      left.fetched_at ||
+                      left.updatedAt ||
+                      0) ||
+                  String(right.id || '').localeCompare(String(left.id || '')),
+              );
+            }
+
+            if (status) {
+              status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
+            }
+            renderArticles(filtered, database, scope, renderCurrentRoute);
+          }
         } else if (path === '/saved') {
           renderArticles(
             ownArticles.filter((article) => article.saved),
@@ -1306,34 +2626,78 @@
             scope,
             renderCurrentRoute,
           );
+        } else if (path === '/history') {
+          const historyItems = ownArticles
+            .filter(
+              (article) =>
+                Boolean(article.read) &&
+                article.cleared_at == null &&
+                !article.thumbs_down &&
+                !article.rejected &&
+                (!article.hidden || Boolean(article.hide_on_open)),
+            )
+            .sort(
+              (left, right) =>
+                (right.read_at ||
+                  right.updated_at ||
+                  right.fetched_at ||
+                  right.updatedAt ||
+                  0) -
+                  (left.read_at ||
+                    left.updated_at ||
+                    left.fetched_at ||
+                    left.updatedAt ||
+                    0) ||
+                String(right.id || '').localeCompare(String(left.id || '')),
+            );
+          renderArticles(historyItems, database, scope, renderCurrentRoute);
         } else if (path === '/recovery') {
           renderArticles(
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,
             renderCurrentRoute,
           );
         } else if (path.startsWith('/feeds/')) {
+          const unreadOnly =
+            new URLSearchParams(location.search).get('unread') === '1';
           renderArticles(
             visible.filter(
               (article) =>
                 typeof article.feed_id === 'string' &&
                 article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path,
+                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                (!unreadOnly || !article.read),
             ),
             database,
             scope,
             renderCurrentRoute,
           );
         } else {
+          const rawCategory = (
+            new URLSearchParams(location.search).get('category') || ''
+          ).trim();
+          const categoryFilter = rawCategory.toLowerCase();
+          if (heading && rawCategory) {
+            heading.textContent =
+              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+          }
+          const categoryVisible = categoryFilter
+            ? visible.filter(
+                (article) =>
+                  String(article.feed_category || '')
+                    .trim()
+                    .toLowerCase() === categoryFilter,
+              )
+            : visible;
           renderArticles(
             path === '/inbox'
-              ? visible.filter((article) => !article.read)
-              : visible,
+              ? categoryVisible.filter((article) => !article.read)
+              : categoryVisible,
             database,
             scope,
             renderCurrentRoute,
@@ -1346,6 +2710,9 @@
         query.addEventListener('input', renderCurrentRoute);
       }
       renderCurrentRoute();
+      if (navigator.onLine !== false && scope) {
+        void syncOnReconnect(true, false);
+      }
     })
     .catch(() => {
       if (status) {

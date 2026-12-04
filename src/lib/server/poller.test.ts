@@ -460,6 +460,121 @@ describe('poller scheduling and startup reclaim', () => {
     }
   });
 
+  it('wakes the active worker non-blockingly so newly due feeds fetch immediately while another feed drains full-text crawls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, startPolling } = await import('./poller');
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 1, NULL, ?, ?)',
+    ).run(
+      'feed-crawl-burst',
+      'https://crawl-burst.example/rss',
+      'Crawl Burst',
+      now,
+      now,
+    );
+
+    let releaseCrawls!: () => void;
+    const crawlGate = new Promise<void>((resolve) => {
+      releaseCrawls = resolve;
+    });
+    let crawlsStarted = 0;
+
+    const fetchSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        if (url.includes('crawl-burst.example')) {
+          return {
+            success: true,
+            title: 'Crawl Burst',
+            items: Array.from({ length: 6 }, (_, i) => ({
+              guid: `burst-item-${i}`,
+              title: `Burst Story ${i}`,
+              url: `https://crawl-burst.example/posts/${i}`,
+              summary: 'Short teaser summary.',
+              content: '<p>Short teaser summary.</p>',
+              categories: [],
+            })),
+          };
+        }
+        return {
+          success: true,
+          title: 'Concurrent Newly Enabled Feed',
+          items: [
+            {
+              guid: 'concurrent-item-1',
+              title: 'Immediate Concurrent Story',
+              url: 'https://concurrent-wake.example/posts/1',
+              summary: 'Fetched without waiting on crawl burst.',
+              content: '<p>Fetched without waiting on crawl burst.</p>',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async () => {
+        crawlsStarted += 1;
+        await crawlGate;
+        return {
+          title: 'Expanded Burst Story',
+          content:
+            '<p>Expanded full-text publisher content completed after concurrent feed fetch.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      startPolling();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(crawlsStarted).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 0, NULL, ?, ?)',
+      ).run(
+        'feed-concurrent-wake',
+        'https://concurrent-wake.example/rss',
+        'Concurrent Wake',
+        Date.now(),
+        Date.now(),
+      );
+
+      const wakePromise = pollFeeds();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(crawlsStarted).toBe(1);
+
+      const concurrentTitles = db
+        .prepare('SELECT title FROM articles WHERE feed_id = ?')
+        .pluck()
+        .all('feed-concurrent-wake');
+      expect(concurrentTitles).toEqual(['Immediate Concurrent Story']);
+
+      releaseCrawls();
+      await vi.advanceTimersByTimeAsync(0);
+      const wakeResult = await wakePromise;
+      expect(wakeResult.due).toBe(1);
+      expect(wakeResult.enqueued).toHaveLength(1);
+
+      const remainingCrawls = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get();
+      expect(remainingCrawls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      crawlSpy.mockRestore();
+    }
+  });
+
   it('enqueues due feeds and claims idle fetch slots immediately when pollFeeds or scheduled timers run during an active crawl batch', async () => {
     vi.useRealTimers();
     const archiveMod = await import('#lib/server/archive.ts');
@@ -920,6 +1035,331 @@ describe('poller scheduling and startup reclaim', () => {
       await workerPromise?.catch(() => undefined);
       fetchPubSpy.mockRestore();
       ingestSpy.mockRestore();
+    }
+  });
+
+  it('refills unread AI backlog in bounded 25-item waves across poll cycles and skips read unsaved items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const processor = await import('#lib/server/ai/processor.ts');
+    const { getNextQueuedJobAt } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { pollFeeds } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const processSpy = vi
+      .spyOn(processor, 'processArticle')
+      .mockImplementation(async (articleId: string) => {
+        const activeCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+          )
+          .pluck()
+          .get() as number;
+        expect(activeCount).toBeLessThanOrEqual(25);
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'ready', ?, ?)`,
+        ).run(`meta-${articleId}`, articleId, now, now);
+      });
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'poller-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 60, ?, ?, ?)',
+      ).run('feed-waves', 'https://waves.example/rss', now, now, now);
+
+      const ins = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-waves', ?, ?, 'Summary body', '<p>Summary body</p>', ?, ?, ?, ?, ?)`,
+      );
+      db.transaction(() => {
+        for (let i = 0; i < 60; i += 1) {
+          const isSavedArchive = i >= 50;
+          ins.run(
+            `elig-${i}`,
+            `https://waves.example/e-${i}`,
+            `Eligible ${i}`,
+            isSavedArchive ? 1 : 0,
+            isSavedArchive ? 1 : 0,
+            now - i,
+            now,
+            now,
+          );
+        }
+        for (let i = 0; i < 20; i += 1) {
+          ins.run(
+            `read-arch-${i}`,
+            `https://waves.example/r-${i}`,
+            `Read Archive ${i}`,
+            1,
+            0,
+            now - 100 - i,
+            now,
+            now,
+          );
+        }
+      })();
+
+      const resumed = reconcileResumedFeeds(['feed-waves'], {
+        now,
+        enqueueFetch: false,
+      });
+      expect(resumed.aiJobsQueued).toBe(25);
+
+      for (let cycle = 0; cycle < 6; cycle += 1) {
+        await pollFeeds(now + cycle * 1_000);
+      }
+
+      expect(processSpy).toHaveBeenCalledTimes(60);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'read-arch-%'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(getNextQueuedJobAt(now + 10_000)).toBe(now + 60 * 60_000);
+    } finally {
+      processSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('handles concurrent mid-fetch pause-then-resume cancellation, manual retry resetAttempts, live wakeup, and bounded AI waves without clobbering resumed fetches', async () => {
+    vi.useRealTimers();
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const processor = await import('#lib/server/ai/processor.ts');
+    const { cancelActiveFetchLogsForFeeds } =
+      await import('#lib/server/feed-management.ts');
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      enqueueFeedFetch,
+      getJob,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { wakePoller } = await import('./poller');
+
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'race-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, last_fetch_status, created_at, updated_at)
+       VALUES ('feed-race', 'https://race.example/rss', 'Race Feed', 1, 0, 'success', ?, ?),
+              ('feed-backoff', 'https://backoff.example/rss', 'Backoff Feed', 1, 2, 'error', ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Seed a queued backoff fetch on feed-backoff with attempts = 2 scheduled 10m in the future
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('backoff-job-1', 'feed_fetch', 'queued', '{"feedId":"feed-backoff"}', '{}', 2, 4, ?, ?)`,
+    ).run(now + 600_000, now - 10_000);
+
+    enqueueFeedFetch('feed-race', { force: true, now: now - 5 });
+
+    let firstRaceCallEntered = false;
+    let releaseFirstRaceCall!: () => void;
+    const firstRaceGate = new Promise<void>((resolve) => {
+      releaseFirstRaceCall = resolve;
+    });
+    let raceFetchCount = 0;
+    let backoffFetched = false;
+
+    const fetchFeedSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        if (url.includes('race.example')) {
+          raceFetchCount += 1;
+          const callNum = raceFetchCount;
+          if (callNum === 1) {
+            firstRaceCallEntered = true;
+            await firstRaceGate;
+            return {
+              success: true,
+              title: 'Race Feed',
+              items: [
+                {
+                  title: 'Stale Canceled Item',
+                  url: 'https://race.example/stale-canceled',
+                  guid: 'stale-canceled-guid',
+                  summary: 'Should be discarded because call 1 was canceled',
+                  content: '<p>Should be discarded</p>',
+                  categories: [],
+                },
+              ],
+            };
+          }
+          return {
+            success: true,
+            title: 'Race Feed',
+            items: [
+              {
+                title: 'Fresh Resumed Item',
+                url: 'https://race.example/fresh-resumed',
+                guid: 'fresh-resumed-guid',
+                summary: 'Committed after resume',
+                content: '<p>Committed after resume</p>',
+                categories: [],
+              },
+            ],
+          };
+        }
+        backoffFetched = true;
+        return {
+          success: true,
+          title: 'Backoff Feed',
+          items: [],
+        };
+      });
+
+    let aiProcessedCount = 0;
+    const processSpy = vi
+      .spyOn(processor, 'processArticle')
+      .mockImplementation(async (articleId: string) => {
+        const activeAi = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+          )
+          .pluck()
+          .get() as number;
+        expect(activeAi).toBeLessThanOrEqual(25);
+        aiProcessedCount += 1;
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'ready', ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
+        ).run(`meta-${articleId}`, articleId, Date.now(), Date.now());
+      });
+
+    let workerPromise: Promise<unknown> | null = null;
+    try {
+      workerPromise = runDueJobs({ maxJobs: 40 });
+      await vi.waitFor(() => {
+        expect(firstRaceCallEntered).toBe(true);
+      });
+
+      // Pause feed-race mid-fetch -> cancels active fetch log
+      const pauseNow = Date.now();
+      db.prepare(
+        'UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?',
+      ).run(pauseNow, 'feed-race');
+      expect(cancelActiveFetchLogsForFeeds(['feed-race'], pauseNow)).toBe(1);
+      cancelQueuedArticleWorkForFeeds(['feed-race']);
+
+      // Seed 30 unread backlog stories on paused feed-race so resume caps immediate AI jobs at 25
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-race', ?, ?, 'Unread summary', '<p>Unread summary</p>', 0, 0, ?, ?, ?)`,
+      );
+      db.transaction(() => {
+        for (let i = 0; i < 30; i += 1) {
+          insertArticle.run(
+            `race-art-${i}`,
+            `https://race.example/a-${i}`,
+            `Race Story ${i}`,
+            pauseNow - i,
+            pauseNow,
+            pauseNow,
+          );
+        }
+      })();
+
+      // Immediately re-enable feed-race and trigger manual retry (resetAttempts: true) on feed-backoff
+      const resumeNow = Date.now();
+      db.prepare(
+        'UPDATE feeds SET enabled = 1, updated_at = ? WHERE id = ?',
+      ).run(resumeNow, 'feed-race');
+      const resumeRes = reconcileResumedFeeds(['feed-race'], {
+        now: resumeNow,
+      });
+      expect(resumeRes.aiJobsQueued).toBe(25);
+
+      const retriedJob = enqueueFeedFetch('feed-backoff', {
+        force: true,
+        resetAttempts: true,
+        now: resumeNow,
+      });
+      expect(getJob(retriedJob.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+      });
+
+      wakePoller();
+
+      // Release the stale in-flight call 1 after feed-race has already been re-enabled
+      releaseFirstRaceCall();
+      await workerPromise;
+      // Drain second AI wave
+      await runDueJobs({ maxJobs: 40 });
+
+      expect(backoffFetched).toBe(true);
+      expect(raceFetchCount).toBe(2);
+      // Stale call 1 must stay 'canceled' and never commit 'stale-canceled-guid'
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE guid = ?')
+          .pluck()
+          .get('stale-canceled-guid'),
+      ).toBe(0);
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE guid = ?')
+          .pluck()
+          .get('fresh-resumed-guid'),
+      ).toBe(1);
+      const statuses = db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .pluck()
+        .all('feed-race');
+      expect(statuses).toEqual(['canceled', 'success']);
+      expect(aiProcessedCount).toBe(31);
+    } finally {
+      releaseFirstRaceCall();
+      await workerPromise?.catch(() => undefined);
+      fetchFeedSpy.mockRestore();
+      processSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
     }
   });
 });
