@@ -1523,10 +1523,14 @@ export function commitFetchedFeedResult(options: {
         !existing.read &&
         !existing.saved
       ) {
-        preferencesMod.applyPreferenceModelToArticle(existing.id, {
-          db,
-          now: batchFetchedAt,
-        });
+        if (options.now !== undefined) {
+          preferencesMod.applyPreferenceModelToArticle(existing.id, {
+            db,
+            now: batchFetchedAt,
+          });
+        } else {
+          preferencesMod.applyPreferenceModelToArticle(existing.id);
+        }
         const refreshedVisibility = db
           .prepare(
             'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
@@ -1863,10 +1867,14 @@ export function commitFetchedFeedResult(options: {
         }
       } else {
         for (const articleId of newArticleIds) {
-          preferencesMod.applyPreferenceModelToArticle(articleId, {
-            db,
-            now: batchFetchedAt,
-          });
+          if (options.now !== undefined) {
+            preferencesMod.applyPreferenceModelToArticle(articleId, {
+              db,
+              now: batchFetchedAt,
+            });
+          } else {
+            preferencesMod.applyPreferenceModelToArticle(articleId);
+          }
         }
       }
 
@@ -1995,7 +2003,13 @@ export function commitFetchedFeedResult(options: {
       .prepare(
         "UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
       )
-      .run('success', fetchResult.items.length, articlesNew, completedAt, logId);
+      .run(
+        'success',
+        fetchResult.items.length,
+        articlesNew,
+        completedAt,
+        logId,
+      );
     if (updated.changes === 0) {
       return {
         canceled: true as const,

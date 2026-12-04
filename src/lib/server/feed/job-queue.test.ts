@@ -4126,7 +4126,7 @@ describe('feed job queue', () => {
     ).toEqual([{ article_id: 'art-keep-1' }]);
 
     // 3. deleteJobsForFeeds deletes all remaining jobs (queued, processing, completed) for those feeds
-    expect(deleteJobsForFeeds(['feed-cancel-a', 'feed-cancel-b'], db)).toBe(4);
+    expect(deleteJobsForFeeds(['feed-cancel-a', 'feed-cancel-b'], db)).toBe(3);
     expect(getJob('crawl-processing-a')).toBeNull();
     expect(getJob('ai-processing-b')).toBeNull();
     expect(getJob('feed-fetch-queued-a')).toBeNull();

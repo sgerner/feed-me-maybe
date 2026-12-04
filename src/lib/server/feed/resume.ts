@@ -8,6 +8,7 @@ import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prom
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { sqlHasPermanentTruncationFailure } from '#lib/server/feed/enrichment-sql.ts';
 import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
@@ -377,43 +378,7 @@ export function reconcileResumedFeeds(
                             THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
                    AND COALESCE(ai_fail.completed_at, ai_fail.created_at, 0) >= ?
                ) THEN 1 ELSE 0 END AS has_recent_failed_ai_job,
-               CASE WHEN (
-                 (
-                   am.analysis_status = 'failed'
-                   AND (
-                     lower(COALESCE(am.analysis_error, '')) LIKE '%truncat%'
-                     OR lower(COALESCE(am.analysis_error, '')) LIKE '%output limit%'
-                     OR lower(COALESCE(am.analysis_error, '')) LIKE '%token limit%'
-                   )
-                 )
-                 OR EXISTS (
-                   SELECT 1 FROM jobs trunc
-                   WHERE trunc.type IN ('article_crawl', 'ai_process')
-                     AND CASE WHEN json_valid(trunc.payload) = 1
-                              THEN json_extract(trunc.payload, '$.articleId') END = +a.id
-                     AND (
-                       COALESCE(
-                         CASE WHEN json_valid(trunc.result) = 1
-                              THEN json_extract(trunc.result, '$.truncation') END,
-                         0
-                       ) = 1
-                       OR COALESCE(
-                         CASE WHEN json_valid(trunc.result) = 1
-                              THEN json_extract(trunc.result, '$.permanentTruncation') END,
-                         0
-                       ) = 1
-                       OR (
-                         trunc.type = 'ai_process'
-                         AND trunc.status = 'failed'
-                         AND (
-                           lower(COALESCE(trunc.error_message, '')) LIKE '%truncat%'
-                           OR lower(COALESCE(trunc.error_message, '')) LIKE '%output limit%'
-                           OR lower(COALESCE(trunc.error_message, '')) LIKE '%token limit%'
-                         )
-                       )
-                     )
-                 )
-               ) THEN 1 ELSE 0 END AS has_permanent_truncation,
+               CASE WHEN ${sqlHasPermanentTruncationFailure('a', 'am')} THEN 1 ELSE 0 END AS has_permanent_truncation,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs jev_done
                  WHERE jev_done.type = 'jev_process'

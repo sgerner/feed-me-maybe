@@ -127,7 +127,7 @@ export function recordInteraction(
             current.rejected === 1 &&
             current.hidden === 1)
         ) {
-          return { skipped: true as const };
+          return { skipped: true as const, shouldWakePoller: false };
         }
         if (
           type === 'boost' &&
@@ -144,7 +144,8 @@ export function recordInteraction(
                LIMIT 1`,
             )
             .get(articleId);
-          if (activeBoost) return { skipped: true as const };
+          if (activeBoost)
+            return { skipped: true as const, shouldWakePoller: false };
         }
       }
 
@@ -310,7 +311,7 @@ export function recordInteraction(
         type === 'save' ||
         type === 'hide'
       ) {
-        refreshRankingAfterFeedback({
+        const refresh = refreshRankingAfterFeedback({
           articleIds: [articleId],
           type,
           visibleArticleIds: options.visibleArticleIds,
@@ -318,15 +319,19 @@ export function recordInteraction(
           includeFeedSiblings:
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
+          wakePoller: false,
         });
-        return { skipped: false as const };
+        return {
+          skipped: false as const,
+          shouldWakePoller: (refresh?.enabledArticleIds?.length ?? 0) > 0,
+        };
       }
 
       if (type === 'open' && !firstOpen) {
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
-        return { skipped: false as const };
+        return { skipped: false as const, shouldWakePoller: false };
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
@@ -348,27 +353,37 @@ export function recordInteraction(
         );
       }
 
+      let shouldWakePoller = false;
       if (type === 'open' || type === 'read') {
-        refreshRankingAfterProfileMutation(articleId);
+        const refresh = refreshRankingAfterProfileMutation(articleId, {
+          wakePoller: false,
+        });
+        shouldWakePoller = (refresh?.enabledArticleIds?.length ?? 0) > 0;
       } else if (reversedFeatures.length > 0) {
-        refreshRankingAfterReversal({
+        const refresh = refreshRankingAfterReversal({
           articleIds: [articleId],
           changedFeatureKeys: reversedFeatures,
           visibleArticleIds: options.visibleArticleIds,
           includeFeedSiblings:
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
+          wakePoller: false,
         });
+        shouldWakePoller = (refresh?.enabledArticleIds?.length ?? 0) > 0;
       } else if (type === 'unhide') {
-        refreshRankingAfterProfileMutation(articleId);
+        const refresh = refreshRankingAfterProfileMutation(articleId, {
+          wakePoller: false,
+        });
+        shouldWakePoller = (refresh?.enabledArticleIds?.length ?? 0) > 0;
       } else {
         updateHeuristicScore(articleId);
       }
-      return { skipped: false as const };
+      return { skipped: false as const, shouldWakePoller };
     })
     .immediate();
 
   if (outcome.skipped) return;
+  let shouldWake = outcome.shouldWakePoller;
   if (type === 'hide' || type === 'thumbs_down' || type === 'unsave') {
     settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
   } else if (
@@ -378,8 +393,11 @@ export function recordInteraction(
     type === 'thumbs_up'
   ) {
     if (enqueueAiForEligibleArticles([articleId], { now }) > 0) {
-      wakePoller();
+      shouldWake = true;
     }
+  }
+  if (shouldWake) {
+    wakePoller();
   }
   if (!pendingWebhook) return;
   const article = db

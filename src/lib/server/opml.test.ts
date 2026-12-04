@@ -929,8 +929,8 @@ describe('parseOpml', () => {
     ).run(now - 1_000);
     db.prepare(
       `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
-       VALUES ('opml-prev-ok', 'opml-active-disable', 'success', ?, ?, ?),
-              ('opml-inflight', 'opml-active-disable', 'fetching', ?, NULL, ?),
+       VALUES ('opml-resume-prev-ok', 'opml-active-disable', 'success', ?, ?, ?),
+              ('opml-resume-inflight', 'opml-active-disable', 'fetching', ?, NULL, ?),
               ('opml-flip-inflight', 'opml-flip-active', 'fetching', ?, NULL, ?)`,
     ).run(
       now - 5_000,
@@ -994,7 +994,7 @@ describe('parseOpml', () => {
       db
         .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
         .pluck()
-        .get('opml-inflight'),
+        .get('opml-resume-inflight'),
     ).toBe('canceled');
     expect(
       db

@@ -23,6 +23,13 @@ import {
 import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
+  sqlArticleAiUnsettled,
+  sqlArticleAiWaveHeld,
+  sqlArticleCrawlUnsettled,
+  sqlArticleNeedsEligibleCrawl,
+  sqlHasPermanentTruncationFailure,
+} from '#lib/server/feed/enrichment-sql.ts';
+import {
   getEffectivePollIntervalMins,
   getGlobalPollIntervalMins,
 } from '#lib/server/feed-management.ts';
@@ -2234,167 +2241,6 @@ export function enqueueJevProcess(
   });
 
   return enqueueTx.immediate();
-}
-
-function sqlArticleNeedsEligibleCrawl(
-  articleAlias = 'a',
-  feedAlias = 'f',
-): string {
-  return `(
-    COALESCE(${feedAlias}.fetch_full_text, 0) = 1
-    AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
-    AND (
-      length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
-      OR (
-        length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
-        AND length(strip_html(COALESCE(${articleAlias}.content, ''))) < 400
-      )
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM jobs crawl_done
-      WHERE crawl_done.type = 'article_crawl'
-        AND CASE WHEN json_valid(crawl_done.payload) = 1
-                 THEN json_extract(crawl_done.payload, '$.articleId') END = +${articleAlias}.id
-        AND (
-          crawl_done.status = 'failed'
-          OR (
-            crawl_done.status = 'completed'
-            AND COALESCE(
-              CASE WHEN json_valid(crawl_done.result) = 1
-                   THEN json_extract(crawl_done.result, '$.status') END,
-              ''
-            ) != 'skipped'
-          )
-        )
-    )
-  )`;
-}
-
-function sqlArticleCrawlUnsettled(articleAlias = 'a', feedAlias = 'f'): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM jobs crawl_active
-      WHERE crawl_active.type = 'article_crawl'
-        AND crawl_active.status IN ('queued', 'processing')
-        AND CASE WHEN json_valid(crawl_active.payload) = 1
-                 THEN json_extract(crawl_active.payload, '$.articleId') END = +${articleAlias}.id
-    )
-    OR ${sqlArticleNeedsEligibleCrawl(articleAlias, feedAlias)}
-  )`;
-}
-
-function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
-  return `(
-    (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
-    AND NOT EXISTS (
-      SELECT 1 FROM article_ai_metadata am_done
-      WHERE am_done.article_id = ${articleAlias}.id
-        AND (
-          (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
-          OR am_done.analysis_status IN ('failed', 'skipped')
-        )
-    )
-    AND (
-      length(strip_html(COALESCE(${articleAlias}.summary, ''))) > 0
-      OR length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
-    )
-    AND (
-      EXISTS (
-        SELECT 1 FROM article_ai_metadata am_pending
-        WHERE am_pending.article_id = ${articleAlias}.id
-          AND (
-            am_pending.analysis_status = 'pending'
-            OR (
-              am_pending.analysis_status = 'ready'
-              AND am_pending.processed_at IS NULL
-            )
-          )
-      )
-      OR NOT EXISTS (
-        SELECT 1 FROM jobs ai_done
-        WHERE ai_done.type = 'ai_process'
-          AND CASE WHEN json_valid(ai_done.payload) = 1
-                   THEN json_extract(ai_done.payload, '$.articleId') END = +${articleAlias}.id
-          AND (
-            ai_done.status = 'failed'
-            OR (
-              ai_done.status = 'completed'
-              AND COALESCE(
-                CASE WHEN json_valid(ai_done.result) = 1
-                     THEN json_extract(ai_done.result, '$.skipped') END,
-                0
-              ) != 1
-            )
-          )
-      )
-    )
-  )`;
-}
-
-function sqlArticleAiUnsettled(articleAlias = 'a'): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM jobs ai_active
-      WHERE ai_active.type = 'ai_process'
-        AND ai_active.status IN ('queued', 'processing')
-        AND CASE WHEN json_valid(ai_active.payload) = 1
-                 THEN json_extract(ai_active.payload, '$.articleId') END = +${articleAlias}.id
-    )
-    OR ${sqlArticlePendingAiEnrichment(articleAlias)}
-  )`;
-}
-
-function sqlArticleAiWaveHeld(articleAlias = 'a'): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM jobs ai_active
-      WHERE ai_active.type = 'ai_process'
-        AND ai_active.status IN ('queued', 'processing')
-        AND CASE WHEN json_valid(ai_active.payload) = 1
-                 THEN json_extract(ai_active.payload, '$.articleId') END = +${articleAlias}.id
-    )
-    OR (
-      EXISTS (
-        SELECT 1 FROM jobs ai_wave
-        WHERE ai_wave.type = 'ai_process'
-          AND ai_wave.status IN ('queued', 'processing')
-      )
-      AND ${sqlArticlePendingAiEnrichment(articleAlias)}
-    )
-  )`;
-}
-
-function sqlHasPermanentTruncationFailure(
-  articleAlias = 'a',
-  metaAlias = 'am',
-): string {
-  return `(
-    (
-      ${metaAlias}.analysis_status = 'failed'
-      AND (
-        lower(COALESCE(${metaAlias}.analysis_error, '')) LIKE '%truncat%'
-        OR lower(COALESCE(${metaAlias}.analysis_error, '')) LIKE '%output limit%'
-        OR lower(COALESCE(${metaAlias}.analysis_error, '')) LIKE '%token limit%'
-      )
-    )
-    OR EXISTS (
-      SELECT 1 FROM jobs ai_trunc
-      WHERE ai_trunc.type = 'ai_process'
-        AND ai_trunc.status = 'failed'
-        AND CASE WHEN json_valid(ai_trunc.payload) = 1
-                 THEN json_extract(ai_trunc.payload, '$.articleId') END = +${articleAlias}.id
-        AND (
-          COALESCE(
-            CASE WHEN json_valid(ai_trunc.result) = 1
-                 THEN json_extract(ai_trunc.result, '$.truncation') END,
-            0
-          ) = 1
-          OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%truncat%'
-          OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%output limit%'
-          OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%token limit%'
-        )
-    )
-  )`;
 }
 
 /**
@@ -4902,32 +4748,8 @@ async function runDueJobsInternal(
       }
       if (!job) {
         if (!pending.size) break;
-        let leaseTimer: ReturnType<typeof setTimeout> | undefined;
         const wake = new Promise<void>((resolve) => {
           control.wake = resolve;
-          if (control.pinnedNow === null) {
-            const nowWall = getNow();
-            let minDelayMs: number | null = null;
-            for (const task of activeTasks.values()) {
-              if (task.released) continue;
-              const startedAt = Number(
-                task.job.startedAt ?? task.job.createdAt,
-              );
-              const dueIn = Math.max(
-                1,
-                startedAt + leaseMsForJobType(task.job.type) - nowWall,
-              );
-              minDelayMs =
-                minDelayMs === null ? dueIn : Math.min(minDelayMs, dueIn);
-            }
-            if (minDelayMs !== null) {
-              leaseTimer = setTimeout(() => {
-                advanceControlClock(control);
-                resolve();
-              }, minDelayMs);
-              leaseTimer.unref?.();
-            }
-          }
         });
         if (control.onParkCallbacks.size > 0) {
           const callbacks = [...control.onParkCallbacks];
@@ -4943,7 +4765,6 @@ async function runDueJobsInternal(
         try {
           await Promise.race([wake, ...pending]);
         } finally {
-          if (leaseTimer !== undefined) clearTimeout(leaseTimer);
           control.wake = undefined;
         }
         continue;

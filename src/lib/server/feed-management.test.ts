@@ -154,6 +154,41 @@ describe('feed management', () => {
     expect(getEffectivePollIntervalMins(5, 11, 15)).toBe(10);
     expect(getEffectivePollIntervalMins(5, 51, 15)).toBe(20);
     expect(getEffectivePollIntervalMins(null, 0, 15, 2)).toBe(60);
+    expect(getEffectivePollIntervalMins(null, 0, 15, 0, 'error')).toBe(30);
+  });
+
+  it('refuses dispatchFeedRefresh on paused feeds without queueing feed_fetch jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { dispatchFeedRefresh } = await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-dispatch',
+      'https://example.com/paused-dispatch',
+      'Paused',
+      now,
+      now,
+    );
+
+    const res = dispatchFeedRefresh('feed-paused-dispatch', { force: true });
+    expect(res).toMatchObject({
+      success: false,
+      queued: false,
+      skipped: true,
+      reason: 'feed_disabled',
+      job: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .pluck()
+        .get('feed-paused-dispatch'),
+    ).toBe(0);
   });
 
   it('reports healthy, stale, and error feed states with next due time', async () => {

@@ -1460,6 +1460,43 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeGreaterThan(1);
   });
 
+  it('preserves multi-day publisher Retry-After values, supports explicit maxDelayMs caps, and ignores past or zero values', async () => {
+    const { readRetryAt, fetchFeed } = await import('./fetcher');
+    const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const twentyFourHoursMs = 24 * 60 * 60 * 1000;
+
+    expect(readRetryAt(String(30 * 86_400), now)).toBe(now + 30 * 86_400_000);
+    expect(readRetryAt(String(30 * 86_400), now, twentyFourHoursMs)).toBe(
+      now + twentyFourHoursMs,
+    );
+    const thirtyDaysDate = new Date(
+      now + 30 * 24 * 60 * 60 * 1000,
+    ).toUTCString();
+    expect(readRetryAt(thirtyDaysDate, now)).toBe(now + 30 * 86_400_000);
+    expect(readRetryAt(thirtyDaysDate, now, twentyFourHoursMs)).toBe(
+      now + twentyFourHoursMs,
+    );
+    const pastDate = new Date(now - 60_000).toUTCString();
+    expect(readRetryAt(pastDate, now)).toBeUndefined();
+    expect(readRetryAt('0', now)).toBeUndefined();
+
+    const before = Date.now();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'retry-after': String(30 * 86_400) },
+        }),
+      ),
+    );
+    const res = await fetchFeed('https://example.com/rate-limited.xml');
+    const after = Date.now();
+    expect(res.httpStatus).toBe(429);
+    expect(res.retryAt).toBeGreaterThanOrEqual(before + 30 * 86_400_000);
+    expect(res.retryAt).toBeLessThanOrEqual(after + 30 * 86_400_000);
+  });
+
   it('advertises application/json in Accept headers and follows content-negotiated alternate links while ignoring empty hrefs', async () => {
     const fetchMock = vi.fn(
       async (input: string | URL, init?: RequestInit): Promise<Response> => {
