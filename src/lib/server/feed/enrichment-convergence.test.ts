@@ -1061,7 +1061,34 @@ describe(
           );
         }
 
-        // 1 stale-scored read unsaved story (rank 31) -> refreshes SystemOne WITHOUT AI
+        // 1 permanently truncated unread item whose metadata was settled 'skipped' on prior pause -> must NOT re-queue AI on resume
+        insArticle.run(
+          'guard-truncated-skipped',
+          'g-truncated',
+          'https://resume-guard.example/truncated',
+          'Guard Permanently Truncated Story',
+          fullArchiveContent,
+          fullArchiveContent,
+          '["databases"]',
+          0,
+          0,
+          null,
+          null,
+          null,
+          now - 30_500,
+          t0,
+          t0,
+        );
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+           VALUES ('meta-trunc-guard', 'guard-truncated-skipped', 'skipped', '', ?, ?)`,
+        ).run(t0, t0);
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+           VALUES ('job-trunc-guard', 'ai_process', 'failed', '{"articleId":"guard-truncated-skipped","feedId":"feed-resume-guard"}', '{"permanent":true,"truncation":true}', 'AI output truncated at token limit', 1, 3, ?, ?)`,
+        ).run(t0, t0);
+
+        // 1 stale-scored read unsaved story (rank 32) -> refreshes SystemOne WITHOUT AI
         insArticle.run(
           'guard-stale-read',
           'g-stale-read',
@@ -1103,9 +1130,9 @@ describe(
           );
         }
 
-        // 2 older saved bookmarks past the 100-item window (ranks 102 & 103):
+        // 2 older saved bookmarks past the 100-item window (ranks 103 & 104):
         // - guard-saved-read: read=1, saved=1 (exempt from read=1 archive skip!)
-        // - guard-saved-disliked-cat: read=1, saved=1 + disliked category (exempt from auto-hide AND read=1 skip!)
+        // - guard-saved-disliked-cat: read=1, saved=1 + disliked category + 'skipped' AI metadata from prior pause (must reset to 'pending' so SystemOne waits for AI wave!)
         insArticle.run(
           'guard-saved-read',
           'g-saved-102',
@@ -1141,9 +1168,15 @@ describe(
           t0,
         );
         db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+           VALUES ('meta-saved-skipped', 'guard-saved-disliked-cat', 'skipped', '', ?, ?)`,
+        ).run(t0, t0);
+        db.prepare(
           `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, completed_at, created_at)
-           VALUES ('crawl-done-stale-read', 'article_crawl', 'completed', '{"articleId":"guard-stale-read","feedId":"feed-resume-guard"}', '{"status":"updated"}', 1, 2, ?, ?, ?, ?)`,
-        ).run(t0, t0, t0, t0);
+           VALUES
+             ('crawl-done-stale-read', 'article_crawl', 'completed', '{"articleId":"guard-stale-read","feedId":"feed-resume-guard"}', '{"status":"updated"}', 1, 2, ?, ?, ?, ?),
+             ('crawl-done-trunc', 'article_crawl', 'completed', '{"articleId":"guard-truncated-skipped","feedId":"feed-resume-guard"}', '{"status":"updated"}', 1, 2, ?, ?, ?, ?)`,
+        ).run(t0, t0, t0, t0, t0, t0, t0, t0);
       })();
 
       // Resume feed via PATCH /api/feeds/[id]
@@ -1170,6 +1203,22 @@ describe(
           .get('guard-saved-disliked-cat'),
       ).toEqual({ hidden: 0 });
 
+      // Overflow saved bookmark's pause-settled 'skipped' metadata reset to 'pending' while permanently truncated row stayed 'skipped'
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('guard-saved-disliked-cat'),
+      ).toEqual({ analysis_status: 'pending' });
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('guard-truncated-skipped'),
+      ).toEqual({ analysis_status: 'skipped' });
+
       // Immediate AI wave on resume is bounded to 25
       const initialQueuedAi = (
         db
@@ -1187,7 +1236,7 @@ describe(
       );
       const bumpedRev = getRankingFeedbackRevision(db) + 1;
       markArticleForRankingRefresh('guard-saved-read', bumpedRev, now + 100);
-      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(1); // Only guard-stale-read is ready right now!
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(2); // Only guard-stale-read and settled guard-truncated-skipped are ready right now!
       const savedAfterFlush = db
         .prepare(
           `SELECT a.heuristic_score, q.heuristic_revision
@@ -1242,7 +1291,12 @@ describe(
 
       // Zero unenriched unread or saved articles leaked to SystemOne during the AI cooldown!
       for (const call of systemOneCalls) {
-        if (call.title === 'Guard Stale Read Archive') continue;
+        if (
+          call.title === 'Guard Stale Read Archive' ||
+          call.title === 'Guard Permanently Truncated Story'
+        ) {
+          continue;
+        }
         expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
         expect(call.summary).toContain('[from-full-text]');
         expect(call.topics).toContain('distributed_systems');
@@ -1270,22 +1324,26 @@ describe(
       }
       expect(maxObservedActiveAi).toBeLessThanOrEqual(25);
 
-      // Read-unsaved archive items never triggered LLM enrichment
+      // Read-unsaved archive items and permanently truncated stories never triggered LLM enrichment
       for (const title of llmCallsByTitle.keys()) {
         expect(title).not.toContain('Archive');
         expect(title).not.toBe('Crypto NFT Token Mania Returns');
+        expect(title).not.toBe('Guard Permanently Truncated Story');
       }
       expect(llmCallsByTitle.size).toBe(32); // 30 unread + 2 read+saved bookmarks past rank 100
 
-      // SystemOne scored exactly 33 items once each: 30 unread + 2 saved bookmarks (all full-text + AI enriched) + 1 stale read archive
-      expect(systemOneCalls).toHaveLength(33);
+      // SystemOne scored all 34 eligible items once each: 30 unread + 2 saved bookmarks (all full-text + AI enriched) + 1 stale read archive + 1 settled truncated story
+      expect(systemOneCalls).toHaveLength(34);
       const callCountsByTitle = new Map<string, number>();
       for (const call of systemOneCalls) {
         callCountsByTitle.set(
           call.title,
           (callCountsByTitle.get(call.title) ?? 0) + 1,
         );
-        if (call.title === 'Guard Stale Read Archive') {
+        if (
+          call.title === 'Guard Stale Read Archive' ||
+          call.title === 'Guard Permanently Truncated Story'
+        ) {
           expect(call.topics).toEqual([]);
         } else {
           expect(call.contentExcerpt).toContain('EXTRACTED_FULL_BODY');
@@ -1299,6 +1357,9 @@ describe(
         callCountsByTitle.get('Crypto NFT Token Mania Saved Bookmark 103'),
       ).toBe(1);
       expect(callCountsByTitle.get('Guard Stale Read Archive')).toBe(1);
+      expect(callCountsByTitle.get('Guard Permanently Truncated Story')).toBe(
+        1,
+      );
     });
   },
 );
