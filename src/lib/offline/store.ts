@@ -1,4 +1,3 @@
-import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   clearOfflineStores,
   getAllRecords,
@@ -3882,18 +3881,17 @@ export async function refreshOfflineArticleBodies(
   const reconciledReadArticles: OfflineArticle[] = [];
   if (reconcileIds.length > 0) {
     try {
-      const postRes = await fetchWithCsrf(
-        '/api/offline/articles',
-        {
-          method: 'POST',
-          credentials: 'include',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ids: reconcileIds }),
-          timeoutMs: 15_000,
+      const postRes = await fetchImpl('/api/offline/articles', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
         },
-        fetchImpl,
-      );
+        body: JSON.stringify({ ids: reconcileIds }),
+        signal: AbortSignal.timeout(15_000),
+      });
       if (postRes.ok) {
         const postPayload: unknown = await postRes.json();
         if (

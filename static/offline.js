@@ -1495,14 +1495,28 @@
   }
 
   /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function stripControlAndSpace(value) {
+    let out = '';
+    for (let i = 0; i < value.length; i += 1) {
+      if (value.charCodeAt(i) > 32) {
+        out += value[i];
+      }
+    }
+    return out;
+  }
+
+  /**
    * @param {string | null | undefined} raw
    * @returns {boolean}
    */
   function isPlaceholderImageSrc(raw) {
     if (!raw) return true;
-    const cleaned = decodeOfflineEntities(raw)
-      .replace(/[\u0000-\u0020]+/g, '')
-      .toLowerCase();
+    const cleaned = stripControlAndSpace(
+      decodeOfflineEntities(raw),
+    ).toLowerCase();
     return !cleaned || /^(?:data:|blob:|about:)/.test(cleaned);
   }
 
@@ -1542,10 +1556,7 @@
     if (!raw) return null;
     const trimmed = String(raw).trim();
     if (!trimmed) return null;
-    const cleaned = decodeOfflineEntities(trimmed).replace(
-      /[\u0000-\u0020]+/g,
-      '',
-    );
+    const cleaned = stripControlAndSpace(decodeOfflineEntities(trimmed));
     if (/^(?:mailto|tel):/i.test(cleaned)) {
       return trimmed;
     }

@@ -31,6 +31,13 @@ export function installOfflineSync(
     }
     return fetchWithCsrf(input, { ...init, timeoutMs: null }, baseFetch);
   };
+  const snapshotFetch: typeof fetch = (input, init) => {
+    const method = init?.method?.toUpperCase() ?? 'GET';
+    if (method === 'GET' || method === 'HEAD') {
+      return baseFetch(input, init);
+    }
+    return fetchWithCsrf(input, { ...init, timeoutMs: 15_000 }, baseFetch);
+  };
   let replaying = false;
   let queuedReplay:
     | {
@@ -48,7 +55,7 @@ export function installOfflineSync(
     }
     return refreshCachedSnapshot(normalizedScope, {
       force,
-      fetchImpl: options.fetchImpl,
+      fetchImpl: snapshotFetch,
     });
   };
 
