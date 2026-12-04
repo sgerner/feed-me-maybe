@@ -51,6 +51,7 @@ vi.mock('./db', () => memory);
 
 import { matchesOfflineVisibility } from './state';
 import {
+  applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
   cacheLayoutFeedSummary,
@@ -3662,6 +3663,109 @@ describe('offline article cache', () => {
       'bob-story',
     ]);
   });
+  it('persists hide_reason on cached articles and clears hide_on_open when marked unread offline', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'open-hidden-cached',
+        url: 'https://example.com/open-hidden',
+        title: 'Open Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'hide_on_open',
+      },
+      {
+        id: 'model-hidden-cached',
+        url: 'https://example.com/model-hidden',
+        title: 'Model Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'open-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle(
+      'reader',
+      'model-hidden-cached',
+      'unread',
+    );
+
+    const cached = await getCachedArticles('reader');
+    const openItem = cached.find((item) => item.id === 'open-hidden-cached');
+    const modelItem = cached.find((item) => item.id === 'model-hidden-cached');
+
+    expect(openItem).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(modelItem).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+  });
+
+  it('normalizes and updates persisted boosted state across cacheArticles and mutations', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'boost-cached-1',
+        feed_id: 'feed-1',
+        url: 'https://example.com/boost-cached-1',
+        title: 'Boostable offline story',
+        hidden: true,
+        hide_reason: 'preference_model',
+        thumbs_up: false,
+        boosted: 0 as unknown as boolean,
+        thumbs_down: false,
+        rejected: 0 as unknown as boolean,
+      },
+    ]);
+
+    const initial = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'boost-cached-1',
+    );
+    expect(initial).toMatchObject({
+      hidden: true,
+      hide_reason: 'preference_model',
+      thumbs_up: false,
+      boosted: false,
+      rejected: false,
+    });
+
+    await applyMutationToCachedArticle('reader', 'boost-cached-1', 'boost');
+    const afterBoost = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'boost-cached-1',
+    );
+    expect(afterBoost).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: true,
+      boosted: true,
+      rejected: false,
+    });
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'boost-cached-1',
+      'unthumbs_up',
+    );
+    const afterUnlike = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'boost-cached-1',
+    );
+    expect(afterUnlike).toMatchObject({
+      hidden: false,
+      thumbs_up: false,
+      boosted: false,
+    });
+  });
+
   it('reconciles read cached stubs and >30KB crawled bodies via POST /api/offline/articles during snapshot refresh without mislabeling missing bodies', async () => {
     // Seed a cached article that was marked read (omitted from GET /api/offline/articles) with only a summary stub
     await cacheArticles('reader', [
