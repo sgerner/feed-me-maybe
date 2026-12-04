@@ -158,6 +158,7 @@ function getFeedbackTargets(
       `SELECT a.id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
          AND a.jev_score IS NULL
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
@@ -170,6 +171,34 @@ function getFeedbackTargets(
              AND CASE WHEN json_valid(crawl.payload) = 1
                       THEN json_extract(crawl.payload, '$.articleId') END = +a.id
          )
+         AND NOT (
+           COALESCE(f.fetch_full_text, 0) = 1
+           AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
+           AND (
+             length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+             OR (
+               length(strip_html(COALESCE(a.summary, ''))) = 0
+               AND length(strip_html(COALESCE(a.content, ''))) < 400
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs crawl_done
+             WHERE crawl_done.type = 'article_crawl'
+               AND CASE WHEN json_valid(crawl_done.payload) = 1
+                        THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
+               AND (
+                 crawl_done.status = 'failed'
+                 OR (
+                   crawl_done.status = 'completed'
+                   AND COALESCE(
+                     CASE WHEN json_valid(crawl_done.result) = 1
+                          THEN json_extract(crawl_done.result, '$.status') END,
+                     ''
+                   ) != 'skipped'
+                 )
+               )
+           )
+         )
          AND (? = 0 OR (
            NOT EXISTS (
              SELECT 1 FROM jobs ai
@@ -178,31 +207,59 @@ function getFeedbackTargets(
                AND CASE WHEN json_valid(ai.payload) = 1
                         THEN json_extract(ai.payload, '$.articleId') END = +a.id
            )
+           AND NOT EXISTS (
+             SELECT 1 FROM article_ai_metadata am_pending
+             WHERE am_pending.article_id = a.id
+               AND (
+                 am_pending.analysis_status = 'pending'
+                 OR (
+                   am_pending.analysis_status = 'ready'
+                   AND am_pending.processed_at IS NULL
+                 )
+               )
+               AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+               AND (
+                 length(strip_html(COALESCE(a.summary, ''))) > 0
+                 OR length(strip_html(COALESCE(a.content, ''))) > 0
+               )
+           )
            AND (
              NOT EXISTS (
                SELECT 1 FROM jobs ai_wave
                WHERE ai_wave.type = 'ai_process'
                  AND ai_wave.status IN ('queued', 'processing')
              )
-             OR NOT EXISTS (
-               SELECT 1 FROM articles a_ai
-               LEFT JOIN article_ai_metadata am ON am.article_id = a_ai.id
-               WHERE a_ai.id = a.id
-                 AND (COALESCE(a_ai.read, 0) = 0 OR COALESCE(a_ai.saved, 0) = 1)
-                 AND (COALESCE(TRIM(a_ai.summary), '') != '' OR COALESCE(TRIM(a_ai.content), '') != '')
-                 AND (
-                   am.analysis_status = 'pending'
-                   OR (
-                     am.article_id IS NULL
-                     AND NOT EXISTS (
-                       SELECT 1 FROM jobs ai_prior
-                       WHERE ai_prior.type = 'ai_process'
-                         AND ai_prior.status IN ('completed', 'failed')
-                         AND CASE WHEN json_valid(ai_prior.payload) = 1
-                                  THEN json_extract(ai_prior.payload, '$.articleId') END = +a_ai.id
+             OR NOT (
+               (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+               AND (
+                 length(strip_html(COALESCE(a.summary, ''))) > 0
+                 OR length(strip_html(COALESCE(a.content, ''))) > 0
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM article_ai_metadata am_done
+                 WHERE am_done.article_id = a.id
+                   AND (
+                     (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                     OR am_done.analysis_status IN ('failed', 'skipped')
+                   )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM jobs ai_done
+                 WHERE ai_done.type = 'ai_process'
+                   AND CASE WHEN json_valid(ai_done.payload) = 1
+                            THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                   AND (
+                     ai_done.status = 'failed'
+                     OR (
+                       ai_done.status = 'completed'
+                       AND COALESCE(
+                         CASE WHEN json_valid(ai_done.result) = 1
+                              THEN json_extract(ai_done.result, '$.skipped') END,
+                         0
+                       ) != 1
                      )
                    )
-                 )
+               )
              )
            )
          ))
@@ -218,6 +275,7 @@ function getFeedbackTargets(
       `SELECT a.id, a.feed_id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
          AND a.jev_score IS NOT NULL
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
@@ -285,7 +343,7 @@ export function markArticleForRankingRefresh(
       `SELECT a.ranking_refreshed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ? AND f.enabled = 1`,
+       WHERE a.id = ? AND f.enabled = 1 AND a.cleared_at IS NULL`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
   if (!article) return;
@@ -398,8 +456,11 @@ export function refreshRankingAfterProfileMutations(
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
-export function refreshRankingAfterProfileMutation(articleId: string): void {
-  refreshRankingAfterProfileMutations([articleId]);
+export function refreshRankingAfterProfileMutation(
+  articleId: string,
+  options: { wakePoller?: boolean } = {},
+): void {
+  refreshRankingAfterProfileMutations([articleId], options);
 }
 
 function refreshCohortTargets(input: {
@@ -653,6 +714,27 @@ export async function flushRankingRefreshQueue(
   ).run();
   const maxQueued = Math.max(1, Math.floor(limit));
   const scanLimit = Math.max(32, maxQueued * 4);
+  const ungatedActiveJevCount = rankingProviderConfigured
+    ? (db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs j
+           WHERE j.type = 'jev_process'
+             AND j.status IN ('queued', 'processing')
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END =
+                     CASE WHEN json_valid(j.payload) = 1
+                          THEN json_extract(j.payload, '$.articleId') END
+             )`,
+        )
+        .pluck()
+        .get() as number)
+    : 0;
+  const jevQueueAtCapacity =
+    rankingProviderConfigured && ungatedActiveJevCount >= 8;
   const rows = db
     .prepare(
       `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
@@ -662,12 +744,29 @@ export async function flushRankingRefreshQueue(
                 CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY a.feed_id
-                  ORDER BY q.created_at ASC, q.article_id ASC
+                  ORDER BY q.not_before ASC, q.created_at ASC, q.article_id ASC
                 ) AS feed_rank
          FROM ranking_refresh_queue q
          JOIN articles a ON a.id = q.article_id
          JOIN feeds f ON f.id = a.feed_id
          WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
+           AND (
+             ? = 0
+             OR f.enabled = 0
+             OR a.cleared_at IS NOT NULL
+             OR COALESCE(a.hidden, 0) != 0
+             OR COALESCE(a.rejected, 0) != 0
+             OR COALESCE(a.thumbs_down, 0) != 0
+             OR q.heuristic_revision IS NULL
+             OR q.heuristic_revision != q.requested_revision
+             OR EXISTS (
+               SELECT 1 FROM jobs j_up
+               WHERE j_up.type = 'jev_process'
+                 AND j_up.status = 'queued'
+                 AND CASE WHEN json_valid(j_up.payload) = 1
+                          THEN json_extract(j_up.payload, '$.articleId') END = +q.article_id
+             )
+           )
            AND (
              f.enabled = 0
              OR (
@@ -678,6 +777,37 @@ export async function flushRankingRefreshQueue(
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
                )
+               AND (
+                 ? = 0
+                 OR NOT (
+                   COALESCE(f.fetch_full_text, 0) = 1
+                   AND TRIM(COALESCE(NULLIF(TRIM(a.external_url), ''), a.url, '')) != ''
+                   AND (
+                     length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                     OR (
+                       length(strip_html(COALESCE(a.summary, ''))) = 0
+                       AND length(strip_html(COALESCE(a.content, ''))) < 400
+                     )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM jobs crawl_done
+                     WHERE crawl_done.type = 'article_crawl'
+                       AND CASE WHEN json_valid(crawl_done.payload) = 1
+                                THEN json_extract(crawl_done.payload, '$.articleId') END = +a.id
+                       AND (
+                         crawl_done.status = 'failed'
+                         OR (
+                           crawl_done.status = 'completed'
+                           AND COALESCE(
+                             CASE WHEN json_valid(crawl_done.result) = 1
+                                  THEN json_extract(crawl_done.result, '$.status') END,
+                             ''
+                           ) != 'skipped'
+                         )
+                       )
+                   )
+                 )
+               )
                AND (? = 0 OR (
                  NOT EXISTS (
                    SELECT 1 FROM jobs ai
@@ -686,39 +816,58 @@ export async function flushRankingRefreshQueue(
                      AND CASE WHEN json_valid(ai.payload) = 1
                               THEN json_extract(ai.payload, '$.articleId') END = +q.article_id
                  )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM article_ai_metadata am_pending
+                   WHERE am_pending.article_id = a.id
+                     AND (
+                       am_pending.analysis_status = 'pending'
+                       OR (
+                         am_pending.analysis_status = 'ready'
+                         AND am_pending.processed_at IS NULL
+                       )
+                     )
+                     AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                     AND (
+                       length(strip_html(COALESCE(a.summary, ''))) > 0
+                       OR length(strip_html(COALESCE(a.content, ''))) > 0
+                     )
+                 )
                  AND (
                    NOT EXISTS (
                      SELECT 1 FROM jobs ai_wave
                      WHERE ai_wave.type = 'ai_process'
                        AND ai_wave.status IN ('queued', 'processing')
                    )
-                   OR NOT EXISTS (
-                     SELECT 1 FROM article_ai_metadata am
-                     WHERE am.article_id = a.id
-                       AND am.analysis_status = 'pending'
-                       AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                       AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
-                   )
-                 )
-                 AND (
-                   NOT EXISTS (
-                     SELECT 1 FROM jobs ai_wave2
-                     WHERE ai_wave2.type = 'ai_process'
-                       AND ai_wave2.status IN ('queued', 'processing')
-                   )
                    OR NOT (
                      (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                     AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
-                     AND NOT EXISTS (
-                       SELECT 1 FROM article_ai_metadata am2
-                       WHERE am2.article_id = a.id
+                     AND (
+                       length(strip_html(COALESCE(a.summary, ''))) > 0
+                       OR length(strip_html(COALESCE(a.content, ''))) > 0
                      )
                      AND NOT EXISTS (
-                       SELECT 1 FROM jobs ai_prior
-                       WHERE ai_prior.type = 'ai_process'
-                         AND ai_prior.status IN ('completed', 'failed')
-                         AND CASE WHEN json_valid(ai_prior.payload) = 1
-                                  THEN json_extract(ai_prior.payload, '$.articleId') END = +a.id
+                       SELECT 1 FROM article_ai_metadata am_done
+                       WHERE am_done.article_id = a.id
+                         AND (
+                           (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
+                           OR am_done.analysis_status IN ('failed', 'skipped')
+                         )
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jobs ai_done
+                       WHERE ai_done.type = 'ai_process'
+                         AND CASE WHEN json_valid(ai_done.payload) = 1
+                                  THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                         AND (
+                           ai_done.status = 'failed'
+                           OR (
+                             ai_done.status = 'completed'
+                             AND COALESCE(
+                               CASE WHEN json_valid(ai_done.result) = 1
+                                    THEN json_extract(ai_done.result, '$.skipped') END,
+                               0
+                             ) != 1
+                           )
+                         )
                      )
                    )
                  )
@@ -735,6 +884,8 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      jevQueueAtCapacity ? 1 : 0,
+      rankingProviderConfigured ? 1 : 0,
       aiConfigured ? 1 : 0,
       scanLimit,
     ) as Array<{
@@ -752,25 +903,52 @@ export async function flushRankingRefreshQueue(
     isArticleReadyForRanking,
   } = await import('#lib/server/feed/job-queue.ts');
 
+  const activeArticleStmt = db.prepare(
+    `SELECT 1 FROM articles a
+     JOIN feeds f ON f.id = a.feed_id
+     WHERE a.id = ?
+       AND f.enabled = 1
+       AND a.cleared_at IS NULL
+       AND COALESCE(a.hidden, 0) = 0
+       AND COALESCE(a.rejected, 0) = 0
+       AND COALESCE(a.thumbs_down, 0) = 0`,
+  );
+  const deleteInactiveQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
+  );
+  const readRequestedRevisionStmt = db.prepare(
+    'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+  const clearJevScoreStmt = db.prepare(
+    `UPDATE articles
+     SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+     WHERE id = ?`,
+  );
+  const updateHeuristicRevisionStmt = db.prepare(
+    'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
+  );
+  const readCurrentQueueStmt = db.prepare(
+    'SELECT requested_revision, heuristic_revision FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+  const deleteCompletedQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
+  );
+  const hasQueuedJevStmt = db.prepare(
+    `SELECT 1 FROM jobs
+     WHERE type = 'jev_process'
+       AND status = 'queued'
+       AND CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.articleId') END = ?
+     LIMIT 1`,
+  );
+
   let queued = 0;
+  let hitJevCapacity = jevQueueAtCapacity;
   for (const row of rows) {
     const revision = Number(row.requested_revision || 0);
-    const activeArticle = db
-      .prepare(
-        `SELECT 1 FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?
-           AND f.enabled = 1
-           AND a.cleared_at IS NULL
-           AND COALESCE(a.hidden, 0) = 0
-           AND COALESCE(a.rejected, 0) = 0
-           AND COALESCE(a.thumbs_down, 0) = 0`,
-      )
-      .get(row.article_id);
+    const activeArticle = activeArticleStmt.get(row.article_id);
     if (!activeArticle) {
-      db.prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
-      ).run(row.article_id, revision);
+      deleteInactiveQueueStmt.run(row.article_id, revision);
       continue;
     }
 
@@ -779,32 +957,19 @@ export async function flushRankingRefreshQueue(
       Number(row.heuristic_revision) !== revision
     ) {
       const transaction = db.transaction(() => {
-        const current = db
-          .prepare(
-            'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get(row.article_id) as { requested_revision: number } | undefined;
+        const current = readRequestedRevisionStmt.get(row.article_id) as
+          { requested_revision: number } | undefined;
         if (!current || Number(current.requested_revision) !== revision)
           return false;
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(row.article_id);
+        clearJevScoreStmt.run(row.article_id);
         updateHeuristicScore(row.article_id);
-        db.prepare(
-          'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
-        ).run(revision, row.article_id, revision);
+        updateHeuristicRevisionStmt.run(revision, row.article_id, revision);
         return true;
       });
       transaction.immediate();
     }
 
-    const current = db
-      .prepare(
-        'SELECT requested_revision, heuristic_revision FROM ranking_refresh_queue WHERE article_id = ?',
-      )
-      .get(row.article_id) as
+    const current = readCurrentQueueStmt.get(row.article_id) as
       | { requested_revision: number; heuristic_revision: number | null }
       | undefined;
     if (
@@ -816,9 +981,11 @@ export async function flushRankingRefreshQueue(
       continue;
     }
     if (!rankingProviderConfigured) {
-      db.prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
-      ).run(row.article_id, revision, revision);
+      deleteCompletedQueueStmt.run(row.article_id, revision, revision);
+      continue;
+    }
+
+    if (hitJevCapacity && !hasQueuedJevStmt.get(row.article_id)) {
       continue;
     }
 
@@ -835,13 +1002,16 @@ export async function flushRankingRefreshQueue(
       now,
       feedback: true,
     });
-    if (!job) continue;
+    if (!job) {
+      hitJevCapacity = true;
+      continue;
+    }
 
-    const deleted = db
-      .prepare(
-        'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
-      )
-      .run(row.article_id, revision, revision);
+    const deleted = deleteCompletedQueueStmt.run(
+      row.article_id,
+      revision,
+      revision,
+    );
     if (deleted.changes === 1) {
       queued += 1;
       if (queued >= maxQueued) break;

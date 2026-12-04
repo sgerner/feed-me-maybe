@@ -53,6 +53,7 @@ export const load: PageServerLoad = async ({ locals }) => {
           : null);
       return {
         ...feed,
+        last_error: health?.lastError ?? feed.last_error,
         last_success_at: lastSuccessAt,
         health_status: health?.status ?? 'never',
         health_stale: health?.stale ?? false,

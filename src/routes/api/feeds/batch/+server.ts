@@ -5,6 +5,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
+  FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -107,6 +108,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           )
           .run(now, ...feedIds);
         const resumedFeedIds = disabledRows.map((row) => row.id);
+        if (resumedFeedIds.length > 0) {
+          db.prepare(
+            `UPDATE jobs
+             SET status = 'completed',
+                 result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.skipped', json('true'), '$.reason', 'superseded')
+                   ELSE '{"skipped":true,"reason":"superseded"}'
+                 END,
+                 error_message = '',
+                 completed_at = ?,
+                 started_at = NULL,
+                 scheduled_at = NULL
+             WHERE type = ?
+               AND status = 'queued'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') IN (SELECT value FROM json_each(?))`,
+          ).run(now, FEED_FETCH_JOB_TYPE, JSON.stringify(resumedFeedIds));
+        }
         reconcileResumedFeeds(resumedFeedIds, { now, db });
         shouldWakePoller = resumedFeedIds.length > 0;
         return result.changes;
@@ -118,8 +137,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
           )
           .all(...feedIds) as Array<{ id: string }>;
-        queuedCount = activeRows.length;
         if (activeRows.length === 0) {
+          queuedCount = 0;
           return 0;
         }
         const result = db
@@ -134,9 +153,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
+        let queued = 0;
         for (const row of activeRows) {
-          enqueueFeedFetch(row.id, { force: true, resetAttempts: true, now });
+          const job = enqueueFeedFetch(row.id, {
+            force: true,
+            resetAttempts: true,
+            now,
+          });
+          if (job.status === 'queued') queued += 1;
         }
+        queuedCount = queued;
         shouldWakePoller = activeRows.length > 0;
         return result.changes;
       }
