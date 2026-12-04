@@ -23,6 +23,7 @@ export type QuickJumpSavedSearchInput = {
   query: string;
   sort: 'relevance' | 'recent';
   unreadCount?: number | null;
+  totalCount?: number | null;
 };
 
 export type QuickJumpItem = {
@@ -69,6 +70,13 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     href: '/saved',
     subtitle: 'View · Bookmarked stories',
     keywords: ['bookmarks', 'starred', 'read later'],
+  },
+  {
+    id: 'view:history',
+    label: 'History',
+    href: '/history',
+    subtitle: 'View · Recently read stories',
+    keywords: ['history', 'read', 'recent'],
   },
   {
     id: 'view:digest',

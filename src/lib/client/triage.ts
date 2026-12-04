@@ -8,6 +8,7 @@ import { addToast } from '#lib/stores/toast.svelte.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
@@ -36,8 +37,420 @@ export type ArticleStatePayload = {
   saved: boolean;
   hidden: boolean;
   thumbsUp: boolean;
+  boosted?: boolean;
   thumbsDown: boolean;
 };
+
+export type ReaderHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
+export type ReaderReactionState = {
+  liked: boolean;
+  disliked: boolean;
+  saved: boolean;
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  hideReason: ReaderHideReason | null;
+  read: boolean;
+};
+
+export function deriveInitialReaderHideReason(article: {
+  hidden?: boolean | number | null;
+  explicitly_hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hide_reason?: ReaderHideReason | null;
+}): ReaderHideReason | null {
+  if (article.thumbs_down || article.rejected) return 'rejected';
+  if (article.explicitly_hidden) return 'manual_hide';
+  if (!article.hidden) return null;
+  if (article.hide_reason) return article.hide_reason;
+  if (article.hide_on_open) return 'hide_on_open';
+  return 'manual_hide';
+}
+
+export function isOpenHiddenReaderState(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    state.hidden &&
+    !state.explicitlyHidden &&
+    !state.disliked &&
+    state.hideReason === 'hide_on_open'
+  );
+}
+
+export function canRestoreReaderArticle(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    (state.hidden && !isOpenHiddenReaderState(state)) ||
+    state.explicitlyHidden ||
+    state.disliked
+  );
+}
+
+export function resolveReaderInteraction(
+  prev: ReaderReactionState,
+  requested: 'thumbs_up' | 'thumbs_down' | 'save' | 'hide',
+): {
+  action: TriageAction;
+  optimistic: ReaderReactionState;
+  queueDismissal: 'dismiss' | 'restore' | 'unchanged';
+} {
+  const openHidden = isOpenHiddenReaderState(prev);
+  const restoring = requested === 'hide' && canRestoreReaderArticle(prev);
+  const restoringRejection = restoring && prev.disliked;
+  const shouldHide =
+    (!restoring && requested === 'hide') || requested === 'thumbs_down';
+  const shouldBoost =
+    requested === 'thumbs_up' &&
+    !prev.liked &&
+    !openHidden &&
+    (prev.hidden || prev.disliked);
+
+  const next: ReaderReactionState = { ...prev };
+  if (requested === 'thumbs_up') {
+    next.liked = !prev.liked;
+    if (next.liked) {
+      next.disliked = false;
+      if (shouldBoost) {
+        next.hidden = false;
+        next.explicitlyHidden = false;
+        next.hideReason = null;
+      }
+    }
+  } else if (requested === 'thumbs_down') {
+    next.disliked = true;
+    next.liked = false;
+    next.hidden = true;
+    next.hideReason = 'rejected';
+  } else if (requested === 'save') {
+    next.saved = !prev.saved;
+  } else if (restoring) {
+    next.hidden = false;
+    next.explicitlyHidden = false;
+    next.hideReason = null;
+    if (restoringRejection) next.disliked = false;
+  } else if (shouldHide) {
+    next.hidden = true;
+    if (requested === 'hide') {
+      next.explicitlyHidden = true;
+      next.hideReason = 'manual_hide';
+    }
+  }
+
+  const action: TriageAction =
+    requested === 'save' && prev.saved
+      ? 'unsave'
+      : requested === 'thumbs_up' && prev.liked
+        ? 'unthumbs_up'
+        : shouldBoost
+          ? 'boost'
+          : requested === 'hide' && restoring
+            ? restoringRejection
+              ? 'restore'
+              : 'unhide'
+            : requested;
+
+  const queueDismissal: 'dismiss' | 'restore' | 'unchanged' = shouldHide
+    ? 'dismiss'
+    : restoring || shouldBoost
+      ? 'restore'
+      : 'unchanged';
+
+  return { action, optimistic: next, queueDismissal };
+}
+
+export function resolveReaderToggleRead(prev: ReaderReactionState): {
+  action: 'read' | 'unread';
+  optimistic: ReaderReactionState;
+} {
+  const action = prev.read ? 'unread' : 'read';
+  const clearOpenHide = action === 'unread' && isOpenHiddenReaderState(prev);
+  return {
+    action,
+    optimistic: {
+      ...prev,
+      read: !prev.read,
+      ...(clearOpenHide ? { hidden: false, hideReason: null } : {}),
+    },
+  };
+}
+
+export type TriageArticleFlags = {
+  read?: boolean | number | null;
+  read_at?: number | null;
+  saved?: boolean | number | null;
+  hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
+  hide_reason?: ReaderHideReason | null;
+  thumbs_up?: boolean | number | null;
+  boosted?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+};
+
+export function isPureOpenHiddenCard(
+  article: Pick<
+    TriageArticleFlags,
+    'hidden' | 'thumbs_down' | 'rejected' | 'hide_on_open' | 'hide_reason'
+  >,
+): boolean {
+  return Boolean(
+    article.hidden &&
+    !article.thumbs_down &&
+    !article.rejected &&
+    (article.hide_on_open || article.hide_reason === 'hide_on_open'),
+  );
+}
+
+export type CardTriageContext = {
+  savedOnly?: boolean;
+  feedbackMode?: 'standard' | 'boost';
+  allowOpenHiddenHide?: boolean;
+};
+
+export type CardTriageActions = {
+  canHide: boolean;
+  canRestore: boolean;
+  canDislike: boolean;
+  canBoost: boolean;
+  canLike: boolean;
+  canSave: boolean;
+};
+
+export type SearchStateFilters = {
+  unread?: boolean;
+  read?: boolean;
+  saved?: boolean;
+  hidden?: boolean;
+  rejected?: boolean;
+};
+
+export function getCardTriageActions(
+  article: Pick<
+    TriageArticleFlags,
+    'hidden' | 'thumbs_down' | 'rejected' | 'hide_on_open' | 'hide_reason'
+  >,
+  context: CardTriageContext = {},
+): CardTriageActions {
+  const isBoostReview = context.feedbackMode === 'boost';
+  if (isBoostReview) {
+    return {
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: true,
+      canLike: false,
+      canSave: true,
+    };
+  }
+
+  const isBookmarkOnly = Boolean(context.savedOnly);
+  if (isBookmarkOnly) {
+    return {
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    };
+  }
+
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  const pureOpenHidden =
+    context.allowOpenHiddenHide !== false && isPureOpenHiddenCard(article);
+  const isHiddenOrRejected =
+    (Boolean(article.hidden) && !pureOpenHidden) || isRejected;
+  return {
+    canHide: !isHiddenOrRejected,
+    canRestore: isHiddenOrRejected,
+    canDislike: !isRejected,
+    canBoost: false,
+    canLike: true,
+    canSave: true,
+  };
+}
+
+export function applyTriageActionToArticle<T extends TriageArticleFlags>(
+  article: T,
+  action: TriageAction,
+): T {
+  const hasRejectedField = 'rejected' in article;
+  const hasBoostedField = 'boosted' in article;
+  const hasHideOnOpenField = 'hide_on_open' in article;
+  const hasHideReasonField = 'hide_reason' in article;
+  const hasReadAtField = 'read_at' in article;
+  const pureOpenHidden = isPureOpenHiddenCard(article);
+
+  switch (action) {
+    case 'read':
+      return {
+        ...article,
+        read: true,
+        ...(hasReadAtField ? { read_at: article.read_at ?? Date.now() } : {}),
+      };
+    case 'unread':
+      return {
+        ...article,
+        read: false,
+        ...(hasReadAtField ? { read_at: null } : {}),
+        ...(pureOpenHidden
+          ? {
+              hidden: false,
+              ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+              ...(hasHideReasonField ? { hide_reason: null } : {}),
+            }
+          : {}),
+      };
+    case 'save':
+      return { ...article, saved: true };
+    case 'unsave':
+      return { ...article, saved: false };
+    case 'hide':
+      return {
+        ...article,
+        hidden: true,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: 'manual_hide' } : {}),
+      };
+    case 'unhide':
+      return {
+        ...article,
+        hidden: false,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
+      };
+    case 'restore':
+      return {
+        ...article,
+        hidden: false,
+        thumbs_down: false,
+        ...(hasRejectedField ? { rejected: false } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
+      };
+    case 'thumbs_up':
+      return {
+        ...article,
+        thumbs_up: true,
+        ...(hasBoostedField && (article.thumbs_down || article.rejected)
+          ? { boosted: false }
+          : {}),
+        thumbs_down: false,
+        hidden:
+          article.thumbs_down || article.rejected ? false : article.hidden,
+        ...(hasRejectedField ? { rejected: false } : {}),
+        ...(article.thumbs_down || article.rejected
+          ? {
+              ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+              ...(hasHideReasonField ? { hide_reason: null } : {}),
+            }
+          : {}),
+      };
+    case 'unthumbs_up':
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
+      };
+    case 'thumbs_down':
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(hasBoostedField ? { boosted: false } : {}),
+        thumbs_down: true,
+        hidden: true,
+        ...(hasRejectedField ? { rejected: true } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: 'rejected' } : {}),
+      };
+    case 'boost':
+      return {
+        ...article,
+        thumbs_up: true,
+        ...(hasBoostedField ? { boosted: true } : {}),
+        thumbs_down: false,
+        hidden: false,
+        ...(hasRejectedField ? { rejected: false } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
+      };
+  }
+}
+
+export function parseSearchStateFilters(rawQuery: string): SearchStateFilters {
+  const filters: SearchStateFilters = {};
+  const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  for (const token of tokens) {
+    const match = token.match(/^is\s*:(.*)$/i);
+    if (!match) continue;
+    const rawValue = match[1].trim();
+    const unquoted =
+      rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')
+        ? rawValue.slice(1, -1).replace(/""/g, '"')
+        : rawValue;
+    const states = unquoted
+      .toLowerCase()
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    for (const state of states) {
+      if (state === 'unread') filters.unread = true;
+      else if (state === 'read') filters.read = true;
+      else if (state === 'saved') filters.saved = true;
+      else if (state === 'hidden') filters.hidden = true;
+      else if (state === 'rejected') filters.rejected = true;
+    }
+  }
+  return filters;
+}
+
+export function matchesSearchStateFilters(
+  article: Pick<
+    TriageArticleFlags,
+    | 'read'
+    | 'saved'
+    | 'hidden'
+    | 'thumbs_down'
+    | 'rejected'
+    | 'hide_on_open'
+    | 'hide_reason'
+  >,
+  filters: SearchStateFilters,
+): boolean {
+  const isRead = Boolean(article.read);
+  const isSaved = Boolean(article.saved);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.rejected || article.thumbs_down);
+  const pureOpenHidden = isPureOpenHiddenCard(article);
+
+  if (filters.unread && isRead) return false;
+  if (filters.read && !isRead) return false;
+  if (filters.saved && !isSaved) return false;
+  if (
+    !filters.hidden &&
+    !filters.rejected &&
+    !filters.saved &&
+    isHidden &&
+    !pureOpenHidden
+  ) {
+    return false;
+  }
+  if (filters.hidden && !isHidden) return false;
+  if (filters.rejected && !isRejected) return false;
+
+  return true;
+}
 
 const ACTION_LABELS: Record<TriageAction, string> = {
   read: 'Marked as read',
@@ -176,13 +589,22 @@ export async function executeArticleTriage(options: {
     throw error;
   }
 
-  const change = result.changes[0];
+  const changes = Array.isArray(result?.changes) ? result.changes : [];
+  const change = changes[0];
   const after = change?.after;
-  const changed = result.changes.some((item) => item.changed);
+  const changed = changes.some((item) => item.changed);
+
+  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
+    () => undefined,
+  );
 
   if (
     cacheSnapshot &&
-    (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    (action === 'save' ||
+      action === 'thumbs_up' ||
+      action === 'boost' ||
+      action === 'restore' ||
+      action === 'unhide')
   ) {
     const nextSnapshot =
       action === 'save'

@@ -15,12 +15,13 @@ export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
 
-export type CardSwipeAction = 'save' | 'hide' | 'thumbs_down';
+export type CardSwipeAction =
+  'save' | 'hide' | 'thumbs_down' | 'unhide' | 'restore';
 
 export type CardSwipeIndicator =
   | {
       direction: 'right';
-      label: 'Save' | 'Unsave';
+      label: 'Save' | 'Unsave' | 'Restore';
       background: 'var(--color-success-500)' | 'var(--color-warning-500)';
       willUnsave: boolean;
       opacity: number;
@@ -184,9 +185,16 @@ export function canSwipeCardLeft(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
+    isHiddenCard?: boolean;
   } = {},
 ): boolean {
-  return !options.savedOnly && !options.isBoostReview;
+  return (
+    !options.savedOnly &&
+    !options.isBoostReview &&
+    options.canHide !== false &&
+    !options.isHiddenCard
+  );
 }
 
 export function clampCardSwipeOffset(
@@ -194,9 +202,21 @@ export function clampCardSwipeOffset(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    canHide?: boolean;
+    canSave?: boolean;
+    canRestore?: boolean;
+    isHiddenCard?: boolean;
   } = {},
 ): number {
   if (!canSwipeCardLeft(options) && dx <= 0) {
+    return 0;
+  }
+  if (
+    options.canSave === false &&
+    !options.isHiddenCard &&
+    !options.canRestore &&
+    dx >= 0
+  ) {
     return 0;
   }
 
@@ -210,6 +230,12 @@ export function resolveCardSwipeAction(input: {
   swipeDirection: CardSwipeDirection;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
+  canRestore?: boolean;
+  isHiddenCard?: boolean;
+  isRejectedCard?: boolean;
 }): CardSwipeAction | null {
   if (
     input.swipeDirection !== 'horizontal' ||
@@ -219,7 +245,7 @@ export function resolveCardSwipeAction(input: {
   }
 
   if (canSwipeCardLeft(input)) {
-    if (input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
+    if (input.canDislike !== false && input.dx < -SWIPE_LONG_LEFT_THRESHOLD) {
       return 'thumbs_down';
     }
     if (input.dx < -SWIPE_ACTION_THRESHOLD) {
@@ -228,7 +254,12 @@ export function resolveCardSwipeAction(input: {
   }
 
   if (input.dx > SWIPE_ACTION_THRESHOLD) {
-    return 'save';
+    if (input.isHiddenCard || input.canRestore) {
+      return input.isRejectedCard ? 'restore' : 'unhide';
+    }
+    if (input.canSave !== false) {
+      return 'save';
+    }
   }
 
   return null;
@@ -239,8 +270,28 @@ export function getCardSwipeIndicator(input: {
   saved?: boolean | number | null;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  canHide?: boolean;
+  canDislike?: boolean;
+  canSave?: boolean;
+  canRestore?: boolean;
+  isHiddenCard?: boolean;
 }): CardSwipeIndicator | null {
   if (input.swipeOffset > 0) {
+    if (input.isHiddenCard || input.canRestore) {
+      return {
+        direction: 'right',
+        label: 'Restore',
+        background: 'var(--color-success-500)',
+        willUnsave: false,
+        opacity: Math.min(
+          Math.abs(input.swipeOffset) / SWIPE_ACTION_THRESHOLD,
+          0.8,
+        ),
+      };
+    }
+    if (input.canSave === false) {
+      return null;
+    }
     const willUnsave = Boolean(input.savedOnly || input.saved);
     return {
       direction: 'right',
@@ -260,6 +311,7 @@ export function getCardSwipeIndicator(input: {
     return {
       direction: 'left',
       label:
+        input.canDislike !== false &&
         input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD
           ? 'Dislike + Hide'
           : 'Hide',

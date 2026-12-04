@@ -131,11 +131,23 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(likedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     const dislikeBtn = standardDoc.querySelector(
-      'button[aria-label="Dislike and hide Compiler Passes"]',
+      'button[aria-label="Dislike and hide Quantum Kernel Notes"]',
     );
     expect(dislikeBtn).not.toBeNull();
     expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
     expect(dislikeBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    expect(
+      standardDoc.querySelector(
+        'button[aria-label="Dislike and hide Compiler Passes"]',
+      ),
+    ).toBeNull();
+    const restoreBtn = standardDoc.querySelector(
+      'button[aria-label="Restore Compiler Passes"]',
+    );
+    expect(restoreBtn).not.toBeNull();
+    expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(restoreBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     // Standard card overflow menu retains mobile Hide + Share + constant-prefix Mark as read/unread
     expect(
@@ -183,6 +195,29 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       ),
     ).toBeNull();
 
+    // History-only stream cards preserve constant visible prefixes and toggle semantics
+    const historyStreamDoc = renderDom(ArticleList, {
+      articles: [
+        {
+          ...sampleArticles[1],
+          read_at: Date.now() - 60_000,
+        },
+      ],
+      historyOnly: true,
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(historyStreamDoc);
+    expect(
+      historyStreamDoc
+        .querySelector('button[aria-label="Save Compiler Passes"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(
+      historyStreamDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Mark as unread Compiler Passes"]',
+      ),
+    ).not.toBeNull();
+
     // Boost-review cards
     const boostDoc = renderDom(ArticleList, {
       articles: sampleArticles,
@@ -209,6 +244,45 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(keepAndBoost).not.toBeNull();
     expect(keepAndBoost?.hasAttribute('aria-pressed')).toBe(false);
     expect(keepAndBoost?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    // Tab-mode cards expose an accessible Open in reader (?mode=app) link in [data-article-overflow]
+    // while keeping direct publisher URLs on a.article-card-link and omitting external overlays.
+    expect(
+      standardDoc.querySelector('[data-article-overflow] a[href*="mode=app"]'),
+    ).toBeNull();
+
+    mockPage.url = new URL('http://localhost/inbox');
+    const tabModeDoc = renderDom(ArticleList, {
+      articles: [
+        {
+          ...sampleArticles[0],
+          feed_open_mode: 'tab',
+        },
+        sampleArticles[1],
+      ],
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(tabModeDoc);
+
+    const cardLink = tabModeDoc.querySelector(
+      '#article-art-unsaved a.article-card-link',
+    );
+    expect(cardLink?.getAttribute('href')).toBe('https://example.com/1');
+    expect(cardLink?.getAttribute('target')).toBe('_blank');
+
+    const readerOverflowLink = tabModeDoc.querySelector(
+      '#article-art-unsaved [data-article-overflow] a[aria-label="Open in reader Quantum Kernel Notes"]',
+    );
+    expect(readerOverflowLink).not.toBeNull();
+    expect(readerOverflowLink?.getAttribute('href')).toBe(
+      '/articles/art-unsaved?mode=app&from=%2Finbox',
+    );
+    expect(readerOverflowLink?.textContent?.trim()).toBe('Open in reader');
+    expect(
+      tabModeDoc.querySelector(
+        '#article-art-saved [data-article-overflow] a[href*="mode=app"]',
+      ),
+    ).toBeNull();
   });
 
   it('exposes accurate constant labels and aria-pressed states in the reader toolbar and overflow menu', () => {

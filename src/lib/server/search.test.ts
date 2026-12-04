@@ -207,7 +207,7 @@ describe('personal search engine', () => {
     });
 
     const result = searchArticles({ query, sort: 'relevance' });
-    expect(result.sort).toBe('recent');
+    expect(result.sort).toBe('relevance');
     expect(result.total).toBe(1);
     expect(result.articles.map((article) => article.id)).toEqual([
       'article-quoted-unread',
@@ -460,16 +460,16 @@ describe('personal search engine', () => {
       '<strong>Bold</strong>',
     );
 
-    // 3. Filter-only, empty, and standalone negation queries fall back to recent sort without throwing on sort=relevance
+    // 3. Filter-only and standalone negation queries preserve sort=relevance with personalized ranking, while empty queries fall back to recent
     const filterOnly = searchArticles({
       query: 'is:unread',
       sort: 'relevance',
       limit: 2,
     });
-    expect(filterOnly.sort).toBe('recent');
+    expect(filterOnly.sort).toBe('relevance');
     expect(filterOnly.articles.map((a) => a.id)).toEqual([
       'article-title-markdown',
-      'article-body-only',
+      'article-quantum',
     ]);
     expect(filterOnly.nextCursor).toBeTruthy();
 
@@ -478,9 +478,9 @@ describe('personal search engine', () => {
       sort: 'relevance',
       cursor: filterOnly.nextCursor!,
     });
-    expect(filterOnlyNextPage.sort).toBe('recent');
+    expect(filterOnlyNextPage.sort).toBe('relevance');
     expect(filterOnlyNextPage.articles.map((a) => a.id)).toEqual([
-      'article-quantum',
+      'article-body-only',
     ]);
 
     const emptyQueryRelevance = searchArticles({
@@ -493,7 +493,7 @@ describe('personal search engine', () => {
       query: '-quantum',
       sort: 'relevance',
     });
-    expect(negationRelevance.sort).toBe('recent');
+    expect(negationRelevance.sort).toBe('relevance');
 
     expect(() =>
       searchArticles({ query: 'quantum', sort: 'invalid' as never }),

@@ -4,6 +4,7 @@ import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/e
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
+  getArticleHideReason,
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -149,11 +150,30 @@ export function recordInteraction(
         }
       }
 
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+      if (type === 'open') {
+        const openRow = db
+          .prepare(
+            'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
+          )
+          .get(articleId) as
+          { hidden: number; rejected: number; thumbs_down: number } | undefined;
+        if (
+          !openRow ||
+          openRow.hidden ||
+          openRow.rejected ||
+          openRow.thumbs_down
+        ) {
+          return { skipped: true as const };
+        }
+      }
+
       const supersededTypes =
         type === 'unsave'
           ? ['save']
           : type === 'unread'
-            ? ['read']
+            ? ['read', 'open']
             : type === 'unhide'
               ? ['hide', 'thumbs_down']
               : type === 'unthumbs_up'
@@ -171,28 +191,43 @@ export function recordInteraction(
         now,
       );
 
+      // Pin legacy NULL saved_at / read_at before any UPDATE touches updated_at
+      // so unrelated state transitions cannot shift saved or history keyset order.
+      db.prepare(
+        `UPDATE articles
+         SET saved_at = CASE WHEN saved = 1 THEN COALESCE(saved_at, updated_at, fetched_at) ELSE NULL END,
+             read_at = CASE WHEN read = 1 THEN COALESCE(read_at, updated_at, fetched_at) ELSE NULL END
+         WHERE id = ? AND ((saved = 1 AND saved_at IS NULL) OR (read = 1 AND read_at IS NULL))`,
+      ).run(articleId);
+
       // An article can be loaded more than once by SSR, reloads, or client
-      // navigation. Keep one implicit open signal per article so repeat visits do
-      // not overwhelm explicit feedback in the preference model.
+      // navigation. Keep one active open signal per article so repeat visits do
+      // not overwhelm explicit feedback, while allowing a single re-open after
+      // an explicit unread to re-apply open learning once.
       const insertInteraction = db.prepare(
         'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
       );
       let recordedOpenId: string | null = null;
       let openWasAlreadyRead = false;
       if (type === 'open') {
-        const openId = crypto.randomUUID();
-        const inserted = db
+        const activeOpen = db
           .prepare(
-            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
-             SELECT ?, ?, 'open', ?, '{}'
-             WHERE NOT EXISTS (
-               SELECT 1 FROM user_interactions
-               WHERE article_id = ? AND interaction_type = 'open'
-             )`,
+            `SELECT id FROM user_interactions
+             WHERE article_id = ? AND interaction_type = 'open'
+               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+             LIMIT 1`,
           )
-          .run(openId, articleId, now, articleId);
-        firstOpen = inserted.changes > 0;
-        if (firstOpen) recordedOpenId = openId;
+          .get(articleId) as { id: string } | undefined;
+        firstOpen = !activeOpen;
+        if (firstOpen) {
+          db.prepare(
+            `DELETE FROM user_interactions
+             WHERE article_id = ? AND interaction_type = 'open'
+               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) != 0`,
+          ).run(articleId);
+          recordedOpenId = crypto.randomUUID();
+          insertInteraction.run(recordedOpenId, articleId, 'open', now, '{}');
+        }
       }
 
       // Apply side effects to article
@@ -240,9 +275,16 @@ export function recordInteraction(
           break;
         }
         case 'thumbs_up': {
-          db.prepare(
-            'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-          ).run(now, articleId);
+          const hideReason = getArticleHideReason(articleId, db);
+          if (hideReason === 'rejected') {
+            db.prepare(
+              'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+            ).run(now, articleId);
+          } else {
+            db.prepare(
+              'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+            ).run(now, articleId);
+          }
           pendingWebhook = 'article.thumbs_up';
           break;
         }
@@ -281,6 +323,14 @@ export function recordInteraction(
               .run(now, now, articleId);
             if (hidden.changes > 0) {
               // Automatic hides are state management, not negative feedback.
+              db.prepare(
+                `DELETE FROM user_interactions
+                 WHERE article_id = ?
+                   AND interaction_type = 'hide'
+                   AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+                   AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') = 'hide_on_open'
+                   AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) != 0`,
+              ).run(articleId);
               insertInteraction.run(
                 crypto.randomUUID(),
                 articleId,
@@ -301,11 +351,29 @@ export function recordInteraction(
           if (updated.changes > 0) pendingWebhook = 'article.read';
           break;
         }
-        case 'unread':
-          db.prepare(
-            'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-          ).run(now, articleId);
+        case 'unread': {
+          const clearingOpenHide =
+            getArticleHideReason(articleId, db) === 'hide_on_open';
+          if (clearingOpenHide) {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+            ).run(now, articleId);
+            db.prepare(
+              `UPDATE user_interactions
+               SET metadata = json_set(${safeMeta}, '$.undone_at', ?)
+               WHERE article_id = ?
+                 AND interaction_type = 'hide'
+                 AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+                 AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+                 AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
+            ).run(now, articleId);
+          } else {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
+            ).run(now, articleId);
+          }
           break;
+        }
       }
 
       if (

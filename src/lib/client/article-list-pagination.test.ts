@@ -412,4 +412,159 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
     expect(page2.hasMore).toBe(true);
     expect(page2.nextCursor).toBeTruthy();
   });
+
+  it('paginates /history and /saved via revision-bound cursors without skipping items after Page 1 triage', async () => {
+    const { load: historyLoad } =
+      await import('../../routes/history/+page.server');
+    const { load: savedLoad } = await import('../../routes/saved/+page.server');
+    const { GET } = await import('../../routes/api/articles/+server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const baseNow = Date.now() - 40_000;
+
+    const feedId = insertTestFeed(db, {
+      id: 'hist-saved-feed',
+      title: 'History Saved Feed',
+      now: baseNow,
+    });
+
+    for (let i = 1; i <= 35; i += 1) {
+      const id = `hs-${String(i).padStart(2, '0')}`;
+      const ts = baseNow + i * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `History Saved ${i}`,
+        read: 1,
+        saved: 1,
+        hidden: 0,
+        publishedAt: ts,
+        fetchedAt: ts,
+        now: ts,
+      });
+      db.prepare(
+        'UPDATE articles SET read_at = ?, saved_at = ? WHERE id = ?',
+      ).run(ts, ts, id);
+    }
+
+    const fetcher = createApiFetcher(GET);
+
+    // 1. /history SSR Page 1 -> mark two Page 1 items unread + read a new item -> Page 2 via cursor has zero skips or leaks
+    const historyP1 = (await historyLoad({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/history'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      initialHasMore: boolean;
+      nextCursor: string | null;
+      snapshotAt: number;
+      snapshotRevision: number;
+    };
+    expect(historyP1.articles).toHaveLength(25);
+    expect(historyP1.articles[0]?.id).toBe('hs-35');
+    expect(historyP1.articles[24]?.id).toBe('hs-11');
+    expect(historyP1.nextCursor).toBeTruthy();
+
+    applyArticleState({ articleIds: ['hs-35', 'hs-20'], action: 'unread' });
+    insertTestArticle(db, {
+      id: 'hs-post-read',
+      feedId,
+      title: 'Post Snapshot Read',
+      read: 0,
+      hidden: 0,
+      publishedAt: baseNow,
+      fetchedAt: baseNow,
+      now: baseNow,
+    });
+    applyArticleState({
+      articleIds: ['hs-post-read'],
+      action: 'read',
+      queuedAt: baseNow + 5_000,
+      idempotencyKey: 'post-hist-read',
+    });
+
+    const historyP2 = await fetchNextArticlesPage({
+      articles: historyP1.articles.filter(
+        (a) => a.id !== 'hs-35' && a.id !== 'hs-20',
+      ),
+      page: historyP1.page,
+      nextCursor: historyP1.nextCursor,
+      origin: 'http://localhost',
+      searchParams: {
+        history: '1',
+        snapshotAt: String(historyP1.snapshotAt),
+        snapshotRevision: String(historyP1.snapshotRevision),
+      },
+      fetcher,
+    });
+    expect(historyP2.ok).toBe(true);
+    if (!historyP2.ok) throw new Error('Expected ok historyP2');
+    expect(historyP2.appendedArticles.map((a) => a.id)).toEqual([
+      'hs-10',
+      'hs-09',
+      'hs-08',
+      'hs-07',
+      'hs-06',
+      'hs-05',
+      'hs-04',
+      'hs-03',
+      'hs-02',
+      'hs-01',
+    ]);
+    expect(historyP2.hasMore).toBe(false);
+
+    // 2. /saved SSR Page 1 -> unsave two Page 1 items + backdated save -> Page 2 via cursor has zero skips or leaks
+    const savedP1 = (await savedLoad({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/saved'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      initialHasMore: boolean;
+      nextCursor: string | null;
+      snapshotAt: number;
+      snapshotRevision: number;
+    };
+    expect(savedP1.articles).toHaveLength(25);
+    expect(savedP1.nextCursor).toBeTruthy();
+
+    applyArticleState({ articleIds: ['hs-34', 'hs-15'], action: 'unsave' });
+    applyArticleState({
+      articleIds: ['hs-post-read'],
+      action: 'save',
+      queuedAt: baseNow + 5_000,
+      idempotencyKey: 'post-saved-bookmark',
+    });
+
+    const savedP2 = await fetchNextArticlesPage({
+      articles: savedP1.articles.filter(
+        (a) => a.id !== 'hs-34' && a.id !== 'hs-15',
+      ),
+      page: savedP1.page,
+      nextCursor: savedP1.nextCursor,
+      origin: 'http://localhost',
+      searchParams: {
+        saved: '1',
+        snapshotAt: String(savedP1.snapshotAt),
+        snapshotRevision: String(savedP1.snapshotRevision),
+      },
+      fetcher,
+    });
+    expect(savedP2.ok).toBe(true);
+    if (!savedP2.ok) throw new Error('Expected ok savedP2');
+    expect(savedP2.appendedArticles.map((a) => a.id)).toEqual([
+      'hs-10',
+      'hs-09',
+      'hs-08',
+      'hs-07',
+      'hs-06',
+      'hs-05',
+      'hs-04',
+      'hs-03',
+      'hs-02',
+      'hs-01',
+    ]);
+    expect(savedP2.hasMore).toBe(false);
+  });
 });

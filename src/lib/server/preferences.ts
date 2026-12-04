@@ -1744,6 +1744,229 @@ export function reconcileAutoHiddenArticles(
   return unhiddenRows.length;
 }
 
+export type ArticleHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
+export function getArticleHideReason(
+  articleId: string,
+  db: Database.Database = getDb(),
+): ArticleHideReason | null {
+  const article = db
+    .prepare(
+      'SELECT hidden, rejected, thumbs_down, cleared_at FROM articles WHERE id = ?',
+    )
+    .get(articleId) as
+    | {
+        hidden: number;
+        rejected: number;
+        thumbs_down: number;
+        cleared_at: number | null;
+      }
+    | undefined;
+  if (!article) return null;
+  if (article.rejected || article.thumbs_down) return 'rejected';
+  if (!article.hidden) return null;
+
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const explicitRow = db
+    .prepare(
+      `
+      SELECT interaction_type
+      FROM user_interactions
+      WHERE article_id = ?
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+  if (explicitRow?.interaction_type === 'hide') {
+    return 'manual_hide';
+  }
+
+  if (article.cleared_at !== null && article.cleared_at !== undefined) {
+    return 'cleared';
+  }
+
+  const latestRow = db
+    .prepare(
+      `
+      SELECT interaction_type,
+             COALESCE(json_extract(${safeMeta}, '$.auto'), 0) AS is_auto,
+             json_extract(${safeMeta}, '$.reason') AS reason
+      FROM user_interactions
+      WHERE article_id = ?
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as
+    | {
+        interaction_type: string;
+        is_auto: number;
+        reason: string | null;
+      }
+    | undefined;
+
+  if (!latestRow || latestRow.interaction_type !== 'hide') {
+    return 'manual_hide';
+  }
+  if (latestRow.reason === 'preference_model') {
+    return 'preference_model';
+  }
+  return latestRow.is_auto ? 'hide_on_open' : 'manual_hide';
+}
+
+export function getArticleHideReasonsMap(
+  articleIds: readonly string[],
+  db: Database.Database = getDb(),
+): Map<string, ArticleHideReason | null> {
+  const result = new Map<string, ArticleHideReason | null>();
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
+  if (!uniqueIds.length) return result;
+  if (uniqueIds.length === 1) {
+    result.set(uniqueIds[0], getArticleHideReason(uniqueIds[0], db));
+    return result;
+  }
+
+  const chunkSize = 400;
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const hiddenRows: Array<{ id: string; cleared_at: number | null }> = [];
+
+  for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+    const chunk = uniqueIds.slice(offset, offset + chunkSize);
+    const rows = db
+      .prepare(
+        `SELECT id, hidden, rejected, thumbs_down, cleared_at
+         FROM articles
+         WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+      )
+      .all(...chunk) as Array<{
+      id: string;
+      hidden: number;
+      rejected: number;
+      thumbs_down: number;
+      cleared_at: number | null;
+    }>;
+    for (const row of rows) {
+      if (row.rejected || row.thumbs_down) {
+        result.set(row.id, 'rejected');
+      } else if (!row.hidden) {
+        result.set(row.id, null);
+      } else {
+        hiddenRows.push({ id: row.id, cleared_at: row.cleared_at });
+      }
+    }
+  }
+
+  if (!hiddenRows.length) return result;
+
+  const explicitHideIds = new Set<string>();
+  for (let offset = 0; offset < hiddenRows.length; offset += chunkSize) {
+    const chunkIds = hiddenRows
+      .slice(offset, offset + chunkSize)
+      .map((row) => row.id);
+    const rows = db
+      .prepare(
+        `SELECT article_id, interaction_type
+         FROM (
+           SELECT article_id, interaction_type,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY article_id
+                    ORDER BY timestamp DESC, rowid DESC
+                  ) AS rn
+           FROM user_interactions
+           WHERE article_id IN (${chunkIds.map(() => '?').join(', ')})
+             AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+             AND (
+               interaction_type != 'hide'
+               OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+             )
+             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+         )
+         WHERE rn = 1`,
+      )
+      .all(...chunkIds) as Array<{
+      article_id: string;
+      interaction_type: string;
+    }>;
+    for (const row of rows) {
+      if (row.interaction_type === 'hide') {
+        explicitHideIds.add(row.article_id);
+      }
+    }
+  }
+
+  const unresolvedIds: string[] = [];
+  for (const row of hiddenRows) {
+    if (explicitHideIds.has(row.id)) {
+      result.set(row.id, 'manual_hide');
+    } else if (row.cleared_at !== null && row.cleared_at !== undefined) {
+      result.set(row.id, 'cleared');
+    } else {
+      unresolvedIds.push(row.id);
+    }
+  }
+
+  if (!unresolvedIds.length) return result;
+
+  const latestById = new Map<
+    string,
+    { interaction_type: string; is_auto: number; reason: string | null }
+  >();
+  for (let offset = 0; offset < unresolvedIds.length; offset += chunkSize) {
+    const chunkIds = unresolvedIds.slice(offset, offset + chunkSize);
+    const rows = db
+      .prepare(
+        `SELECT article_id, interaction_type, is_auto, reason
+         FROM (
+           SELECT article_id,
+                  interaction_type,
+                  COALESCE(json_extract(${safeMeta}, '$.auto'), 0) AS is_auto,
+                  json_extract(${safeMeta}, '$.reason') AS reason,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY article_id
+                    ORDER BY timestamp DESC, rowid DESC
+                  ) AS rn
+           FROM user_interactions
+           WHERE article_id IN (${chunkIds.map(() => '?').join(', ')})
+             AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+         )
+         WHERE rn = 1`,
+      )
+      .all(...chunkIds) as Array<{
+      article_id: string;
+      interaction_type: string;
+      is_auto: number;
+      reason: string | null;
+    }>;
+    for (const row of rows) {
+      latestById.set(row.article_id, row);
+    }
+  }
+
+  for (const id of unresolvedIds) {
+    const latestRow = latestById.get(id);
+    if (!latestRow || latestRow.interaction_type !== 'hide') {
+      result.set(id, 'manual_hide');
+    } else if (latestRow.reason === 'preference_model') {
+      result.set(id, 'preference_model');
+    } else {
+      result.set(id, latestRow.is_auto ? 'hide_on_open' : 'manual_hide');
+    }
+  }
+
+  return result;
+}
+
 export function getExplicitlyHiddenArticleIds(
   articleIds: readonly string[],
   db: Database.Database = getDb(),
@@ -1763,7 +1986,7 @@ export function getExplicitlyHiddenArticleIds(
                ) AS rn
         FROM user_interactions ui
         WHERE ui.article_id IN (SELECT value FROM json_each(?))
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
           AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
             CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
             '$.auto'
@@ -1794,7 +2017,7 @@ export function hasExplicitHide(
       SELECT interaction_type
       FROM user_interactions
       WHERE article_id = ?
-        AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
         AND (interaction_type != 'hide' OR COALESCE(json_extract(
           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
           '$.auto'
@@ -1804,6 +2027,102 @@ export function hasExplicitHide(
           '$.undone_at'
         ), 0) = 0
       ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+
+  return state?.interaction_type === 'hide';
+}
+
+export function getActivelyHiddenArticleIds(
+  articleIds: readonly string[],
+  db: Database.Database = getDb(),
+): Set<string> {
+  const result = new Set<string>();
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
+  if (!uniqueIds.length) return result;
+  const chunkSize = 400;
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+
+  for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+    const chunk = uniqueIds.slice(offset, offset + chunkSize);
+    const rows = db
+      .prepare(
+        `
+        SELECT article_id, interaction_type
+        FROM (
+          SELECT ui.article_id, ui.interaction_type,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY ui.article_id
+                   ORDER BY ui.timestamp DESC, ui.rowid DESC
+                 ) AS rn
+          FROM user_interactions ui
+          WHERE ui.article_id IN (${chunk.map(() => '?').join(', ')})
+            AND (
+              (
+                ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
+                AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+              )
+              OR (
+                ui.interaction_type = 'boost'
+                AND (
+                  COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+                  OR EXISTS (
+                    SELECT 1 FROM article_state_history ash
+                    WHERE ash.article_id = ui.article_id
+                      AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
+                      AND ash.undone_at IS NULL
+                  )
+                )
+              )
+            )
+        )
+        WHERE rn = 1
+      `,
+      )
+      .all(...chunk) as Array<{ article_id: string; interaction_type: string }>;
+    for (const row of rows) {
+      if (row.interaction_type === 'hide') {
+        result.add(row.article_id);
+      }
+    }
+  }
+  return result;
+}
+
+export function hasActiveHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const state = db
+    .prepare(
+      `
+      SELECT ui.interaction_type
+      FROM user_interactions ui
+      WHERE ui.article_id = ?
+        AND (
+          (
+            ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+          )
+          OR (
+            ui.interaction_type = 'boost'
+            AND (
+              COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+              OR EXISTS (
+                SELECT 1 FROM article_state_history ash
+                WHERE ash.article_id = ui.article_id
+                  AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
+                  AND ash.undone_at IS NULL
+              )
+            )
+          )
+        )
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
       LIMIT 1
     `,
     )

@@ -30,6 +30,7 @@
       nextCursor?: string | null;
       page: number;
       snapshotAt: number;
+      snapshotRevision?: number;
     };
   }>();
 
@@ -40,6 +41,9 @@
     const params: Record<string, string> = {
       snapshotAt: String(pageData.snapshotAt),
     };
+    if (pageData.snapshotRevision !== undefined) {
+      params.snapshotRevision = String(pageData.snapshotRevision);
+    }
     if (pageData.category) params.category = pageData.category;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;

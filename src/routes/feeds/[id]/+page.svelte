@@ -91,6 +91,7 @@
       unreadOnly?: boolean;
       sort?: ArticleSort;
       snapshotAt?: number;
+      snapshotRevision?: number;
       proxyAvailable?: boolean;
       feedCategories?: string[];
       userId?: string | null;
@@ -245,6 +246,9 @@
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
     if (pageData.snapshotAt) params.snapshotAt = String(pageData.snapshotAt);
+    if (pageData.snapshotRevision !== undefined) {
+      params.snapshotRevision = String(pageData.snapshotRevision);
+    }
     if (currentUnreadOnly) params.unread = '1';
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;

@@ -1,3 +1,9 @@
+import {
+  parseSearchQuery,
+  resolveClientSearchSort,
+  type SearchFilters,
+} from '#lib/search-query.ts';
+
 export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
 export const MAX_OVERLAPPING_QUEUE_PAGES = 3;
@@ -23,6 +29,8 @@ const PROTECTED_ARTICLES_QUEUE_PARAMS = new Set([
   'excludeId',
   'feedId',
   'cursor',
+  'saved',
+  'history',
 ]);
 
 export type ArticlesQueuePagination = {
@@ -174,6 +182,62 @@ export function isSavedStreamOrigin(value: string | null | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+export function isHistoryStreamOrigin(
+  value: string | null | undefined,
+): boolean {
+  const valid = validateStreamOrigin(value);
+  if (!valid) return false;
+  try {
+    return new URL(valid, INTERNAL_ORIGIN).pathname === '/history';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeStreamOriginForComparison(origin: string): string {
+  try {
+    const url = new URL(origin, INTERNAL_ORIGIN);
+    if (url.pathname !== '/search') {
+      return `${url.pathname}${url.search}${url.hash}`;
+    }
+    const rawQuery = (
+      url.searchParams.get('q') ??
+      url.searchParams.get('query') ??
+      ''
+    ).trim();
+    const rawSort = url.searchParams.get('sort');
+    const effectiveSort =
+      rawSort === null || rawSort === ''
+        ? resolveClientSearchSort(rawQuery, null)
+        : rawSort;
+    const params = new URLSearchParams();
+    if (rawQuery) {
+      params.set('q', rawQuery);
+    }
+    params.set('sort', effectiveSort);
+    for (const [key, value] of url.searchParams.entries()) {
+      if (key === 'q' || key === 'query' || key === 'sort') continue;
+      params.append(key, value);
+    }
+    return `/search?${params.toString()}${url.hash}`;
+  } catch {
+    return origin;
+  }
+}
+
+export function streamOriginsMatch(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  const validLeft = validateStreamOrigin(left);
+  const validRight = validateStreamOrigin(right);
+  if (!validLeft || !validRight) return false;
+  return (
+    normalizeStreamOriginForComparison(validLeft) ===
+    normalizeStreamOriginForComparison(validRight)
+  );
 }
 
 export function extractSameOriginReferrer(
@@ -460,18 +524,51 @@ export function extendReaderQueue(
   };
 }
 
-function parseSearchStateTokens(rawQuery: string): Set<string> {
-  const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-  const states = new Set<string>();
-  for (const token of tokens) {
-    if (token.startsWith('"') && token.endsWith('"')) continue;
-    const match = token.match(/^is:([a-z_]+(?:,[a-z_]+)*)$/i);
-    if (!match) continue;
-    for (const part of match[1].toLowerCase().split(',')) {
-      if (part) states.add(part);
+function parseSearchFiltersSafe(rawQuery: string): SearchFilters {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return {};
+  try {
+    return parseSearchQuery(trimmed).filters;
+  } catch {
+    const tokens = trimmed.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+    const filters: SearchFilters = {};
+    for (const token of tokens) {
+      if (token.startsWith('"') && token.endsWith('"')) continue;
+      const match = token.match(/^(-)?is:([a-z_]+(?:,[a-z_]+)*)$/i);
+      if (!match) continue;
+      const negated = Boolean(match[1]);
+      for (const part of match[2].toLowerCase().split(',')) {
+        if (negated) {
+          if (part === 'read') {
+            filters.unread = true;
+            delete filters.read;
+          } else if (part === 'unread') {
+            filters.read = true;
+            delete filters.unread;
+          } else if (part === 'hidden') {
+            filters.excludeHidden = true;
+            delete filters.hidden;
+          }
+          continue;
+        }
+        if (part === 'unread') {
+          filters.unread = true;
+          delete filters.read;
+        } else if (part === 'read') {
+          filters.read = true;
+          delete filters.unread;
+        } else if (part === 'saved') {
+          filters.saved = true;
+        } else if (part === 'hidden') {
+          filters.hidden = true;
+          delete filters.excludeHidden;
+        } else if (part === 'rejected') {
+          filters.rejected = true;
+        }
+      }
     }
+    return filters;
   }
-  return states;
 }
 
 export function isArticleDismissedFromStream(
@@ -503,6 +600,13 @@ export function isArticleDismissedFromStream(
     return !state.saved;
   }
 
+  if (pathname === '/history') {
+    if (state.read !== undefined && !state.read) {
+      return true;
+    }
+    return normalStreamDismissed;
+  }
+
   if (pathname === '/recovery') {
     const reason = searchParams.get('reason')?.trim().toLowerCase();
     const kind = searchParams.get('kind')?.trim().toLowerCase();
@@ -524,23 +628,26 @@ export function isArticleDismissedFromStream(
 
   if (pathname === '/search') {
     const rawQuery = searchParams.get('q') || searchParams.get('query') || '';
-    const states = parseSearchStateTokens(rawQuery);
-    if (states.has('saved')) {
+    const filters = parseSearchFiltersSafe(rawQuery);
+    if (filters.saved) {
       return !state.saved;
     }
-    if (states.has('rejected')) {
+    if (filters.rejected) {
       return !state.disliked;
     }
-    if (states.has('hidden')) {
+    if (filters.hidden) {
       return !(state.hidden || state.explicitlyHidden);
     }
     if (
-      states.has('read') &&
-      !states.has('unread') &&
+      filters.read &&
+      !filters.unread &&
       state.read !== undefined &&
       !state.read
     ) {
       return true;
+    }
+    if (filters.excludeHidden) {
+      return anyHiddenOrDisliked;
     }
     return normalStreamDismissed;
   }
@@ -601,7 +708,7 @@ export function parseStoredReaderQueue(
   let matchedExplicitFrom = false;
   if (context.rawFrom !== null && context.rawFrom !== undefined) {
     const validFrom = validateStreamOrigin(context.rawFrom);
-    if (!validFrom || validFrom !== source) {
+    if (!validFrom || !streamOriginsMatch(validFrom, source)) {
       return null;
     }
     matchedExplicitFrom = true;
@@ -610,7 +717,7 @@ export function parseStoredReaderQueue(
       context.referrer,
       context.currentOrigin,
     );
-    if (!referrerOrigin || referrerOrigin !== source) {
+    if (!referrerOrigin || !streamOriginsMatch(referrerOrigin, source)) {
       return null;
     }
   }
@@ -665,7 +772,7 @@ export function readDismissedQueueIds(
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return [];
     }
-    if (validateStreamOrigin(parsed.source) !== validExpected) {
+    if (!streamOriginsMatch(parsed.source as string | null, validExpected)) {
       return [];
     }
     const normalizedExpectedScope = normalizeQueueScope(expectedScope);
@@ -745,6 +852,7 @@ export function resolveOfflineQueueNeighbors(
 }
 
 export type ReaderQueueMutationAction =
+  | 'open'
   | 'read'
   | 'unread'
   | 'save'
@@ -772,6 +880,23 @@ export function getQueueDismissalChange(
   if (pathname === '/saved') {
     if (action === 'unsave') return true;
     if (action === 'save') return false;
+    return null;
+  }
+
+  if (pathname === '/history') {
+    if (action === 'unread' || action === 'hide' || action === 'thumbs_down') {
+      return true;
+    }
+    if (
+      action === 'read' ||
+      action === 'open' ||
+      action === 'restore' ||
+      action === 'unhide' ||
+      action === 'boost' ||
+      action === 'thumbs_up'
+    ) {
+      return false;
+    }
     return null;
   }
 
@@ -814,30 +939,30 @@ export function getQueueDismissalChange(
   if (pathname === '/search') {
     const rawQuery =
       url.searchParams.get('q') || url.searchParams.get('query') || '';
-    const states = parseSearchStateTokens(rawQuery);
-    if (states.has('saved') && (action === 'unsave' || action === 'save')) {
+    const filters = parseSearchFiltersSafe(rawQuery);
+    if (filters.saved && (action === 'unsave' || action === 'save')) {
       return action === 'unsave';
     }
-    if (states.has('rejected')) {
+    if (filters.rejected) {
       if (action === 'restore' || action === 'unhide' || action === 'boost') {
         return true;
       }
       if (action === 'thumbs_down') return false;
       return null;
     }
-    if (states.has('hidden')) {
+    if (filters.hidden) {
       if (action === 'restore' || action === 'unhide' || action === 'boost') {
         return true;
       }
       if (action === 'hide' || action === 'thumbs_down') return false;
       return null;
     }
-    if (states.has('saved')) {
+    if (filters.saved) {
       return null;
     }
-    if (states.has('read') && !states.has('unread')) {
+    if (filters.read && !filters.unread) {
       if (action === 'unread') return true;
-      if (action === 'read') return false;
+      if (action === 'read' || action === 'open') return false;
     }
   }
 
@@ -961,6 +1086,8 @@ export function buildQueueNextPageRequest(
     }
     if (isSavedStreamOrigin(queue.source)) {
       params.set('saved', '1');
+    } else if (isHistoryStreamOrigin(queue.source)) {
+      params.set('history', '1');
     }
     params.set('limit', String(pagination.limit ?? 25));
     if (pagination.feedId) {
@@ -977,8 +1104,8 @@ export function buildQueueNextPageRequest(
       params.set('q', pagination.query);
     }
     params.set('cursor', pagination.nextCursor);
-    if (pagination.sort === 'recent') {
-      params.set('sort', 'recent');
+    if (pagination.sort === 'recent' || pagination.sort === 'relevance') {
+      params.set('sort', pagination.sort);
     }
     return `/api/search?${params.toString()}`;
   }

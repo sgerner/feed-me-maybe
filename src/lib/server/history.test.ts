@@ -1,0 +1,568 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
+
+describe('reading history query, routes, and offline snapshot', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-history-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    testDb.db
+      .prepare("DELETE FROM app_settings WHERE key != 'admin_password_hash'")
+      .run();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('orders visible read stories by COALESCE(read_at, updated_at, fetched_at) DESC, id DESC and includes pure hide_on_open stories', async () => {
+    const { listHistoryArticles } = await import('./history');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState } = await import('./article-state');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const activeFeed = insertTestFeed(db, {
+      id: 'feed-active',
+      title: 'Active Feed',
+      now,
+    });
+    const pausedFeed = insertTestFeed(db, {
+      id: 'feed-paused',
+      title: 'Paused Feed',
+      enabled: 0,
+      now,
+    });
+
+    // 1. Unread story (must be excluded)
+    insertTestArticle(db, {
+      id: 'art-unread',
+      feedId: activeFeed,
+      title: 'Unread Story',
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      read: 0,
+      now,
+    });
+
+    // 2. Opened story auto-hidden via hide_on_open (must be included)
+    insertTestArticle(db, {
+      id: 'art-opened-auto-hidden',
+      feedId: activeFeed,
+      title: 'Opened Auto Hidden Story',
+      publishedAt: now - 50_000,
+      fetchedAt: now - 50_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('art-opened-auto-hidden', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'art-opened-auto-hidden',
+    );
+
+    // 3. Marked read with m (hidden = 0, must be included)
+    insertTestArticle(db, {
+      id: 'art-marked-read',
+      feedId: pausedFeed,
+      title: 'Marked Read From Paused Feed',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      read: 1,
+      hidden: 0,
+      now: now - 10_000,
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 4_000,
+      'art-marked-read',
+    );
+
+    // 4. Legacy read story without read_at falls back to updated_at, then fetched_at
+    insertTestArticle(db, {
+      id: 'art-legacy-read',
+      feedId: activeFeed,
+      title: 'Legacy Read Without read_at',
+      publishedAt: now - 60_000,
+      fetchedAt: now - 60_000,
+      read: 1,
+      hidden: 0,
+      now: now - 6_000,
+    });
+    db.prepare(
+      'UPDATE articles SET read_at = NULL, updated_at = ? WHERE id = ?',
+    ).run(now - 6_000, 'art-legacy-read');
+
+    // 5. Saved and read bookmark (must be included)
+    insertTestArticle(db, {
+      id: 'art-saved-read',
+      feedId: activeFeed,
+      title: 'Saved Read Story',
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'art-saved-read',
+    );
+
+    // 6. Opened (hide_on_open) AND subsequently manually hidden (must be excluded)
+    insertTestArticle(db, {
+      id: 'art-opened-then-manual-hide',
+      feedId: activeFeed,
+      title: 'Opened Then Manually Hidden',
+      fetchedAt: now - 20_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('art-opened-then-manual-hide', 'open');
+    applyArticleState({
+      articleIds: ['art-opened-then-manual-hide'],
+      action: 'hide',
+    });
+
+    // 7. Preference-model auto-hidden read story (must be excluded)
+    insertTestArticle(db, {
+      id: 'art-model-hidden',
+      feedId: activeFeed,
+      title: 'Model Hidden Story',
+      fetchedAt: now - 15_000,
+      read: 1,
+      hidden: 1,
+      now,
+    });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-model-hide',
+      'art-model-hidden',
+      'hide',
+      now - 1_500,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // 8. Bare hidden = 1 read row without interaction metadata (must be excluded)
+    insertTestArticle(db, {
+      id: 'art-bare-hidden',
+      feedId: activeFeed,
+      title: 'Bare Hidden Read Story',
+      fetchedAt: now - 12_000,
+      read: 1,
+      hidden: 1,
+      now,
+    });
+
+    // 9. Rejected / thumbs_down story (must be excluded even if opened)
+    insertTestArticle(db, {
+      id: 'art-rejected-open',
+      feedId: activeFeed,
+      title: 'Opened Then Rejected',
+      fetchedAt: now - 11_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('art-rejected-open', 'open');
+    applyArticleState({
+      articleIds: ['art-rejected-open'],
+      action: 'reject',
+    });
+
+    // 10. Cleared story (must be excluded)
+    insertTestArticle(db, {
+      id: 'art-cleared',
+      feedId: activeFeed,
+      title: 'Cleared Feed Story',
+      fetchedAt: now - 9_000,
+      read: 1,
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now,
+      'art-cleared',
+    );
+
+    const history = listHistoryArticles({ page: 1, limit: 25 });
+    expect(history.totalArticles).toBe(4);
+    expect(history.articles.map((a) => a.id)).toEqual([
+      'art-saved-read',
+      'art-opened-auto-hidden',
+      'art-marked-read',
+      'art-legacy-read',
+    ]);
+    expect(
+      history.articles.find((a) => a.id === 'art-opened-auto-hidden'),
+    ).toMatchObject({
+      read: true,
+      hidden: true,
+      hide_on_open: true,
+    });
+    expect(
+      history.articles.find((a) => a.id === 'art-marked-read'),
+    ).toMatchObject({
+      read: true,
+      hidden: false,
+      hide_on_open: false,
+    });
+
+    // Verify pagination, excludeIds, and snapshotAt
+    const page1 = listHistoryArticles({ page: 1, limit: 2 });
+    const page2 = listHistoryArticles({ page: 2, limit: 2 });
+    expect(page1.totalPages).toBe(2);
+    expect(page1.hasMore).toBe(true);
+    expect(page2.hasMore).toBe(false);
+    expect(page1.articles.map((a) => a.id)).toEqual([
+      'art-saved-read',
+      'art-opened-auto-hidden',
+    ]);
+    expect(page2.articles.map((a) => a.id)).toEqual([
+      'art-marked-read',
+      'art-legacy-read',
+    ]);
+
+    const snapshotFiltered = listHistoryArticles({
+      snapshotAt: now - 3_000,
+      excludeIds: ['art-marked-read'],
+    });
+    expect(snapshotFiltered.totalArticles).toBe(2);
+    expect(snapshotFiltered.articles.map((a) => a.id)).toEqual([
+      'art-legacy-read',
+    ]);
+  });
+
+  it('uses idx_articles_read_order for descending read-time pagination without a temp B-tree sort', async () => {
+    const { buildHistoryVisibleWhereClause, readOrderExpression } =
+      await import('./history');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'feed-plan', now });
+    for (let i = 0; i < 10; i++) {
+      insertTestArticle(db, {
+        id: `plan-${i}`,
+        feedId,
+        read: 1,
+        fetchedAt: now - i * 1000,
+        now,
+      });
+    }
+
+    const planRows = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT a.id, f.title
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE ${buildHistoryVisibleWhereClause('a')}
+         ORDER BY ${readOrderExpression('a')} DESC, a.id DESC
+         LIMIT 25 OFFSET 0`,
+      )
+      .all() as Array<{ id: number; parent: number; detail: string }>;
+
+    const outerDetails = planRows
+      .filter((row) => row.parent === 0)
+      .map((row) => row.detail)
+      .join(' | ');
+    expect(outerDetails).toContain('idx_articles_read_order');
+    expect(outerDetails).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+  });
+
+  it('serves /history page load, /api/articles?history=1, and caps /api/offline/articles historyArticles at 50', async () => {
+    const { load: loadHistoryPage } =
+      await import('../../routes/history/+page.server');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+    const { GET: getOfflineSnapshot } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'feed-routes', now });
+
+    for (let i = 0; i < 60; i++) {
+      const id = `hist-${String(i).padStart(2, '0')}`;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `History Story ${i}`,
+        fetchedAt: now - (60 - i) * 1000,
+        read: 1,
+        hidden: 0,
+        now,
+      });
+      db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+        now - (60 - i) * 1000,
+        id,
+      );
+    }
+
+    // Auth enforcement on /history
+    await expect(
+      loadHistoryPage({
+        locals: {},
+        url: new URL('http://localhost/history'),
+      } as never),
+    ).rejects.toMatchObject({ status: 401 });
+
+    // Authenticated /history server load
+    const pageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/history?page=1'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      totalPages: number;
+      totalArticles: number;
+      initialHasMore: boolean;
+      snapshotAt: number;
+    };
+    expect(pageData.totalArticles).toBe(60);
+    expect(pageData.totalPages).toBe(3);
+    expect(pageData.initialHasMore).toBe(true);
+    expect(pageData.articles).toHaveLength(25);
+    expect(pageData.articles[0]?.id).toBe('hist-59');
+
+    const lastPageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/history?page=3'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      initialHasMore: boolean;
+    };
+    expect(lastPageData.page).toBe(3);
+    expect(lastPageData.initialHasMore).toBe(false);
+    expect(lastPageData.articles).toHaveLength(10);
+
+    // /api/articles?history=1 pagination
+    const apiRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?history=1&page=2&limit=25'),
+    } as never);
+    const apiData = (await apiRes.json()) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      totalPages: number;
+      totalArticles: number;
+      hasMore: boolean;
+    };
+    expect(apiData.page).toBe(2);
+    expect(apiData.totalArticles).toBe(60);
+    expect(apiData.hasMore).toBe(true);
+    expect(apiData.articles).toHaveLength(25);
+    expect(apiData.articles[0]?.id).toBe('hist-34');
+
+    // Snapshot-bounded pagination after marking two page-1 items unread + adding a post-snapshot read item
+    insertTestArticle(db, {
+      id: 'hist-after-snapshot',
+      feedId,
+      title: 'Read After Snapshot',
+      fetchedAt: pageData.snapshotAt + 5_000,
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      now: pageData.snapshotAt + 5_000,
+    });
+    db.prepare(
+      'UPDATE articles SET read_at = ?, saved_at = ? WHERE id = ?',
+    ).run(
+      pageData.snapshotAt + 5_000,
+      pageData.snapshotAt + 5_000,
+      'hist-after-snapshot',
+    );
+    db.prepare(
+      'UPDATE articles SET read = 0, read_at = NULL WHERE id IN (?, ?)',
+    ).run('hist-58', 'hist-45');
+
+    const remainingPage1Ids = pageData.articles
+      .map((a) => a.id)
+      .filter((id) => id !== 'hist-58' && id !== 'hist-45');
+    const gaplessUrl = new URL('http://localhost/api/articles');
+    gaplessUrl.searchParams.set('history', '1');
+    gaplessUrl.searchParams.set('page', '2');
+    gaplessUrl.searchParams.set('offset', '23');
+    gaplessUrl.searchParams.set('limit', '25');
+    gaplessUrl.searchParams.set('snapshotAt', String(pageData.snapshotAt));
+    gaplessUrl.searchParams.set('excludeIds', remainingPage1Ids.join(','));
+
+    const gaplessRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: gaplessUrl,
+    } as never);
+    const gaplessData = (await gaplessRes.json()) as {
+      articles: Array<{ id: string }>;
+      hasMore: boolean;
+    };
+    expect(gaplessData.articles).toHaveLength(25);
+    expect(gaplessData.hasMore).toBe(true);
+    // Item 26 ('hist-34') is not skipped after 2 unread removals, and post-snapshot read is excluded
+    expect(gaplessData.articles[0]?.id).toBe('hist-34');
+    expect(gaplessData.articles[24]?.id).toBe('hist-10');
+    expect(
+      gaplessData.articles.some((a) => a.id === 'hist-after-snapshot'),
+    ).toBe(false);
+
+    // /api/articles?history=1&id=... rehydrates visible history items and omits unread items
+    const byIdRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/api/articles?history=1&id=hist-59&id=hist-58&id=hist-after-snapshot',
+      ),
+    } as never);
+    const byIdData = (await byIdRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(byIdData.articles.map((a) => a.id)).toEqual([
+      'hist-after-snapshot',
+      'hist-59',
+    ]);
+
+    // /api/articles?saved=1 continues to work independently alongside history=1
+    const savedRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?saved=1&page=1&limit=25'),
+    } as never);
+    const savedData = (await savedRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(savedData.articles.map((a) => a.id)).toEqual([
+      'hist-after-snapshot',
+    ]);
+
+    // Bounded /api/offline/articles historyArticles snapshot (50 max)
+    const snapshotRes = await getOfflineSnapshot({
+      locals: { sessionId: 'sess' },
+    } as never);
+    const snapshotData = (await snapshotRes.json()) as {
+      historyArticles: Array<{ id: string }>;
+    };
+    expect(snapshotData.historyArticles).toHaveLength(50);
+    expect(snapshotData.historyArticles[0]?.id).toBe('hist-after-snapshot');
+    expect(snapshotData.historyArticles[1]?.id).toBe('hist-59');
+  });
+
+  it('keeps history keyset cursor pagination index-backed pre/post-ANALYZE and isolates same-ms post-snapshot reads with Undo support', async () => {
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const {
+      buildHistoryVisibleWhereClause,
+      listHistoryArticles,
+      readOrderExpression,
+    } = await import('./history');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'feed-hist-cursor', now });
+
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `hc-${i}`;
+      const ts = now - i * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        read: i <= 4 ? 1 : 0,
+        hidden: 0,
+        publishedAt: ts,
+        fetchedAt: ts,
+        now: ts,
+      });
+      if (i <= 4) {
+        db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(ts, id);
+      }
+    }
+
+    const page1 = listHistoryArticles({ limit: 2 });
+    expect(page1.articles.map((a) => a.id)).toEqual(['hc-1', 'hc-2']);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Post-snapshot read with exact same timestamp as `hc-2` (`now - 2_000`) and lexicographically smaller id (`a-hc-same-ms < hc-2`)
+    insertTestArticle(db, {
+      id: 'a-hc-same-ms',
+      feedId,
+      read: 0,
+      hidden: 0,
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      now: now - 2_000,
+    });
+    const postRead = applyArticleState({
+      articleIds: ['a-hc-same-ms'],
+      action: 'read',
+      queuedAt: now - 2_000,
+      idempotencyKey: 'same-ms-hist-read',
+    });
+
+    // Watermark exclusion prevents `a-hc-same-ms` from leaking into Page 2 despite matching `(ts, id) < (hc-2.ts, 'hc-2')`!
+    const page2 = listHistoryArticles({
+      cursor: page1.nextCursor!,
+      snapshotRevision: page1.snapshotRevision,
+      limit: 5,
+    });
+    expect(page2.articles.map((a) => a.id)).toEqual(['hc-3', 'hc-4']);
+
+    // Mark `hc-3` unread then Undo -> `hc-3` reappears on Page 2 while `a-hc-same-ms` stays excluded
+    const unreadHc3 = applyArticleState({
+      articleIds: ['hc-3'],
+      action: 'unread',
+    });
+    expect(
+      listHistoryArticles({
+        cursor: page1.nextCursor!,
+        limit: 5,
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-4']);
+
+    undoArticleState(unreadHc3.operationId);
+    undoArticleState(postRead.operationId);
+    expect(
+      listHistoryArticles({
+        cursor: page1.nextCursor!,
+        limit: 5,
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-3', 'hc-4']);
+
+    // Keyset cursor EXPLAIN QUERY PLAN pre- and post-ANALYZE uses idx_articles_read_order without temp B-tree
+    const checkKeysetPlan = () => {
+      const planRows = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT a.id, f.title
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE ${buildHistoryVisibleWhereClause('a')}
+             AND ${readOrderExpression('a')} <= ?
+             AND (${readOrderExpression('a')}, a.id) < (?, ?)
+           ORDER BY ${readOrderExpression('a')} DESC, a.id DESC
+           LIMIT 25 OFFSET 0`,
+        )
+        .all(now - 2_000, now - 2_000, 'hc-2') as Array<{
+        parent: number;
+        detail: string;
+      }>;
+      const outer = planRows
+        .filter((row) => row.parent === 0)
+        .map((row) => row.detail)
+        .join(' | ');
+      expect(outer).toContain('SEARCH');
+      expect(outer).toContain('idx_articles_read_order');
+      expect(outer).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+    };
+
+    checkKeysetPlan();
+    db.exec('ANALYZE');
+    checkKeysetPlan();
+  });
+});

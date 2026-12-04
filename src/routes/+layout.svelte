@@ -70,9 +70,16 @@
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
+    isReadOnlySearchQuery,
+    resolveEffectiveSearchSort,
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import {
+    safeExternalArticleUrl,
+    shouldRecordArticleOpen,
+  } from '#lib/client/open-article.ts';
+  import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import {
     clearReaderSessionState,
     getQueueDismissalChange,
@@ -92,11 +99,13 @@
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
+    isOfflineQueueDrained,
     type OfflineArticle,
     type OfflineMutationType,
     type OfflineOutboxChangeDetail,
     installOfflineSync,
     OFFLINE_OUTBOX_CHANGE_EVENT,
+    persistOfflineGlobalSettings,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -241,6 +250,13 @@
   let cachedReaderOrigin = $state<string | null>(null);
   let cachedAvailableArticles = $state<OfflineArticle[]>([]);
   let cachedQueueVersion = $state(0);
+  const cachedArticleSourceHref = $derived(
+    safeExternalArticleUrl(
+      cachedArticle
+        ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
+        : null,
+    ),
+  );
 
   onMount(() => {
     const syncSidebarPreferences = () => {
@@ -409,7 +425,11 @@
       cachedReaderOrigin = validateStreamOrigin(
         options?.origin ?? `${page.url.pathname}${page.url.search}`,
       );
-      cachedArticle = article;
+      const normalizedUrl = safeExternalArticleUrl(article.url) ?? '';
+      cachedArticle = {
+        ...article,
+        url: normalizedUrl,
+      };
       await tick();
       if (!cachedReader.open) {
         cachedReader.showModal();
@@ -423,7 +443,9 @@
           if (matched) {
             cachedArticle = {
               ...matched,
-              read: Boolean(article.read || matched.read),
+              url: safeExternalArticleUrl(matched.url) ?? normalizedUrl,
+              read: Boolean(cachedArticle.read || matched.read),
+              hidden: Boolean(cachedArticle.hidden || matched.hidden),
             };
           }
         }
@@ -504,16 +526,25 @@
     cachedAvailableArticles = latestCached;
     const target = latestCached.find((entry) => entry.id === targetId);
     if (!target) return;
-    const nextRead = target.read ? target : { ...target, read: true };
+    const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
+    const hideOnOpen = Boolean(data.globalSettings?.hideOnOpen);
+    const shouldRecordOpen = shouldRecordArticleOpen(target);
+    const nextRead = shouldRecordOpen
+      ? applyMutationToArticle({ ...target, url: normalizedUrl }, 'open', {
+          hideOnOpen,
+        })
+      : { ...target, url: normalizedUrl };
     cachedArticle = nextRead;
-    if (!target.read) {
+    if (shouldRecordOpen) {
       try {
         await enqueueOfflineMutation(scope, {
           articleId: target.id,
-          type: 'read',
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: target,
         });
         cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
-          entry.id === target.id ? { ...entry, read: true } : entry,
+          entry.id === target.id ? nextRead : entry,
         );
         window.dispatchEvent(
           new CustomEvent('feed-me-maybe:offline-article-updated', {
@@ -699,7 +730,7 @@
         result.remaining,
         result.blocked > 0 || result.conflicts > 0,
       );
-      if (result.synced > 0) {
+      if (result.synced > 0 && isOfflineQueueDrained(result)) {
         void refreshAll();
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -841,6 +872,22 @@
     window.location.assign('/login');
   }
 
+  // Persist server-supplied global reader preferences for offline reloads and SW responses.
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !sessionId ||
+      sessionId === 'offline' ||
+      !data.globalSettings
+    ) {
+      return;
+    }
+    void persistOfflineGlobalSettings(userId, {
+      articleOpenMode: data.globalSettings.articleOpenMode || 'app',
+      hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+    }).catch(() => undefined);
+  });
+
   // Start the small, account-scoped outbox only after the shell is painted.
   // It sleeps while offline/hidden and wakes on an explicit online event or
   // Background Sync, keeping the PWA responsive and battery-conscious.
@@ -858,7 +905,7 @@
               result.remaining,
               result.blocked > 0 || result.conflicts > 0,
             );
-            if (result.synced > 0) {
+            if (result.synced > 0 && isOfflineQueueDrained(result)) {
               void refreshOfflineStatus(scope);
               void refreshAll();
               addToast(
@@ -986,6 +1033,7 @@
     a: { type: 'route', href: '/' },
     u: { type: 'route', href: '/inbox' },
     b: { type: 'route', href: '/saved' },
+    h: { type: 'route', href: '/history' },
     d: { type: 'route', href: '/digest' },
     f: { type: 'route', href: '/feeds' },
     s: { type: 'route', href: '/settings' },
@@ -1093,6 +1141,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
     { href: '/feeds', label: 'Feeds' },
   ];
@@ -1131,9 +1180,13 @@
     query: string;
     sort: 'relevance' | 'recent';
   }): string {
+    const normalizedQuery = buildPinnedSearchQuery(search.query);
     const params = new SvelteURLSearchParams();
-    params.set('q', buildPinnedSearchQuery(search.query));
-    params.set('sort', search.sort);
+    params.set('q', normalizedQuery);
+    params.set(
+      'sort',
+      resolveEffectiveSearchSort(normalizedQuery, search.sort),
+    );
     return `/search?${params.toString()}`;
   }
 
@@ -1432,6 +1485,19 @@
       stroke-linejoin="round"
       ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
     >
+  {:else if href === '/history'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      ><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg
+    >
   {:else if href === '/digest'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -1598,6 +1664,12 @@
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
                   {@const isActive = activePinnedSearchId === savedSearch.id}
+                  {@const isReadOnlySearch = isReadOnlySearchQuery(
+                    savedSearch.query,
+                  )}
+                  {@const badgeCount = isReadOnlySearch
+                    ? (savedSearch.totalCount ?? 0)
+                    : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -1628,15 +1700,24 @@
                     <span class="min-w-0 flex-1 truncate"
                       >{savedSearch.name}</span
                     >
-                    <span
-                      data-pinned-search-unread={savedSearch.id}
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount}<span class="sr-only">
-                        unread</span
-                      ></span
-                    >
+                    {#if badgeCount > 0}
+                      <span
+                        data-pinned-search-unread={isReadOnlySearch
+                          ? undefined
+                          : savedSearch.id}
+                        data-pinned-search-count={savedSearch.id}
+                        class={isReadOnlySearch
+                          ? 'rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200'
+                          : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
+                        >{badgeCount}<span class="sr-only">
+                          {isReadOnlySearch
+                            ? badgeCount === 1
+                              ? ' match'
+                              : ' matches'
+                            : ' unread'}</span
+                        ></span
+                      >
+                    {/if}
                   </a>
                 {/each}
               </div>
@@ -2294,7 +2375,7 @@
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               cachedArticle.content || cachedArticle.summary,
-              cachedArticle.url,
+              cachedArticleSourceHref || undefined,
             )}
           </div>
         {:else}
@@ -2329,19 +2410,51 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden ||
+                (cachedArticle?.hidden &&
+                  cachedArticle?.hide_reason !== 'hide_on_open' &&
+                  !cachedArticle?.hide_on_open) ||
                   cachedArticle?.rejected ||
                   cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden ||
+            {(cachedArticle.hidden &&
+              cachedArticle.hide_reason !== 'hide_on_open' &&
+              !cachedArticle.hide_on_open) ||
             cachedArticle.rejected ||
             cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
+          {#if cachedArticleSourceHref}
+            <a
+              href={cachedArticleSourceHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+            >
+              <span>Open source</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+                <path
+                  d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                />
+              </svg>
+            </a>
+          {/if}
         </div>
       {/if}
       {#if cachedArticle && toasts.length > 0}

@@ -44,6 +44,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     totalArticles: totalResult.count,
     initialHasMore: pageResult.hasMore,
     nextCursor: pageResult.nextCursor,
-    snapshotAt,
+    snapshotAt: pageResult.snapshotAt,
+    snapshotRevision: pageResult.snapshotRevision,
   };
 };

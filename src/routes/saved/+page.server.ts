@@ -3,12 +3,13 @@ import type { PageServerLoad } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { buildPureHideOnOpenWhereClause } from '#lib/server/history.ts';
 import {
   encodeArticleCursor,
   savedOrderByClause,
   savedTimestampExpression,
 } from '#lib/server/ranking.ts';
-import { getServerStateRevision } from '#lib/server/state-revision.ts';
+import { captureStateSnapshot } from '#lib/server/state-revision.ts';
 
 type SavedRowWithCursor = OfflineArticle & {
   _cursor_ts: number;
@@ -26,34 +27,40 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
   );
   const limit = 25;
   const offset = (page - 1) * limit;
-  const snapshotAt = Date.now();
-  const snapshotRevision = getServerStateRevision(db);
-  const whereClause = `a.saved = 1 AND ${savedTimestampExpression('a')} <= ?`;
+  const snapshot = captureStateSnapshot(db, Date.now());
+  const snapshotAt = snapshot.snapshotAt;
+  const snapshotRevision = snapshot.revision;
+  const whereClause = 'a.saved = 1';
 
   const totalResult = db
     .prepare(
       `SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`,
     )
-    .get(snapshotAt) as { count: number };
+    .get() as { count: number };
 
   const initialRows = db
     .prepare(
       `
-    SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.rejected,
+    SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
+           a.external_url, a.comments_url, a.summary, a.image_url,
+           a.published_at, a.fetched_at, a.updated_at,
+           a.saved, a.read, a.read_at, a.hidden, a.rejected,
            a.thumbs_up, a.thumbs_down, a.cleared_at,
+           a.heuristic_score, a.combined_score,
            (${hideReasonExpr}) as hide_reason,
            (${stateChangedExpr}) as state_changed_at,
+           CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
            ${savedTimestampExpression('a')} AS _cursor_ts,
-           f.title as feed_title, f.category as feed_category,
+           f.title as feed_title, f.url as feed_url,
+           f.site_url as feed_site_url, f.category as feed_category,
            f.open_mode as feed_open_mode, f.enabled as feed_enabled
-    FROM articles a JOIN feeds f ON f.id = a.feed_id
+    FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id
     WHERE ${whereClause}
     ORDER BY ${savedOrderByClause('a')}
     LIMIT ? OFFSET ?
   `,
     )
-    .all(snapshotAt, limit + 1, offset) as SavedRowWithCursor[];
+    .all(limit + 1, offset) as SavedRowWithCursor[];
 
   const initialHasMore = initialRows.length > limit;
   const pageRows = initialRows.slice(0, limit);
@@ -63,6 +70,10 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
       ? encodeArticleCursor({
           sort: 'newest',
           snapshotAt,
+          scope: 'saved',
+          revision: snapshotRevision,
+          ashId: snapshot.historyWatermark,
+          uiId: snapshot.interactionWatermark,
           timestamp: Number(lastRow._cursor_ts ?? 0),
           id: String(lastRow.id),
         })

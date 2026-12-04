@@ -52,18 +52,19 @@
     resolveOverflowMenuDiscussionHeightAllowance,
   } from '#lib/utils/article-links.ts';
   import { getContext, onMount, tick } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createOverflowMenuDismissalGuard,
+    getOverflowFallbackMenuHeight,
     getThumbnailKey,
-    hasSelectedText,
     isBrokenThumbnailElement,
+    openUrlInBackgroundTab,
     resolveCardBodyClickAction,
+    resolveCardLinkClickAction,
     resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
@@ -80,10 +81,19 @@
     restoreArticlesThroughPage,
   } from '#lib/client/article-list-pagination.ts';
   import {
+    applyTriageActionToArticle,
     executeArticleTriage,
+    getCardTriageActions,
     shareArticleLink,
+    type ReaderHideReason,
     type TriageAction,
   } from '#lib/client/triage.ts';
+  import {
+    resolveOpenCardTransition,
+    shouldRecordArticleOpen,
+    streamAllowsHiddenArticles,
+    submitArticleOpenIntent,
+  } from '#lib/client/open-article.ts';
   import {
     canTriggerSingleKeyShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -100,10 +110,11 @@
     type CardSwipeDirection,
   } from '#lib/utils/article-card-ui.ts';
   import {
-    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getCachedHistoryArticles,
+    getCachedOfflineGlobalSettings,
     matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -126,13 +137,13 @@
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
   import {
+    isHistoryStream,
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
     shouldRemoveOfflineUpdatedArticle,
   } from '#lib/search-query.ts';
 
   type InteractionType = TriageAction;
-  type ReactionType = 'thumbs_up' | 'unthumbs_up' | 'thumbs_down' | 'boost';
   const MAX_VISIBLE_ARTICLE_IDS = 30;
   const VISIBLE_ARTICLE_RECENCY_MS = 10 * 60 * 1000;
 
@@ -142,6 +153,8 @@
     external_url?: string | null;
     comments_url?: string | null;
     title: string;
+    author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     title_highlight?: string | null;
     summary_highlight?: string | null;
@@ -151,14 +164,21 @@
     fetched_at?: number | null;
     feed_title?: string | null;
     feed_title_highlight?: string | null;
+    feed_category?: string | null;
     feed_open_mode?: string | null;
     feed_url?: string | null;
+    feed_enabled?: boolean | number | null;
     read?: boolean | null;
+    read_at?: number | null;
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_on_open?: boolean | null;
+    hide_reason?: ReaderHideReason | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
+    rejected?: boolean | null;
   };
 
   let {
@@ -176,8 +196,14 @@
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
     onSnapshotCountDelta,
+    matchesArticleFilter = undefined,
     unreadOnly = false,
     savedOnly = false,
+    historyOnly = false,
+    removeOnUnsave = false,
+    removeOnRestore = false,
+    keepHiddenCards = false,
+    allowOfflineFallback = true,
     feedbackMode = 'standard',
     emptyTitle,
     emptyMessage,
@@ -202,8 +228,14 @@
       visible: boolean,
     ) => void;
     onSnapshotCountDelta?: (delta: number) => void;
+    matchesArticleFilter?: (article: Article) => boolean;
     unreadOnly?: boolean;
     savedOnly?: boolean;
+    historyOnly?: boolean;
+    removeOnUnsave?: boolean;
+    removeOnRestore?: boolean;
+    keepHiddenCards?: boolean;
+    allowOfflineFallback?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
     emptyMessage?: string;
@@ -212,25 +244,43 @@
     emptyCtaAction?: (() => void) | null;
   }>();
 
-  const openCachedArticle =
-    getContext<
-      (
+  const openCachedArticle = getContext<
+    | ((
         article: OfflineArticle,
         options?: { origin?: string | null },
-      ) => Promise<void>
-    >('openCachedArticle');
+      ) => Promise<void>)
+    | undefined
+  >('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
+  );
+  const isHistoryView = $derived(
+    isHistoryStream({
+      historyOnly,
+      pathname: pageStore.url.pathname,
+      loadMoreSearchParams,
+    }),
   );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
       savedOnly,
+      historyOnly,
       feedbackMode,
       pathname: pageStore.url.pathname,
       loadMoreSearchParams,
     }),
+  );
+  const allowHiddenInStream = $derived(
+    keepHiddenCards ||
+      streamAllowsHiddenArticles({
+        pathname: pageStore.url.pathname,
+        searchParams: pageStore.url.searchParams,
+        savedOnly,
+        historyOnly: isHistoryView,
+        feedbackMode,
+      }),
   );
 
   const totalFeedsCount = $derived(
@@ -300,6 +350,33 @@
     return String(pageStore.data.userId || 'admin');
   }
 
+  function toOfflineArticle(article: Article): OfflineArticle {
+    if (article.hide_reason === 'cleared') {
+      return { ...article, hide_reason: null };
+    }
+    return article as OfflineArticle;
+  }
+
+  function effectiveArticleOpenMode(): string {
+    return (
+      pageStore.data.globalSettings?.articleOpenMode ||
+      getCachedOfflineGlobalSettings(offlineScope())?.articleOpenMode ||
+      'app'
+    );
+  }
+
+  function effectiveHideOnOpen(): boolean {
+    if (typeof pageStore.data.globalSettings?.hideOnOpen === 'boolean') {
+      return pageStore.data.globalSettings.hideOnOpen;
+    }
+    return Boolean(getCachedOfflineGlobalSettings(offlineScope())?.hideOnOpen);
+  }
+
+  const offlineRemovedArticles = new SvelteMap<
+    string,
+    { article: Article; index: number }
+  >();
+
   function stripSummaryLinks(html: string): string {
     return html.replace(/<\/?a\b[^>]*>/gi, '');
   }
@@ -333,168 +410,214 @@
     return '';
   }
 
-  function stripQuotedSearchSegments(rawQuery: string): string {
-    return rawQuery.replace(/"[^"]*"/g, ' ');
+  async function removeOpenedCardFromList(
+    articleId: string,
+    articleIndex: number,
+  ): Promise<void> {
+    const card = document.getElementById(`article-${articleId}`);
+    const focusedInCard = card?.contains(document.activeElement);
+    articles = articles.filter((a: Article) => a.id !== articleId);
+    if (focusedInCard) {
+      await tick();
+      const next = articles[Math.min(articleIndex, articles.length - 1)];
+      const nextLink = next
+        ? document.getElementById(`article-${next.id}`)?.querySelector('a')
+        : emptyState;
+      if (
+        document.activeElement === document.body ||
+        card?.contains(document.activeElement)
+      ) {
+        nextLink?.focus();
+      }
+    }
+    if (liveOnlyArticleIds.has(articleId)) {
+      onLiveArticleVisibilityChanged?.(articleId, false);
+    } else {
+      onSnapshotCountDelta?.(-1);
+    }
   }
 
-  function streamAllowsHiddenArticles(): boolean {
-    if (savedOnly || isBoostReview) return true;
-    if (
-      pageStore.url.pathname.startsWith('/feeds/') &&
-      pageStore.url.searchParams.get('showHidden') === '1'
-    ) {
-      return true;
+  async function openOfflineArticleInModal(
+    article: Article,
+    hideOnOpen: boolean,
+  ): Promise<void> {
+    writeReaderQueue();
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const previousArticle =
+      articleIndex >= 0 ? articles[articleIndex] : article;
+    const canRecord = shouldRecordArticleOpen(previousArticle);
+    const now = Date.now();
+    const transition = resolveOpenCardTransition({
+      article: previousArticle,
+      hideOnOpen,
+      savedOnly,
+      historyOnly: isHistoryView,
+      feedbackMode,
+      unreadOnly: isUnreadOnlyView,
+      allowHidden: allowHiddenInStream,
+    });
+    const nextOpenedArticle: Article = canRecord
+      ? {
+          ...transition.nextArticle,
+          ...('read_at' in previousArticle && !previousArticle.read
+            ? { read_at: now }
+            : {}),
+          ...(transition.willAutoHide
+            ? { hide_on_open: true, hide_reason: 'hide_on_open' as const }
+            : {}),
+        }
+      : previousArticle;
+    await openCachedArticle?.(toOfflineArticle(nextOpenedArticle), {
+      origin: currentStreamOrigin(),
+    });
+    if (!canRecord) {
+      return;
     }
-    if (pageStore.url.pathname === '/search') {
-      const rawSearch =
-        pageStore.url.searchParams.get('q') ||
-        pageStore.url.searchParams.get('query') ||
-        '';
-      const unquoted = stripQuotedSearchSegments(rawSearch);
-      return /(?:^|\s)is:(?:hidden|rejected)(?=\s|$)/i.test(unquoted);
+    try {
+      await enqueueOfflineMutation(offlineScope(), {
+        articleId: previousArticle.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: toOfflineArticle(previousArticle),
+      });
+      const shouldRemove = matchesArticleFilter
+        ? !matchesArticleFilter(nextOpenedArticle)
+        : transition.shouldRemove;
+      if (shouldRemove && articleIndex >= 0) {
+        offlineRemovedArticles.set(previousArticle.id, {
+          article: previousArticle,
+          index: articleIndex,
+        });
+        await removeOpenedCardFromList(previousArticle.id, articleIndex);
+      } else {
+        articles = articles.map((item: Article) =>
+          item.id === previousArticle.id ? nextOpenedArticle : item,
+        );
+      }
+    } catch {
+      addToast('Could not queue this article as opened', 'error');
     }
-    return false;
+  }
+
+  async function recordExternalArticleOpen(article: Article): Promise<void> {
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const previousArticle =
+      articleIndex >= 0 ? articles[articleIndex] : article;
+    if (!shouldRecordArticleOpen(previousArticle)) {
+      return;
+    }
+
+    const hideOnOpen = effectiveHideOnOpen();
+    const isOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    const now = Date.now();
+    const transition = resolveOpenCardTransition({
+      article: previousArticle,
+      hideOnOpen,
+      savedOnly,
+      historyOnly: isHistoryView,
+      feedbackMode,
+      unreadOnly: isUnreadOnlyView,
+      allowHidden: allowHiddenInStream,
+    });
+    const nextOpenedArticle: Article = {
+      ...transition.nextArticle,
+      ...('read_at' in previousArticle && !previousArticle.read
+        ? { read_at: now }
+        : {}),
+      ...(transition.willAutoHide
+        ? { hide_on_open: true, hide_reason: 'hide_on_open' as const }
+        : {}),
+    };
+    const shouldRemove = matchesArticleFilter
+      ? !matchesArticleFilter(nextOpenedArticle)
+      : transition.shouldRemove;
+
+    if (shouldRemove && articleIndex >= 0) {
+      if (isOffline) {
+        offlineRemovedArticles.set(previousArticle.id, {
+          article: previousArticle,
+          index: articleIndex,
+        });
+      }
+      await removeOpenedCardFromList(previousArticle.id, articleIndex);
+    } else if (articleIndex >= 0) {
+      articles = articles.map((a: Article) =>
+        a.id === previousArticle.id ? nextOpenedArticle : a,
+      );
+    }
+
+    const outcome = await submitArticleOpenIntent({
+      scope: offlineScope(),
+      article: toOfflineArticle(previousArticle),
+      hideOnOpen,
+      isOnline: !isOffline,
+      onSynced: () => {
+        void invalidate('app:reader-counts');
+      },
+    });
+    if (outcome.mode === 'queued' && !isOffline) {
+      if (shouldRemove && articleIndex >= 0) {
+        offlineRemovedArticles.set(previousArticle.id, {
+          article: previousArticle,
+          index: articleIndex,
+        });
+      }
+    }
+    if (shouldRemove && !isOffline) {
+      void tick().then(maybeLoadMore);
+    }
   }
 
   async function openArticle(
     article: Article,
-    options: { forceTab?: boolean } = {},
+    options: {
+      forceTab?: boolean;
+      background?: boolean;
+      modeOverride?: string;
+    } = {},
   ) {
-    const forceTab = Boolean(options.forceTab);
-    if (navigator.onLine === false) {
+    const forceTab = Boolean(options.forceTab || options.background);
+    const globalMode = effectiveArticleOpenMode();
+    const hideOnOpen = effectiveHideOnOpen();
+
+    if (navigator.onLine === false && !forceTab) {
       if (openCachedArticle) {
-        writeReaderQueue();
-        const nextReadArticle = article.read
-          ? article
-          : { ...article, read: true };
-        await openCachedArticle(nextReadArticle, {
-          origin: currentStreamOrigin(),
-        });
-        try {
-          if (!article.read) {
-            await enqueueOfflineMutation(offlineScope(), {
-              articleId: article.id,
-              type: 'read',
-            });
-            if (isUnreadOnlyView) {
-              const wasPresent = articles.some(
-                (item: Article) => item.id === article.id,
-              );
-              articles = articles.filter(
-                (item: Article) => item.id !== article.id,
-              );
-              if (wasPresent) {
-                if (liveOnlyArticleIds.has(article.id)) {
-                  onLiveArticleVisibilityChanged?.(article.id, false);
-                } else {
-                  onSnapshotCountDelta?.(-1);
-                }
-              }
-            } else {
-              articles = articles.map((item: Article) =>
-                item.id === article.id ? { ...item, read: true } : item,
-              );
-            }
-          }
-        } catch {
-          addToast('Could not queue this article as read', 'error');
-        }
+        await openOfflineArticleInModal(article, hideOnOpen);
       } else {
         addToast('Could not open article offline', 'error');
       }
       return;
     }
 
-    // Determine mode: feed override or global default
-    const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
-    const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
-    const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const willHideOnOpen =
-      hideOnOpen &&
-      !savedOnly &&
-      !article.saved &&
-      !article.hidden &&
-      !streamAllowsHiddenArticles();
-    const shouldRemoveOnTabOpen =
-      mode === 'tab' && !savedOnly && (willHideOnOpen || isUnreadOnlyView);
-    const articleIndex = articles.findIndex(
-      (a: Article) => a.id === article.id,
-    );
-    const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
+    // Determine mode: explicit override, feed override, or global default
+    const mode = forceTab
+      ? 'tab'
+      : options.modeOverride || article.feed_open_mode || globalMode;
 
     writeScrollRestoreState();
-    const writtenQueue = mode !== 'tab' ? writeReaderQueue() : null;
-
-    if (openingTimeout) clearTimeout(openingTimeout);
-    openingArticle = {
-      id: article.id,
-      label: mode === 'tab' ? 'Opening in new tab...' : 'Loading article...',
-    };
 
     if (mode === 'tab') {
-      window.open(
-        articleExternalHref(article),
-        '_blank',
-        'noopener,noreferrer',
-      );
-      openingTimeout = setTimeout(() => {
-        if (openingArticle?.id === article.id) {
-          openingArticle = null;
-        }
-      }, 1200);
-
-      if (shouldRemoveOnTabOpen && previousArticle) {
-        const card = document.getElementById(`article-${article.id}`);
-        const focusedInCard = card?.contains(document.activeElement);
-        articles = articles.filter((a: Article) => a.id !== article.id);
-        if (focusedInCard) {
-          await tick();
-          const next = articles[Math.min(articleIndex, articles.length - 1)];
-          const nextLink = next
-            ? document.getElementById(`article-${next.id}`)?.querySelector('a')
-            : emptyState;
-          if (
-            document.activeElement === document.body ||
-            card?.contains(document.activeElement)
-          ) {
-            nextLink?.focus();
-          }
-        }
-        if (liveOnlyArticleIds.has(article.id)) {
-          onLiveArticleVisibilityChanged?.(article.id, false);
-        } else {
-          onSnapshotCountDelta?.(-1);
-        }
-      } else if (previousArticle && !previousArticle.read) {
-        articles = articles.map((a: Article) =>
-          a.id === article.id ? { ...a, read: true } : a,
-        );
-        if (savedOnly) {
-          void applyMutationToCachedArticle(
-            offlineScope(),
-            article.id,
-            'read',
-          ).catch(() => undefined);
-        }
+      if (openingArticle) {
+        openingArticle = null;
       }
-
-      try {
-        const res = await fetchWithCsrf('/api/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ articleId: article.id, type: 'open' }),
-          keepalive: true,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        void invalidate('app:reader-counts');
-      } catch (err) {
-        console.error('Failed to record open interaction', err);
-        await enqueueOfflineMutation(offlineScope(), {
-          articleId: article.id,
-          type: 'read',
-        }).catch(() => undefined);
+      const externalHref = articleExternalHref(article);
+      if (options.background) {
+        openUrlInBackgroundTab(externalHref);
+      } else {
+        window.open(externalHref, '_blank', 'noopener,noreferrer');
       }
+      await recordExternalArticleOpen(article);
     } else {
+      const writtenQueue = writeReaderQueue();
+      openingArticle = {
+        id: article.id,
+        label: 'Loading article...',
+      };
       isRestoringScroll = true;
       // The app shell keeps the <main> element mounted between routes, so
       // SvelteKit's document-level scroll handling does not reset this
@@ -507,6 +630,7 @@
       try {
         await goto(
           buildReaderArticleHref(article.id, {
+            ...(options.modeOverride ? { mode: options.modeOverride } : {}),
             from: currentStreamOrigin(),
             queued: canSkipServerNeighbors(writtenQueue, article.id),
           }),
@@ -514,10 +638,7 @@
       } catch (err) {
         console.error('Failed to navigate to article', err);
         if (openCachedArticle) {
-          await openCachedArticle(
-            article.read ? article : { ...article, read: true },
-            { origin: currentStreamOrigin() },
-          );
+          await openOfflineArticleInModal(article, hideOnOpen);
         } else {
           addToast('Could not open article offline', 'error');
         }
@@ -553,7 +674,6 @@
   let currentlyVisibleArticleIds = new SvelteSet<string>();
   let articleVisibilityObserver: IntersectionObserver | null = null;
   let openingArticle = $state<{ id: string; label: string } | null>(null);
-  let openingTimeout: ReturnType<typeof setTimeout> | null = null;
   let isRestoringScroll = $state(false);
   let scrollWriteTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -730,6 +850,7 @@
     page = initialPage;
     loadMoreError = false;
     retryingLoadMore = false;
+    offlineRemovedArticles.clear();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
@@ -747,13 +868,20 @@
   // Keep the most recently rendered library available for a fast, private
   // offline reopen. The cache module bounds and account-scopes the records.
   $effect(() => {
-    if (typeof window === 'undefined' || !pageStore.data.sessionId || savedOnly)
+    if (
+      typeof window === 'undefined' ||
+      !pageStore.data.sessionId ||
+      savedOnly ||
+      isHistoryView ||
+      keepHiddenCards
+    )
       return;
-    void cacheArticles(offlineScope(), articles.slice(0, 150)).catch(
-      (error) => {
-        console.debug('Offline article cache unavailable', error);
-      },
-    );
+    void cacheArticles(
+      offlineScope(),
+      articles.slice(0, 150).map(toOfflineArticle),
+    ).catch((error) => {
+      console.debug('Offline article cache unavailable', error);
+    });
   });
 
   $effect(() => {
@@ -773,16 +901,42 @@
     }
   });
 
+  function cardTriageActions(article: Article) {
+    return getCardTriageActions(article, { savedOnly, feedbackMode });
+  }
+
   async function interact(articleId: string, requestedType: InteractionType) {
     if (pendingArticleIds[articleId]) return;
     const articleIndex = articles.findIndex((a: Article) => a.id === articleId);
     const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
+    const available = previousArticle
+      ? cardTriageActions(previousArticle)
+      : null;
+    const isCardRejected = Boolean(
+      previousArticle?.rejected || previousArticle?.thumbs_down,
+    );
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
         : requestedType === 'thumbs_up' && previousArticle?.thumbs_up
           ? 'unthumbs_up'
-          : requestedType;
+          : requestedType === 'hide' && available?.canRestore
+            ? isCardRejected
+              ? 'restore'
+              : 'unhide'
+            : requestedType;
+
+    if (available) {
+      if (
+        (type === 'hide' && !available.canHide) ||
+        ((type === 'restore' || type === 'unhide') && !available.canRestore) ||
+        (type === 'thumbs_down' && !available.canDislike) ||
+        (type === 'boost' && !available.canBoost)
+      ) {
+        return;
+      }
+    }
+
     pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
 
     const isReaction =
@@ -791,26 +945,44 @@
       type === 'thumbs_down' ||
       type === 'boost';
     const needsVisibilityContext =
-      isReaction || type === 'save' || type === 'hide';
+      isReaction ||
+      type === 'save' ||
+      type === 'hide' ||
+      type === 'unhide' ||
+      type === 'restore';
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
-    const shouldRemove = shouldRemoveArticleFromStream(type, {
-      unreadOnly: isUnreadOnlyView,
-      savedOnly,
-    });
-    const previousRead = previousArticle?.read;
-    const previousReaction = previousArticle
-      ? {
-          thumbs_up: previousArticle.thumbs_up,
-          thumbs_down: previousArticle.thumbs_down,
-        }
+    const nextArticle = previousArticle
+      ? applyTriageActionToArticle(previousArticle, type)
       : null;
+    const shouldRemove =
+      nextArticle && matchesArticleFilter
+        ? !matchesArticleFilter(nextArticle)
+        : shouldRemoveArticleFromStream(type, {
+            unreadOnly: isUnreadOnlyView,
+            savedOnly,
+            historyOnly: isHistoryView,
+            removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+            removeOnRestore,
+            keepHiddenCards,
+          }) ||
+          (!savedOnly &&
+            !keepHiddenCards &&
+            !isHistoryView &&
+            (type === 'restore' || type === 'unhide'));
 
+    let removedOptimistically = false;
     if (shouldRemove && previousArticle) {
+      removedOptimistically = true;
       const card = document.getElementById(`article-${articleId}`);
       const focusedInCard = card?.contains(document.activeElement);
       articles = articles.filter((a: Article) => a.id !== articleId);
+      if (liveOnlyArticleIds.has(articleId)) {
+        onLiveArticleVisibilityChanged?.(articleId, false);
+      } else {
+        onSnapshotCountDelta?.(-1);
+      }
       if (focusedInCard) {
         await tick();
         const next = articles[Math.min(articleIndex, articles.length - 1)];
@@ -824,49 +996,21 @@
           nextLink?.focus();
         }
       }
-    }
-
-    if (isReaction && previousArticle) {
-      const reactionType = type as ReactionType;
-      articles = articles.map((a: Article) =>
-        a.id === articleId
-          ? {
-              ...a,
-              thumbs_up:
-                reactionType === 'thumbs_up' || reactionType === 'boost',
-              thumbs_down: reactionType === 'thumbs_down',
-              hidden: reactionType === 'boost' ? false : a.hidden,
-            }
-          : a,
-      );
-    }
-
-    if ((type === 'read' || type === 'unread') && previousArticle) {
-      articles = articles.map((a: Article) =>
-        a.id === articleId ? { ...a, read: type === 'read' } : a,
-      );
-    }
-
-    if (type === 'save' || type === 'unsave') {
+    } else if (nextArticle) {
       articles = articles.map((item: Article) =>
-        item.id === articleId ? { ...item, saved: type === 'save' } : item,
+        item.id === articleId ? nextArticle : item,
       );
     }
 
     try {
       const cacheSnapshot =
-        previousArticle &&
-        (type === 'save' || type === 'thumbs_up' || type === 'boost')
-          ? {
-              ...previousArticle,
-              ...(type === 'save' ? { saved: true } : {}),
-              ...(type === 'thumbs_up'
-                ? { thumbs_up: true, thumbs_down: false }
-                : {}),
-              ...(type === 'boost'
-                ? { thumbs_up: true, thumbs_down: false, hidden: false }
-                : {}),
-            }
+        nextArticle &&
+        (type === 'save' ||
+          type === 'thumbs_up' ||
+          type === 'boost' ||
+          type === 'restore' ||
+          type === 'unhide')
+          ? toOfflineArticle(nextArticle)
           : undefined;
       const result = await executeArticleTriage({
         articleId,
@@ -876,9 +1020,10 @@
         cacheSnapshot,
         onUndo: previousArticle
           ? () => {
-              void cacheArticles(offlineScope(), [previousArticle]).catch(
-                () => undefined,
-              );
+              void cacheArticles(offlineScope(), [
+                toOfflineArticle(previousArticle),
+              ]).catch(() => undefined);
+              if (liveUpdatesDisposed) return;
               const currentIndex = articles.findIndex(
                 (item: Article) => item.id === articleId,
               );
@@ -891,7 +1036,8 @@
                   previousArticle,
                 );
               articles = next;
-              if (shouldRemove) {
+              if (removedOptimistically) {
+                removedOptimistically = false;
                 if (liveOnlyArticleIds.has(articleId)) {
                   onLiveArticleVisibilityChanged?.(articleId, true);
                 } else {
@@ -902,49 +1048,101 @@
           : undefined,
       });
 
-      if (shouldRemove) {
-        if (liveOnlyArticleIds.has(articleId)) {
-          onLiveArticleVisibilityChanged?.(articleId, false);
-        } else {
-          void result;
-          onSnapshotCountDelta?.(-1);
+      if (result.mode === 'online' && result.after) {
+        const after = result.after;
+        const reconciledArticle: Article | null = previousArticle
+          ? {
+              ...(nextArticle ?? previousArticle),
+              read: after.read,
+              saved: after.saved,
+              hidden: after.hidden,
+              thumbs_up: after.thumbsUp,
+              thumbs_down: after.thumbsDown,
+              ...(previousArticle.rejected !== undefined
+                ? { rejected: after.thumbsDown }
+                : {}),
+              ...(after.boosted !== undefined
+                ? { boosted: after.boosted }
+                : {}),
+              ...(!after.hidden
+                ? { hide_on_open: false, hide_reason: null }
+                : {}),
+              ...(!after.read && 'read_at' in previousArticle
+                ? { read_at: null }
+                : {}),
+            }
+          : null;
+        if (!removedOptimistically && reconciledArticle) {
+          if (
+            matchesArticleFilter &&
+            !matchesArticleFilter(reconciledArticle)
+          ) {
+            removedOptimistically = true;
+            articles = articles.filter(
+              (item: Article) => item.id !== articleId,
+            );
+            if (liveOnlyArticleIds.has(articleId)) {
+              onLiveArticleVisibilityChanged?.(articleId, false);
+            } else {
+              onSnapshotCountDelta?.(-1);
+            }
+          } else {
+            articles = articles.map((item: Article) =>
+              item.id === articleId ? reconciledArticle : item,
+            );
+          }
+        }
+        if (
+          cacheSnapshot &&
+          (cacheSnapshot.hidden !== after.hidden ||
+            cacheSnapshot.read !== after.read ||
+            cacheSnapshot.saved !== after.saved ||
+            cacheSnapshot.thumbs_up !== after.thumbsUp ||
+            cacheSnapshot.thumbs_down !== after.thumbsDown ||
+            (after.boosted !== undefined &&
+              cacheSnapshot.boosted !== after.boosted))
+        ) {
+          void cacheArticles(offlineScope(), [
+            {
+              ...cacheSnapshot,
+              read: after.read,
+              saved: after.saved,
+              hidden: after.hidden,
+              thumbs_up: after.thumbsUp,
+              thumbs_down: after.thumbsDown,
+              ...(cacheSnapshot.rejected !== undefined
+                ? { rejected: after.thumbsDown }
+                : {}),
+              ...(after.boosted !== undefined
+                ? { boosted: after.boosted }
+                : {}),
+            },
+          ]).catch(() => undefined);
         }
       }
     } catch (err) {
-      if (
-        shouldRemove &&
-        previousArticle &&
-        !articles.some((a: Article) => a.id === articleId)
-      ) {
-        const next = [...articles];
-        next.splice(Math.min(articleIndex, next.length), 0, previousArticle);
-        articles = next;
-      }
-
-      if (isReaction && previousArticle && previousReaction) {
-        articles = articles.map((a: Article) =>
-          a.id === articleId
-            ? {
-                ...a,
-                thumbs_up: previousReaction.thumbs_up,
-                thumbs_down: previousReaction.thumbs_down,
-              }
-            : a,
-        );
-      }
-
-      if ((type === 'read' || type === 'unread') && previousArticle) {
-        articles = articles.map((a: Article) =>
-          a.id === articleId ? { ...a, read: previousRead } : a,
-        );
-      }
-
-      if (previousArticle && (type === 'save' || type === 'unsave')) {
-        articles = articles.map((item: Article) =>
-          item.id === articleId
-            ? { ...item, saved: previousArticle.saved }
-            : item,
-        );
+      if (previousArticle) {
+        if (removedOptimistically) {
+          removedOptimistically = false;
+          if (!articles.some((a: Article) => a.id === articleId)) {
+            const next = [...articles];
+            next.splice(
+              Math.min(articleIndex, next.length),
+              0,
+              previousArticle,
+            );
+            articles = next;
+          }
+          if (liveOnlyArticleIds.has(articleId)) {
+            onLiveArticleVisibilityChanged?.(articleId, true);
+          } else {
+            onSnapshotCountDelta?.(1);
+          }
+        } else {
+          articles = articles.map((item: Article) =>
+            item.id === articleId ? previousArticle : item,
+          );
+        }
       }
       if (!isUnauthorizedError(err)) {
         console.error('Action failed', err);
@@ -953,7 +1151,7 @@
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;
       pendingArticleIds = rest;
-      if (shouldRemove) void tick().then(maybeLoadMore);
+      if (removedOptimistically) void tick().then(maybeLoadMore);
     }
   }
 
@@ -1058,6 +1256,11 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'b') {
+      e.preventDefault();
+      void openArticle(focusedArticle, { forceTab: true, background: true });
+      return true;
+    }
     if (e.key === 'c') {
       const targetDiscussionHref = resolveArticleDiscussionUrl(focusedArticle);
       if (!targetDiscussionHref) return false;
@@ -1065,7 +1268,9 @@
       window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
       return true;
     }
-    if (e.key === 'h' && !savedOnly) {
+    if (e.key === 'h') {
+      const actions = cardTriageActions(focusedArticle);
+      if (!actions.canHide && !actions.canRestore) return false;
       e.preventDefault();
       void interact(focusedArticle.id, 'hide');
       return true;
@@ -1085,7 +1290,8 @@
       void interact(focusedArticle.id, isBoostReview ? 'boost' : 'thumbs_up');
       return true;
     }
-    if (e.key === 'x' && !isBoostReview) {
+    if (e.key === 'x') {
+      if (!cardTriageActions(focusedArticle).canDislike) return false;
       e.preventDefault();
       void interact(focusedArticle.id, 'thumbs_down');
       return true;
@@ -1148,11 +1354,14 @@
   }
 
   function articleMode(article: Article): string {
-    return (
-      article.feed_open_mode ||
-      pageStore.data.globalSettings?.articleOpenMode ||
-      'app'
-    );
+    return article.feed_open_mode || effectiveArticleOpenMode();
+  }
+
+  function readerAppHref(article: Article): string {
+    return buildReaderArticleHref(article.id, {
+      mode: 'app',
+      from: currentStreamOrigin(),
+    });
   }
 
   function articleExternalHref(article: Article): string {
@@ -1168,33 +1377,33 @@
         });
   }
 
-  function handleArticleLinkClick(event: MouseEvent, article: Article): void {
-    if (
-      event.detail > 0 &&
-      typeof window !== 'undefined' &&
-      hasSelectedText(window.getSelection?.())
-    ) {
+  function handleArticleLinkActivation(
+    event: MouseEvent,
+    article: Article,
+  ): void {
+    const resolution = resolveCardLinkClickAction(event, {
+      selection:
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null,
+      now: Date.now(),
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
+
+    if (resolution.action === 'ignore') return;
+    if (resolution.action === 'prevent-default') {
       event.preventDefault();
       return;
     }
-
-    // Keep modified clicks and the context menu fully native so users can
-    // still open an article in another tab or copy its link.
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      if (articleMode(article) !== 'tab') {
+    if (resolution.action === 'allow-new-tab') {
+      if (resolution.writeQueue) {
         writeReaderQueue();
       }
-      return;
-    }
-
-    if (Date.now() - lastSwipeTime < 300) {
-      event.preventDefault();
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1222,6 +1431,9 @@
         writeReaderQueue();
       }
       window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1344,10 +1556,16 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const baseFallbackMenuHeight =
-      savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const actions = article ? cardTriageActions(article) : null;
+    const hasMobileTriageItem = actions
+      ? actions.canRestore || actions.canHide
+      : !savedOnly;
     const fallbackMenuHeight =
-      baseFallbackMenuHeight +
+      getOverflowFallbackMenuHeight({
+        savedOnly: !hasMobileTriageItem,
+        isDesktop: window.innerWidth >= 768,
+        includeReaderLink: Boolean(article && articleMode(article) === 'tab'),
+      }) +
       (article ? resolveOverflowMenuDiscussionHeightAllowance(article) : 0);
     const measuredMenuHeight = menu
       ? Math.max(
@@ -1437,11 +1655,14 @@
   }
 
   async function appendCachedFallbackArticles(): Promise<boolean> {
+    if (!allowOfflineFallback) return false;
     try {
-      const cached = await getCachedArticles(offlineScope(), {
-        limit: 150,
-        savedOnly,
-      });
+      const cached = isHistoryView
+        ? await getCachedHistoryArticles(offlineScope())
+        : await getCachedArticles(offlineScope(), {
+            limit: 150,
+            savedOnly,
+          });
       const categoryFilter =
         typeof loadMoreSearchParams.category === 'string'
           ? loadMoreSearchParams.category.trim()
@@ -1468,6 +1689,7 @@
         if (
           !savedOnly &&
           !matchesOfflineVisibility(effectiveArticle, {
+            filter: isHistoryView ? 'history' : 'visible',
             category: categoryFilter,
           })
         ) {
@@ -1547,7 +1769,9 @@
       } else {
         console.error('Failed to load more articles', result.status);
         loadMoreError = true;
-        await appendCachedFallbackArticles();
+        if (allowOfflineFallback) {
+          await appendCachedFallbackArticles();
+        }
         loadingMore = false;
         retryingLoadMore = false;
         if (focusGuard && buildPaginationKey() === requestPaginationKey) {
@@ -1566,7 +1790,9 @@
       if (buildPaginationKey() === requestPaginationKey) {
         console.error(err);
         loadMoreError = true;
-        await appendCachedFallbackArticles();
+        if (allowOfflineFallback) {
+          await appendCachedFallbackArticles();
+        }
         loadingMore = false;
         retryingLoadMore = false;
         if (focusGuard && buildPaginationKey() === requestPaginationKey) {
@@ -1752,35 +1978,85 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      if (
-        shouldRemoveOfflineUpdatedArticle(updated, {
-          unreadOnly: isUnreadOnlyView,
-          savedOnly,
-        })
-      ) {
-        const wasPresent = articles.some(
-          (item: Article) => item.id === updated.id,
-        );
-        articles = articles.filter((item: Article) => item.id !== updated.id);
-        if (wasPresent) {
+      const existingIndex = articles.findIndex(
+        (item: Article) => item.id === updated.id,
+      );
+      const baseArticle =
+        existingIndex >= 0
+          ? articles[existingIndex]
+          : offlineRemovedArticles.get(updated.id)?.article;
+      if (!baseArticle) return;
+
+      const wasHiddenOrRejected = Boolean(
+        baseArticle.hidden || baseArticle.rejected || baseArticle.thumbs_down,
+      );
+      const merged: Article = {
+        ...baseArticle,
+        read: updated.read,
+        ...(updated.read_at !== undefined ? { read_at: updated.read_at } : {}),
+        saved: updated.saved,
+        hidden: updated.hidden,
+        ...(updated.hide_on_open !== undefined
+          ? { hide_on_open: updated.hide_on_open }
+          : {}),
+        ...(updated.thumbs_up !== undefined
+          ? { thumbs_up: updated.thumbs_up }
+          : {}),
+        thumbs_down: updated.thumbs_down,
+        ...(updated.rejected !== undefined
+          ? { rejected: updated.rejected }
+          : baseArticle.rejected !== undefined
+            ? { rejected: updated.thumbs_down }
+            : {}),
+        ...(baseArticle.boosted !== undefined || updated.boosted !== undefined
+          ? { boosted: updated.boosted }
+          : {}),
+      };
+
+      const shouldRemoveUpdated = matchesArticleFilter
+        ? !matchesArticleFilter(merged)
+        : shouldRemoveOfflineUpdatedArticle(updated, {
+            unreadOnly: isUnreadOnlyView,
+            savedOnly,
+            historyOnly: isHistoryView,
+            feedbackMode,
+            allowHidden: allowHiddenInStream,
+            removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+            removeOnRestore,
+            keepHiddenCards,
+            wasHiddenOrRejected,
+          });
+
+      if (shouldRemoveUpdated) {
+        if (existingIndex >= 0) {
+          offlineRemovedArticles.set(updated.id, {
+            article: articles[existingIndex],
+            index: existingIndex,
+          });
+          articles = articles.filter((item: Article) => item.id !== updated.id);
           if (liveOnlyArticleIds.has(updated.id)) {
             onLiveArticleVisibilityChanged?.(updated.id, false);
           } else {
             onSnapshotCountDelta?.(-1);
           }
         }
-      } else {
+      } else if (existingIndex >= 0) {
         articles = articles.map((item: Article) =>
-          item.id === updated.id
-            ? {
-                ...item,
-                read: updated.read,
-                saved: updated.saved,
-                hidden: updated.hidden,
-                thumbs_down: updated.thumbs_down,
-              }
-            : item,
+          item.id === updated.id ? merged : item,
         );
+      } else {
+        const restoredEntry = offlineRemovedArticles.get(updated.id);
+        if (restoredEntry) {
+          offlineRemovedArticles.delete(updated.id);
+          const next = [...articles];
+          next.splice(Math.min(restoredEntry.index, next.length), 0, merged);
+          articles = next;
+          if (liveOnlyArticleIds.has(updated.id)) {
+            onLiveArticleVisibilityChanged?.(updated.id, true);
+          } else {
+            onSnapshotCountDelta?.(1);
+          }
+        }
       }
     };
     window.addEventListener(
@@ -1830,7 +2106,12 @@
       navigator.onLine === false ||
       pageStore.data.sessionId === 'offline' ||
       pageStore.data.snapshotAt === 0;
-    if (isOfflineFallback && !hasMore && articles.length === 0) {
+    if (
+      allowOfflineFallback &&
+      isOfflineFallback &&
+      !hasMore &&
+      articles.length === 0
+    ) {
       void appendCachedFallbackArticles().then((loadedFromCache) => {
         if (loadedFromCache && isOfflineFallback) {
           addToast('Showing your saved offline reading shelf', 'info');
@@ -1988,10 +2269,6 @@
         clearTimeout(scrollWriteTimeout);
         scrollWriteTimeout = null;
       }
-      if (openingTimeout) {
-        clearTimeout(openingTimeout);
-        openingTimeout = null;
-      }
       observer.disconnect();
       articleVisibilityObserver?.disconnect();
       articleVisibilityObserver = null;
@@ -2051,9 +2328,18 @@
 
     if (swipeDirection !== 'horizontal') return;
 
+    const swipeArticle = articles.find(
+      (item: Article) => item.id === articleId,
+    );
+    const swipeActions = swipeArticle ? cardTriageActions(swipeArticle) : null;
+    const isHiddenCard = Boolean(swipeActions?.canRestore);
     const nextOffset = clampCardSwipeOffset(dx, {
       savedOnly,
       isBoostReview,
+      canHide: swipeActions ? swipeActions.canHide : false,
+      canSave: swipeActions ? swipeActions.canSave : false,
+      canRestore: isHiddenCard,
+      isHiddenCard,
     });
     if (nextOffset === 0 && activeSwipeOffset === 0) return;
 
@@ -2078,13 +2364,29 @@
     activeSwipeId = null;
 
     let triggeredAction = false;
-    const action = resolveCardSwipeAction({
-      dx,
-      dy,
-      swipeDirection,
-      savedOnly,
-      isBoostReview,
-    });
+    const swipeArticle = articles.find(
+      (item: Article) => item.id === articleId,
+    );
+    const swipeActions = swipeArticle ? cardTriageActions(swipeArticle) : null;
+    const isHiddenCard = Boolean(swipeActions?.canRestore);
+    const isRejectedCard = Boolean(
+      swipeArticle?.rejected || swipeArticle?.thumbs_down,
+    );
+    const action = swipeActions
+      ? resolveCardSwipeAction({
+          dx,
+          dy,
+          swipeDirection,
+          savedOnly,
+          isBoostReview,
+          canHide: swipeActions.canHide,
+          canDislike: swipeActions.canDislike,
+          canSave: swipeActions.canSave,
+          canRestore: isHiddenCard,
+          isHiddenCard,
+          isRejectedCard,
+        })
+      : null;
     if (action) {
       triggeredAction = true;
       void interact(articleId, action);
@@ -2191,7 +2493,9 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const cardActions = cardTriageActions(article)}
       {@const isSaved = Boolean(savedOnly || article.saved)}
+      {@const isHiddenCard = Boolean(cardActions.canRestore)}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
       {@const swipeIndicator = getCardSwipeIndicator({
@@ -2199,8 +2503,15 @@
         saved: article.saved,
         savedOnly,
         isBoostReview,
+        canHide: cardActions.canHide,
+        canDislike: cardActions.canDislike,
+        canSave: cardActions.canSave,
+        canRestore: isHiddenCard,
+        isHiddenCard,
       })}
-      {@const articleDate = article.published_at || article.fetched_at}
+      {@const articleDate = isHistoryView
+        ? article.read_at || article.published_at || article.fetched_at
+        : article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
@@ -2223,18 +2534,33 @@
             {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
+                  {#if swipeIndicator.label === 'Restore'}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      ><path
+                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                      /><path d="M3 3v5h5" /></svg
+                    >
+                  {:else}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/if}
                   {swipeIndicator.label}
                 </div>
               </div>
@@ -2304,15 +2630,17 @@
               style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 75%);"
             >
               <span
-                class="inline-flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
+                class="article-source-badge inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
                 style="background: var(--color-primary-500); border-radius: 2px;"
               >
-                {#if article.feed_title_highlight}
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html sanitizeHtml(article.feed_title_highlight)}
-                {:else}
-                  {article.feed_title || 'Unknown'}
-                {/if}
+                <span>
+                  {#if article.feed_title_highlight}
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html sanitizeHtml(article.feed_title_highlight)}
+                  {:else}
+                    {article.feed_title || 'Unknown'}
+                  {/if}
+                </span>
               </span>
               <span class="flex items-center gap-1">
                 <svg
@@ -2363,12 +2691,8 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onauxclick={(e) => {
-                  if (e.button === 1 && articleMode(article) !== 'tab') {
-                    writeReaderQueue();
-                  }
-                }}
-                onclick={(e) => handleArticleLinkClick(e, article)}
+                onauxclick={(e) => handleArticleLinkActivation(e, article)}
+                onclick={(e) => handleArticleLinkActivation(e, article)}
               >
                 {#if article.title_highlight}
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -2484,7 +2808,38 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                {#if !savedOnly}
+                {#if cardActions.canRestore}
+                  <button
+                    type="button"
+                    class="card-action-btn card-action-desktop"
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'restore');
+                    }}
+                    aria-label="Restore {article.title}"
+                    title="Restore article (h)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      ><path
+                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                      /><path d="M3 3v5h5" /></svg
+                    >
+                    <span>Restore</span>
+                  </button>
+                {:else if cardActions.canHide}
                   <button
                     type="button"
                     class="card-action-btn card-action-desktop"
@@ -2621,36 +2976,42 @@
                     </svg>
                   {/snippet}
                 </ToggleButton>
-                <button
-                  type="button"
-                  class="card-action-btn"
-                  class:card-action-btn-disliked={Boolean(article.thumbs_down)}
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'thumbs_down');
-                  }}
-                  aria-label="Dislike and hide {article.title}"
-                  title="Dislike and hide article"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_down ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
+                {#if cardActions.canDislike}
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-disliked={Boolean(
+                      article.thumbs_down || article.rejected,
+                    )}
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'thumbs_down');
+                    }}
+                    aria-label="Dislike and hide {article.title}"
+                    title="Dislike and hide article"
                   >
-                    <path d="M17 14V2" />
-                    <path
-                      d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-                    />
-                  </svg>
-                </button>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_down || article.rejected
+                        ? 'currentColor'
+                        : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M17 14V2" />
+                      <path
+                        d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+                      />
+                    </svg>
+                  </button>
+                {/if}
                 <details
                   class="relative"
                   data-article-overflow
@@ -2695,7 +3056,84 @@
                       ? `max-height: ${overflowMaxHeight}px; `
                       : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
-                    {#if !savedOnly}
+                    {#if articleMode(article) === 'tab'}
+                      <a
+                        href={readerAppHref(article)}
+                        class="article-menu-item no-underline"
+                        aria-label="Open in reader {article.title}"
+                        onauxclick={(e) => {
+                          if (e.button === 1 && !e.altKey) {
+                            closeDisclosureMenu(e.currentTarget, {
+                              preventScroll: true,
+                            });
+                            writeReaderQueue();
+                          }
+                        }}
+                        onclick={(e) => {
+                          if (e.button !== 0 || e.altKey) return;
+                          if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                            closeDisclosureMenu(e.currentTarget, {
+                              preventScroll: true,
+                            });
+                            writeReaderQueue();
+                            return;
+                          }
+                          e.preventDefault();
+                          closeDisclosureMenu(e.currentTarget, {
+                            focusSummary: false,
+                          });
+                          void openArticle(article, { modeOverride: 'app' });
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
+                          /><path
+                            d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
+                          /></svg
+                        >
+                        Open in reader
+                      </a>
+                    {/if}
+                    {#if cardActions.canRestore}
+                      <button
+                        type="button"
+                        class="article-menu-item article-menu-item-mobile md:hidden"
+                        aria-label="Restore {article.title}"
+                        disabled={isPending}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          interact(article.id, 'restore');
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                          /><path d="M3 3v5h5" /></svg
+                        >
+                        Restore
+                      </button>
+                    {:else if cardActions.canHide}
                       <button
                         type="button"
                         class="article-menu-item article-menu-item-mobile md:hidden"
@@ -2913,7 +3351,8 @@
     user-select: none;
   }
 
-  .article-card :global(button) {
+  .article-card :global(button),
+  .article-card :global(a) {
     touch-action: manipulation;
   }
 
@@ -2928,6 +3367,7 @@
     padding: 0.5rem 0.75rem;
     color: var(--color-surface-100);
     text-align: left;
+    text-decoration: none;
     font-size: 0.875rem;
   }
 

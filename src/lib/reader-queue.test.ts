@@ -250,6 +250,46 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         currentOrigin: 'http://localhost',
       }),
     ).not.toBeNull();
+
+    // Normalizes /search default sort=relevance across from and referrer URLs
+    const searchRelevanceRaw = serializeReaderQueue({
+      ids: ['s1', 's2', 's3'],
+      source: '/search?q=is%3Aunread&sort=relevance',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-1',
+        query: 'is:unread',
+        sort: 'relevance',
+      },
+    });
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread',
+        currentOrigin: 'http://localhost',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread&sort=recent',
+      }),
+    ).toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread&sort=recent',
+        currentOrigin: 'http://localhost',
+      }),
+    ).toBeNull();
   });
 
   it('prefetches and appends cross-page /api/articles queues past item 25 while deduplicating IDs', () => {
@@ -407,8 +447,23 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(searchUrl.pathname).toBe('/api/search');
     expect(searchUrl.searchParams.get('q')).toBe('is:unread');
     expect(searchUrl.searchParams.get('cursor')).toBe('cursor-1');
-    // Relevance is omitted so filter-only queries let the server choose recent
-    expect(searchUrl.searchParams.get('sort')).toBeNull();
+    expect(searchUrl.searchParams.get('sort')).toBe('relevance');
+
+    const recentSearchQueue: ReaderQueue = {
+      ...searchQueue,
+      source: '/search?q=is%3Aunread&sort=recent',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-recent',
+        query: 'is:unread',
+        sort: 'recent',
+      },
+    };
+    const recentSearchUrl = new URL(
+      buildQueueNextPageRequest(recentSearchQueue)!,
+      'http://localhost',
+    );
+    expect(recentSearchUrl.searchParams.get('sort')).toBe('recent');
 
     const updatedSearch = applyQueuePageResponse(searchQueue, {
       articles: [{ id: 's-2' }, { id: 's-3' }, { id: 's-4' }],
@@ -855,5 +910,63 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         from: '/saved',
       }),
     ).toBe('/articles/art-next?mode=archive&from=%2Fsaved');
+  });
+
+  it('supports /history cursor queues, unread dismissal/restoration, and #163 last-state-wins search queue transitions', () => {
+    const historyQueue: ReaderQueue = {
+      ids: Array.from({ length: 25 }, (_, i) => `hist-${i + 1}`),
+      source: '/history',
+      scope: 'user-a',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'hist-cursor-1',
+        limit: 25,
+        feedId: null,
+        params: {
+          history: '1',
+          snapshotAt: '1700000000500',
+          snapshotRevision: '12',
+          saved: '1',
+          page: '4',
+          offset: '75',
+        },
+      },
+    };
+
+    const historyNextUrl = new URL(
+      buildQueueNextPageRequest(historyQueue, ['hist-3'])!,
+      'http://localhost',
+    );
+    expect(historyNextUrl.pathname).toBe('/api/articles');
+    expect(historyNextUrl.searchParams.get('history')).toBe('1');
+    expect(historyNextUrl.searchParams.get('saved')).toBeNull();
+    expect(historyNextUrl.searchParams.get('cursor')).toBe('hist-cursor-1');
+    expect(historyNextUrl.searchParams.get('snapshotRevision')).toBe('12');
+    expect(historyNextUrl.searchParams.get('page')).toBeNull();
+    expect(historyNextUrl.searchParams.get('offset')).toBeNull();
+
+    // /history queue dismissal and restoration
+    expect(getQueueDismissalChange('/history', 'unread')).toBe(true);
+    expect(getQueueDismissalChange('/history', 'read')).toBe(false);
+    expect(getQueueDismissalChange('/history', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/history', 'restore')).toBe(false);
+    expect(getQueueDismissalChange('/history', 'unsave')).toBeNull();
+
+    // #163 last-state-wins search state rules (`is:unread is:read` -> read-only, `-is:hidden` -> dismisses hide)
+    expect(
+      getQueueDismissalChange('/search?q=rust+is%3Aunread+is%3Aread', 'unread'),
+    ).toBe(true);
+    expect(
+      getQueueDismissalChange('/search?q=rust+is%3Aunread+is%3Aread', 'read'),
+    ).toBe(false);
+    expect(
+      getQueueDismissalChange('/search?q=rust+is%3Aread+is%3Aunread', 'read'),
+    ).toBeNull();
+    expect(getQueueDismissalChange('/search?q=rust+-is%3Ahidden', 'hide')).toBe(
+      true,
+    );
+    expect(
+      getQueueDismissalChange('/search?q=rust+-is%3Ahidden', 'restore'),
+    ).toBe(false);
   });
 });

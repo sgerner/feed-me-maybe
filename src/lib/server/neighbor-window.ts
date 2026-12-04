@@ -66,6 +66,7 @@ export function queryRankedFeedKeysetNeighbors(
     canAnchorRemovedTarget?: (target: {
       read: number;
       hidden: number;
+      rejected: number;
       thumbs_down: number;
       cleared_at: number | null;
     }) => boolean;
@@ -78,12 +79,13 @@ export function queryRankedFeedKeysetNeighbors(
       SELECT
         target.read,
         target.hidden,
+        COALESCE(target.rejected, 0) AS rejected,
         target.thumbs_down,
         target.cleared_at,
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND a.feed_id = target.feed_id ${unreadClause}
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target.feed_id ${unreadClause}
             AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
               > (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
           ORDER BY ${options.scoreExpr} ASC, ${options.timestampExpr} ASC, a.id ASC
@@ -92,7 +94,7 @@ export function queryRankedFeedKeysetNeighbors(
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND a.feed_id = target.feed_id ${unreadClause}
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target.feed_id ${unreadClause}
             AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
               < (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
           ORDER BY ${options.scoreExpr} DESC, ${options.timestampExpr} DESC, a.id DESC
@@ -107,6 +109,7 @@ export function queryRankedFeedKeysetNeighbors(
     | {
         read: number;
         hidden: number;
+        rejected: number;
         thumbs_down: number;
         cleared_at: number | null;
         previous_id: string | null;
@@ -119,6 +122,7 @@ export function queryRankedFeedKeysetNeighbors(
 
   const isRemovedFromScope =
     row.hidden !== 0 ||
+    row.rejected !== 0 ||
     row.thumbs_down !== 0 ||
     row.cleared_at !== null ||
     (options.unreadOnly && row.read !== 0);

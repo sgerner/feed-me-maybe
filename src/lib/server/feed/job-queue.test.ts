@@ -3587,14 +3587,14 @@ describe('feed job queue', () => {
     expect(
       db
         .prepare(
-          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 205) ORDER BY version',
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 22) ORDER BY version',
         )
         .pluck()
         .all(),
-    ).toEqual([14, 15, 16, 205]);
+    ).toEqual([14, 15, 16, 22]);
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(205);
+    ).toBe(22);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

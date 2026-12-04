@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   enqueueOfflineMutation: vi.fn(),
+  clearSupersededOfflineMutations: vi.fn(async () => []),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
 }));
@@ -18,6 +19,7 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
 }));
@@ -28,7 +30,16 @@ import {
   hasInFlightOnlineSaves,
 } from '#lib/offline/online-saves.ts';
 import {
+  applyTriageActionToArticle,
+  canRestoreReaderArticle,
+  deriveInitialReaderHideReason,
   executeArticleTriage,
+  getCardTriageActions,
+  isOpenHiddenReaderState,
+  matchesSearchStateFilters,
+  parseSearchStateFilters,
+  resolveReaderInteraction,
+  resolveReaderToggleRead,
   shareArticleLink,
   toOfflineMutationType,
   toStateAction,
@@ -48,12 +59,97 @@ describe('shared client triage helper', () => {
 
   it('maps triage actions to server state actions, offline types, and labels', () => {
     expect(toStateAction('thumbs_down')).toBe('reject');
+    expect(toStateAction('restore')).toBe('restore');
     expect(toStateAction('unthumbs_up')).toBe('unthumbs_up');
     expect(toStateAction('unread')).toBe('unread');
     expect(toOfflineMutationType('boost')).toBe('boost');
+    expect(toOfflineMutationType('restore')).toBe('restore');
     expect(toOfflineMutationType('unthumbs_up')).toBe('unthumbs_up');
+    expect(triageActionLabel('restore')).toBe('Restored');
     expect(triageActionLabel('unread')).toBe('Marked as unread');
     expect(triageActionLabel('unthumbs_up')).toBe('Like removed');
+  });
+
+  it('derives available card triage actions, optimistic restore state, and reader hide-reason interactions', () => {
+    expect(getCardTriageActions({ hidden: false, thumbs_down: false })).toEqual(
+      {
+        canHide: true,
+        canRestore: false,
+        canDislike: true,
+        canBoost: false,
+        canLike: true,
+        canSave: true,
+      },
+    );
+    expect(
+      getCardTriageActions({ hidden: 1, thumbs_down: 1 }, { savedOnly: true }),
+    ).toEqual({
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    });
+    expect(getCardTriageActions({ hidden: true, thumbs_down: true })).toEqual({
+      canHide: false,
+      canRestore: true,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    });
+
+    const base = {
+      id: 'a-1',
+      read: false,
+      saved: true,
+      hidden: true,
+      thumbs_up: false,
+      thumbs_down: true,
+      rejected: true,
+    };
+    expect(applyTriageActionToArticle(base, 'restore')).toEqual({
+      ...base,
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+
+    expect(parseSearchStateFilters('is:unread,saved')).toEqual({
+      unread: true,
+      saved: true,
+    });
+    expect(
+      matchesSearchStateFilters(
+        { read: false, saved: false, hidden: true, thumbs_down: false },
+        {},
+      ),
+    ).toBe(false);
+
+    const openHiddenState = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: deriveInitialReaderHideReason({
+        hidden: true,
+        thumbs_down: false,
+        hide_reason: 'hide_on_open',
+      }),
+      read: true,
+    };
+    expect(isOpenHiddenReaderState(openHiddenState)).toBe(true);
+    expect(canRestoreReaderArticle(openHiddenState)).toBe(false);
+    expect(resolveReaderInteraction(openHiddenState, 'thumbs_up').action).toBe(
+      'thumbs_up',
+    );
+    expect(resolveReaderToggleRead(openHiddenState).optimistic).toMatchObject({
+      read: false,
+      hidden: false,
+      hideReason: null,
+    });
   });
 
   it('queues offline mutations when disconnected without calling fetch', async () => {
@@ -101,6 +197,11 @@ describe('shared client triage helper', () => {
 
     expect(result.mode).toBe('online');
     expect(result.operationId).toBe('op-1');
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'unread',
+    );
     expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
       'user-1',
       'a-1',

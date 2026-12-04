@@ -8,20 +8,59 @@ function parseRevision(value: unknown): number {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-function computeFloorRevision(db: Database.Database): number {
+export type StateSnapshot = {
+  snapshotAt: number;
+  revision: number;
+  historyWatermark: number;
+  interactionWatermark: number;
+};
+
+function readSnapshotRow(db: Database.Database): {
+  revision: number;
+  historyWatermark: number;
+  interactionWatermark: number;
+} {
   const row = db
     .prepare(
       `SELECT
          COALESCE((SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ?), 0) AS stored_rev,
-         COALESCE((SELECT MAX(rowid) FROM article_state_history), 0) +
-         COALESCE((SELECT MAX(rowid) FROM user_interactions), 0) AS table_floor`,
+         COALESCE((SELECT MAX(rowid) FROM article_state_history), 0) AS max_ash_rowid,
+         COALESCE((SELECT MAX(rowid) FROM user_interactions), 0) AS max_ui_rowid`,
     )
     .get(STATE_REVISION_SETTING) as
-    { stored_rev: number | null; table_floor: number | null } | undefined;
-  return Math.max(
+    | {
+        stored_rev: number | null;
+        max_ash_rowid: number | null;
+        max_ui_rowid: number | null;
+      }
+    | undefined;
+  const historyWatermark = parseRevision(row?.max_ash_rowid);
+  const interactionWatermark = parseRevision(row?.max_ui_rowid);
+  const revision = Math.max(
     parseRevision(row?.stored_rev),
-    parseRevision(row?.table_floor),
+    historyWatermark + interactionWatermark,
   );
+  return {
+    revision,
+    historyWatermark,
+    interactionWatermark,
+  };
+}
+
+/**
+ * Captures a consistent server state snapshot (`snapshotAt`, monotonic
+ * `state_revision`, and current `article_state_history` / `user_interactions`
+ * rowid watermarks) so live, saved, and history cursors stay revision-bound.
+ */
+export function captureStateSnapshot(
+  db: Database.Database = getDb(),
+  snapshotAt = Date.now(),
+): StateSnapshot {
+  const state = readSnapshotRow(db);
+  return {
+    snapshotAt,
+    ...state,
+  };
 }
 
 /**
@@ -31,14 +70,14 @@ function computeFloorRevision(db: Database.Database): number {
 export function getServerStateRevision(
   db: Database.Database = getDb(),
 ): number {
-  return computeFloorRevision(db);
+  return readSnapshotRow(db).revision;
 }
 
 export function bumpServerStateRevision(
   db: Database.Database = getDb(),
   now = Date.now(),
 ): number {
-  const nextRevision = computeFloorRevision(db) + 1;
+  const nextRevision = readSnapshotRow(db).revision + 1;
   db.prepare(
     `INSERT INTO app_settings (key, value, updated_at)
      VALUES (?, ?, ?)

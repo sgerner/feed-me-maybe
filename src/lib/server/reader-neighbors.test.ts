@@ -2040,6 +2040,19 @@ describe('stream-aware reader server neighbors', () => {
         now - i * 1_000,
         `rec-plan-${i}`,
       );
+      insertTestArticle(db, {
+        id: `hist-plan-${i}`,
+        feedId,
+        read: 1,
+        hidden: 0,
+        publishedAt: now - i * 1_000,
+        fetchedAt: now - i * 1_000,
+        now,
+      });
+      db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+        now - i * 1_000,
+        `hist-plan-${i}`,
+      );
     }
 
     const collectPlansFor = (
@@ -2100,18 +2113,126 @@ describe('stream-aware reader server neighbors', () => {
       published_at: now - 3_000,
       fetched_at: now - 3_000,
     };
+    const histSeed = {
+      id: 'hist-plan-3',
+      feed_id: feedId,
+      published_at: now - 3_000,
+      fetched_at: now - 3_000,
+    };
 
-    collectPlansFor(visSeed, null);
-    collectPlansFor(visSeed, '/?sort=newest');
-    collectPlansFor(visSeed, '/?sort=oldest');
-    collectPlansFor(visSeed, '/inbox?category=Systems&sort=newest');
-    collectPlansFor(visSeed, `/feeds/${feedId}?sort=newest`);
-    collectPlansFor(visSeed, `/feeds/${feedId}?unread=1&sort=oldest`);
-    collectPlansFor(visSeed, '/saved');
-    collectPlansFor(recSeed, '/recovery');
-    collectPlansFor(recSeed, '/recovery?kind=hidden');
-    collectPlansFor(recSeed, `/recovery?feedId=${feedId}`);
-    collectPlansFor(visSeed, '/search?q=is%3Aunread&sort=recent');
+    const runAllPlans = () => {
+      collectPlansFor(visSeed, null);
+      collectPlansFor(visSeed, '/?sort=newest');
+      collectPlansFor(visSeed, '/?sort=oldest');
+      collectPlansFor(visSeed, '/inbox?category=Systems&sort=newest');
+      collectPlansFor(visSeed, `/feeds/${feedId}?sort=newest`);
+      collectPlansFor(visSeed, `/feeds/${feedId}?unread=1&sort=oldest`);
+      collectPlansFor(visSeed, '/saved');
+      collectPlansFor(histSeed, '/history');
+      collectPlansFor(recSeed, '/recovery');
+      collectPlansFor(recSeed, '/recovery?kind=hidden');
+      collectPlansFor(recSeed, `/recovery?feedId=${feedId}`);
+      collectPlansFor(visSeed, '/search?q=is%3Aunread&sort=recent');
+    };
+
+    runAllPlans();
+    db.exec('ANALYZE');
+    runAllPlans();
+  });
+
+  it('computes /history neighbors including pure hide_on_open items and recovers prior read_at after marking unread', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const feedId = insertTestFeed(db, { id: 'hist-neighbor-feed', now });
+    for (const [id, readAt] of [
+      ['h-top', now - 1_000],
+      ['h-mid-open', now - 2_000],
+      ['h-bottom', now - 3_000],
+    ] as const) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        read: id === 'h-mid-open' ? 0 : 1,
+        hidden: 0,
+        publishedAt: readAt,
+        fetchedAt: readAt,
+        now,
+      });
+      if (id === 'h-mid-open') {
+        recordInteraction(id, 'open');
+      }
+      db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+        readAt,
+        id,
+      );
+    }
+
+    // Pure hide_on_open story resolves exact /history neighbors
+    expect(
+      resolveStreamNeighbors(
+        db,
+        {
+          id: 'h-mid-open',
+          feed_id: feedId,
+          published_at: now - 2_000,
+          fetched_at: now - 2_000,
+        },
+        '/history',
+      ).neighbors,
+    ).toEqual({
+      previous: 'h-top',
+      next: 'h-bottom',
+    });
+
+    // Marking `h-mid-open` unread clears `read_at` in `articles` while preserving prior read timestamp recovery for `/history` reload
+    applyArticleState({ articleIds: ['h-mid-open'], action: 'unread' });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        {
+          id: 'h-mid-open',
+          feed_id: feedId,
+          published_at: now - 2_000,
+          fetched_at: now - 2_000,
+        },
+        '/history',
+      ).neighbors,
+    ).toEqual({
+      previous: 'h-top',
+      next: 'h-bottom',
+    });
+
+    // Never-read unread item returns `{ previous: null, next: null }` on `/history`
+    insertTestArticle(db, {
+      id: 'h-never-read',
+      feedId,
+      read: 0,
+      hidden: 0,
+      publishedAt: now - 2_500,
+      fetchedAt: now - 2_500,
+      now,
+    });
+    expect(
+      resolveStreamNeighbors(
+        db,
+        {
+          id: 'h-never-read',
+          feed_id: feedId,
+          published_at: now - 2_500,
+          fetched_at: now - 2_500,
+        },
+        '/history',
+      ).neighbors,
+    ).toEqual({ previous: null, next: null });
   });
 
   it('skips non-matching cached digest windows, batches explicit-hide checks, and preserves story, theme, and allArticles neighbors', async () => {

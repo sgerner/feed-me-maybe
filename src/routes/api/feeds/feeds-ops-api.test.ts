@@ -426,6 +426,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       query: 'category:Tech is:unread',
       pinned: true,
     });
+    expect(pinnedCategorySearch.sort).toBe('relevance');
     const topicCategorySearch = createSavedSearch({
       name: 'Rust in Tech',
       query: 'rust category:tech -hype',
@@ -435,6 +436,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     const unrelatedSearch = createSavedSearch({
       name: 'AI Queue',
       query: 'category:AI is:unread',
+      sort: 'recent',
       pinned: true,
     });
     const quotedPhraseSearch = createSavedSearch({
@@ -517,7 +519,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     );
     expect(searchesById.get(pinnedCategorySearch.id)).toMatchObject({
       query: 'category:"Engineering & Infra" is:unread',
-      sort: 'recent',
+      sort: 'relevance',
       pinned: true,
       unreadCount: 1,
     });
@@ -527,9 +529,10 @@ describe('feed settings, refresh, and batch APIs', () => {
       pinned: false,
       unreadCount: 1,
     });
-    expect(searchesById.get(unrelatedSearch.id)?.query).toBe(
-      'category:AI is:unread',
-    );
+    expect(searchesById.get(unrelatedSearch.id)).toMatchObject({
+      query: 'category:AI is:unread',
+      sort: 'recent',
+    });
     expect(searchesById.get(quotedPhraseSearch.id)?.query).toBe(
       '"category:Tech"',
     );

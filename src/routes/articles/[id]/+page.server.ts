@@ -19,11 +19,12 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
+  getArticleHideReason,
   hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { recordInteraction } from '#lib/server/interactions.ts';
+import { applyArticleState } from '#lib/server/article-state.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -111,6 +112,7 @@ export const load: PageServerLoad = async ({
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+           f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
@@ -141,7 +143,7 @@ export const load: PageServerLoad = async ({
   const skipServerNeighbors =
     Boolean(isDataRequest) && url.searchParams.get('queued') === '1';
 
-  // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
+  // Resolve stream-aware neighbors BEFORE applyArticleState mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   // Client-side SvelteKit data transitions with a valid `sessionStorage` queue
   // pass `queued=1` so the server skips redundant neighbor SQL; full SSR/reload
@@ -164,19 +166,36 @@ export const load: PageServerLoad = async ({
 
   const wasOpenable =
     !article.hidden && !article.rejected && !article.thumbs_down;
+  let markedReadOnOpen = false;
   if (wasOpenable) {
-    recordInteraction(params.id, 'open');
+    const wasUnread = !article.read;
+    applyArticleState({ articleIds: [params.id], action: 'open' });
+    markedReadOnOpen = wasUnread;
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
   // and read flags reflect any hide-on-open / open updates immediately.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
+  article.boosted = article.thumbs_up
+    ? Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM user_interactions
+             WHERE article_id = ?
+               AND interaction_type = 'boost'
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+             LIMIT 1`,
+          )
+          .get(params.id),
+      )
+    : false;
   article.explicitly_hidden = hasExplicitHide(params.id);
+  article.hide_reason = getArticleHideReason(params.id);
 
   let upgradedInApp = false;
   if (shouldExtractInApp) {
@@ -380,6 +399,7 @@ export const load: PageServerLoad = async ({
     returnPath,
     effectiveMode,
     archiveFailed,
+    markedReadOnOpen,
   };
 };
 

@@ -47,6 +47,7 @@
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
+      snapshotRevision?: number;
     };
   } = $props();
   let articles = $state<Article[]>([]);
@@ -61,6 +62,7 @@
     ),
   );
   let unreadSnapshotAt = $state(0);
+  let unreadSnapshotRevision = $state<number | undefined>(undefined);
   let lastLoadedArticles: Article[] | null = null;
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
   const totalFeedsCount = $derived(
@@ -93,6 +95,9 @@
       unread: '1',
       snapshotAt: String(data.snapshotAt),
     };
+    if (data.snapshotRevision !== undefined) {
+      params.snapshotRevision = String(data.snapshotRevision);
+    }
     if (data.category) params.category = data.category;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
@@ -116,8 +121,12 @@
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
-    if (data.snapshotAt !== unreadSnapshotAt) {
+    if (
+      data.snapshotAt !== unreadSnapshotAt ||
+      data.snapshotRevision !== unreadSnapshotRevision
+    ) {
       unreadSnapshotAt = data.snapshotAt;
+      unreadSnapshotRevision = data.snapshotRevision;
       liveUnreadArticleIds = [];
       snapshotCountDelta = 0;
     }

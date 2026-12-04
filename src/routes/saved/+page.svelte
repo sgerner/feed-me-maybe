@@ -30,6 +30,7 @@
   let mergedProtectedCount = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
+  let savedSnapshotRevision = $state<number | undefined>(undefined);
 
   const savedCount = $derived(
     data.snapshotAt === 0
@@ -50,6 +51,9 @@
     };
     if (data.snapshotAt > 0) {
       params.snapshotAt = String(data.snapshotAt);
+      if (data.snapshotRevision !== undefined) {
+        params.snapshotRevision = String(data.snapshotRevision);
+      }
     }
     return params;
   });
@@ -78,8 +82,12 @@
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
-    if (data.snapshotAt !== savedSnapshotAt) {
+    if (
+      data.snapshotAt !== savedSnapshotAt ||
+      data.snapshotRevision !== savedSnapshotRevision
+    ) {
       savedSnapshotAt = data.snapshotAt;
+      savedSnapshotRevision = data.snapshotRevision;
       snapshotCountDelta = 0;
     }
     mergedProtectedCount = 0;

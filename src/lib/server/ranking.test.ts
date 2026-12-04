@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('ranking recency boost for undated articles', () => {
@@ -686,5 +694,288 @@ describe('ranking recency boost for undated articles', () => {
       limit: 25,
     });
     expect(page2FullUndo.articles.map((a) => a.id)).toEqual(['ph-6', 'ph-7']);
+  });
+
+  it('enforces revision-bound cursor scope across live, saved, and history streams, blocks backdated post-snapshot replays, pins legacy NULL timestamps, and keeps index-backed keyset query plans pre/post ANALYZE', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getFeedArticles } = await import('./feed/articles');
+    const { listHistoryArticles } = await import('./history');
+    const { ArticleCursorError, decodeArticleCursor, queryGlobalArticlePage } =
+      await import('./ranking');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'scope-feed',
+      'https://scope.example/rss',
+      'Scope Feed',
+      'Systems',
+      now,
+      now,
+    );
+
+    for (let i = 1; i <= 6; i += 1) {
+      const ts = now - i * 2_000;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, heuristic_score, combined_score,
+          read, read_at, saved, saved_at,
+          published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, 'scope-feed', ?, ?, 50, 50, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `sc-${i}`,
+        `https://scope.example/${i}`,
+        `Scope ${i}`,
+        i <= 4 ? 1 : 0,
+        i <= 4 ? ts : null,
+        i <= 4 ? 1 : 0,
+        i <= 4 ? ts : null,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+    // Pin a legacy NULL saved_at row (`sc-3`) and legacy NULL read_at row (`sc-4`) to verify unrelated updates don't shift keyset order
+    db.prepare('UPDATE articles SET saved_at = NULL WHERE id = ?').run('sc-3');
+    db.prepare('UPDATE articles SET read_at = NULL WHERE id = ?').run('sc-4');
+
+    const livePage1 = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'newest',
+      snapshotAt: now,
+      limit: 2,
+    });
+    const feedPage1 = getFeedArticles({
+      feedId: 'scope-feed',
+      sort: 'newest',
+      snapshotAt: now,
+      limit: 2,
+    });
+    const savedPage1Res = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?saved=1&limit=2'),
+    } as never);
+    const savedPage1 = (await savedPage1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      snapshotRevision: number;
+    };
+    const historyPage1 = listHistoryArticles({ limit: 2 });
+
+    expect(livePage1.nextCursor).toBeTruthy();
+    expect(feedPage1.nextCursor).toBeTruthy();
+    expect(savedPage1.nextCursor).toBeTruthy();
+    expect(historyPage1.nextCursor).toBeTruthy();
+
+    expect(decodeArticleCursor(livePage1.nextCursor!, 'newest').scope).toBe(
+      'live',
+    );
+    expect(decodeArticleCursor(feedPage1.nextCursor!, 'newest').scope).toBe(
+      'live',
+    );
+    expect(decodeArticleCursor(savedPage1.nextCursor!, 'newest').scope).toBe(
+      'saved',
+    );
+    expect(decodeArticleCursor(historyPage1.nextCursor!, 'newest').scope).toBe(
+      'history',
+    );
+
+    // Cross-scope cursor rejection across live, saved, and history
+    expect(() =>
+      queryGlobalArticlePage(db, {
+        sort: 'newest',
+        cursor: savedPage1.nextCursor!,
+      }),
+    ).toThrow(ArticleCursorError);
+    expect(() =>
+      queryGlobalArticlePage(db, {
+        sort: 'newest',
+        cursor: historyPage1.nextCursor!,
+      }),
+    ).toThrow(ArticleCursorError);
+    expect(() =>
+      getFeedArticles({
+        feedId: 'scope-feed',
+        sort: 'newest',
+        cursor: savedPage1.nextCursor!,
+      }),
+    ).toThrow(ArticleCursorError);
+    expect(() =>
+      listHistoryArticles({ cursor: savedPage1.nextCursor! }),
+    ).toThrow(ArticleCursorError);
+
+    for (const badUrl of [
+      `http://localhost/api/articles?sort=newest&cursor=${encodeURIComponent(savedPage1.nextCursor!)}`,
+      `http://localhost/api/articles?sort=newest&cursor=${encodeURIComponent(historyPage1.nextCursor!)}`,
+      `http://localhost/api/articles?saved=1&cursor=${encodeURIComponent(livePage1.nextCursor!)}`,
+      `http://localhost/api/articles?saved=1&cursor=${encodeURIComponent(historyPage1.nextCursor!)}`,
+      `http://localhost/api/articles?history=1&cursor=${encodeURIComponent(livePage1.nextCursor!)}`,
+      `http://localhost/api/articles?history=1&cursor=${encodeURIComponent(savedPage1.nextCursor!)}`,
+      `http://localhost/api/articles?saved=1&cursor=${encodeURIComponent(savedPage1.nextCursor!)}&snapshotRevision=${savedPage1.snapshotRevision + 1}`,
+      `http://localhost/api/articles?history=1&cursor=${encodeURIComponent(historyPage1.nextCursor!)}&snapshotRevision=${historyPage1.snapshotRevision + 1}`,
+      `http://localhost/api/articles?sort=newest&cursor=${encodeURIComponent(livePage1.nextCursor!)}&snapshotRevision=${livePage1.snapshotRevision + 1}`,
+      'http://localhost/api/articles?saved=1&history=1',
+    ]) {
+      const badRes = await getArticlesApi({
+        locals: { sessionId: 'sess' },
+        url: new URL(badUrl),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
+
+    // Unrelated mutations on legacy NULL saved_at (`sc-3`) / read_at (`sc-4`) pin their timestamps instead of shifting order
+    applyArticleState({ articleIds: ['sc-3', 'sc-4'], action: 'thumbs_up' });
+
+    // Backdated offline outbox replays (`queuedAt` older than Page 1's last item `sc-2`) on `sc-5` (save + read)
+    const backdatedSave = applyArticleState({
+      articleIds: ['sc-5'],
+      action: 'save',
+      queuedAt: now - 5_000,
+      idempotencyKey: 'offline-backdated-save',
+    });
+    const backdatedRead = applyArticleState({
+      articleIds: ['sc-5'],
+      action: 'read',
+      queuedAt: now - 5_000,
+      idempotencyKey: 'offline-backdated-read',
+    });
+
+    // Neither backdated save nor backdated read leaks into saved or history Page 2!
+    const savedPage2Res = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&limit=5&cursor=${encodeURIComponent(savedPage1.nextCursor!)}&snapshotRevision=${savedPage1.snapshotRevision}`,
+      ),
+    } as never);
+    expect(savedPage2Res.status).toBe(200);
+    const savedPage2 = (await savedPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(savedPage2.articles.map((a) => a.id)).toEqual(['sc-3', 'sc-4']);
+
+    const historyPage2 = listHistoryArticles({
+      cursor: historyPage1.nextCursor!,
+      snapshotRevision: historyPage1.snapshotRevision,
+      limit: 5,
+    });
+    expect(historyPage2.articles.map((a) => a.id)).toEqual(['sc-3', 'sc-4']);
+
+    // Undo of the backdated mutations keeps Page 2 clean as well
+    undoArticleState(backdatedSave.operationId);
+    undoArticleState(backdatedRead.operationId);
+
+    // Verify keyset EXPLAIN QUERY PLAN both pre- and post-ANALYZE across real production live, feed, saved, and history cursor calls
+    const captureOrderPlans = async (runFn: () => void | Promise<void>) => {
+      const origPrepare = db.prepare.bind(db);
+      const plans: string[] = [];
+      vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        if (!/ORDER BY/i.test(sql) || /^EXPLAIN/i.test(sql.trim())) {
+          return stmt;
+        }
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = ((...args: unknown[]) => {
+          const planRows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+            ...args,
+          ) as Array<{ id: number; parent: number; detail: string }>;
+          const scalarIds = new Set<number>();
+          for (const row of planRows) {
+            if (
+              row.detail.startsWith('CORRELATED SCALAR SUBQUERY') ||
+              row.detail.startsWith('SCALAR SUBQUERY') ||
+              scalarIds.has(row.parent)
+            ) {
+              scalarIds.add(row.id);
+            }
+          }
+          const mainPlanRows = planRows.filter((r) => !scalarIds.has(r.id));
+          plans.push(mainPlanRows.map((r) => r.detail).join(' | '));
+          return origAll(...args);
+        }) as typeof stmt.all;
+        return stmt;
+      }) as typeof db.prepare);
+
+      try {
+        await runFn();
+      } finally {
+        vi.restoreAllMocks();
+      }
+      return plans;
+    };
+
+    const assertIndexKeysetPlans = async () => {
+      const savedPlans = await captureOrderPlans(async () => {
+        await getArticlesApi({
+          locals: { sessionId: 'sess' },
+          url: new URL(
+            `http://localhost/api/articles?saved=1&limit=25&cursor=${encodeURIComponent(savedPage1.nextCursor!)}`,
+          ),
+        } as never);
+      });
+      const savedPlan = savedPlans.join(' || ');
+      expect(savedPlan).toContain('SEARCH');
+      expect(savedPlan).toContain('idx_articles_saved_order');
+      expect(savedPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+
+      const livePlans = await captureOrderPlans(() => {
+        queryGlobalArticlePage(db, {
+          sort: 'newest',
+          cursor: livePage1.nextCursor!,
+          limit: 25,
+        });
+      });
+      const liveChronoPlan = livePlans[0] ?? '';
+      expect(liveChronoPlan).toContain('SEARCH');
+      expect(liveChronoPlan).toContain('idx_articles_visible_order');
+      expect(liveChronoPlan).not.toContain('SCAN a | SEARCH f');
+      // Verify the `page` CTE drives from `idx_articles_visible_order` as its outer loop with zero temp B-tree sort
+      const pageCteDetails = liveChronoPlan.split(' | ');
+      const searchAIdx = pageCteDetails.findIndex((d) =>
+        d.includes('idx_articles_visible_order'),
+      );
+      expect(searchAIdx).toBeGreaterThanOrEqual(0);
+      // `CO-ROUTINE page` is index 0, and `SEARCH a USING INDEX idx_articles_visible_order` is immediately index 1 (outer loop of `page`)
+      expect(searchAIdx).toBeLessThanOrEqual(1);
+      // No `USE TEMP B-TREE FOR ORDER BY` inside `CO-ROUTINE page` (before `SCAN p`)
+      const scanPIdx = pageCteDetails.findIndex((d) => d.includes('SCAN p'));
+      const pageInnerPlan = (
+        scanPIdx >= 0 ? pageCteDetails.slice(0, scanPIdx) : pageCteDetails
+      ).join(' | ');
+      expect(pageInnerPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+
+      const feedPlans = await captureOrderPlans(() => {
+        getFeedArticles({
+          feedId: 'scope-feed',
+          sort: 'newest',
+          cursor: feedPage1.nextCursor!,
+          limit: 25,
+        });
+      });
+      const feedChronoPlan = feedPlans.join(' || ');
+      expect(feedChronoPlan).toContain('SEARCH');
+      expect(feedChronoPlan).toContain('idx_articles_feed_visible_order');
+      expect(feedChronoPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+
+      const historyPlans = await captureOrderPlans(() => {
+        listHistoryArticles({
+          cursor: historyPage1.nextCursor!,
+          limit: 25,
+        });
+      });
+      const historyPlan = historyPlans.join(' || ');
+      expect(historyPlan).toContain('SEARCH');
+      expect(historyPlan).toContain('idx_articles_read_order');
+      expect(historyPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+    };
+
+    await assertIndexKeysetPlans();
+    db.exec('ANALYZE');
+    await assertIndexKeysetPlans();
   });
 });

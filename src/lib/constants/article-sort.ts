@@ -16,9 +16,15 @@ export class ArticleCursorError extends Error {
   }
 }
 
+export type ArticleCursorScope = 'live' | 'saved' | 'history';
+
 export type ArticleCursor = {
   sort: ArticleSort;
   snapshotAt: number;
+  scope?: ArticleCursorScope;
+  revision?: number;
+  ashId?: number;
+  uiId?: number;
   score?: number;
   timestamp: number;
   id: string;

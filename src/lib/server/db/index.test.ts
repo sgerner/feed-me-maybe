@@ -309,7 +309,7 @@ describe('Database initialization', () => {
         .all();
       expect(versions).toEqual([
         ...Array.from({ length: 16 }, (_, i) => i + 1),
-        205,
+        22,
       ]);
       const articleIndexes = db
         .prepare(
@@ -321,6 +321,7 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).toContain('idx_articles_visible_order');
       expect(articleIndexes).toContain('idx_articles_feed_visible_order');
+      expect(articleIndexes).toContain('idx_articles_read_order');
       expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
       expect(articleIndexes).toContain(
         'idx_articles_feed_recovery_uncleared_order',
@@ -651,12 +652,13 @@ describe('Database initialization', () => {
       },
     ]);
 
-    // Simulate upgrading a populated v15 database to unique migration 205
+    // Simulate upgrading a populated v16 database to coordinated migration 22
     db.exec(`
       DROP INDEX IF EXISTS idx_articles_visible_order;
       DROP INDEX IF EXISTS idx_articles_feed_visible_order;
+      DROP INDEX IF EXISTS idx_articles_read_order;
     `);
-    db.prepare('DELETE FROM schema_migrations WHERE version = 205').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 22').run();
 
     initializeDatabase();
     const afterUpgradeVersions = db
@@ -665,7 +667,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       ...Array.from({ length: 16 }, (_, i) => i + 1),
-      205,
+      22,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -675,6 +677,7 @@ describe('Database initialization', () => {
       .all();
     expect(upgradedIndexes).toContain('idx_articles_visible_order');
     expect(upgradedIndexes).toContain('idx_articles_feed_visible_order');
+    expect(upgradedIndexes).toContain('idx_articles_read_order');
 
     // Second initializeDatabase() call is a clean idempotent no-op
     initializeDatabase();

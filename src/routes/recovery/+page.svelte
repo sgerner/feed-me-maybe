@@ -61,6 +61,8 @@
   const RECOVERY_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:recovery-snapshot:';
 
   type RecoverySessionSnapshot = {
+    scope: string;
+    awaitingReaderReturn?: boolean;
     articles: RecoveryArticle[];
     nextCursor: string | null;
     reasonCounts: RecoveryReasonCounts;
@@ -180,7 +182,10 @@
     return `${RECOVERY_SNAPSHOT_KEY_PREFIX}${origin}`;
   }
 
-  function writeRecoverySnapshot(explicitScrollTop?: number): void {
+  function writeRecoverySnapshot(
+    explicitScrollTop?: number,
+    awaitingReaderReturn = false,
+  ): void {
     if (
       typeof window === 'undefined' ||
       loading ||
@@ -198,6 +203,8 @@
     const cursorForSnapshot =
       articles.length <= MAX_SNAPSHOT_ITEMS ? nextCursor : boundedNextCursor;
     const snapshot: RecoverySessionSnapshot = {
+      scope: offlineScope(),
+      awaitingReaderReturn,
       articles: boundedArticles,
       nextCursor: cursorForSnapshot,
       reasonCounts: { ...reasonCounts },
@@ -229,8 +236,13 @@
       if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<RecoverySessionSnapshot> | null;
       if (!parsed || !Array.isArray(parsed.articles)) return null;
+      if (typeof parsed.scope === 'string' && parsed.scope !== offlineScope()) {
+        return null;
+      }
       const rc: Partial<RecoveryReasonCounts> = parsed.reasonCounts ?? {};
       return {
+        scope: typeof parsed.scope === 'string' ? parsed.scope : offlineScope(),
+        awaitingReaderReturn: parsed.awaitingReaderReturn === true,
         articles: parsed.articles.slice(0, MAX_SNAPSHOT_ITEMS),
         nextCursor:
           typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
@@ -261,7 +273,7 @@
     }
   }
 
-  function flushRecoverySnapshot(): void {
+  function flushRecoverySnapshot(awaitingReaderReturn = false): void {
     if (scrollSnapshotTimer) {
       clearTimeout(scrollSnapshotTimer);
       scrollSnapshotTimer = null;
@@ -271,7 +283,7 @@
       ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
       : lastKnownScrollTop;
     lastKnownScrollTop = domScroll;
-    writeRecoverySnapshot(domScroll);
+    writeRecoverySnapshot(domScroll, awaitingReaderReturn);
   }
 
   async function restoreRecoveryScrollPosition(
@@ -879,16 +891,16 @@
     event: MouseEvent,
     article: RecoveryArticle,
   ) {
-    flushRecoverySnapshot();
-    const writtenQueue = writeRecoveryReaderQueue();
-    if (
+    const isModifiedClick =
       event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
       event.shiftKey ||
-      event.altKey
-    ) {
+      event.altKey;
+    flushRecoverySnapshot(!isModifiedClick);
+    const writtenQueue = writeRecoveryReaderQueue();
+    if (isModifiedClick) {
       return;
     }
     if ((offlineFallback || navigator.onLine === false) && openCachedArticle) {
@@ -1255,8 +1267,14 @@
     return `${days} days ago`;
   }
 
-  beforeNavigate(() => {
-    flushRecoverySnapshot();
+  beforeNavigate((navigation) => {
+    const targetPath = navigation.to?.url.pathname ?? '';
+    if (targetPath.startsWith('/articles/')) {
+      flushRecoverySnapshot(true);
+    } else if (targetPath && targetPath !== '/recovery') {
+      clearRecoverySnapshot(canonicalRecoveryOrigin);
+      clearRecoverySnapshot(recoverySource);
+    }
   });
 
   function tryRestoreRecoveryFromSnapshot(): boolean {
@@ -1270,7 +1288,7 @@
     const snapshot =
       readRecoverySnapshot(targetOrigin) ??
       readRecoverySnapshot(canonicalRecoveryOrigin);
-    if (!snapshot) return false;
+    if (!snapshot || !snapshot.awaitingReaderReturn) return false;
 
     const dismissedIds = new SvelteSet([
       ...readDismissedQueueIds(
@@ -1312,7 +1330,7 @@
     loadingMore = false;
     statusAnnouncement = buildLoadedAnnouncement(kept.length, false);
     writeRecoveryReaderQueue();
-    writeRecoverySnapshot(snapshot.scrollTop);
+    writeRecoverySnapshot(snapshot.scrollTop, false);
     void restoreRecoveryScrollPosition(snapshot.scrollTop);
     return true;
   }

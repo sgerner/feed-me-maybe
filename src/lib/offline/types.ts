@@ -11,11 +11,13 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  historyArticles: 50,
   recoveryArticles: 100,
   digests: 8,
 } as const;
 
 export type OfflineMutationType =
+  | 'open'
   | 'read'
   | 'unread'
   | 'save'
@@ -27,6 +29,11 @@ export type OfflineMutationType =
   | 'thumbs_down'
   | 'boost'
   | 'restore';
+
+export interface OfflineGlobalSettings {
+  articleOpenMode: string;
+  hideOnOpen: boolean;
+}
 
 export type OfflineMutationState =
   'pending' | 'processing' | 'blocked' | 'conflict';
@@ -55,6 +62,7 @@ export interface OfflineArticle {
   categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
+  updated_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;
   feed_url?: string | null;
@@ -64,11 +72,15 @@ export interface OfflineArticle {
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
+  read_at?: number | null;
   saved?: boolean | null;
   saved_at?: number | null;
   hidden?: boolean | null;
+  hide_on_open?: boolean | null;
+  history_cached?: boolean | null;
   rejected?: boolean | null;
   thumbs_up?: boolean | null;
+  boosted?: boolean | null;
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
   state_changed_at?: number | null;
@@ -117,6 +129,7 @@ export interface OfflineMutation {
   scope: string;
   articleId: string;
   type: OfflineMutationType;
+  hideOnOpen?: boolean;
   visibleArticleIds?: string[];
   dedupeKey: string;
   sequence: number;
@@ -132,6 +145,7 @@ export interface OfflineMutation {
 export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
+  historyArticles?: number;
   recoveryArticles?: number;
   digests?: number;
 }
@@ -139,6 +153,7 @@ export interface OfflineStorageLimits {
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  historyArticles?: OfflineArticle[];
   recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
   serverRevision?: number;

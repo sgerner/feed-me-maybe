@@ -5,14 +5,20 @@ import {
   parseArticleSort,
   parseStrictArticleSort,
   type ArticleCursor,
+  type ArticleCursorScope,
   type ArticleSort,
 } from '#lib/constants/article-sort.ts';
+import {
+  captureStateSnapshot,
+  getServerStateRevision,
+} from '#lib/server/state-revision.ts';
 
 export {
   ArticleCursorError,
   parseArticleSort,
   parseStrictArticleSort,
   type ArticleCursor,
+  type ArticleCursorScope,
   type ArticleSort,
 };
 
@@ -99,10 +105,35 @@ export function diversifiedOrderByClause(alias?: string): string {
   return `${diversifiedScoreExpression(alias)} DESC, ${chronologicalOrderByClause('newest', alias ?? '')}`;
 }
 
+export type SnapshotWatermarks = {
+  ashId?: number;
+  uiId?: number;
+  revisionChanged?: boolean;
+};
+
+const SAFE_UI_META_SQL =
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+const SAFE_PRIOR_UI_META_SQL =
+  "CASE WHEN json_valid(prior_ui.metadata) THEN prior_ui.metadata ELSE '{}' END";
+
+function isValidCursorScope(value: unknown): value is ArticleCursorScope {
+  return value === 'live' || value === 'saved' || value === 'history';
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function encodeArticleCursor(cursor: ArticleCursor): string {
   const payload: ArticleCursor = {
     sort: cursor.sort,
     snapshotAt: cursor.snapshotAt,
+    ...(cursor.scope ? { scope: cursor.scope } : {}),
+    ...(isNonNegativeSafeInt(cursor.revision)
+      ? { revision: cursor.revision }
+      : {}),
+    ...(isNonNegativeSafeInt(cursor.ashId) ? { ashId: cursor.ashId } : {}),
+    ...(isNonNegativeSafeInt(cursor.uiId) ? { uiId: cursor.uiId } : {}),
     ...(cursor.sort === 'ranked' ? { score: Number(cursor.score ?? 0) } : {}),
     timestamp: Number(cursor.timestamp),
     id: cursor.id,
@@ -113,6 +144,7 @@ export function encodeArticleCursor(cursor: ArticleCursor): string {
 export function decodeArticleCursor(
   value: string,
   expectedSort: ArticleSort,
+  expectedScope?: ArticleCursorScope,
 ): ArticleCursor {
   if (
     typeof value !== 'string' ||
@@ -145,11 +177,41 @@ export function decodeArticleCursor(
   if (record.sort !== expectedSort) {
     throw new ArticleCursorError('Cursor sort does not match requested sort');
   }
+  if (record.scope !== undefined && !isValidCursorScope(record.scope)) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
+  if (record.scope !== undefined && !isNonNegativeSafeInt(record.revision)) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
+  if (expectedScope === 'saved' || expectedScope === 'history') {
+    if (record.scope !== expectedScope) {
+      throw new ArticleCursorError(
+        'Cursor scope does not match requested stream',
+      );
+    }
+  } else if (
+    expectedScope === 'live' &&
+    record.scope !== undefined &&
+    record.scope !== 'live'
+  ) {
+    throw new ArticleCursorError(
+      'Cursor scope does not match requested stream',
+    );
+  }
   if (
     typeof record.snapshotAt !== 'number' ||
     !Number.isSafeInteger(record.snapshotAt) ||
     record.snapshotAt < 0
   ) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
+  if (record.revision !== undefined && !isNonNegativeSafeInt(record.revision)) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
+  if (record.ashId !== undefined && !isNonNegativeSafeInt(record.ashId)) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
+  if (record.uiId !== undefined && !isNonNegativeSafeInt(record.uiId)) {
     throw new ArticleCursorError('Invalid article cursor');
   }
   if (
@@ -174,6 +236,12 @@ export function decodeArticleCursor(
   return {
     sort: expectedSort,
     snapshotAt: record.snapshotAt,
+    ...(isValidCursorScope(record.scope) ? { scope: record.scope } : {}),
+    ...(isNonNegativeSafeInt(record.revision)
+      ? { revision: record.revision }
+      : {}),
+    ...(isNonNegativeSafeInt(record.ashId) ? { ashId: record.ashId } : {}),
+    ...(isNonNegativeSafeInt(record.uiId) ? { uiId: record.uiId } : {}),
     ...(expectedSort === 'ranked' ? { score: record.score as number } : {}),
     timestamp: record.timestamp,
     id: record.id,
@@ -183,10 +251,123 @@ export function decodeArticleCursor(
 export function buildSnapshotUnreadClause(
   alias: string,
   snapshotAt: number,
-): { sql: string; params: [number, number] } {
+  watermarks?: SnapshotWatermarks,
+): { sql: string; params: number[] } {
   const snapshotSecondMs = Math.floor(snapshotAt / 1000) * 1000;
+  const hasWatermarks =
+    isNonNegativeSafeInt(watermarks?.ashId) &&
+    isNonNegativeSafeInt(watermarks?.uiId);
+
+  if (hasWatermarks) {
+    const ashId = watermarks!.ashId!;
+    const uiId = watermarks!.uiId!;
+    if (watermarks?.revisionChanged === false) {
+      return {
+        sql: `(${alias}.read = 0 OR (${alias}.read_at IS NOT NULL AND (${alias}.read_at > ? OR (${alias}.read_at = ? AND NOT EXISTS (SELECT 1 FROM article_state_history ash WHERE ash.article_id = ${alias}.id AND ash.rowid <= ? AND ash.undone_at IS NULL) AND NOT EXISTS (SELECT 1 FROM user_interactions ui WHERE ui.article_id = ${alias}.id AND ui.rowid <= ? AND ui.interaction_type IN ('read', 'open') AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0)))))`,
+        params: [snapshotAt, snapshotSecondMs, ashId, uiId],
+      };
+    }
+
+    return {
+      sql: `(
+        ${alias}.read = 0
+        OR (${alias}.read_at IS NOT NULL AND ${alias}.read_at > ?)
+        OR COALESCE((
+          SELECT json_extract(ash.before_state, '$.read')
+          FROM article_state_history ash
+          WHERE ash.article_id = ${alias}.id
+            AND ash.rowid > ?
+            AND ash.undone_at IS NULL
+            AND json_valid(ash.before_state) = 1
+          ORDER BY ash.rowid ASC
+          LIMIT 1
+        ), -1) = 0
+        OR (
+          NOT EXISTS (
+            SELECT 1
+            FROM article_state_history ash
+            WHERE ash.article_id = ${alias}.id
+              AND ash.rowid > ?
+              AND ash.undone_at IS NULL
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM user_interactions ui
+            WHERE ui.article_id = ${alias}.id
+              AND ui.rowid > ?
+              AND (
+                ui.interaction_type = 'read'
+                OR (
+                  ui.interaction_type = 'open'
+                  AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.already_read'), 0) = 0
+                )
+              )
+              AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions prior_ui
+            WHERE prior_ui.article_id = ${alias}.id
+              AND prior_ui.rowid <= ?
+              AND prior_ui.interaction_type IN ('read', 'open')
+              AND COALESCE(json_extract(${SAFE_PRIOR_UI_META_SQL}, '$.undone_at'), 0) = 0
+          )
+        )
+        OR (
+          ${alias}.read_at = ?
+          AND NOT EXISTS (
+            SELECT 1
+            FROM article_state_history ash
+            WHERE ash.article_id = ${alias}.id
+              AND ash.rowid <= ?
+              AND ash.undone_at IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui
+            WHERE ui.article_id = ${alias}.id
+              AND ui.rowid <= ?
+              AND ui.interaction_type IN ('read', 'open')
+              AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+          )
+        )
+      )`,
+      params: [
+        snapshotAt,
+        ashId,
+        ashId,
+        uiId,
+        uiId,
+        snapshotSecondMs,
+        ashId,
+        uiId,
+      ],
+    };
+  }
+
   return {
-    sql: `(${alias}.read = 0 OR (${alias}.read_at IS NOT NULL AND (${alias}.read_at >= ? OR (${alias}.read_at % 1000 = 0 AND ${alias}.read_at >= ?))))`,
+    sql: `(
+      ${alias}.read = 0
+      OR (${alias}.read_at IS NOT NULL AND (
+        ${alias}.read_at > ?
+        OR (
+          ${alias}.read_at = ?
+          AND NOT EXISTS (
+            SELECT 1
+            FROM article_state_history ash
+            WHERE ash.article_id = ${alias}.id
+              AND ash.undone_at IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui
+            WHERE ui.article_id = ${alias}.id
+              AND ui.interaction_type IN ('read', 'open')
+              AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+          )
+        )
+      ))
+    )`,
     params: [snapshotAt, snapshotSecondMs],
   };
 }
@@ -194,10 +375,258 @@ export function buildSnapshotUnreadClause(
 export function buildSnapshotVisibleClause(
   alias: string,
   snapshotAt: number,
-): { sql: string; params: [number, number, number, number] } {
+  watermarks?: SnapshotWatermarks,
+): { sql: string; params: number[] } {
   const snapshotSecondMs = Math.floor(snapshotAt / 1000) * 1000;
+  const hasWatermarks =
+    isNonNegativeSafeInt(watermarks?.ashId) &&
+    isNonNegativeSafeInt(watermarks?.uiId);
+
+  if (hasWatermarks) {
+    const ashId = watermarks!.ashId!;
+    const uiId = watermarks!.uiId!;
+    if (watermarks?.revisionChanged === false) {
+      return {
+        sql: `(
+          ${alias}.cleared_at IS NULL
+          AND (
+            ${alias}.hidden = 0
+            OR (${alias}.hidden_at IS NOT NULL AND (
+              ${alias}.hidden_at > ?
+              OR (
+                ${alias}.hidden_at = ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM article_state_history ash
+                  WHERE ash.article_id = ${alias}.id AND ash.rowid <= ? AND ash.undone_at IS NULL
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM user_interactions ui
+                  WHERE ui.article_id = ${alias}.id AND ui.rowid <= ?
+                    AND ui.interaction_type IN ('hide', 'thumbs_down')
+                    AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+                )
+              )
+            ))
+          )
+          AND (
+            (${alias}.thumbs_down = 0 AND COALESCE(${alias}.rejected, 0) = 0)
+            OR (${alias}.rejected_at IS NOT NULL AND (
+              ${alias}.rejected_at > ?
+              OR (
+                ${alias}.rejected_at = ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM article_state_history ash
+                  WHERE ash.article_id = ${alias}.id AND ash.rowid <= ? AND ash.undone_at IS NULL
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM user_interactions ui
+                  WHERE ui.article_id = ${alias}.id AND ui.rowid <= ?
+                    AND ui.interaction_type = 'thumbs_down'
+                    AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+                )
+              )
+            ))
+          )
+        )`,
+        params: [
+          snapshotAt,
+          snapshotSecondMs,
+          ashId,
+          uiId,
+          snapshotAt,
+          snapshotSecondMs,
+          ashId,
+          uiId,
+        ],
+      };
+    }
+
+    return {
+      sql: `(
+        ${alias}.cleared_at IS NULL
+        AND (
+          ${alias}.hidden = 0
+          OR (${alias}.hidden_at IS NOT NULL AND ${alias}.hidden_at > ?)
+          OR COALESCE((
+            SELECT json_extract(ash.before_state, '$.hidden')
+            FROM article_state_history ash
+            WHERE ash.article_id = ${alias}.id
+              AND ash.rowid > ?
+              AND ash.undone_at IS NULL
+              AND json_valid(ash.before_state) = 1
+            ORDER BY ash.rowid ASC
+            LIMIT 1
+          ), -1) = 0
+          OR (
+            NOT EXISTS (
+              SELECT 1
+              FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id
+                AND ash.rowid > ?
+                AND ash.undone_at IS NULL
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.rowid > ?
+                AND ui.interaction_type IN ('hide', 'thumbs_down')
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions prior_ui
+              WHERE prior_ui.article_id = ${alias}.id
+                AND prior_ui.rowid <= ?
+                AND prior_ui.interaction_type IN ('hide', 'thumbs_down')
+                AND COALESCE(json_extract(${SAFE_PRIOR_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+          OR (
+            ${alias}.hidden_at = ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id
+                AND ash.rowid <= ?
+                AND ash.undone_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.rowid <= ?
+                AND ui.interaction_type IN ('hide', 'thumbs_down')
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+        )
+        AND (
+          (${alias}.thumbs_down = 0 AND COALESCE(${alias}.rejected, 0) = 0)
+          OR (${alias}.rejected_at IS NOT NULL AND ${alias}.rejected_at > ?)
+          OR COALESCE((
+            SELECT CASE
+              WHEN COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
+                AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
+              THEN 0
+              ELSE 1
+            END
+            FROM article_state_history ash
+            WHERE ash.article_id = ${alias}.id
+              AND ash.rowid > ?
+              AND ash.undone_at IS NULL
+              AND json_valid(ash.before_state) = 1
+            ORDER BY ash.rowid ASC
+            LIMIT 1
+          ), -1) = 0
+          OR (
+            NOT EXISTS (
+              SELECT 1
+              FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id
+                AND ash.rowid > ?
+                AND ash.undone_at IS NULL
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.rowid > ?
+                AND ui.interaction_type = 'thumbs_down'
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions prior_ui
+              WHERE prior_ui.article_id = ${alias}.id
+                AND prior_ui.rowid <= ?
+                AND prior_ui.interaction_type = 'thumbs_down'
+                AND COALESCE(json_extract(${SAFE_PRIOR_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+          OR (
+            ${alias}.rejected_at = ?
+            AND NOT EXISTS (
+              SELECT 1
+              FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id
+                AND ash.rowid <= ?
+                AND ash.undone_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.rowid <= ?
+                AND ui.interaction_type = 'thumbs_down'
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+        )
+      )`,
+      params: [
+        snapshotAt,
+        ashId,
+        ashId,
+        uiId,
+        uiId,
+        snapshotSecondMs,
+        ashId,
+        uiId,
+        snapshotAt,
+        ashId,
+        ashId,
+        uiId,
+        uiId,
+        snapshotSecondMs,
+        ashId,
+        uiId,
+      ],
+    };
+  }
+
   return {
-    sql: `(${alias}.hidden = 0 OR (${alias}.hidden_at IS NOT NULL AND (${alias}.hidden_at >= ? OR (${alias}.hidden_at % 1000 = 0 AND ${alias}.hidden_at >= ?)))) AND (${alias}.thumbs_down = 0 OR (${alias}.rejected_at IS NOT NULL AND (${alias}.rejected_at >= ? OR (${alias}.rejected_at % 1000 = 0 AND ${alias}.rejected_at >= ?))))`,
+    sql: `(
+      ${alias}.cleared_at IS NULL
+      AND (
+        ${alias}.hidden = 0
+        OR (${alias}.hidden_at IS NOT NULL AND (
+          ${alias}.hidden_at > ?
+          OR (
+            ${alias}.hidden_at = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id AND ash.undone_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.interaction_type IN ('hide', 'thumbs_down')
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+        ))
+      )
+      AND (
+        (${alias}.thumbs_down = 0 AND COALESCE(${alias}.rejected, 0) = 0)
+        OR (${alias}.rejected_at IS NOT NULL AND (
+          ${alias}.rejected_at > ?
+          OR (
+            ${alias}.rejected_at = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM article_state_history ash
+              WHERE ash.article_id = ${alias}.id AND ash.undone_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM user_interactions ui
+              WHERE ui.article_id = ${alias}.id
+                AND ui.interaction_type = 'thumbs_down'
+                AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+            )
+          )
+        ))
+      )
+    )`,
     params: [snapshotAt, snapshotSecondMs, snapshotAt, snapshotSecondMs],
   };
 }
@@ -229,10 +658,11 @@ export function buildArticleCursorWhereClause(
     };
   }
 
-  const cmp = cursor.sort === 'oldest' ? '>' : '<';
+  const boundOp = cursor.sort === 'oldest' ? '>=' : '<=';
+  const tupleOp = cursor.sort === 'oldest' ? '>' : '<';
   return {
-    sql: `${idExpr} != ? AND (${tsExpr} ${cmp} ? OR (${tsExpr} = ? AND ${idExpr} ${cmp} ?))`,
-    params: [cursor.id, cursor.timestamp, cursor.timestamp, cursor.id],
+    sql: `${tsExpr} ${boundOp} ? AND (${tsExpr}, ${idExpr}) ${tupleOp} (?, ?)`,
+    params: [cursor.timestamp, cursor.timestamp, cursor.id],
   };
 }
 
@@ -250,7 +680,7 @@ export function buildFeedDiversityCte(
   const score = rankingScoreExpression('a', options.referenceTimeMs);
   const windowOrderPrefix = options.windowOrderPrefix ?? '';
   return `${cteName} AS (
-      SELECT a.id, a.feed_id, a.read, a.hidden, a.thumbs_down, a.published_at, a.fetched_at,
+      SELECT a.id, a.feed_id, a.read, a.hidden, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
              ${score} AS rank_score,
              ROW_NUMBER() OVER (
                PARTITION BY ${partitionBy}
@@ -268,6 +698,7 @@ export type GlobalStreamFilterOptions = {
   unreadOnly?: boolean;
   unreadSnapshotAt?: number;
   visibleSnapshotAt?: number;
+  watermarks?: SnapshotWatermarks;
   includeArticleId?: string;
   anchorVisibility?: boolean;
   feedId?: string | null;
@@ -291,14 +722,23 @@ export function buildGlobalStreamFilter(
     const snapshotVisible = buildSnapshotVisibleClause(
       'a',
       options.visibleSnapshotAt,
+      options.watermarks,
     );
     parts.push(snapshotVisible.sql);
     params.push(...snapshotVisible.params);
   } else if (options.includeArticleId && options.anchorVisibility !== false) {
-    parts.push('((a.hidden = 0 AND a.thumbs_down = 0) OR a.id = ?)');
+    parts.push(
+      'a.cleared_at IS NULL',
+      '((a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0) OR a.id = ?)',
+    );
     params.push(options.includeArticleId);
   } else {
-    parts.push('a.hidden = 0', 'a.thumbs_down = 0');
+    parts.push(
+      'a.hidden = 0',
+      'a.thumbs_down = 0',
+      'COALESCE(a.rejected, 0) = 0',
+      'a.cleared_at IS NULL',
+    );
   }
 
   const category = normalizeCategory(options.category);
@@ -315,6 +755,7 @@ export function buildGlobalStreamFilter(
       const snapshotUnread = buildSnapshotUnreadClause(
         'a',
         options.unreadSnapshotAt,
+        options.watermarks,
       );
       parts.push(snapshotUnread.sql);
       params.push(...snapshotUnread.params);
@@ -358,11 +799,12 @@ const ARTICLE_COLUMNS = `
 `;
 
 export type GlobalArticlePageOptions = {
-  category?: string;
+  category?: string | null;
   feedId?: string | null;
   unreadOnly?: boolean;
-  sort?: ArticleSort;
+  sort?: ArticleSort | string | null;
   snapshotAt?: number;
+  snapshotRevision?: number;
   cursor?: string | ArticleCursor;
   limit?: number;
   offset?: number;
@@ -374,6 +816,7 @@ export type GlobalArticlePageResult<T = Record<string, unknown>> = {
   hasMore: boolean;
   nextCursor: string | null;
   snapshotAt: number;
+  snapshotRevision: number;
 };
 
 type InternalScoredRow = Record<string, unknown> & {
@@ -463,7 +906,7 @@ function executeGlobalArticleQuery(
         SELECT a.id,
                ${tsExpr} AS effective_ts
         FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
+        CROSS JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereParts.join(' AND ')}
         ORDER BY ${chronologicalOrderByClause(sort, 'a')}
         LIMIT ? OFFSET ?
@@ -471,8 +914,8 @@ function executeGlobalArticleQuery(
       SELECT ${ARTICLE_COLUMNS},
              p.effective_ts AS _cursor_ts
       FROM page p
-      JOIN articles a ON a.id = p.id
-      JOIN feeds f ON f.id = a.feed_id
+      CROSS JOIN articles a ON a.id = p.id
+      CROSS JOIN feeds f ON f.id = a.feed_id
       ORDER BY p.effective_ts ${dir}, p.id ${dir}
     `;
     return db
@@ -480,7 +923,7 @@ function executeGlobalArticleQuery(
       .all(...queryParams, limit, effectiveOffset) as InternalScoredRow[];
   }
 
-  const postWhereParts = ['hidden = 0', 'thumbs_down = 0'];
+  const postWhereParts = ['hidden = 0', 'thumbs_down = 0', 'rejected = 0'];
   const postWhereParams: unknown[] = [];
 
   if (postWindowUnreadOnly) {
@@ -507,7 +950,7 @@ function executeGlobalArticleQuery(
   // or rejected items ahead of visible siblings.
   const windowOrderPrefix =
     referenceTimeMs !== undefined && retainSnapshotRanks && postWindowUnreadOnly
-      ? 'CASE WHEN a.read = 1 AND a.hidden = 0 AND a.thumbs_down = 0 THEN 0 ELSE 1 END ASC, '
+      ? 'CASE WHEN a.read = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 THEN 0 ELSE 1 END ASC, '
       : '';
 
   const diversityCte = buildFeedDiversityCte(preWindowWhere, {
@@ -522,6 +965,7 @@ function executeGlobalArticleQuery(
       SELECT id,
              read,
              hidden,
+             rejected,
              thumbs_down,
              ${effectiveTimestampExpression('')} AS effective_ts,
              ${diversifiedScoreExpression()} AS effective_score
@@ -569,10 +1013,19 @@ export function queryGlobalArticlePage<
   const limit = Math.min(200, Math.max(1, Math.floor(options.limit ?? 25)));
   const decodedCursor =
     typeof options.cursor === 'string'
-      ? decodeArticleCursor(options.cursor, sort)
+      ? decodeArticleCursor(options.cursor, sort, 'live')
       : options.cursor;
   if (decodedCursor && decodedCursor.sort !== sort) {
     throw new ArticleCursorError('Cursor sort does not match requested sort');
+  }
+  if (
+    decodedCursor &&
+    decodedCursor.scope !== undefined &&
+    decodedCursor.scope !== 'live'
+  ) {
+    throw new ArticleCursorError(
+      'Cursor scope does not match requested stream',
+    );
   }
   if (
     decodedCursor &&
@@ -583,14 +1036,41 @@ export function queryGlobalArticlePage<
       'Cursor snapshot does not match requested snapshotAt',
     );
   }
+  if (
+    decodedCursor &&
+    options.snapshotRevision !== undefined &&
+    options.snapshotRevision !== decodedCursor.revision
+  ) {
+    throw new ArticleCursorError(
+      'Cursor revision does not match requested snapshotRevision',
+    );
+  }
 
-  const snapshotAt =
-    decodedCursor?.snapshotAt ??
-    (typeof options.snapshotAt === 'number' &&
-    Number.isSafeInteger(options.snapshotAt) &&
-    options.snapshotAt >= 0
-      ? options.snapshotAt
-      : Date.now());
+  const currentServerRevision = getServerStateRevision(db);
+  const initialSnapshot = decodedCursor
+    ? null
+    : captureStateSnapshot(db, options.snapshotAt);
+  const snapshotAt = decodedCursor?.snapshotAt ?? initialSnapshot!.snapshotAt;
+  const snapshotRevision =
+    decodedCursor?.revision ??
+    (isNonNegativeSafeInt(options.snapshotRevision)
+      ? options.snapshotRevision
+      : initialSnapshot!.revision);
+  const snapshotAshId =
+    decodedCursor?.ashId ?? initialSnapshot?.historyWatermark;
+  const snapshotUiId =
+    decodedCursor?.uiId ?? initialSnapshot?.interactionWatermark;
+  const watermarks: SnapshotWatermarks | undefined =
+    isNonNegativeSafeInt(snapshotAshId) && isNonNegativeSafeInt(snapshotUiId)
+      ? {
+          ashId: snapshotAshId,
+          uiId: snapshotUiId,
+          revisionChanged:
+            decodedCursor?.revision !== undefined
+              ? currentServerRevision !== decodedCursor.revision
+              : false,
+        }
+      : undefined;
 
   const unreadOnly = Boolean(options.unreadOnly);
   const useSnapshotRetention = Boolean(
@@ -609,6 +1089,8 @@ export function queryGlobalArticlePage<
           : undefined,
       visibleSnapshotAt:
         sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
+      watermarks:
+        sort === 'ranked' && useSnapshotRetention ? watermarks : undefined,
       snapshotAt,
     });
 
@@ -619,7 +1101,11 @@ export function queryGlobalArticlePage<
     if (unreadOnly) {
       partitionReadExpr = '0';
     } else if (useSnapshotRetention) {
-      const snapshotUnread = buildSnapshotUnreadClause('a', snapshotAt);
+      const snapshotUnread = buildSnapshotUnreadClause(
+        'a',
+        snapshotAt,
+        watermarks,
+      );
       partitionReadExpr = `CASE WHEN ${snapshotUnread.sql} THEN 0 ELSE 1 END`;
       partitionParams = [...snapshotUnread.params];
     }
@@ -648,6 +1134,12 @@ export function queryGlobalArticlePage<
       ? encodeArticleCursor({
           sort,
           snapshotAt,
+          scope: 'live',
+          revision: snapshotRevision,
+          ...(isNonNegativeSafeInt(snapshotAshId)
+            ? { ashId: snapshotAshId }
+            : {}),
+          ...(isNonNegativeSafeInt(snapshotUiId) ? { uiId: snapshotUiId } : {}),
           ...(sort === 'ranked'
             ? { score: Number(last._cursor_score ?? 0) }
             : {}),
@@ -661,6 +1153,7 @@ export function queryGlobalArticlePage<
     hasMore,
     nextCursor,
     snapshotAt,
+    snapshotRevision,
   };
 }
 

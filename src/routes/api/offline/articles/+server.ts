@@ -7,6 +7,11 @@ import {
 } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  buildHistoryVisibleWhereClause,
+  buildPureHideOnOpenWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
+import {
   buildFeedDiversityCte,
   chronologicalOrderByClause,
   diversifiedOrderByClause,
@@ -17,6 +22,7 @@ import { getServerStateRevision } from '#lib/server/state-revision.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
+const HISTORY_ARTICLE_LIMIT = 50;
 const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
 
@@ -33,7 +39,8 @@ export const GET: RequestHandler = async ({ locals }) => {
   const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved, a.saved_at,
+                   a.image_url, a.categories, a.published_at, a.fetched_at, a.updated_at,
+                   a.read, a.read_at, a.saved, a.saved_at,
                    a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
@@ -43,6 +50,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT ${baseColumns},
               (${optionalHideReasonExpr}) AS hide_reason,
+              CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
                 THEN ${stateChangedExpr}
@@ -74,6 +82,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        )
        SELECT ${baseColumns},
               NULL AS hide_reason,
+              0 AS hide_on_open,
               r.offline_rank_score AS offline_rank_score
        FROM ranked_unread r
        JOIN articles a ON a.id = r.id
@@ -82,6 +91,20 @@ export const GET: RequestHandler = async ({ locals }) => {
                 ${chronologicalOrderByClause('newest', 'r')}`,
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
+
+  const historyOrder = readOrderExpression('a');
+  const historyArticles = db
+    .prepare(
+      `SELECT ${baseColumns},
+              CASE WHEN a.hidden = 1 THEN 'hide_on_open' ELSE NULL END AS hide_reason,
+              CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE ${buildHistoryVisibleWhereClause('a')}
+       ORDER BY ${historyOrder} DESC, a.id DESC
+       LIMIT ?`,
+    )
+    .all(MAX_BODY_CHARS, HISTORY_ARTICLE_LIMIT) as OfflineArticle[];
 
   // Stream over idx_articles_recovery_uncleared_order using two co-routine legs
   // (actionable items first, then hide_on_open fallback) so SQLite stops early
@@ -131,6 +154,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        )
        SELECT ${baseColumns},
               r.hide_reason AS hide_reason,
+              CASE WHEN r.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END AS hide_on_open,
               r.state_changed_at AS state_changed_at
        FROM top_recovery r
        CROSS JOIN articles a ON a.id = r.id
@@ -144,7 +168,13 @@ export const GET: RequestHandler = async ({ locals }) => {
     ) as OfflineArticle[];
 
   return Response.json(
-    { articles, savedArticles, recoveryArticles, serverRevision },
+    {
+      articles,
+      savedArticles,
+      historyArticles,
+      recoveryArticles,
+      serverRevision,
+    },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',

@@ -50,7 +50,8 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     showHiddenContent,
     unreadOnly,
     sort,
-    snapshotAt,
+    snapshotAt: articlePage.snapshotAt,
+    snapshotRevision: articlePage.snapshotRevision,
     feedId,
     proxyAvailable: hasConfiguredProxy(),
   };
