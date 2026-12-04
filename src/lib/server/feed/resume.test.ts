@@ -1508,11 +1508,10 @@ describe('synchronous feed resume reconciliation', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
-       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, ?, 1, 0.75, ?, ?, ?, ?, ?),
+       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, '', 1, 0.75, ?, ?, ?, ?, ?),
               ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
     ).run(
       prose,
-      `<p>${prose}</p>`,
       now - 10_000,
       now - 10_000,
       now - 1_000,

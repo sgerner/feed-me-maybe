@@ -122,7 +122,7 @@ describe('AI configuration API', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process', 'provider_cooldown_ai_digest') OR key LIKE 'weekly_digest_cache%'",
+        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process', 'provider_cooldown_ai_digest', 'calm_daily_briefing_history') OR key LIKE 'weekly_digest_cache%'",
       )
       .run();
     const { getProvider } = await import('#lib/server/ai/models-dev.ts');
@@ -878,6 +878,49 @@ describe('AI configuration API', () => {
         .pluck()
         .get(),
     ).toBe(1);
+  });
+
+  it('advances non-secret ai_config_revision monotonically across save, credential rotation, toggle, and clear', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { AI_CONFIG_REVISION_SETTING, getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const db = getDb();
+
+    expect(getAiConfigRevision(db)).toBe(0);
+
+    const saveRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { apiKey: 'sk-rev-one' },
+    });
+    expect(saveRes.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(1);
+
+    const rotateRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { apiKey: 'sk-rev-two-secret' },
+    });
+    expect(rotateRes.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(2);
+
+    const pauseRes = await post({ enabled: false });
+    expect(pauseRes.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(3);
+
+    const resumeRes = await post({ enabled: true });
+    expect(resumeRes.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(4);
+
+    const clearRes = await post({ clear: true });
+    expect(clearRes.status).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(5);
+
+    const settingRow = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_CONFIG_REVISION_SETTING) as { value: string } | undefined;
+    expect(settingRow?.value).toBe('5');
+    expect(settingRow?.value).not.toContain('sk-rev');
   });
 
   it('supports keyless loopback save, status, retryFailed, and clear while retaining stored keys on blank loopback edits', async () => {
