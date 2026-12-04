@@ -206,11 +206,23 @@ fi
 npm run dev
 ```
 
+## Post-Restore Client Reconciliation (IndexedDB)
+
+Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles` and `/saved`):
+
+- **Pre-backup articles saved after the backup**: When `serverStateAt` regresses below the browser's recorded watermark (or a queued `save` mutation receives HTTP `404`), the client re-queues `save` mutations for cached bookmarks missing from the restored server state. Because those pre-backup article rows still exist in SQLite, reconnecting replays `POST /api/interactions` and restores `saved = 1` on the server automatically.
+- **Post-backup articles saved after the backup**: Bookmarks and cached full-text HTML bodies for articles ingested after the backup was taken are protected in IndexedDB instead of being evicted by the older server snapshot. They remain readable on `/saved` as local bookmarks while their `save` mutations stay queued in the outbox.
+- **Automatic re-sync on feed polling**: Article IDs are derived deterministically from `feed_id` plus item GUID, link, or title (`generateArticleId`). When subsequent feed polls re-ingest post-backup items still present in upstream RSS/Atom feeds, the queued `save` mutations match the regenerated article IDs and sync `saved = 1` back to SQLite automatically.
+- **Local-only retention for aged-out RSS items**: For security, the server never accepts client-uploaded article HTML. If a post-backup bookmarked item has already aged out of its upstream feed, its title, metadata, and cached full-text body remain available locally in that browser's IndexedDB cache (within the `100`-saved-article limit) until unsaved or until browser site data/sign-out clears private offline storage.
+- **Normal forward sync**: When `serverStateAt` advances or stays equal during routine operation, server-side `unsave` updates remain authoritative and remove stale cached bookmarks as usual.
+
 ## Verifying a Backup
 
 After restoring, run the verification command below to check SQLite integrity,
-core table counts, and `article_search` FTS5 parity and query health against
-`/app/data/feed-me-maybe.db`.
+schema migration version, core and saved-article counts, and `article_search`
+FTS5 parity and query health against `/app/data/feed-me-maybe.db` — never run
+destructive checks against a live production database or rotate `APP_SECRET`
+during verification.
 
 To audit a standalone rollback-mode snapshot without replacing the live
 database, first make the snapshot file visible inside the container — either
@@ -224,7 +236,7 @@ container-visible path on a preceding line (for example
 `docker exec` forwards it into the container:
 
 ```bash
-# Check database integrity, table counts, and article_search FTS5 parity.
+# Check database integrity, schema version, table/saved counts, and article_search FTS5 parity.
 # Defaults to /app/data/feed-me-maybe.db; set BACKUP_DB beforehand (for example
 # BACKUP_DB=/tmp/verify.backup.db) or edit -e BACKUP_DB=... to check a snapshot.
 docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "
@@ -235,17 +247,19 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
   }
   const plain = (value) =>
     String(value ?? '')
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '\$1')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
       .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<script\b(?!(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*\/\s*>)(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b(?!(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*\/\s*>)(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<\/?[a-z!](?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>/gi, ' ')
-      .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
+      .replace(/<\?[\s\S]*?\?>/g, ' ')
+      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
+      .replace(/&(amp|apos|gt|lt|nbsp|quot|#39|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
         const lower = m.toLowerCase();
+        if (lower === '&amp;') return '&';
         if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
         if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
-        if (lower === '&amp;') return '&';
         if (lower === '&quot;') return '\"';
-        if (lower === '&apos;') return \"'\";
+        if (lower === '&apos;' || lower === '&#39;') return \"'\";
         return ' ';
       })
       .replace(/\s+/g, ' ')
@@ -256,31 +270,42 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (integrity !== 'ok') {
       throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
     }
+    const schemaVersion =
+      db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()
+        ?.version ?? null;
     const counts = Object.fromEntries(
-      ['feeds', 'articles', 'sessions', 'article_search'].map((table) => [
+      ['feeds', 'articles', 'sessions', 'article_search_map', 'article_search'].map((table) => [
         table,
         db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count,
       ]),
     );
+    const savedArticles = db
+      .prepare('SELECT COUNT(*) AS count FROM articles WHERE saved = 1')
+      .get().count;
     const missingSearch = db
       .prepare(
-        'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search s ON s.rowid = a.rowid WHERE s.rowid IS NULL OR s.article_id != a.id',
+        'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search_map m ON m.article_id = a.id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE m.fts_rowid IS NULL OR s.rowid IS NULL OR s.article_id != a.id',
       )
       .get().count;
     const orphanSearch = db
       .prepare(
-        'SELECT COUNT(*) AS count FROM article_search s LEFT JOIN articles a ON a.rowid = s.rowid LEFT JOIN feeds f ON f.id = a.feed_id WHERE a.rowid IS NULL OR f.id IS NULL',
+        'SELECT COUNT(*) AS count FROM article_search s LEFT JOIN article_search_map m ON m.fts_rowid = s.rowid LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN feeds f ON f.id = a.feed_id WHERE m.fts_rowid IS NULL OR a.id IS NULL OR f.id IS NULL OR s.article_id != a.id',
       )
       .get().count;
-    if (missingSearch > 0 || orphanSearch > 0 || counts.articles !== counts.article_search) {
+    const orphanMap = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM article_search_map m LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE a.id IS NULL OR f.id IS NULL OR s.rowid IS NULL',
+      )
+      .get().count;
+    if (missingSearch > 0 || orphanSearch > 0 || orphanMap > 0 || counts.articles !== counts.article_search || counts.articles !== counts.article_search_map) {
       throw new Error(
         'article_search row parity mismatch: ' +
-          JSON.stringify({ articles: counts.articles, article_search: counts.article_search, missingSearch, orphanSearch }),
+          JSON.stringify({ articles: counts.articles, article_search_map: counts.article_search_map, article_search: counts.article_search, missingSearch, orphanSearch, orphanMap }),
       );
     }
     const suspectRows = db
       .prepare(
-        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search s ON s.rowid = a.rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
+        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
       )
       .all();
     const blankSearch = suspectRows.filter(
@@ -308,18 +333,29 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
       }
     }
     const matchQuery = db.prepare(
-      'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+      'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
     );
     const matchCount = matchQuery.get('\"' + (sampleToken ?? 'healthcheck') + '\"').count;
     if (sampleToken && matchCount < 1) {
       throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
     }
-    console.log({ dbPath, integrity, ...counts, matchToken: sampleToken, matchCount });
+    console.log({ dbPath, integrity, schemaVersion, ...counts, savedArticles, matchToken: sampleToken, matchCount });
   } finally {
     db.close();
   }
 "
 ```
+
+After starting the restored container, open `/saved` in a reconnecting browser
+session to confirm pre-backup saves re-sync to SQLite and any post-backup
+bookmarks remain accessible locally.
+To inspect cached briefing windows and history snapshots in `app_settings` as well:
+
+```bash
+docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database(process.env.BACKUP_DB, { readonly: true }); const rows = db.prepare(\"SELECT key, json_valid(value) AS valid_json, updated_at FROM app_settings WHERE key = 'calm_daily_briefing_history' OR key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%' ORDER BY key\").all(); console.log(rows); db.close();"
+```
+
+After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, and cached `digests` repopulate from the restored SQLite caches without triggering new AI requests.
 
 > **Warning: External writes require `strip_html`.** Do not `INSERT`, `UPDATE`, or
 > `DELETE` rows in `articles` or `feeds` from standalone `sqlite3` CLI sessions,
@@ -342,7 +378,5 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
 
 The poller retains 30 days of app errors, finished feed fetch logs, and
 finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics, and each unread
-summary-only article keeps its newest completed full-text crawl marker so
-routine polls do not re-crawl older stubs. Reader history, active jobs,
-and ranking jobs are excluded from this cleanup.
+fetch log and latest successful fetch for diagnostics. Reader history,
+active jobs, and ranking jobs are excluded from this cleanup.

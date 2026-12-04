@@ -1,5 +1,5 @@
 import type { RequestHandler } from './$types';
-import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
@@ -140,11 +140,12 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         freshExistingLength,
       );
       const allowShorterRefresh =
-        (selectorMatched && (force || nextPlain !== freshContentPlain)) ||
-        (force &&
-          nextLength >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH &&
-          nextLength > freshSummaryPlain.length &&
-          nextPlain !== freshContentPlain);
+        nextLength > 0 &&
+        ((selectorMatched && (force || nextPlain !== freshContentPlain)) ||
+          (force &&
+            nextLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
+            nextLength > freshSummaryPlain.length &&
+            nextPlain !== freshContentPlain));
 
       if (
         freshExistingLength > 0 &&

@@ -1,6 +1,10 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 import {
+  hasPureHideOnOpen,
+  markHideOnOpenInteractionsUndone,
+} from '#lib/server/history.ts';
+import {
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -197,6 +201,7 @@ export function recordInteraction(
       }
 
       // Apply side effects to article
+      let clearedAutoHideOnUnread = false;
       switch (type) {
         case 'save': {
           const updated = db
@@ -299,11 +304,22 @@ export function recordInteraction(
           if (updated.changes > 0) pendingWebhook = 'article.read';
           break;
         }
-        case 'unread':
-          db.prepare(
-            'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-          ).run(now, articleId);
+        case 'unread': {
+          if (hasPureHideOnOpen(articleId)) {
+            const updated = db
+              .prepare(
+                'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
+              )
+              .run(now, articleId);
+            clearedAutoHideOnUnread = updated.changes > 0;
+            markHideOnOpenInteractionsUndone(articleId, now);
+          } else {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
+            ).run(now, articleId);
+          }
           break;
+        }
       }
 
       if (
@@ -380,11 +396,11 @@ export function recordInteraction(
         settleIneligibleArticleAiWork([articleId], { now, db });
       }
       const crawlQueued =
-        type === 'unhide'
+        type === 'unhide' || clearedAutoHideOnUnread
           ? enqueueCrawlForRecoveredArticles([articleId], { now, db })
           : 0;
       const aiQueued =
-        type === 'unhide'
+        type === 'unhide' || clearedAutoHideOnUnread
           ? enqueueAiForEligibleArticles([articleId], { now, db })
           : 0;
       return { skipped: false as const, aiQueued: aiQueued + crawlQueued };

@@ -1,8 +1,13 @@
 import { getDb } from '#lib/server/db/index.ts';
-import { listPinnedSavedSearches } from '#lib/server/saved-searches.ts';
+import {
+  listPinnedSavedSearches,
+  listSavedSearches,
+  type SavedSearch,
+} from '#lib/server/saved-searches.ts';
 import type { LayoutServerLoad } from './$types';
 
-export const load: LayoutServerLoad = async ({ locals, depends }) => {
+export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
+  depends('app:reader-counts');
   if (!locals.sessionId) {
     return {
       feeds: [],
@@ -11,11 +16,11 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
+      sessionId: undefined,
       userId: 'admin',
     };
   }
 
-  depends('app:reader-counts');
   const db = getDb();
   const feeds = db
     .prepare(
@@ -36,34 +41,67 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     category: string | null;
     unread_count: number;
   }>;
-  const pinnedSearches = listPinnedSavedSearches();
-  const pinnedUnreadById = new Map(
-    pinnedSearches.map((item) => [item.id, item.unreadCount]),
-  );
-  const savedSearchRows = db
-    .prepare(
-      `
-      SELECT id, name, query, sort, pinned
-      FROM saved_searches
-      ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
-    `,
-    )
-    .all() as Array<{
+  const isSearchRoute =
+    url?.pathname === '/search' ||
+    Boolean(url?.pathname?.startsWith('/search/'));
+  let pinnedSearches: SavedSearch[];
+  let savedSearches: Array<{
     id: string;
     name: string;
     query: string;
-    sort: string | null;
-    pinned: number;
+    description?: string | null;
+    sort: 'relevance' | 'recent';
+    pinned: boolean;
+    unreadCount?: number;
+    totalCount?: number;
+    createdAt?: number;
+    updatedAt?: number;
   }>;
-  const savedSearches = savedSearchRows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    query: row.query,
-    sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
-      'relevance' | 'recent',
-    pinned: Boolean(row.pinned),
-    unreadCount: pinnedUnreadById.get(row.id),
-  }));
+
+  if (locals.savedSearches || isSearchRoute) {
+    const fullSaved = (locals.savedSearches ??= listSavedSearches());
+    pinnedSearches = locals.pinnedSearches ??= fullSaved.filter(
+      (search) => search.pinned,
+    );
+    savedSearches = fullSaved;
+  } else {
+    pinnedSearches = locals.pinnedSearches ??= listPinnedSavedSearches();
+    const pinnedById = new Map(pinnedSearches.map((item) => [item.id, item]));
+    const savedSearchRows = db
+      .prepare(
+        `
+        SELECT id, name, query, description, sort, pinned, created_at, updated_at
+        FROM saved_searches
+        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
+      `,
+      )
+      .all() as Array<{
+      id: string;
+      name: string;
+      query: string;
+      description: string | null;
+      sort: string | null;
+      pinned: number;
+      created_at: number;
+      updated_at: number;
+    }>;
+    savedSearches = savedSearchRows.map((row) => {
+      const pinnedItem = pinnedById.get(row.id);
+      return {
+        id: row.id,
+        name: row.name,
+        query: row.query,
+        description: row.description,
+        sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
+          'relevance' | 'recent',
+        pinned: Boolean(row.pinned),
+        unreadCount: pinnedItem?.unreadCount,
+        totalCount: pinnedItem?.totalCount,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    });
+  }
 
   const feedSummary = db
     .prepare(
@@ -103,9 +141,9 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     pinnedSearches,
     savedSearches,
     sessionId: locals.sessionId,
-    // This app currently has one local account. Keep the offline scope stable
-    // across session expiry so cached private data remains correctly owned.
-    userId: 'admin',
+    // This app currently has one local account by default; honour session-bound
+    // user IDs on user switches while keeping the offline scope stable on expiry.
+    userId: locals.userId || 'admin',
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',

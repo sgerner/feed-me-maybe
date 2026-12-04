@@ -9,9 +9,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', () => ({
-  fetchPublisherArticle: vi.fn(),
-}));
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    fetchPublisherArticle: vi.fn(),
+  };
+});
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -1017,5 +1022,217 @@ describe('POST /api/articles/[id]/content', () => {
         )
         .get(),
     ).toEqual({ status: 'queued' });
+  });
+
+  it('enforces manual versus automatic retry boundaries and forced-shorter replacement even below 65 chars (#170)', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PublisherFetchError, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const { ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { load: loadArticlePage } =
+      await import('../../../../articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-manual-vs-auto',
+      'https://example.com/manual-vs-auto-rss',
+      'Manual vs Auto Feed',
+      '.entry-clean',
+      now,
+      now,
+    );
+
+    // 1. selectorMatched: true replaces a longer bloated body even without force: true
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+    ).run(
+      'art-selector-nonforce',
+      'feed-manual-vs-auto',
+      'https://example.com/selector-nonforce',
+      'Selector Non-Force',
+      'Short teaser.',
+      '<p>Bloated Readability extraction containing sidebar widgets, related articles, and newsletter chrome around the real prose.</p>',
+      now,
+      now,
+      now,
+    );
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Selector Non-Force',
+      content: '<p>Concise clean selector body.</p>',
+      selectorMatched: true,
+    });
+    const selectorNonForceRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-selector-nonforce' },
+    } as Parameters<typeof POST>[0]);
+    expect(selectorNonForceRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-selector-nonforce'),
+    ).toEqual({
+      content: '<p>Concise clean selector body.</p>',
+      body_origin: 'crawled',
+    });
+
+    // 2. { force: true } without selectorMatched replaces a longer bloated body with a concise (< 65 chars) clean body
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', ?, ?, ?)`,
+    ).run(
+      'art-concise-force',
+      'feed-manual-vs-auto',
+      'https://example.com/concise-force',
+      'Concise Force Refresh',
+      'Short summary stub.',
+      '<p>Previously stored verbose article body with outdated boilerplate text that is longer than the refreshed publisher copy.</p>',
+      now,
+      now,
+      now,
+    );
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Concise Force Refresh',
+      content: '<p>Updated concise publisher article body.</p>',
+      selectorMatched: false,
+    });
+    const conciseForceRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-concise-force' },
+      request: new Request(
+        'http://localhost/api/articles/art-concise-force/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(conciseForceRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-concise-force'),
+    ).toEqual({
+      content: '<p>Updated concise publisher article body.</p>',
+      body_origin: 'crawled',
+    });
+
+    // 3. Thrown PublisherFetchError (HTTP 503) surfaces HTTP 502 and records transient cooldown
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('art-thrown-503', 'feed-manual-vs-auto', 'https://example.com/thrown-503', 'Thrown 503', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      new PublisherFetchError('Publisher returned HTTP 503', {
+        retryable: true,
+        httpStatus: 503,
+      }),
+    );
+    const thrown503Res = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-thrown-503' },
+    } as Parameters<typeof POST>[0]);
+    expect(thrown503Res.status).toBe(502);
+
+    // Automatic reader open during the 5-minute transient cooldown (no Retry-After header) does NOT re-fetch,
+    // whereas explicit manual POST /api/articles/[id]/content bypasses the cooldown and upgrades the article.
+    vi.mocked(fetchPublisherArticle).mockClear();
+    const autoDuringCooldown = (await loadArticlePage({
+      params: { id: 'art-thrown-503' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-thrown-503?mode=app'),
+    } as never)) as { crawlStatus: string };
+    expect(autoDuringCooldown.crawlStatus).toBe('failed');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    const failedJobBeforeManual = db
+      .prepare(
+        `SELECT status, result, completed_at FROM jobs
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-thrown-503'`,
+      )
+      .get() as { status: string; result: string; completed_at: number };
+    expect(failedJobBeforeManual.status).toBe('failed');
+    const parsedCooldown = JSON.parse(failedJobBeforeManual.result) as {
+      cooldownUntil?: number;
+    };
+    expect(parsedCooldown.cooldownUntil).toBeGreaterThanOrEqual(
+      failedJobBeforeManual.completed_at +
+        ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS -
+        1_000,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Thrown 503 Recovered',
+      content:
+        '<p>Recovered full publisher article text after explicit manual retry button click.</p>',
+      selectorMatched: true,
+    });
+    const manualBypassCooldownRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-thrown-503' },
+    } as Parameters<typeof POST>[0]);
+    expect(manualBypassCooldownRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT body_origin FROM articles WHERE id = ?')
+        .get('art-thrown-503'),
+    ).toEqual({ body_origin: 'crawled' });
+    expect(
+      db
+        .prepare(
+          `SELECT status FROM jobs
+           WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-thrown-503'`,
+        )
+        .get(),
+    ).toEqual({ status: 'completed' });
+
+    // 4. Permanent HTTP 404 tombstone blocks automatic reader open even after cooldown window,
+    // while explicit manual POST /api/articles/[id]/content still retries on demand.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES ('art-perm-404', 'feed-manual-vs-auto', 'https://example.com/perm-404', 'Perm 404', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-perm-404', 'article_crawl', 'failed', ?, '{"retryable":false,"permanent":true,"httpStatus":404}', 'HTTP 404', 1, 1, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-perm-404',
+        feedId: 'feed-manual-vs-auto',
+        cssSelector: '.entry-clean',
+        useProxy: false,
+      }),
+      now - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 60_000,
+      now - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 60_000,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockClear();
+    const autoOnPerm404 = (await loadArticlePage({
+      params: { id: 'art-perm-404' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-perm-404?mode=app'),
+    } as never)) as { crawlStatus: string };
+    expect(autoOnPerm404.crawlStatus).toBe('failed');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Perm 404 Fixed Upstream',
+      content:
+        '<p>Publisher fixed broken slug and manual reader extraction succeeded immediately.</p>',
+      selectorMatched: true,
+    });
+    const manualPermOverrideRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-perm-404' },
+    } as Parameters<typeof POST>[0]);
+    expect(manualPermOverrideRes.status).toBe(200);
+    expect(
+      db.prepare(`SELECT status FROM jobs WHERE id = 'job-perm-404'`).get(),
+    ).toEqual({ status: 'completed' });
   });
 });

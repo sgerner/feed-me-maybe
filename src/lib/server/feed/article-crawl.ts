@@ -355,10 +355,11 @@ async function fetchArticlePublisherWithDiagnostics(
         ? (err as { retryAt: number }).retryAt
         : undefined;
     const ssrfBlocked =
-      err instanceof SafeFetchError &&
-      (err.code === 'private_network' ||
-        err.code === 'invalid_url' ||
-        err.code === 'unsafe_redirect');
+      Boolean((err as { ssrfBlocked?: unknown })?.ssrfBlocked) ||
+      (err instanceof SafeFetchError &&
+        (err.code === 'private_network' ||
+          err.code === 'invalid_url' ||
+          err.code === 'unsafe_redirect'));
     return {
       extracted: null,
       failure: {

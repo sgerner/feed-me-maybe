@@ -474,7 +474,8 @@ describe('AI runtime configuration', () => {
     const db = getDb();
     const now = Date.now();
 
-    expect(getConfiguredAiModelScope(db)).toEqual({
+    db.prepare('DELETE FROM provider_configs').run();
+    expect(getConfiguredAiModelScope()).toEqual({
       providerId: '',
       modelId: '',
       customBaseUrl: '',
@@ -508,7 +509,7 @@ describe('AI runtime configuration', () => {
     db.prepare(
       'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
     ).run(rotatedCreds.encrypted, rotatedCreds.nonce, now + 1000, 'cfg-scope');
-    expect(getConfiguredAiModelScope(db)).toEqual(initialScope);
+    expect(getConfiguredAiModelScope()).toEqual(initialScope);
 
     db.prepare(
       "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",

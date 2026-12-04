@@ -1,5 +1,8 @@
 import { normalizeCategory } from '#lib/category.ts';
-import { buildPinnedSearchHref } from '#lib/search-query.ts';
+import {
+  buildPinnedSearchHref,
+  isReadOnlySearchQuery,
+} from '#lib/search-query.ts';
 import {
   buildCategoryStreamHref,
   getActiveArticleSort,
@@ -23,6 +26,7 @@ export type QuickJumpSavedSearchInput = {
   query: string;
   sort: 'relevance' | 'recent';
   unreadCount?: number | null;
+  totalCount?: number | null;
 };
 
 export type QuickJumpItem = {
@@ -69,6 +73,13 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     href: '/saved',
     subtitle: 'View · Bookmarked stories',
     keywords: ['bookmarks', 'starred', 'read later'],
+  },
+  {
+    id: 'view:history',
+    label: 'History',
+    href: '/history',
+    subtitle: 'View · Recently read stories',
+    keywords: ['history', 'read', 'recent'],
   },
   {
     id: 'view:digest',
@@ -159,18 +170,25 @@ export function buildQuickJumpItems(options: {
       keywords: ['category', 'folder', category.toLowerCase()],
     }));
 
-  const searchItems: QuickJumpItem[] = savedSearches.map((search) => ({
-    id: `search:${search.id}`,
-    kind: 'search',
-    label: search.name,
-    subtitle: `Saved search · ${search.query}`,
-    badge:
-      typeof search.unreadCount === 'number'
+  const searchItems: QuickJumpItem[] = savedSearches.map((search) => {
+    const readOnly = isReadOnlySearchQuery(search.query);
+    const badge = readOnly
+      ? typeof search.totalCount === 'number'
+        ? `${Math.max(0, search.totalCount)} read`
+        : undefined
+      : typeof search.unreadCount === 'number'
         ? `${Math.max(0, search.unreadCount)} unread`
-        : undefined,
-    href: buildSavedSearchHref(search),
-    keywords: ['saved search', 'search', search.query.toLowerCase()],
-  }));
+        : undefined;
+    return {
+      id: `search:${search.id}`,
+      kind: 'search',
+      label: search.name,
+      subtitle: `Saved search · ${search.query}`,
+      badge,
+      href: buildSavedSearchHref(search),
+      keywords: ['saved search', 'search', search.query.toLowerCase()],
+    };
+  });
 
   const viewItems: QuickJumpItem[] = VIEW_DEFINITIONS.map((view) => ({
     id: view.id,
