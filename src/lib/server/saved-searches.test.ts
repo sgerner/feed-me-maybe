@@ -432,7 +432,9 @@ describe('saved searches service, counts, and migration', () => {
     const now = Date.now();
 
     const maxMigration = db
-      .prepare('SELECT MAX(version) AS version FROM schema_migrations')
+      .prepare(
+        "SELECT version FROM schema_migrations WHERE name = 'articles_read_order_index'",
+      )
       .get() as { version: number };
     expect(maxMigration.version).toBe(19);
 

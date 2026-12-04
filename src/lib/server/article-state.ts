@@ -2329,6 +2329,10 @@ export function listRecoveryArticles(
     ];
     const queryParams: Array<string | number> = [...searchClauses.params];
 
+    const classifiedOrderClause = searchClauses.hasPositiveFts
+      ? ''
+      : 'ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC';
+
     const classifiedFacetCte = `
       WITH classified_query AS MATERIALIZED (
         SELECT a.id, a.feed_id,
@@ -2340,6 +2344,7 @@ export function listRecoveryArticles(
         JOIN feeds f ON f.id = a.feed_id
         ${searchClauses.searchJoin}
         WHERE ${queryWhereParts.join(' AND ')}
+        ${classifiedOrderClause}
       )
     `;
 
