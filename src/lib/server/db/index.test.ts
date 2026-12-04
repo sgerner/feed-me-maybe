@@ -220,6 +220,9 @@ describe('Database initialization', () => {
       expect.arrayContaining([
         expect.objectContaining({ name: 'fetch_full_text' }),
         expect.objectContaining({ name: 'css_selector' }),
+        expect.objectContaining({ name: 'poll_suspended_reason' }),
+        expect.objectContaining({ name: 'last_http_status' }),
+        expect.objectContaining({ name: 'redirected_from_url' }),
       ]),
     );
 
@@ -313,6 +316,7 @@ describe('Database initialization', () => {
         20,
         21,
         23,
+        222,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -363,6 +367,7 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+      db.prepare('DELETE FROM schema_migrations WHERE version = 222').run();
 
       // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
       db.prepare(
@@ -494,7 +499,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 23');
+      expect(defaultOut).toContain('schemaVersion: 222');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -504,7 +509,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 23');
+      expect(healthyOut).toContain('schemaVersion: 222');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -709,7 +714,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23,
+        21, 23, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -813,7 +818,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23,
+        21, 23, 222,
       ]);
       expect(
         secondStartup
@@ -899,7 +904,7 @@ describe('Database initialization', () => {
             .prepare('SELECT version FROM schema_migrations ORDER BY version')
             .pluck()
             .all(),
-        ).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+        ).toEqual([...Array.from({ length: 21 }, (_, i) => i + 1), 222]);
 
         const insFeed = rawV16.prepare(
           'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
@@ -1020,7 +1025,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23,
+        21, 23, 222,
       ]);
       expect(
         db
@@ -1270,7 +1275,12 @@ describe('Database initialization', () => {
             .prepare('SELECT version FROM schema_migrations ORDER BY version')
             .pluck()
             .all(),
-        ).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 20, 21]);
+        ).toEqual([
+          ...Array.from({ length: 16 }, (_, i) => i + 1),
+          20,
+          21,
+          222,
+        ]);
 
         const now = Date.now();
         const insertFeed = rawDb.prepare(
@@ -1573,16 +1583,6 @@ describe('Database initialization', () => {
             CREATE INDEX IF NOT EXISTS idx_articles_read_order
               ON articles(updated_at DESC, fetched_at DESC)
               WHERE read = 1;
-          `,
-        );
-
-        applyCoordinatedSlot(
-          222,
-          'feed_redirect_and_poll_suspension_lifecycle',
-          `
-            ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT;
-            ALTER TABLE feeds ADD COLUMN last_http_status INTEGER;
-            ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT;
           `,
         );
       } finally {
@@ -1972,6 +1972,78 @@ describe('Database initialization', () => {
     }
   });
 
+  it('upgrades a v13 schema database cleanly to include migration 222 columns', async () => {
+    const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
+    const v13DbPath = join(upgradeDir, 'legacy-v13.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+
+    try {
+      const { closeDb } = await import('./index');
+      closeDb();
+      process.env.DATABASE_URL = v13DbPath;
+      initializeDatabase();
+      closeDb();
+
+      // Downgrade the database to an authentic released v13 state (without v222 columns or migration record)
+      const legacy = new Database(v13DbPath);
+      legacy.exec(`
+        DELETE FROM schema_migrations WHERE version = 222;
+        ALTER TABLE feeds DROP COLUMN poll_suspended_reason;
+        ALTER TABLE feeds DROP COLUMN last_http_status;
+        ALTER TABLE feeds DROP COLUMN redirected_from_url;
+        INSERT INTO feeds (id, url, title, created_at, updated_at)
+        VALUES ('v13-feed', 'https://v13.example/rss.xml', 'V13 Feed', 100, 100);
+      `);
+      legacy.close();
+
+      initializeDatabase();
+
+      const upgraded = getDb();
+      const feedCols = (
+        upgraded.pragma('table_info(feeds)') as Array<{ name: string }>
+      ).map((col) => col.name);
+      expect(feedCols).toEqual(
+        expect.arrayContaining([
+          'poll_suspended_reason',
+          'last_http_status',
+          'redirected_from_url',
+        ]),
+      );
+      expect(
+        upgraded
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version = 222',
+          )
+          .get(),
+      ).toEqual({
+        version: 222,
+        name: 'feed_redirect_and_poll_suspension_lifecycle',
+      });
+      expect(
+        upgraded
+          .prepare(
+            'SELECT id, poll_suspended_reason, last_http_status, redirected_from_url FROM feeds WHERE id = ?',
+          )
+          .get('v13-feed'),
+      ).toEqual({
+        id: 'v13-feed',
+        poll_suspended_reason: null,
+        last_http_status: null,
+        redirected_from_url: null,
+      });
+    } finally {
+      const { closeDb } = await import('./index');
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
   it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
     const db = getDb();
     const now = Date.now();
@@ -2169,7 +2241,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      23,
+      23, 222,
     ]);
   });
 
@@ -2536,7 +2608,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23,
+        21, 23, 222,
       ]);
 
       expect(
@@ -2688,7 +2760,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23,
+        21, 23, 222,
       ]);
     } finally {
       closeDb();
