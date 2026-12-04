@@ -279,6 +279,18 @@ export function resolveAutoExpandedSidebarTargets(
     }
   }
 
+  if (pathname === '/digest') {
+    const feedId = (searchParams.get('feedId') ?? '').trim();
+    if (feedId) {
+      const matched = feeds.find((feed) => feed.id === feedId);
+      const feedCategory = normalizeCategory(matched?.category);
+      return {
+        expandBrowse: true,
+        expandCategory: feedCategory || null,
+      };
+    }
+  }
+
   return {
     expandBrowse: false,
     expandCategory: null,

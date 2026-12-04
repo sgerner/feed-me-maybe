@@ -15,12 +15,13 @@ export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
 
-export type CardSwipeAction = 'save' | 'hide' | 'thumbs_down';
+export type CardSwipeAction =
+  'save' | 'hide' | 'thumbs_down' | 'unhide' | 'restore';
 
 export type CardSwipeIndicator =
   | {
       direction: 'right';
-      label: 'Save' | 'Unsave';
+      label: 'Save' | 'Unsave' | 'Restore';
       background: 'var(--color-success-500)' | 'var(--color-warning-500)';
       willUnsave: boolean;
       opacity: number;
@@ -184,9 +185,10 @@ export function canSwipeCardLeft(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    isHiddenCard?: boolean;
   } = {},
 ): boolean {
-  return !options.savedOnly && !options.isBoostReview;
+  return !options.savedOnly && !options.isBoostReview && !options.isHiddenCard;
 }
 
 export function clampCardSwipeOffset(
@@ -194,6 +196,7 @@ export function clampCardSwipeOffset(
   options: {
     savedOnly?: boolean;
     isBoostReview?: boolean;
+    isHiddenCard?: boolean;
   } = {},
 ): number {
   if (!canSwipeCardLeft(options) && dx <= 0) {
@@ -210,6 +213,8 @@ export function resolveCardSwipeAction(input: {
   swipeDirection: CardSwipeDirection;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  isHiddenCard?: boolean;
+  isRejectedCard?: boolean;
 }): CardSwipeAction | null {
   if (
     input.swipeDirection !== 'horizontal' ||
@@ -228,6 +233,9 @@ export function resolveCardSwipeAction(input: {
   }
 
   if (input.dx > SWIPE_ACTION_THRESHOLD) {
+    if (input.isHiddenCard) {
+      return input.isRejectedCard ? 'restore' : 'unhide';
+    }
     return 'save';
   }
 
@@ -239,8 +247,21 @@ export function getCardSwipeIndicator(input: {
   saved?: boolean | number | null;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  isHiddenCard?: boolean;
 }): CardSwipeIndicator | null {
   if (input.swipeOffset > 0) {
+    if (input.isHiddenCard) {
+      return {
+        direction: 'right',
+        label: 'Restore',
+        background: 'var(--color-success-500)',
+        willUnsave: false,
+        opacity: Math.min(
+          Math.abs(input.swipeOffset) / SWIPE_ACTION_THRESHOLD,
+          0.8,
+        ),
+      };
+    }
     const willUnsave = Boolean(input.savedOnly || input.saved);
     return {
       direction: 'right',
