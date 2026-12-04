@@ -522,8 +522,6 @@ export async function fetchArticlePublisherOutcome(
   return fetchArticlePublisherWithDiagnostics(row);
 }
 
-const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
-
 export function broadcastArticleUpdated(payload: {
   articleId: string;
   feedId?: string | null;
@@ -1161,7 +1159,10 @@ export async function crawlAndSaveArticleFullText(
     if (upgraded.reason !== 'article_not_found') {
       queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
     }
-    if (options.broadcast !== false && upgraded.reason !== 'article_not_found') {
+    if (
+      options.broadcast !== false &&
+      upgraded.reason !== 'article_not_found'
+    ) {
       broadcastArticleUpdated({
         articleId,
         feedId: initial.feed_id,
