@@ -917,10 +917,11 @@ function recoverProcessingJobsInternal(
         const missingErrorRow = !logAfterStart;
         if (!recoveredLog && !missingErrorRow && !exhausted) continue;
 
-        const errorMessage =
+        const errorMessage = redactSecrets(
           (recoveredLog && logAfterStart?.error_message) ||
-          logAfterStart?.error_message ||
-          staleLogMessage;
+            logAfterStart?.error_message ||
+            staleLogMessage,
+        );
 
         if (!recoveredLog && !missingErrorRow && exhausted) {
           db.prepare(
@@ -940,6 +941,11 @@ function recoverProcessingJobsInternal(
             SET last_fetch_status = 'error',
                 last_error = ?,
                 error_count = COALESCE(error_count, 0) + 1,
+                poll_suspended_reason = CASE
+                  WHEN COALESCE(poll_suspended_reason, '') != '' THEN poll_suspended_reason
+                  WHEN COALESCE(error_count, 0) + 1 >= 10 THEN 'error_limit'
+                  ELSE poll_suspended_reason
+                END,
                 updated_at = ?
             WHERE id = ?
           `,
@@ -3918,7 +3924,16 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                   WHEN json_valid(jobs.payload) = 1
                   THEN json_extract(jobs.payload, '$.feedId')
                 END
-                AND f.enabled = 0
+                AND (
+                  f.enabled = 0
+                  OR (
+                    COALESCE(f.poll_suspended_reason, '') != ''
+                    AND COALESCE(CASE
+                      WHEN json_valid(jobs.payload) = 1
+                      THEN json_extract(jobs.payload, '$.force')
+                    END, 0) != 1
+                  )
+                )
               )
             )
             AND (
@@ -4024,6 +4039,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
         SELECT f.last_fetch_at, f.poll_interval_mins, f.fetch_count_since_change, f.error_count
         FROM feeds f
         WHERE f.enabled = 1
+          AND COALESCE(f.poll_suspended_reason, '') = ''
           AND f.last_fetch_at IS NOT NULL
           AND NOT EXISTS (
             SELECT 1 FROM jobs j
@@ -4722,16 +4738,21 @@ async function executeJob(
     const feedId = typeof payload.feedId === 'string' ? payload.feedId : '';
     if (!feedId)
       throw new FeedJobError('Feed fetch job is missing feedId', true);
+    const force = payload.force === true || payload.force === 1;
     const feed = getDb()
-      .prepare('SELECT enabled FROM feeds WHERE id = ?')
-      .get(feedId) as { enabled: number } | undefined;
+      .prepare('SELECT enabled, poll_suspended_reason FROM feeds WHERE id = ?')
+      .get(feedId) as
+      { enabled: number; poll_suspended_reason: string | null } | undefined;
     if (feed && !feed.enabled) {
       return { feedId, skipped: true, reason: 'feed_disabled' };
+    }
+    if (feed && feed.poll_suspended_reason && !force) {
+      return { feedId, skipped: true, reason: 'poll_suspended' };
     }
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
     const result = await ingestFeed({
       feedId,
-      force: payload.force === true || payload.force === 1,
+      force,
       countFailure: job.attempts === 1,
     });
     if (!result.success && !result.skipped) {

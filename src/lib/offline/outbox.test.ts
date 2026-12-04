@@ -1940,4 +1940,202 @@ describe('offline mutation outbox', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('receives crawled bodies in IndexedDB after an offline interval (including hidden-tab reconnect and offline-read items) with online normalization parity (#160)', async () => {
+    const { renderContent } = await import('#lib/utils/format.ts');
+    const { resolveArticlePrimaryExternalUrl } =
+      await import('#lib/utils/article-links.ts');
+
+    const listeners = new Map<string, Set<EventListener>>();
+    const addListener = (type: string, cb: EventListener) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(cb);
+    };
+    const removeListener = (type: string, cb: EventListener) => {
+      listeners.get(type)?.delete(cb);
+    };
+    const docState = { visibilityState: 'visible' as DocumentVisibilityState };
+    const navState = { onLine: true };
+
+    vi.stubGlobal('window', {
+      addEventListener: addListener,
+      removeEventListener: removeListener,
+      dispatchEvent: (event: Event) => {
+        for (const cb of listeners.get(event.type) ?? []) cb(event);
+        return true;
+      },
+    });
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return docState.visibilityState;
+      },
+      addEventListener: addListener,
+      removeEventListener: removeListener,
+    });
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return navState.onLine;
+      },
+    });
+
+    try {
+      // 1. Initial online snapshot caches two summary-only articles before going offline
+      const serverArticles = new Map([
+        [
+          'art-unread-crawled',
+          {
+            id: 'art-unread-crawled',
+            url: 'https://news.ycombinator.com/item?id=101',
+            external_url: 'https://systems.example/posts/zero-copy/',
+            title: 'Zero Copy Guide',
+            summary: 'Initial RSS summary',
+            content: '<p>Initial RSS summary</p>',
+            body_origin: 'summary',
+            read: false,
+            saved: false,
+            offline_rank_score: 92,
+          },
+        ],
+        [
+          'art-read-offline-crawled',
+          {
+            id: 'art-read-offline-crawled',
+            url: 'https://systems.example/posts/raft-notes/',
+            external_url: null,
+            title: 'Raft Notes',
+            summary: 'Initial Raft summary',
+            content: '<p>Initial Raft summary</p>',
+            body_origin: 'summary',
+            read: false,
+            saved: false,
+            offline_rank_score: 88,
+          },
+        ],
+      ]);
+
+      let failNextSnapshotOnce = false;
+      const cleanup = installOfflineSync('offline-interval-user', {
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url === '/api/interactions') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              articleId: string;
+              type: string;
+            };
+            const target = serverArticles.get(body.articleId);
+            if (target && body.type === 'read') {
+              target.read = true;
+            }
+            return new Response(null, { status: 200 });
+          }
+          if (failNextSnapshotOnce) {
+            failNextSnapshotOnce = false;
+            return new Response('Gateway Timeout', { status: 504 });
+          }
+          if (url === '/api/offline/articles' && method === 'POST') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              ids: string[];
+            };
+            return Response.json({
+              articles: body.ids
+                .map((id) => serverArticles.get(id))
+                .filter(Boolean),
+            });
+          }
+          return Response.json({
+            articles: [...serverArticles.values()].filter((a) => !a.read),
+            savedArticles: [...serverArticles.values()].filter((a) => a.saved),
+          });
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        (await getCachedArticles('offline-interval-user')).map(
+          (a) => a.body_origin,
+        ),
+      ).toEqual(['summary', 'summary']);
+
+      // 2. Device goes offline; user reads one article offline while server crawls full text for both
+      navState.onLine = false;
+      for (const cb of listeners.get('offline') ?? []) {
+        cb(new Event('offline'));
+      }
+      await enqueueOfflineMutation('offline-interval-user', {
+        articleId: 'art-read-offline-crawled',
+        type: 'read',
+        queuedAt: Date.now(),
+      });
+
+      const crawledUnreadHtml =
+        '<section><h2 id="overview">Overview</h2><p>Full crawled prose with <code>Slice&lt;u8&gt;</code>, <a href="./benchmarks">benchmarks</a>, and <a href="https://www.systems.example/posts/zero-copy/#fn1">[1]</a>.</p><ol><li id="fn1">Footnote text</li></ol></section>';
+      const crawledReadHtml =
+        '<p>Full crawled Raft body with <code>Term&lt;u64&gt;</code> completed while client was offline.</p>';
+      serverArticles.get('art-unread-crawled')!.content = crawledUnreadHtml;
+      serverArticles.get('art-unread-crawled')!.body_origin = 'crawled';
+      serverArticles.get('art-read-offline-crawled')!.content = crawledReadHtml;
+      serverArticles.get('art-read-offline-crawled')!.body_origin = 'crawled';
+
+      // 3. Network returns while tab is hidden (within 5-minute snapshot throttle window), and first snapshot attempt fails transiently
+      docState.visibilityState = 'hidden';
+      navState.onLine = true;
+      failNextSnapshotOnce = true;
+      for (const cb of listeners.get('online') ?? []) {
+        cb(new Event('online'));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Tab becomes visible -> replays read mutation; first snapshot 504 preserves pendingForcedSnapshot and does not poison lastRefreshedAt
+      docState.visibilityState = 'visible';
+      for (const cb of listeners.get('visibilitychange') ?? []) {
+        cb(new Event('visibilitychange'));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // Next visibility/online wake retries forced snapshot immediately (without waiting 5 minutes) and populates crawled bodies
+      for (const cb of listeners.get('visibilitychange') ?? []) {
+        cb(new Event('visibilitychange'));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      const cached = await getCachedArticles('offline-interval-user');
+      const unreadCached = cached.find((a) => a.id === 'art-unread-crawled')!;
+      const readCached = cached.find(
+        (a) => a.id === 'art-read-offline-crawled',
+      )!;
+
+      expect(unreadCached).toMatchObject({
+        body_origin: 'crawled',
+        content: crawledUnreadHtml,
+        read: false,
+      });
+      expect(readCached).toMatchObject({
+        body_origin: 'crawled',
+        content: crawledReadHtml,
+        read: true,
+      });
+
+      // Verify online and offline routes produce identical normalized HTML output
+      const serverUnread = serverArticles.get('art-unread-crawled')!;
+      const onlineHtml = renderContent(
+        serverUnread.content,
+        resolveArticlePrimaryExternalUrl(serverUnread) || serverUnread.url,
+      );
+      const cachedHtml = renderContent(
+        unreadCached.content,
+        resolveArticlePrimaryExternalUrl(unreadCached) || unreadCached.url,
+      );
+      expect(cachedHtml).toBe(onlineHtml);
+      expect(cachedHtml).toContain('Slice&lt;u8&gt;');
+      expect(cachedHtml).toContain(
+        'href="https://systems.example/posts/zero-copy/benchmarks"',
+      );
+      expect(cachedHtml).toContain('href="#user-content-fn1"');
+
+      cleanup();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
