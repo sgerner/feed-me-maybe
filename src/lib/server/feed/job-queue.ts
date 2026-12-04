@@ -1933,9 +1933,20 @@ export function enqueueArticleCrawl(
         const interactiveAdded = Boolean(
           interactive && existingPayload.interactive !== true,
         );
+        const activeRetryBackoffFloor =
+          !resetRetryState &&
+          !options.allowRetryFailed &&
+          existingQueued.attempts > 0 &&
+          existingQueued.scheduledAt != null &&
+          existingQueued.scheduledAt > now
+            ? existingQueued.scheduledAt
+            : 0;
         const retryFloor = resetRetryState
           ? 0
-          : (parseRetryAt(existingQueued.result.retryAt) ?? 0);
+          : Math.max(
+              parseRetryAt(existingQueued.result.retryAt) ?? 0,
+              activeRetryBackoffFloor,
+            );
         const desiredSchedule =
           interactive || force
             ? Math.min(existingQueued.scheduledAt ?? now, now)
@@ -2547,6 +2558,14 @@ export function retryFailedArticleCrawls(
               AND COALESCE(a.rejected, 0) = 0
               AND COALESCE(a.thumbs_down, 0) = 0
               AND (? IS NULL OR a.feed_id = ?)
+              AND j.rowid = (
+                SELECT j2.rowid FROM jobs j2
+                WHERE j2.type = j.type
+                  AND CASE WHEN json_valid(j2.payload) = 1
+                           THEN json_extract(j2.payload, '$.articleId') END = a.id
+                ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
+                LIMIT 1
+              )
             ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
           `,
         )

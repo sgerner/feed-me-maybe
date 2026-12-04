@@ -220,13 +220,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     modelId === undefined
   ) {
     const now = Date.now();
-    getDb()
-      .prepare(
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('ai_enabled', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .run(String(enabled), now);
+      ).run(String(enabled), now);
+      advanceAiConfigRevision(now, db);
+    })();
     if (enabled) {
       enqueueAiBackfill({ now, limit: 25 });
     }

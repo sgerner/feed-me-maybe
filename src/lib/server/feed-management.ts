@@ -80,6 +80,7 @@ export type FeedFetchLogSummary = {
 type FeedHealthRow = {
   id: string;
   enabled: number | null;
+  fetch_full_text: number | null;
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
@@ -156,6 +157,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
   SELECT
     f.id,
     f.enabled,
+    f.fetch_full_text,
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
@@ -230,54 +232,58 @@ const GROUPED_FEED_HEALTH_SELECT = `
   LEFT JOIN (
     SELECT
       feed_id,
-      COUNT(DISTINCT CASE WHEN status = 'failed' THEN article_id END) AS crawl_failure_count,
-      COUNT(DISTINCT CASE WHEN status IN ('queued', 'processing') THEN article_id END) AS crawl_pending_count,
-      MAX(CASE WHEN err_rn = 1 THEN error_message END) AS last_crawl_error
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS crawl_failure_count,
+      SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END) AS crawl_pending_count,
+      MAX(CASE WHEN status = 'failed' AND err_rn = 1 THEN error_message END) AS last_crawl_error
     FROM (
       SELECT
-        COALESCE(
-          a.feed_id,
-          CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
-        ) AS feed_id,
-        CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END AS article_id,
-        cj.status,
-        cj.error_message,
+        feed_id,
+        status,
+        error_message,
         ROW_NUMBER() OVER (
-          PARTITION BY COALESCE(
-            a.feed_id,
-            CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.feedId') END
-          )
+          PARTITION BY feed_id, CASE WHEN status = 'failed' THEN 0 ELSE 1 END
           ORDER BY
-            CASE WHEN cj.status = 'failed' AND COALESCE(cj.error_message, '') != '' THEN 0 ELSE 1 END,
-            COALESCE(cj.completed_at, cj.created_at) DESC,
-            cj.id DESC
+            CASE WHEN COALESCE(error_message, '') != '' THEN 0 ELSE 1 END,
+            sort_ts DESC,
+            created_at DESC,
+            job_rowid DESC
         ) AS err_rn
-      FROM jobs cj
-      LEFT JOIN articles a
-        ON a.id = CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END
-      WHERE cj.type = 'article_crawl'
-        AND (
-          cj.status IN ('queued', 'processing')
-          OR (
-            cj.status = 'failed'
-            AND a.id IS NOT NULL
-            AND COALESCE(a.read, 0) = 0
-            AND COALESCE(a.hidden, 0) = 0
-            AND COALESCE(a.rejected, 0) = 0
-            AND COALESCE(a.thumbs_down, 0) = 0
-            AND a.cleared_at IS NULL
-            AND COALESCE(a.body_origin, 'empty') != 'crawled'
-            AND NOT EXISTS (
-              SELECT 1 FROM jobs active
-              WHERE active.type = 'article_crawl'
-                AND active.status IN ('queued', 'processing')
-                AND CASE WHEN json_valid(active.payload) = 1
-                         THEN json_extract(active.payload, '$.articleId') END = a.id
+      FROM (
+        SELECT
+          a.feed_id,
+          cj.status,
+          cj.error_message,
+          COALESCE(cj.completed_at, cj.started_at, cj.created_at) AS sort_ts,
+          cj.created_at,
+          cj.rowid AS job_rowid,
+          ROW_NUMBER() OVER (
+            PARTITION BY a.id
+            ORDER BY COALESCE(cj.completed_at, cj.started_at, cj.created_at) DESC,
+                     cj.created_at DESC,
+                     cj.rowid DESC
+          ) AS art_rn
+        FROM jobs cj
+        JOIN articles a
+          ON a.id = CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END
+        WHERE cj.type = 'article_crawl'
+          AND a.cleared_at IS NULL
+          AND COALESCE(a.rejected, 0) = 0
+          AND COALESCE(a.thumbs_down, 0) = 0
+          AND (
+            COALESCE(a.hidden, 0) = 0
+            OR COALESCE(a.saved, 0) = 1
+            OR (
+              cj.status IN ('queued', 'processing')
+              AND COALESCE(a.read, 0) = 1
             )
           )
+      )
+      WHERE art_rn = 1
+        AND (
+          status IN ('queued', 'processing')
+          OR status = 'failed'
         )
     )
-    WHERE feed_id IS NOT NULL
     GROUP BY feed_id
   ) c ON c.feed_id = f.id
 `;
@@ -359,9 +365,20 @@ function buildFeedHealthFromRow(
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt,
     lastError: feed.last_error || '',
-    crawlFailureCount: Number(feed.crawl_failure_count || 0),
-    crawlPendingCount: Number(feed.crawl_pending_count || 0),
-    lastCrawlError: feed.last_crawl_error || '',
+    crawlFailureCount:
+      feed.enabled && feed.fetch_full_text
+        ? Number(feed.crawl_failure_count || 0)
+        : 0,
+    crawlPendingCount:
+      feed.enabled && feed.fetch_full_text
+        ? Number(feed.crawl_pending_count || 0)
+        : 0,
+    lastCrawlError:
+      feed.enabled &&
+      feed.fetch_full_text &&
+      Number(feed.crawl_failure_count || 0) > 0
+        ? feed.last_crawl_error || ''
+        : '',
     activeJob,
   };
 }

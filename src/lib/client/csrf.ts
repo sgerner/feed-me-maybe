@@ -7,7 +7,9 @@ const CSRF_HEADER_NAME = 'x-csrf-token';
  * and installed PWAs consistent when Origin is omitted.
  */
 export function getCsrfToken(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
+    return null;
+  }
 
   const prefix = `${CSRF_COOKIE_NAME}=`;
   const cookie = document.cookie
@@ -38,29 +40,67 @@ export type CsrfRequestInit = RequestInit & {
   timeoutMs?: number | null;
 };
 
-export function fetchWithCsrf(
+export async function fetchWithCsrf(
   input: RequestInfo | URL,
   init: CsrfRequestInit = {},
+  fetchImpl?: typeof fetch,
 ): Promise<Response> {
+  const effectiveFetch = fetchImpl ?? fetch;
   const { timeoutMs, ...requestInit } = init;
-  const effectiveTimeoutMs =
-    timeoutMs === null
-      ? undefined
-      : (timeoutMs ??
-        (requestInit.signal == null
-          ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
-          : undefined));
-  const timeoutSignal =
-    effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
-      ? AbortSignal.timeout(effectiveTimeoutMs)
-      : undefined;
-  const signal =
-    requestInit.signal && timeoutSignal
-      ? AbortSignal.any([requestInit.signal, timeoutSignal])
-      : (requestInit.signal ?? timeoutSignal);
-  return fetch(input, {
-    ...requestInit,
-    headers: csrfHeaders(requestInit.headers),
-    ...(signal ? { signal } : {}),
-  });
+  const canRetryBody = !(
+    typeof ReadableStream !== 'undefined' &&
+    requestInit.body instanceof ReadableStream
+  );
+  const retryInput =
+    canRetryBody &&
+    typeof Request !== 'undefined' &&
+    input instanceof Request &&
+    requestInit.body === undefined
+      ? input.clone()
+      : input;
+  const baseHeaders =
+    requestInit.headers ??
+    (typeof Request !== 'undefined' && input instanceof Request
+      ? input.headers
+      : undefined);
+
+  const createAttemptInit = (headers: Headers): RequestInit => {
+    const effectiveTimeoutMs =
+      timeoutMs === null
+        ? undefined
+        : (timeoutMs ??
+          (requestInit.signal == null
+            ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
+            : undefined));
+    const timeoutSignal =
+      effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
+        ? AbortSignal.timeout(effectiveTimeoutMs)
+        : undefined;
+    const signal =
+      requestInit.signal && timeoutSignal
+        ? AbortSignal.any([requestInit.signal, timeoutSignal])
+        : (requestInit.signal ?? timeoutSignal);
+    return {
+      ...requestInit,
+      headers,
+      ...(signal ? { signal } : {}),
+    };
+  };
+
+  const firstHeaders = csrfHeaders(baseHeaders);
+  const sentToken = firstHeaders.get(CSRF_HEADER_NAME);
+  const response = await effectiveFetch(input, createAttemptInit(firstHeaders));
+  if (response.status !== 403 || !canRetryBody || requestInit.signal?.aborted) {
+    return response;
+  }
+
+  const refreshedToken = getCsrfToken();
+  if (!refreshedToken || refreshedToken === sentToken) {
+    return response;
+  }
+
+  return effectiveFetch(
+    retryInput,
+    createAttemptInit(csrfHeaders(baseHeaders)),
+  );
 }
