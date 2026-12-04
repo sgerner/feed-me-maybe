@@ -129,6 +129,7 @@ function getPollableFeeds() {
         SELECT id, last_fetch_at, poll_interval_mins, fetch_count_since_change, error_count, last_fetch_status
         FROM feeds
         WHERE enabled = 1
+          AND COALESCE(poll_suspended_reason, '') = ''
       `,
     )
     .all() as Array<{

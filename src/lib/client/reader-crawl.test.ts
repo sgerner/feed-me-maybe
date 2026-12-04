@@ -120,6 +120,15 @@ describe('reader-crawl client helpers', () => {
       formatFullTextFetchError(new TypeError('Failed to fetch'), true),
     ).toBe(OFFLINE_FULL_TEXT_NOTICE);
     expect(
+      formatFullTextFetchError(
+        new Error('NetworkError when attempting to fetch resource.'),
+        true,
+      ),
+    ).toBe(OFFLINE_FULL_TEXT_NOTICE);
+    expect(formatFullTextFetchError(new Error('Load failed'), true)).toBe(
+      OFFLINE_FULL_TEXT_NOTICE,
+    );
+    expect(
       formatFullTextFetchError(new Error('Publisher returned HTTP 503'), true),
     ).toBe('Publisher returned HTTP 503');
   });
