@@ -318,49 +318,49 @@
     return '';
   }
 
+  async function openArticleViaCachedReader(article: Article): Promise<void> {
+    if (!openCachedArticle) {
+      addToast('Could not open article offline', 'error');
+      return;
+    }
+    const nextReadArticle = article.read ? article : { ...article, read: true };
+    await openCachedArticle(nextReadArticle);
+    try {
+      if (!article.read) {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: article.id,
+          type: 'read',
+        });
+        if (isUnreadOnlyView) {
+          const wasPresent = articles.some(
+            (item: Article) => item.id === article.id,
+          );
+          articles = articles.filter((item: Article) => item.id !== article.id);
+          if (wasPresent) {
+            if (liveOnlyArticleIds.has(article.id)) {
+              onLiveArticleVisibilityChanged?.(article.id, false);
+            } else {
+              onSnapshotCountDelta?.(-1);
+            }
+          }
+        } else {
+          articles = articles.map((item: Article) =>
+            item.id === article.id ? { ...item, read: true } : item,
+          );
+        }
+      }
+    } catch {
+      addToast('Could not queue this article as read', 'error');
+    }
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
     if (navigator.onLine === false) {
-      if (openCachedArticle) {
-        const nextReadArticle = article.read
-          ? article
-          : { ...article, read: true };
-        await openCachedArticle(nextReadArticle);
-        try {
-          if (!article.read) {
-            await enqueueOfflineMutation(offlineScope(), {
-              articleId: article.id,
-              type: 'read',
-            });
-            if (isUnreadOnlyView) {
-              const wasPresent = articles.some(
-                (item: Article) => item.id === article.id,
-              );
-              articles = articles.filter(
-                (item: Article) => item.id !== article.id,
-              );
-              if (wasPresent) {
-                if (liveOnlyArticleIds.has(article.id)) {
-                  onLiveArticleVisibilityChanged?.(article.id, false);
-                } else {
-                  onSnapshotCountDelta?.(-1);
-                }
-              }
-            } else {
-              articles = articles.map((item: Article) =>
-                item.id === article.id ? { ...item, read: true } : item,
-              );
-            }
-          }
-        } catch {
-          addToast('Could not queue this article as read', 'error');
-        }
-      } else {
-        addToast('Could not open article offline', 'error');
-      }
+      await openArticleViaCachedReader(article);
       return;
     }
 
@@ -464,13 +464,7 @@
         );
       } catch (err) {
         console.error('Failed to navigate to article', err);
-        if (openCachedArticle) {
-          await openCachedArticle(
-            article.read ? article : { ...article, read: true },
-          );
-        } else {
-          addToast('Could not open article offline', 'error');
-        }
+        await openArticleViaCachedReader(article);
       } finally {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -1417,12 +1411,37 @@
         limit: 150,
         savedOnly,
       });
+      const categoryFilter =
+        typeof loadMoreSearchParams.category === 'string'
+          ? loadMoreSearchParams.category.trim()
+          : '';
+      const feedCategoryById: Record<string, string> = Object.create(null);
+      if (categoryFilter && Array.isArray(pageStore.data.feeds)) {
+        for (const feed of pageStore.data.feeds) {
+          if (feed?.id && typeof feed.category === 'string') {
+            feedCategoryById[feed.id] = feed.category.trim();
+          }
+        }
+      }
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        const effectiveArticle =
+          article.feed_category === undefined &&
+          article.feed_id &&
+          feedCategoryById[article.feed_id] !== undefined
+            ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+            : article;
+        if (
+          !savedOnly &&
+          !matchesOfflineVisibility(effectiveArticle, {
+            category: categoryFilter,
+          })
+        ) {
+          return false;
+        }
         if (feedId && article.feed_id !== feedId) return false;
         if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);

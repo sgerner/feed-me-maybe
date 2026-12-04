@@ -782,6 +782,43 @@ describe('archive fetching safety and challenge detection', () => {
     }
   });
 
+  it('passes cssSelector into publisher extraction fallback in fetchArchivedArticle', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('archive.org/wayback/available')) {
+        return Response.json({ archived_snapshots: {} });
+      }
+      if (
+        /archive\.(?:today|is|ph|md|vn|fo|li)|web\.archive\.org|r\.jina\.ai/i.test(
+          url,
+        )
+      ) {
+        return new Response('unavailable', { status: 404 });
+      }
+      return new Response(
+        `<!doctype html><html><head><title>Selector Fallback Story</title></head><body>
+          <article><p>${'Boilerplate generic article text that should be ignored when custom selector matches. '.repeat(6)}</p></article>
+          <div class="custom-article-body"><p>${'Targeted selector body recovered during direct publisher fallback in archive mode. '.repeat(4)}</p></div>
+        </body></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      );
+    });
+
+    const result = await fetchArchivedArticle(
+      'https://93.184.216.34/selector-fallback',
+      'Selector Fallback Story',
+      undefined,
+      '.custom-article-body',
+    );
+    expect(result).not.toBeNull();
+    expect(result?.content).toContain(
+      'Targeted selector body recovered during direct publisher fallback',
+    );
+    expect(result?.content).not.toContain(
+      'Boilerplate generic article text that should be ignored',
+    );
+  });
+
   it('detects challenge and error wrappers accurately', () => {
     expect(
       isCloudflareChallenge(
@@ -1095,6 +1132,36 @@ describe('archive fetching safety and challenge detection', () => {
         '#EEEEEE',
       ),
     ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> ]><html data-cmp="2 > 1" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" title="unclosed><body></body></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" style="color:red"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="color:red" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    const unclosedDoctypeChallenge =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <html style="background-color:#EEEEEE"></html>Just a moment... Verify you are a human';
+    expect(
+      hasRootHtmlBackgroundColor(unclosedDoctypeChallenge, '#EEEEEE'),
+    ).toBe(false);
+    expect(isCloudflareChallenge(unclosedDoctypeChallenge)).toBe(true);
   });
 
   it('completes root style checks and POST /api/articles/[id]/content in linear time on repeated unclosed <html tokens without stalling GET /login', async () => {
@@ -1980,6 +2047,127 @@ describe('archive fetching safety and challenge detection', () => {
       '.story',
     );
     expect(singleQuoteResult?.title).toBe('Single Quoted Title');
+
+    // Quoted '>' comparisons, double-quoted unclosed quote recovery, decoded '&amp;' in og:image, and numeric/named entities in fallback <title>
+    const quotedGtAndCoverEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="unclosed double quote>
+          <meta property="og:title" content="Why 2 > 1 &amp; Array&lt;T&gt; Wins">
+          <meta property="og:image" content="https://93.184.216.34/covers/hero.jpg?w=1200&amp;h=630&amp;fit=crop">
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(quotedGtAndCoverEntitiesHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const quotedMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/quoted-gt',
+      undefined,
+      '.story',
+    );
+    expect(quotedMetaPublisher?.title).toBe('Why 2 > 1 & Array<T> Wins');
+    expect(quotedMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/hero.jpg?w=1200&h=630&fit=crop',
+    );
+
+    const quotedTitleAndEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <title data-broken="unclosed><title data-cmp="3 > 2">Fallback &#8212; &apos;Clean&apos;&nbsp;&amp; &#x2713;</title>
+        </head>
+        <body>
+          <article class="story" data-cmp="1 > 0"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const fallbackTitleExtracted = extractWithCssSelector(
+      quotedTitleAndEntitiesHtml,
+      'https://93.184.216.34/posts/fallback-entities',
+      '.story',
+    );
+    expect(fallbackTitleExtracted?.title).toBe("Fallback — 'Clean' & ✓");
+
+    // Duplicate attributes (first-wins), unquoted '<' malformed-tag recovery, and closed/incomplete DOCTYPE subsets
+    const doctypeAndDuplicateMetaHtml =
+      "<!DOCTYPE html [ <!ENTITY fake \"<meta property='og:title' content='Spoofed Doctype Title'>\"> ]>" +
+      '<html><head>' +
+      '<meta property="og:title" content="Unclosed Meta" <meta property="og:title" property="twitter:card" content="First Duplicate Wins" content="Second Duplicate Ignored">' +
+      '<meta property="og:image" content="https://93.184.216.34/covers/first.jpg" content="https://93.184.216.34/covers/second.jpg">' +
+      `</head><body><article class="story"><p>${body}</p></article></body></html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(doctypeAndDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const duplicateMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/duplicate-meta',
+      undefined,
+      '.story',
+    );
+    expect(duplicateMetaPublisher?.title).toBe('First Duplicate Wins');
+    expect(duplicateMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/first.jpg',
+    );
+
+    const emptyFirstDuplicateMetaHtml =
+      '<!DOCTYPE html [ <!ENTITY cmt "<!--"> ]><html><head>' +
+      '<meta property="og:title" content="   " content="Recovered After Empty" content="Ignored Third">' +
+      '<meta property="og:image" content="" content="/covers/after-empty.jpg" content="/covers/ignored.jpg">' +
+      '</head><body><article class="story"><p>' +
+      body +
+      '</p></article></body></html>';
+    const emptyFirstExtracted = extractWithCssSelector(
+      emptyFirstDuplicateMetaHtml,
+      'https://93.184.216.34/posts/empty-first-meta',
+      '.story',
+    );
+    expect(emptyFirstExtracted?.title).toBe('Recovered After Empty');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(emptyFirstDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const emptyFirstPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/empty-first-meta',
+      undefined,
+      '.story',
+    );
+    expect(emptyFirstPublisher?.title).toBe('Recovered After Empty');
+    expect(emptyFirstPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/after-empty.jpg',
+    );
+
+    const incompleteDoctypeHtml =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <meta property="og:title" content="Leaked"><article class="story"><p>' +
+      body +
+      '</p></article>';
+    expect(
+      extractWithCssSelector(
+        incompleteDoctypeHtml,
+        'https://93.184.216.34/posts/incomplete-doctype',
+        '.story',
+      ),
+    ).toBeNull();
   });
 
   it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {
@@ -2047,47 +2235,5 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
-  });
-
-  it('forwards cssSelector to direct publisher fallback in fetchArchivedArticle when mirrors and Jina miss', async () => {
-    const publisherHtml = `<!doctype html>
-      <html>
-        <head><title>Selector Fallback Story</title></head>
-        <body>
-          <div class="paywall-banner"><p>${'Boilerplate promo noise '.repeat(30)}</p></div>
-          <div class="custom-story-body">
-            <p>Targeted CSS selector prose recovered via direct publisher fallback in fetchArchivedArticle.</p>
-          </div>
-        </body>
-      </html>`;
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url === 'https://93.184.216.34/selector-story') {
-          return new Response(publisherHtml, {
-            status: 200,
-            headers: { 'content-type': 'text/html; charset=utf-8' },
-          });
-        }
-        return new Response('Not found', {
-          status: 404,
-          headers: { 'content-type': 'text/html; charset=utf-8' },
-        });
-      }),
-    );
-
-    const archived = await fetchArchivedArticle(
-      'https://93.184.216.34/selector-story',
-      'Selector Fallback Story',
-      undefined,
-      '.custom-story-body',
-    );
-    expect(archived).not.toBeNull();
-    expect(archived?.content).toContain(
-      'Targeted CSS selector prose recovered',
-    );
-    expect(archived?.content).not.toContain('Boilerplate promo noise');
   });
 });

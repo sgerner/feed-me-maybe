@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import {
-  recoverIncompleteAiEnrichmentForArticles,
-  settlePendingAiMetadataIfIneligibleForArticles,
-} from '#lib/server/ai/eligibility.ts';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -1504,48 +1502,30 @@ export function applyArticleState(
         }
       }
     }
+    const changedForAi = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (changedForAi.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedForAi, now, db);
+      if (
+        input.action === 'save' ||
+        input.action === 'unhide' ||
+        input.action === 'unreject' ||
+        input.action === 'restore' ||
+        input.action === 'boost' ||
+        input.action === 'thumbs_up' ||
+        input.action === 'state_change'
+      ) {
+        if (enqueueAiForEligibleArticles(changedForAi, { now }) > 0) {
+          shouldWakePoller = true;
+        }
+      }
+    }
     return output;
   })();
 
   if (shouldWakePoller) {
     wakePoller();
-  }
-
-  const changedChanges = changes.filter((change) => change.changed);
-  if (changedChanges.length > 0) {
-    const newlyIneligibleIds = changedChanges
-      .filter(
-        (change) =>
-          change.after.hidden ||
-          change.after.rejected ||
-          change.after.thumbsDown,
-      )
-      .map((change) => change.articleId);
-    if (newlyIneligibleIds.length > 0) {
-      settlePendingAiMetadataIfIneligibleForArticles(newlyIneligibleIds, now);
-    }
-
-    const newlyEligibleIds = changedChanges
-      .filter(
-        (change) =>
-          (!change.after.hidden &&
-            !change.after.rejected &&
-            !change.after.thumbsDown &&
-            (change.before.hidden ||
-              change.before.rejected ||
-              change.before.thumbsDown ||
-              input.action === 'thumbs_up' ||
-              input.action === 'save' ||
-              input.action === 'boost' ||
-              input.action === 'restore' ||
-              input.action === 'unhide' ||
-              input.action === 'unreject')) ||
-          (!change.before.saved && change.after.saved),
-      )
-      .map((change) => change.articleId);
-    if (newlyEligibleIds.length > 0) {
-      recoverIncompleteAiEnrichmentForArticles(newlyEligibleIds, now);
-    }
   }
 
   const webhookEventType =
@@ -1885,6 +1865,10 @@ export function undoArticleState(
     }
 
     if (changedRestored.length) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedRestored, now, db);
+      if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
+        shouldWakePoller = true;
+      }
       if (reversedFeatures.size > 0 || includeFeedSiblings) {
         const refresh = refreshRankingAfterReversal({
           articleIds: changedRestored,
@@ -1907,10 +1891,6 @@ export function undoArticleState(
     wakePoller();
   }
 
-  if (restoredArticleIds.length > 0) {
-    settlePendingAiMetadataIfIneligibleForArticles(restoredArticleIds, now);
-    recoverIncompleteAiEnrichmentForArticles(restoredArticleIds, now);
-  }
   const restoredSet = new Set(restoredArticleIds);
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))
@@ -2438,13 +2418,12 @@ export function listRecoveryArticles(
     effectiveReason,
     options.kind,
   );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
-    ...(baseRowCondition !==
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
-      ? [baseRowCondition]
-      : []),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

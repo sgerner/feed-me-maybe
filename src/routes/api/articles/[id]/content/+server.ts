@@ -4,12 +4,17 @@ import {
   applyArticleContentUpgrade,
   fetchArticlePublisherContent,
   getArticleCrawlRow,
+  readReaderVisibleAiSummary,
 } from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 
-export const POST: RequestHandler = async ({ locals, params }) => {
+export const POST: RequestHandler = async ({ locals, params, request }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
+
+  const body = request ? await readJsonObject(request) : null;
+  const force = body?.force === true;
 
   const db = getDb();
   const article = getArticleCrawlRow(params.id, db);
@@ -30,20 +35,19 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     source: 'manual',
     expectedCurrentContent: article.content,
     allowFootnoteIdRepair: true,
+    ...(force ? { force: true } : {}),
   });
 
+  if (outcome.status === 'skipped') {
+    return Response.json({ error: 'Article not found' }, { status: 404 });
+  }
   if (outcome.status === 'conflict') {
     return Response.json(
       { error: 'The article changed while fetching text. Try again.' },
       { status: 409 },
     );
   }
-
-  if (outcome.status === 'skipped' && outcome.reason === 'article_not_found') {
-    return Response.json({ error: 'Article not found' }, { status: 404 });
-  }
-
-  if (!outcome.upgraded) {
+  if (outcome.status === 'unchanged') {
     return Response.json(
       {
         error:
@@ -54,17 +58,11 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  wakePoller();
-
-  const aiRow = db
-    .prepare(
-      `SELECT summary FROM article_ai_metadata
-       WHERE article_id = ? AND analysis_status = 'ready'`,
-    )
-    .get(params.id) as { summary: string | null } | undefined;
-
+  if (outcome.queuedWork) {
+    wakePoller();
+  }
   return Response.json({
     content: outcome.content,
-    aiSummary: aiRow?.summary ?? null,
+    ai_summary: readReaderVisibleAiSummary(params.id, db),
   });
 };

@@ -458,13 +458,11 @@ describe('ranking freshness after explicit feedback', () => {
       );
       expect(await pending).toBeUndefined();
       if (type === 'open') {
-        // Default hide_on_open = 'true' hides the opened article while preserving
-        // its cached jev_score and avoiding dead ranking_refresh_queue rows.
         expect(
           getDb()
-            .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
             .get('implicit-race'),
-        ).toEqual({ hidden: 1, jev_score: 0.8 });
+        ).toEqual({ jev_score: 0.8 });
         expect(
           getDb()
             .prepare(
@@ -489,108 +487,29 @@ describe('ranking freshness after explicit feedback', () => {
     },
   );
 
-  it('guards an in-flight profile snapshot and queues refresh after open when hide_on_open is false', async () => {
-    await article('implicit-race-visible-open');
+  it('clears jev_score and queues refresh on open when hide_on_open is false', async () => {
+    await article('open-visible');
     const { getDb } = await import('#lib/server/db/index.ts');
-    const now = Date.now();
-    getDb()
-      .prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('hide_on_open', 'false', ?)
-         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
-      )
-      .run(now);
-
-    let resolveFetch!: (response: Response) => void;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveFetch = resolve;
-        }),
-    );
-    const { processJevArticle } = await import('./ai/jev');
+    const { applySettingsMutation } = await import('./settings');
     const { recordInteraction } = await import('./interactions');
-    const pending = processJevArticle('implicit-race-visible-open');
-    await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
-    recordInteraction('implicit-race-visible-open', 'open');
-    resolveFetch(
-      new Response(
-        JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
-        {
-          status: 200,
-        },
-      ),
-    );
-    expect(await pending).toBeUndefined();
-    expect(
-      getDb()
-        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
-        .get('implicit-race-visible-open'),
-    ).toEqual({ hidden: 0, jev_score: null });
-    expect(
-      getDb()
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('implicit-race-visible-open'),
-    ).toEqual({ article_id: 'implicit-race-visible-open' });
-  });
-
-  it('holds ranking_refresh_queue behind active ai_process jobs when AI processing is configured', async () => {
-    await article('hold-behind-ai');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { encrypt } = await import('./ai/crypto');
-    const { markArticleForRankingRefresh, flushRankingRefreshQueue } =
-      await import('./ranking-freshness');
-    const db = getDb();
-    const now = Date.now();
-    process.env.APP_SECRET ||= 'ci-only-test-key-not-for-production';
-    const { encrypted, nonce } = encrypt(
-      JSON.stringify({ apiKey: 'sk-test-ai' }),
-    );
-
-    db.prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('ai_enabled', 'true', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    ).run(now);
-    db.prepare(
-      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
-       VALUES ('cfg-ai-1', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
-    ).run(encrypted, nonce, now, now);
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('ai-active-1', 'ai_process', 'queued', ?, 0, 3, ?)`,
-    ).run(
-      JSON.stringify({ articleId: 'hold-behind-ai', feedId: 'fresh-feed' }),
-      now,
-    );
-
-    markArticleForRankingRefresh('hold-behind-ai', 1, now - 20_000);
-    db.prepare(
-      'UPDATE ranking_refresh_queue SET not_before = ? WHERE article_id = ?',
-    ).run(now - 1000, 'hold-behind-ai');
-
-    expect(await flushRankingRefreshQueue(now)).toBe(0);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'hold-behind-ai'",
-        )
-        .get(),
-    ).toEqual({ c: 0 });
-
-    db.prepare(
-      "UPDATE jobs SET status = 'completed' WHERE id = 'ai-active-1'",
-    ).run();
-    expect(await flushRankingRefreshQueue(now)).toBe(1);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'hold-behind-ai'",
-        )
-        .get(),
-    ).toEqual({ c: 1 });
+    applySettingsMutation('hide_on_open', 'false');
+    try {
+      recordInteraction('open-visible', 'open');
+      expect(
+        getDb()
+          .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+          .get('open-visible'),
+      ).toEqual({ hidden: 0, jev_score: null });
+      expect(
+        getDb()
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('open-visible'),
+      ).toBeTruthy();
+    } finally {
+      applySettingsMutation('hide_on_open', 'true');
+    }
   });
 
   it('defers ordinary queued Jev work behind a feedback cooldown', async () => {

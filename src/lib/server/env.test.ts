@@ -265,9 +265,7 @@ describe('private environment configuration and guarded loader', () => {
           dbOpen: db.open,
           roundTrip,
           passwordOk: verifyPassword('cli-password'),
-          cookieSecureOverride: shouldUseSecureCookies({
-            url: 'https://example.com',
-          }),
+          cookieSecureOverride: shouldUseSecureCookies({ url: 'https://example.com' }),
           proxyUrl: getConfiguredProxyBaseUrl(),
           redditUserAgent: readPrivateEnv('REDDIT_USER_AGENT'),
           hasWouldOpenQuestion: Boolean(JEV_DECISION_QUESTIONS.would_open),

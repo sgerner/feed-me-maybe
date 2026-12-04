@@ -1,90 +1,104 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import {
-  isArticleOpenMode,
-  type ArticleOpenMode,
-} from '#lib/constants/article-open-modes.ts';
+  hasPreferenceModelAutoHide,
+  isArticleEligibleForInteractiveAi,
+} from '#lib/server/ai/eligibility.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  hasArticleBodyOriginColumn,
+  hasNonEmptyArticleBody,
+  hasStoredFullArticleText,
+  readReaderVisibleAiSummary,
+  shouldExtractArticleFullText,
 } from '#lib/server/feed/article-crawl.ts';
-import {
-  resolveArticleBodyOrigin,
-  shouldCrawlArticleBody,
-} from '#lib/server/feed/body-origin.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   doesCrawlPayloadMatchSettings,
+  enqueueAiProcess,
+  enqueueArticleCrawl,
   normalizeCrawlSettings,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-import { stripHtmlToText } from '#lib/utils/format.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
+
+function stripHtmlText(value: unknown): string {
+  return typeof value === 'string' ? stripHtml(value) : '';
+}
+
+function refreshArticleUpgradeState(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): void {
+  const bodyOriginSelect = hasArticleBodyOriginColumn(db)
+    ? ', a.body_origin'
+    : '';
+  const refreshed = db
+    .prepare(
+      `
+        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at${bodyOriginSelect}
+        FROM articles a
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as Record<string, unknown> | undefined;
+  if (refreshed) {
+    Object.assign(article, refreshed);
+  }
+  article.ai_summary = readReaderVisibleAiSummary(articleId, db);
+}
+
+type ReaderRenderMode = Exclude<ArticleOpenMode, 'tab'> | 'archive';
+
+function isReaderRenderMode(value: unknown): value is ReaderRenderMode {
+  return (
+    value === 'app' ||
+    value === 'iframe' ||
+    value === 'proxy' ||
+    value === 'archive'
+  );
+}
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
   requestedMode: string | null,
   feedOpenMode: unknown,
-): ArticleOpenMode | 'archive' {
-  if (requestedMode === 'archive') return 'archive';
-  if (isArticleOpenMode(requestedMode)) return requestedMode;
-  if (isArticleOpenMode(feedOpenMode)) return feedOpenMode;
+): ReaderRenderMode {
+  if (isReaderRenderMode(requestedMode)) return requestedMode;
+  if (requestedMode === 'tab') return 'app';
+  if (isReaderRenderMode(feedOpenMode)) return feedOpenMode;
+  if (feedOpenMode === 'tab') return 'app';
   const globalRow = db
     .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
     .get() as { value: string | null } | undefined;
-  return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
+  return isReaderRenderMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
-const MIN_PUBLISHER_FULL_TEXT_FOR_ARCHIVE_REUSE_CHARS = 500;
-
-function hasStoredFullText(
-  db: ReturnType<typeof getDb>,
-  article: Record<string, unknown>,
-  articleId: string,
-): boolean {
-  const contentHtml = String(article.content || '');
-  const contentText = stripHtmlToText(contentHtml);
-  if (!contentText || isGarbageContent(contentHtml)) {
-    return false;
-  }
-  const origin = resolveArticleBodyOrigin({
-    bodyOrigin: article.body_origin,
-    summary: typeof article.summary === 'string' ? article.summary : null,
-    content: contentHtml,
-  });
-  if (origin !== 'crawled' && origin !== 'full') {
-    return false;
-  }
-  if (contentText.length >= MIN_PUBLISHER_FULL_TEXT_FOR_ARCHIVE_REUSE_CHARS) {
-    return true;
-  }
-  const latestCompleted = db
-    .prepare(
-      `
-        SELECT result FROM jobs
-        WHERE type = 'article_crawl'
-          AND status = 'completed'
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
-        LIMIT 1
-      `,
-    )
-    .get(articleId) as { result: string | null } | undefined;
-  if (!latestCompleted?.result) {
-    return true;
-  }
+function parseJobResultRecord(
+  raw: string | null | undefined,
+): Record<string, unknown> {
+  if (!raw) return {};
   try {
-    const parsed = JSON.parse(latestCompleted.result) as { source?: unknown };
-    return parsed.source === 'archive_open';
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
-    return true;
+    return {};
   }
 }
 
@@ -92,118 +106,135 @@ function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now = Date.now(),
 ): boolean {
-  const contentHtml = String(article.content || '');
-  const contentText = stripHtmlToText(contentHtml);
-  if (
-    article.saved &&
-    contentText.length > 0 &&
-    !isGarbageContent(contentHtml)
-  ) {
+  if (article.saved && hasNonEmptyArticleBody(article.content)) {
     return false;
-  }
-
-  const existingJobs = db
-    .prepare(
-      `
-        SELECT status, payload FROM jobs
-        WHERE type = ?
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY COALESCE(completed_at, started_at, created_at) DESC, rowid DESC
-      `,
-    )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
-    status: string;
-    payload: string;
-  }>;
-
-  if (existingJobs.some((job) => job.status === 'processing')) {
-    return false;
-  }
-  if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
   }
 
   const settings = normalizeCrawlSettings({
     cssSelector:
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector
-        : null,
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
   });
+
+  const existingJobs = db
+    .prepare(
+      `
+        SELECT status, payload, result, attempts, scheduled_at FROM jobs
+        WHERE type = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+      `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    payload: string | null;
+    result: string | null;
+    attempts: number | null;
+    scheduled_at: number | null;
+  }>;
+
+  if (existingJobs.some((job) => job.status === 'processing')) {
+    return false;
+  }
+
+  const queuedJob = existingJobs.find((job) => job.status === 'queued');
+  if (queuedJob) {
+    const queuedResult = parseJobResultRecord(queuedJob.result);
+    const retryAt =
+      typeof queuedResult.retryAt === 'number' &&
+      Number.isFinite(queuedResult.retryAt)
+        ? queuedResult.retryAt
+        : 0;
+    const deferForBackoff =
+      doesCrawlPayloadMatchSettings(queuedJob.payload, settings) &&
+      (retryAt > now ||
+        (Number(queuedJob.attempts || 0) > 0 &&
+          queuedJob.scheduled_at != null &&
+          Number(queuedJob.scheduled_at) > now));
+    if (deferForBackoff) {
+      enqueueArticleCrawl(articleId, {
+        feedId: String(article.feed_id || ''),
+        interactive: true,
+        now,
+      });
+      wakePoller();
+      return false;
+    }
+    return true;
+  }
+
   const latestSettled = existingJobs.find(
     (job) => job.status === 'completed' || job.status === 'failed',
   );
-  if (latestSettled) {
-    if (doesCrawlPayloadMatchSettings(latestSettled.payload, settings)) {
-      return false;
-    }
-    if (!article.feed_fetch_full_text) {
-      return false;
-    }
-    const origin = resolveArticleBodyOrigin({
-      bodyOrigin: article.body_origin,
-      summary: typeof article.summary === 'string' ? article.summary : null,
-      content: contentHtml,
-    });
-    if (latestSettled.status === 'failed' || origin !== 'crawled') {
-      return true;
-    }
-    return Boolean(settings.cssSelector);
+  if (
+    latestSettled &&
+    doesCrawlPayloadMatchSettings(latestSettled.payload, settings)
+  ) {
+    return false;
   }
 
   if (!article.feed_fetch_full_text) {
     return false;
   }
 
-  if (!contentText || isGarbageContent(contentHtml)) {
+  return shouldExtractArticleFullText(article);
+}
+
+function shouldSkipArchiveMirrorLookup(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): boolean {
+  if (hasStoredFullArticleText(article)) {
     return true;
   }
+  if (!hasNonEmptyArticleBody(article.content)) {
+    return false;
+  }
 
-  const origin = resolveArticleBodyOrigin({
-    bodyOrigin: article.body_origin,
-    summary: typeof article.summary === 'string' ? article.summary : null,
-    content: contentHtml,
+  const settings = normalizeCrawlSettings({
+    cssSelector:
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector
+        : '',
+    useProxy: Boolean(article.feed_use_proxy),
   });
-  return shouldCrawlArticleBody(origin, settings.cssSelector);
-}
-
-function refreshArticleMetadataAfterUpgrade(
-  db: ReturnType<typeof getDb>,
-  articleId: string,
-  article: Record<string, unknown>,
-): void {
-  const row = db
+  const settledArchiveJobs = db
     .prepare(
       `
-        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
-               am.summary AS ai_summary
-        FROM articles a
-        LEFT JOIN article_ai_metadata am
-          ON am.article_id = a.id AND am.analysis_status = 'ready'
-        WHERE a.id = ?
+        SELECT payload, result FROM jobs
+        WHERE type = ?
+          AND status = 'completed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
       `,
     )
-    .get(articleId) as
-    | {
-        heuristic_score: number | null;
-        jev_score: number | null;
-        combined_score: number | null;
-        updated_at: number | null;
-        ai_summary: string | null;
-      }
-    | undefined;
-  if (row) {
-    article.heuristic_score = row.heuristic_score;
-    article.jev_score = row.jev_score;
-    article.combined_score = row.combined_score;
-    article.updated_at = row.updated_at;
-    article.ai_summary = row.ai_summary ?? null;
-  }
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    payload: string | null;
+    result: string | null;
+  }>;
+
+  return settledArchiveJobs.some((job) => {
+    if (!doesCrawlPayloadMatchSettings(job.payload, settings)) {
+      return false;
+    }
+    const result = parseJobResultRecord(job.result);
+    return result.source === 'archive';
+  });
 }
 
-export const load: PageServerLoad = async ({ params, locals, url }) => {
+export const load: PageServerLoad = async ({
+  params,
+  locals,
+  url,
+  isDataRequest,
+}) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
   }
@@ -214,11 +245,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
-           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
-           am.summary as ai_summary
+           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
-    LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
     WHERE a.id = ?
   `,
     )
@@ -229,33 +258,35 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
-
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
+  article.ai_summary = readReaderVisibleAiSummary(params.id, db);
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  const { neighbors, returnPath } = resolveStreamNeighbors(
-    db,
-    {
-      id: String(article.id),
-      feed_id: String(article.feed_id),
-      published_at: (article.published_at as number | null) ?? null,
-      fetched_at: (article.fetched_at as number | null) ?? null,
-    },
-    url.searchParams.get('from'),
-  );
+  // Skip server neighbor SQL when an active client queue drives a `/__data.json` transition.
+  const rawFrom = url.searchParams.get('from');
+  const { neighbors, returnPath } =
+    Boolean(isDataRequest) && url.searchParams.get('queued') === '1'
+      ? {
+          neighbors: { previous: null, next: null },
+          returnPath: validateStreamOrigin(rawFrom) ?? '/',
+        }
+      : resolveStreamNeighbors(
+          db,
+          {
+            id: String(article.id),
+            feed_id: String(article.feed_id),
+            published_at: (article.published_at as number | null) ?? null,
+            fetched_at: (article.fetched_at as number | null) ?? null,
+          },
+          rawFrom,
+        );
 
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
     recordInteraction(params.id, 'open');
   }
 
-  // Read state and explicit-hide flag after `open` so hidden, state_version,
-  // and read flags reflect any hide-on-open / open updates immediately before
-  // interactive content upgrades run.
+  // Read state, scores, and explicit-hide flag after `open` so `read = 1` and
+  // any `hide_on_open` state are already committed before extraction runs.
   const readerState = db
     .prepare(
       'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
@@ -264,6 +295,12 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
 
+  const effectiveMode = resolveEffectiveOpenMode(
+    db,
+    url.searchParams.get('mode'),
+    article.feed_open_mode,
+  );
+  let upgradedReaderContent = false;
   if (
     effectiveMode === 'app' &&
     shouldExtractImmediatelyInAppMode(db, article, params.id)
@@ -280,7 +317,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           feedId: String(article.feed_id || ''),
           recordIfMissing: true,
           result: {
-            upgraded: false,
+            upgraded: outcome.upgraded,
             status: outcome.status,
             source: 'app_open',
           },
@@ -289,65 +326,83 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             : {}),
         },
       );
-    } else {
+    }
+    if (outcome.status === 'upgraded') {
+      upgradedReaderContent = true;
       article.content = outcome.content;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
-      if ('body_origin' in article) {
-        article.body_origin = 'crawled';
+      refreshArticleUpgradeState(db, article, params.id);
+      if (outcome.queuedWork) {
+        wakePoller();
       }
-      refreshArticleMetadataAfterUpgrade(db, params.id, article);
     }
-    wakePoller();
   }
 
   let archiveFailed = false;
   if (
     effectiveMode === 'archive' &&
-    !hasStoredFullText(db, article, params.id)
+    !shouldSkipArchiveMirrorLookup(db, article, params.id)
   ) {
+    const targetUrl =
+      String(article.external_url || '').trim() || String(article.url || '');
     const cssSelector =
-      typeof article.feed_css_selector === 'string' &&
-      article.feed_css_selector.trim()
-        ? article.feed_css_selector.trim()
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector.trim() || undefined
         : undefined;
     const archived = await fetchArchivedArticle(
-      String(article.external_url || '').trim() || String(article.url || ''),
+      targetUrl,
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
       ...(cssSelector ? [cssSelector] : []),
     );
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
-      const existingLength = Math.max(
-        stripHtmlToText(article.content).length,
-        stripHtmlToText(article.summary).length,
+      const sanitizedArchivedContent = sanitizeHtml(
+        archived.content,
+        archived.archiveUrl || targetUrl,
+        targetUrl,
       );
-      const archivedLength = stripHtmlToText(archived.content).length;
+      const existingLength = Math.max(
+        stripHtmlText(article.content).length,
+        stripHtmlText(article.summary).length,
+      );
+      const archivedLength = stripHtmlText(sanitizedArchivedContent).length;
       article.archive_url = archived.archiveUrl;
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
         article.title = archived.title || article.title;
-        article.content = archived.content;
-        const outcome = applyArticleContentUpgrade(params.id, {
-          content: archived.content,
+        const upgradeOutcome = applyArticleContentUpgrade(params.id, {
+          title: String(article.title || ''),
+          content: sanitizedArchivedContent,
           imageUrl: archived.imageUrl,
           archiveUrl: archived.archiveUrl,
           source: 'archive',
           allowFootnoteIdRepair: true,
         });
-        if (outcome.upgraded) {
-          article.content = outcome.content;
-          if (!article.image_url && outcome.imageUrl) {
-            article.image_url = outcome.imageUrl;
+        if (upgradeOutcome.status === 'upgraded') {
+          upgradedReaderContent = true;
+          article.content = upgradeOutcome.content;
+          if (!article.image_url && upgradeOutcome.imageUrl) {
+            article.image_url = upgradeOutcome.imageUrl;
           }
-          if ('body_origin' in article) {
-            article.body_origin = 'crawled';
+          refreshArticleUpgradeState(db, article, params.id);
+          if (upgradeOutcome.queuedWork) {
+            wakePoller();
           }
-          refreshArticleMetadataAfterUpgrade(db, params.id, article);
-          wakePoller();
+        } else {
+          article.content = sanitizedArchivedContent;
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            result: {
+              upgraded: false,
+              status: 'unchanged',
+              source: 'archive',
+            },
+          });
         }
       } else {
         archiveFailed = true;
@@ -357,8 +412,59 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     }
   }
 
+  if (
+    !upgradedReaderContent &&
+    Boolean(article.hidden) &&
+    (Boolean(article.read) || Boolean(article.saved)) &&
+    !article.explicitly_hidden &&
+    !hasPreferenceModelAutoHide(params.id, db) &&
+    !article.rejected &&
+    !article.thumbs_down &&
+    isAiProcessingConfigured() &&
+    hasArticleAnalysisText(
+      typeof article.summary === 'string' ? article.summary : null,
+      typeof article.content === 'string' ? article.content : null,
+    ) &&
+    isArticleEligibleForInteractiveAi(params.id, db)
+  ) {
+    const hasActiveCrawl = db
+      .prepare(
+        `
+          SELECT 1 FROM jobs
+          WHERE type = ?
+            AND status IN ('queued', 'processing')
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+          LIMIT 1
+        `,
+      )
+      .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+    if (!hasActiveCrawl) {
+      db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+            AND analysis_status IN ('failed', 'skipped')
+        `,
+      ).run(params.id);
+      if (
+        enqueueAiProcess(params.id, {
+          feedId: String(article.feed_id || ''),
+          interactive: true,
+        })
+      ) {
+        wakePoller();
+      }
+      article.ai_summary = readReaderVisibleAiSummary(params.id, db);
+    }
+  }
+
   return {
     article,
+    effectiveMode,
     neighbors,
     returnPath,
     archiveFailed,

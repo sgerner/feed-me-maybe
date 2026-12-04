@@ -477,4 +477,117 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('sets read=1 and resolves neighbors before mode=app extraction, avoids preference_model hides, preserves digest scores, and learns AI features on feedback', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('./settings');
+    const { recordInteraction } = await import('./interactions');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const archiveMod = await import('./archive');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    applySettingsMutation('hide_on_open', 'true');
+    applySettingsMutation('default_open_mode', 'app');
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (id, url, title, open_mode, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-consol', 'https://example.com/consol.xml', 'Consol Feed', 'app', 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, content, summary, jev_score, read, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('consol-prev', 'feed-consol', 'https://example.com/c-prev', 'Prev Story', '<p>Full body prev</p>', 'Prev', 0.9, 0, 0, ?, ?, ?, ?),
+         ('consol-curr', 'feed-consol', 'https://example.com/c-curr', 'Curr Story', '', '', 0.95, 0, 0, ?, ?, ?, ?),
+         ('consol-next', 'feed-consol', 'https://example.com/c-next', 'Next Story', '<p>Full body next</p>', 'Next', 0.8, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+
+    db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+         (id, article_id, summary, topics, entities, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-consol-1', 'consol-curr', 'Ready teaser AI summary', '["databases"]', '["SQLite"]', 0.88, 'ready', ?, ?)`,
+    ).run(now, now);
+
+    let stateDuringFetch: { read: number; hidden: number } | undefined;
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementationOnce(async () => {
+        stateDuringFetch = db
+          .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+          .get('consol-curr') as { read: number; hidden: number };
+        return {
+          title: 'Curr Story',
+          content: `<p>${'Expanded full text body extracted during reader open while preserving ready AI metadata and jev_score. '.repeat(4)}</p>`,
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      const loaded = (await load({
+        params: { id: 'consol-curr' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/consol-curr?from=%2F%3Fsort%3Drecent',
+        ),
+      } as never)) as {
+        article: {
+          read: number;
+          hidden: number;
+          jev_score: number | null;
+          ai_summary: string | null;
+        };
+        neighbors: {
+          previous: string | null;
+          next: string | null;
+        };
+      };
+
+      // read=1 and hidden=1 committed BEFORE network extraction ran
+      expect(stateDuringFetch).toEqual({ read: 1, hidden: 1 });
+      // Stream neighbors resolved before hide_on_open removed the article from inbox
+      expect(loaded.neighbors.previous).toBe('consol-prev');
+      expect(loaded.neighbors.next).toBe('consol-next');
+      // Ready AI metadata and jev_score preserved on hide_on_open upgrade
+      expect(loaded.article.jev_score).toBe(0.95);
+      expect(loaded.article.ai_summary).toBe('Ready teaser AI summary');
+
+      // Digest candidate selection still sees preserved score & ready AI summary
+      const digestResult = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(digestResult.topStories[0]?.article.id).toBe('consol-curr');
+      expect(digestResult.topStories[0]?.article.summary).toBe(
+        'Ready teaser AI summary',
+      );
+
+      // Subsequent thumbs_up learns from preserved AI topics/entities
+      recordInteraction('consol-curr', 'thumbs_up');
+      const learnedTopic = db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:databases' AND polarity = 'positive'",
+        )
+        .get() as { evidence_count: number } | undefined;
+      expect(learnedTopic?.evidence_count).toBeGreaterThanOrEqual(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -10,14 +10,14 @@ This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.
 
 TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate globals across five execution environments. Keep imports and global usage within each runtime's boundary:
 
-- **SvelteKit App & Server (`tsconfig.json`)**: Covers `src/**` (excluding `src/sw.ts`), `static/**/*.js`, `reddit-proxy/**/*.ts`, and root config files with `"erasableSyntaxOnly": true`.
-  - **Browser modules** (`**/*.svelte`, `static/**/*.js`, `src/lib/client/**`, `src/lib/components/**`, `src/lib/stores/**`, `src/lib/offline/sync.ts`, `src/lib/offline/index.ts`, `src/lib/utils/{disclosure-menu,focus,focus-trap,keyboard-shortcuts,reader-tts}.ts`, `+page.ts`, `+layout.ts`) may use DOM globals (`window`, `document`, `localStorage`) and must not reference Node globals (`Buffer`, `process`).
+- **SvelteKit App & Server (`tsconfig.json`)**: Covers `src/**` (excluding `src/sw.ts`) and `static/**/*.js` with `"erasableSyntaxOnly": true`.
+  - **Browser modules** (`**/*.svelte`, `static/**/*.js`, `src/lib/client/**`, `src/lib/components/**`, `src/lib/stores/**`, `src/lib/offline/sync.ts`, `src/lib/offline/index.ts`, `src/lib/utils/{disclosure-menu,focus,focus-trap,keyboard-shortcuts,reader-tts,sidebar-state}.ts`, `+page.ts`, `+layout.ts`) may use DOM globals (`window`, `document`, `localStorage`) and must not reference Node globals (`Buffer`, `process`).
   - **Server modules** (`src/lib/server/**`, `src/hooks.server.ts`, `src/env.ts`, `+server.ts`, `+page.server.ts`, `+layout.server.ts`) may use Node globals (`Buffer`, `process`) and must not reference DOM or worker globals (`window`, `document`, `localStorage`, `indexedDB`, `caches`, `self`).
   - **Shared modules** (`src/lib/**` outside `client/`, `server/`, `components/`, `stores/`, and `offline/`) must remain runtime-neutral.
 - **Service Worker (`tsconfig.sw.json`)**: Extends `$app/tsconfig/service-worker` with `"types": []` and `"erasableSyntaxOnly": true` for `src/sw.ts` and its worker-safe `src/lib/offline/{db,outbox,state,store,types}.ts` dependencies. Keep `window`/`document` listeners in `src/lib/offline/sync.ts`, and do not reference DOM or Node globals in worker-imported modules.
-- **CLI Evaluation Scripts (`tsconfig.scripts.json`)**: Covers `scripts/**` with `"types": ["node"]` and `"erasableSyntaxOnly": true` so scripts and imported server helpers run directly under `node --experimental-strip-types` (avoid `enum`, `namespace`, and constructor parameter properties).
-- **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals).
-- **Tests (`src/test-setup.ts`, `**/*.{test,spec}.{ts,js}`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` (with `no-restricted-globals` disabled) so the shared setup harness and test suites can read `process.env` and stub DOM/worker globals.
+- **CLI Scripts, Node Tests & Configs (`tsconfig.scripts.json`)**: Covers `scripts/**`, `reddit-proxy/**/*.ts` (excluding `reddit-proxy/**/*.d.ts`, resolving `./index.js` via `reddit-proxy/index.d.ts`), and root config files (`vite.config.ts`, `vitest.config.ts`, `drizzle.config.ts`, `eslint.config.js`) with `"types": ["node"]` and `"erasableSyntaxOnly": true` so scripts and imported server helpers run directly under `node --experimental-strip-types` (avoid `enum`, `namespace`, and constructor parameter properties).
+- **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` (and validates `reddit-proxy/index.d.ts` via JSDoc `@satisfies`) with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals).
+- **Tests (`src/test-setup.ts`, `**/*.{test,spec}.{ts,js}` in `src/**`, `reddit-proxy/**`, and `scripts/**`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` (with `no-restricted-globals` disabled) so the shared setup harness and test suites can read `process.env` and stub DOM/worker globals.
 
 ## Environment Setup
 
@@ -55,7 +55,7 @@ export APP_SECRET=ci-only-test-key-not-for-production
 | `npm run preview`        | Preview the production build locally                                                             |
 | `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
 | `npm run check:python`   | Run mypy checks for Python scripts                                                               |
-| `npm run check:watch`    | SvelteKit type checking in watch mode                                                            |
+| `npm run check:watch`    | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker in watch mode       |
 | `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
 | `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
 | `npm run format`         | Auto-format code with Prettier and Ruff                                                          |

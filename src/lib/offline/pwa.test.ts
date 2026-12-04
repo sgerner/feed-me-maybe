@@ -468,6 +468,7 @@ describe('offline PWA contract', () => {
       onLine?: boolean;
       scope?: string | null;
       articles?: Array<Record<string, unknown>>;
+      digests?: Array<Record<string, unknown>>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -578,6 +579,20 @@ describe('offline PWA contract', () => {
         articleStore.set(record.key, record);
       }
       const digestStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.digests ?? []) {
+        const scope = String(raw.scope ?? options.scope ?? 'admin');
+        const id = String(raw.id ?? 'latest');
+        const record = {
+          key: `${scope}\u0000${id}`,
+          scope,
+          cacheVersion: 'v1',
+          cachedAt: 1000,
+          updatedAt: 1000,
+          payload: {},
+          ...raw,
+        };
+        digestStore.set(record.key, record);
+      }
       const outboxStore = new Map<string, Record<string, unknown>>();
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
@@ -1129,6 +1144,245 @@ describe('offline PWA contract', () => {
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
     });
 
+    it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/digest',
+        digests: [
+          {
+            id: 'fallback-newer',
+            updatedAt: 5000,
+            payload: {
+              aiGenerated: false,
+              synthesisStatus: 'fallback',
+              headline: 'Fallback Deterministic Digest',
+              summary: 'Fallback summary',
+            },
+          },
+          {
+            id: 'ai-older',
+            updatedAt: 2000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Synthesized AI Briefing',
+                summary: 'Rich offline AI briefing summary',
+              },
+            },
+          },
+        ],
+      });
+
+      expect(env.heading.textContent).toBe('Synthesized AI Briefing');
+      expect(env.results.textContent).toContain(
+        'Rich offline AI briefing summary',
+      );
+    });
+
+    it('matches category: and is:unread saved-search operators on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=category%3A%22Engineering+%26+Infra%22+is%3Aunread',
+        articles: [
+          {
+            id: 'eng-unread',
+            title: 'Distributed Consensus Notes',
+            feed_category: 'Engineering & Infra',
+            read: false,
+            offline_rank_score: 20,
+          },
+          {
+            id: 'eng-read',
+            title: 'Already Read Infra Post',
+            feed_category: 'Engineering & Infra',
+            read: true,
+            offline_rank_score: 15,
+          },
+          {
+            id: 'design-unread',
+            title: 'Typography Systems',
+            feed_category: 'Design',
+            read: false,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      expect(cards.length).toBe(1);
+      expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
+    });
+
+    it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
+      // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
+      const feedEnv = await bootOfflinePage({
+        pathname: '/',
+        articles: [
+          {
+            id: 'rej-only',
+            title: 'Standalone Rejected Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: true,
+            hide_reason: 'rejected',
+            offline_rank_score: 50,
+          },
+          {
+            id: 'visible-ok',
+            title: 'Visible Feed Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: false,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const feedCards = feedEnv.results.querySelectorAll('article');
+      expect(feedCards.length).toBe(1);
+      expect(feedCards[0].getAttribute('data-article-id')).toBe('visible-ok');
+
+      // Hiding visible-ok sets hide_reason = 'manual_hide'
+      const hideVisibleBtn = feedCards[0].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(hideVisibleBtn.textContent).toBe('Hide');
+      hideVisibleBtn.click();
+      await feedEnv.flush();
+      expect(feedEnv.articleStore.get('admin\u0000visible-ok')).toMatchObject({
+        hidden: true,
+        hide_reason: 'manual_hide',
+      });
+
+      // On /recovery, standalone rejected=true appears with Restore and clears rejected + hide_reason when restored
+      const recEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'rej-only',
+            title: 'Standalone Rejected Story',
+            hidden: false,
+            thumbs_down: false,
+            rejected: true,
+            hide_reason: 'rejected',
+            offline_rank_score: 50,
+          },
+        ],
+      });
+
+      const recCards = recEnv.results.querySelectorAll('article');
+      expect(recCards.length).toBe(1);
+      const restoreBtn = recCards[0].querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(restoreBtn.textContent).toBe('Restore');
+      restoreBtn.click();
+      await recEnv.flush();
+
+      expect(recEnv.articleStore.get('admin\u0000rej-only')).toMatchObject({
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+        hide_reason: null,
+      });
+      expect(recEnv.results.querySelectorAll('article').length).toBe(0);
+    });
+
+    it('renders stored archive-upgraded full text at offline /articles/<id>?mode=archive and links from offline /digest without losing fragment focus', async () => {
+      const archivedArticle = {
+        id: 'art-offline-archive',
+        title: 'Archived Offline Investigation',
+        url: 'https://publisher.example.com/paywalled/story',
+        read: true,
+        saved: true,
+        summary: 'Short paywall teaser.',
+        content: [
+          '<h2 id="findings">Key Findings</h2>',
+          '<p>Archived full-text body with inline diagram <img src="https://publisher.example.com/chart.png" alt="Throughput chart"> and footnote <a id="cite-arch" href="#fn-arch">[1]</a>.</p>',
+          '<p><a id="fn-arch"></a>Footnote body on stored archive snapshot.</p>',
+        ].join(''),
+      };
+
+      const digestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        articles: [archivedArticle],
+        digests: [
+          {
+            id: 'digest-ai-1',
+            updatedAt: 4000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Offline Weekly Briefing',
+                summary: 'AI briefing referencing stored archive story.',
+                sections: [
+                  {
+                    title: 'Systems',
+                    items: [
+                      {
+                        articleId: 'art-offline-archive',
+                        title: 'Archived Offline Investigation',
+                        summary: 'Preserved AI summary for archived item.',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      expect(digestEnv.heading.textContent).toBe('Offline Weekly Briefing');
+      expect(digestEnv.results.textContent).toContain(
+        'AI briefing referencing stored archive story.',
+      );
+
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/art-offline-archive',
+        search: '?mode=archive&from=%2Fdigest',
+        hash: '#findings',
+        articles: [archivedArticle],
+      });
+
+      expect(readerEnv.heading.textContent).toBe(
+        'Archived Offline Investigation',
+      );
+      expect(readerEnv.results.textContent).toContain(
+        'Archived full-text body with inline diagram',
+      );
+      expect(readerEnv.results.textContent).not.toContain(
+        'Short paywall teaser.',
+      );
+      expect(readerEnv.scrolledIds).toEqual(['user-content-findings']);
+      const findingsHeading = readerEnv.results.querySelector(
+        '#user-content-findings',
+      ) as HTMLElement;
+      expect(readerEnv.document.activeElement).toBe(findingsHeading);
+      expect(findingsHeading.getAttribute('tabindex')).toBe('-1');
+
+      const citeLink = readerEnv.results.querySelector(
+        '#user-content-cite-arch',
+      ) as HTMLAnchorElement;
+      const clickEvt = new readerEnv.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { button: number };
+      Object.defineProperty(clickEvt, 'button', { value: 0 });
+      citeLink.dispatchEvent(clickEvt);
+
+      const fnAnchor = readerEnv.results.querySelector(
+        '#user-content-fn-arch',
+      ) as HTMLElement;
+      const fnParagraph = fnAnchor.parentElement as HTMLElement;
+      expect(clickEvt.defaultPrevented).toBe(true);
+      expect(readerEnv.document.activeElement).toBe(fnParagraph);
+      expect(fnParagraph.getAttribute('tabindex')).toBe('-1');
+      expect(fnParagraph.textContent).toContain(
+        'Footnote body on stored archive snapshot.',
+      );
+    });
+
     it('resolves legacy <a name> focus without removing <a href> from Tab order and skips initial hash scroll on triage rerender', async () => {
       const env = await bootOfflinePage({
         pathname: '/articles/art-hash-focus',
@@ -1314,5 +1568,74 @@ describe('offline PWA contract', () => {
         );
       }
     });
+
+    it.each(['archive', 'iframe', 'proxy'] as const)(
+      'renders sanitized cached prose, strips untrusted frames/scripts, supports #fragment focus, and queues read once for offline /articles/<id>?mode=%s entry points',
+      async (openMode) => {
+        const env = await bootOfflinePage({
+          pathname: `/articles/art-offline-${openMode}`,
+          search: `?mode=${openMode}&from=%2Finbox`,
+          hash: '#fn1',
+          articles: [
+            {
+              id: `art-offline-${openMode}`,
+              url: `https://publisher.example.com/stories/${openMode}`,
+              title: `Offline ${openMode.toUpperCase()} Story`,
+              summary: 'Short feed teaser.',
+              content: [
+                '<p>Archived full text cached for offline reading <a id="cite-1" href="#fn1">[1]</a>.</p>',
+                '<iframe src="https://evil.example/frame"></iframe>',
+                '<script>window.__pwned = true;</script>',
+                '<p><a name="fn1"></a><span id="note-text">Footnote detail preserved offline.</span></p>',
+              ].join(''),
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+        });
+
+        expect(env.heading.textContent).toBe(
+          `Offline ${openMode.toUpperCase()} Story`,
+        );
+        const body = env.results.querySelector('.article-body') as HTMLElement;
+        expect(body).not.toBeNull();
+        expect(body.textContent).toContain(
+          'Archived full text cached for offline reading',
+        );
+        expect(body.textContent).toContain(
+          'Footnote detail preserved offline.',
+        );
+        expect(body.querySelector('iframe')).toBeNull();
+        expect(body.querySelector('script')).toBeNull();
+
+        // Initial #fn1 hash resolved through legacy <a name="fn1"></a> to sibling #user-content-note-text
+        expect(env.scrolledIds).toEqual(['user-content-note-text']);
+        expect(env.document.activeElement?.id).toBe('user-content-note-text');
+        expect(env.document.activeElement?.getAttribute('tabindex')).toBe('-1');
+
+        // Auto-queued 'read' once upon offline entry
+        expect(
+          Array.from(env.outboxStore.values()).map((item) => item.type),
+        ).toEqual(['read']);
+
+        // Offline triage works from archive/iframe/proxy fallback reader
+        const saveBtn = env.results.querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement;
+        saveBtn.focus();
+        saveBtn.click();
+        await env.flush();
+
+        expect(
+          env.results.querySelector('button[data-action="save"]')?.textContent,
+        ).toBe('Unsave');
+        expect(
+          Array.from(env.outboxStore.values())
+            .map((item) => item.type)
+            .sort(),
+        ).toEqual(['read', 'save']);
+      },
+    );
   });
 });
