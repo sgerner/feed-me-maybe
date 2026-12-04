@@ -33,6 +33,7 @@
       { key: 'g a', description: 'Go to All' },
       { key: 'g u', description: 'Go to Unread' },
       { key: 'g b', description: 'Go to Saved' },
+      { key: 'g h', description: 'Go to History' },
       { key: 'g d', description: 'Go to Briefing' },
       { key: 'g f', description: 'Go to Feeds' },
       { key: 'g s', description: 'Go to Settings' },

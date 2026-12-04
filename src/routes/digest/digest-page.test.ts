@@ -1,0 +1,1820 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build, transformSync } from 'esbuild';
+import { parseHTML } from 'linkedom';
+import { compile, compileModule } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import PaginationControl from '#lib/components/PaginationControl.svelte';
+import {
+  EMPTY_DIGEST_INCLUSION_COUNTS,
+  type DigestArticle,
+  type WeeklyDigestResult,
+} from '#lib/digest-types.ts';
+import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
+
+interface ClientBundleModule {
+  mount: (
+    component: unknown,
+    options: { target: Element; props?: Record<string, unknown> },
+  ) => Record<string, unknown>;
+  unmount: (component: Record<string, unknown>) => Promise<void> | void;
+  flushSync: (fn?: () => void) => void;
+  tick: () => Promise<void>;
+  Page: unknown;
+  cacheDigest: (
+    scope: string,
+    digest: { id: string; generatedAt?: number | null; payload: unknown },
+  ) => Promise<void>;
+  getCachedDigests: (scope: string, limit?: number) => Promise<unknown[]>;
+}
+
+interface MemoryOfflineDb {
+  stores: Map<string, Map<string, unknown>>;
+  meta: Map<string, string | number>;
+  reset: () => void;
+}
+
+interface DigestPageBridge {
+  page: {
+    url: URL;
+    shallow: { url: URL } | null;
+    data: Record<string, unknown>;
+  };
+  syncFeeds: ReturnType<typeof vi.fn>;
+  gotoCalls: string[];
+}
+
+declare global {
+  var __digestOfflineMemory: MemoryOfflineDb | undefined;
+  var __digestPageBridge: DigestPageBridge | undefined;
+}
+
+const GLOBAL_DOM_KEYS = [
+  'window',
+  'document',
+  'navigator',
+  'Element',
+  'HTMLElement',
+  'HTMLButtonElement',
+  'HTMLHeadingElement',
+  'HTMLSelectElement',
+  'HTMLOptionElement',
+  'HTMLInputElement',
+  'HTMLAnchorElement',
+  'HTMLMediaElement',
+  'SVGElement',
+  'Node',
+  'Text',
+  'Comment',
+  'DocumentFragment',
+  'Event',
+  'CustomEvent',
+  'KeyboardEvent',
+  'MouseEvent',
+  'MutationObserver',
+  'getComputedStyle',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+] as const;
+
+function createMemoryOfflineDb(): MemoryOfflineDb {
+  const stores = new Map<string, Map<string, unknown>>([
+    ['articles', new Map()],
+    ['digests', new Map()],
+    ['outbox', new Map()],
+  ]);
+  const meta = new Map<string, string | number>();
+  return {
+    stores,
+    meta,
+    reset() {
+      for (const map of stores.values()) map.clear();
+      meta.clear();
+    },
+  };
+}
+
+function installLinkedomDom() {
+  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of GLOBAL_DOM_KEYS) {
+    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+  );
+  const { window, document, Event, CustomEvent } = parsed;
+
+  const focusState: { current: Element | null } = { current: document.body };
+  const focusCalls: Array<{ element: Element; options?: FocusOptions }> = [];
+  const scrollCalls: Array<{
+    element: Element;
+    options?: ScrollIntoViewOptions | boolean;
+  }> = [];
+
+  Object.defineProperty(window.Node.prototype, 'firstChild', {
+    configurable: true,
+    get(this: { childNodes?: unknown[] } | null) {
+      return this?.childNodes?.[0] ?? null;
+    },
+  });
+  Object.defineProperty(window.Node.prototype, 'nextSibling', {
+    configurable: true,
+    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
+      const parent = this?.parentNode;
+      if (!parent) return null;
+      const siblings = parent.childNodes;
+      const index = siblings.indexOf(this);
+      return index >= 0 ? (siblings[index + 1] ?? null) : null;
+    },
+  });
+
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      const activeEl = focusState.current;
+      if (!activeEl || !activeEl.isConnected) {
+        return document.body;
+      }
+      const maybeDisabled =
+        (activeEl as unknown as { disabled?: boolean }).disabled === true ||
+        activeEl.hasAttribute?.('disabled');
+      if (maybeDisabled) {
+        return document.body;
+      }
+      return activeEl;
+    },
+  });
+
+  window.HTMLElement.prototype.focus = function (
+    this: HTMLElement,
+    options?: FocusOptions,
+  ) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+    focusState.current = this;
+    focusCalls.push({ element: this, options });
+  };
+
+  window.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (focusState.current === this) {
+      focusState.current = document.body;
+    }
+  };
+
+  const optionProto = window.HTMLOptionElement?.prototype as
+    | {
+        selected?: boolean;
+        value?: string;
+        getAttribute: (name: string) => string | null;
+        setAttribute: (name: string, val: string) => void;
+        removeAttribute: (name: string) => void;
+        parentElement?: Element | null;
+      }
+    | undefined;
+  if (optionProto) {
+    Object.defineProperty(optionProto, 'selected', {
+      configurable: true,
+      get(this: typeof optionProto) {
+        return this.getAttribute('selected') !== null;
+      },
+      set(this: typeof optionProto, flag: boolean) {
+        const selectEl = this.parentElement;
+        if (flag && selectEl?.tagName === 'SELECT') {
+          for (const sibling of selectEl.querySelectorAll('option')) {
+            if (sibling !== (this as unknown as Element)) {
+              sibling.removeAttribute('selected');
+            }
+          }
+        }
+        if (flag) this.setAttribute('selected', '');
+        else this.removeAttribute('selected');
+      },
+    });
+  }
+
+  const selectProto = window.HTMLSelectElement?.prototype as unknown as
+    | {
+        options?: HTMLOptionElement[];
+        selectedIndex?: number;
+        value?: string;
+        querySelector: (sel: string) => HTMLOptionElement | null;
+        querySelectorAll: (sel: string) => Iterable<HTMLOptionElement>;
+      }
+    | undefined;
+  if (selectProto) {
+    const origSelectQuerySelector = selectProto.querySelector;
+    const origSelectQuerySelectorAll = selectProto.querySelectorAll;
+    selectProto.querySelector = function (
+      this: typeof selectProto,
+      sel: string,
+    ) {
+      return origSelectQuerySelector.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    selectProto.querySelectorAll = function (
+      this: typeof selectProto,
+      sel: string,
+    ) {
+      return origSelectQuerySelectorAll.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    Object.defineProperty(selectProto, 'options', {
+      configurable: true,
+      get(this: typeof selectProto) {
+        return [...this.querySelectorAll('option')];
+      },
+    });
+    Object.defineProperty(selectProto, 'selectedIndex', {
+      configurable: true,
+      get(this: typeof selectProto) {
+        const opts = [...this.querySelectorAll('option')];
+        return opts.findIndex((opt) => opt.getAttribute('selected') !== null);
+      },
+      set(this: typeof selectProto, index: number) {
+        const opts = [...this.querySelectorAll('option')];
+        opts.forEach((opt, idx) => {
+          if (idx === index) opt.setAttribute('selected', '');
+          else opt.removeAttribute('selected');
+        });
+      },
+    });
+    Object.defineProperty(selectProto, 'value', {
+      configurable: true,
+      get(this: typeof selectProto) {
+        const opts = [...this.querySelectorAll('option')];
+        const selected = opts.find(
+          (opt) => opt.getAttribute('selected') !== null,
+        );
+        return selected ? (selected.getAttribute('value') ?? '') : '';
+      },
+      set(this: typeof selectProto, nextVal: string) {
+        const target = String(nextVal);
+        const opts = [...this.querySelectorAll('option')];
+        let matched = false;
+        for (const opt of opts) {
+          if (!matched && (opt.getAttribute('value') ?? '') === target) {
+            opt.setAttribute('selected', '');
+            matched = true;
+          } else {
+            opt.removeAttribute('selected');
+          }
+        }
+      },
+    });
+  }
+
+  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
+    addEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => void;
+    removeEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ) => void;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const listenerMap = new WeakMap<
+    EventListener,
+    WeakMap<object, EventListener>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byTarget = listenerMap.get(listener);
+    if (!byTarget) {
+      byTarget = new WeakMap();
+      listenerMap.set(listener, byTarget);
+    }
+    let wrapped = byTarget.get(this);
+    if (!wrapped) {
+      wrapped = (ev: Event) => listener.call(this, ev);
+      byTarget.set(this, wrapped);
+    }
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origAdd.call(this, type, wrapped, capture);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ) {
+    const wrapped =
+      typeof listener === 'function'
+        ? (listenerMap.get(listener)?.get(this) ?? listener)
+        : listener;
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origRemove.call(this, type, wrapped, capture);
+  };
+
+  const computedStyleStub = () => ({
+    getPropertyValue: () => '',
+    opacity: '1',
+    transform: 'none',
+  });
+  (
+    window as unknown as { getComputedStyle: typeof computedStyleStub }
+  ).getComputedStyle = computedStyleStub;
+  (
+    window.Element.prototype as unknown as {
+      animate?: () => {
+        cancel: () => void;
+        finish: () => void;
+        onfinish: null;
+        finished: Promise<void>;
+      };
+      scrollIntoView?: (options?: ScrollIntoViewOptions | boolean) => void;
+    }
+  ).animate ??= () => ({
+    cancel() {},
+    finish() {},
+    onfinish: null,
+    finished: Promise.resolve(),
+  });
+  (
+    window.Element.prototype as unknown as {
+      scrollIntoView?: (options?: ScrollIntoViewOptions | boolean) => void;
+    }
+  ).scrollIntoView = function (
+    this: Element,
+    options?: ScrollIntoViewOptions | boolean,
+  ) {
+    scrollCalls.push({ element: this, options });
+  };
+
+  const domGlobals: Record<string, unknown> = {
+    window,
+    document,
+    navigator: window.navigator ?? { userAgent: 'node', onLine: true },
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
+    HTMLHeadingElement: window.HTMLHeadingElement ?? window.HTMLElement,
+    HTMLSelectElement: window.HTMLSelectElement ?? window.HTMLElement,
+    HTMLOptionElement: window.HTMLOptionElement ?? window.HTMLElement,
+    HTMLInputElement: window.HTMLInputElement ?? window.HTMLElement,
+    HTMLAnchorElement: window.HTMLAnchorElement ?? window.HTMLElement,
+    HTMLMediaElement:
+      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      class HTMLMediaElement {},
+    SVGElement: window.SVGElement,
+    Node: window.Node,
+    Text: window.Text,
+    Comment: window.Comment,
+    DocumentFragment: window.DocumentFragment,
+    Event,
+    CustomEvent,
+    KeyboardEvent: window.KeyboardEvent ?? Event,
+    MouseEvent: window.MouseEvent ?? Event,
+    MutationObserver: window.MutationObserver,
+    getComputedStyle: computedStyleStub,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  };
+  for (const [key, value] of Object.entries(domGlobals)) {
+    Object.defineProperty(globalThis, key, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  const target = document.getElementById('app') as unknown as HTMLElement;
+
+  return {
+    document: document as unknown as Document,
+    Event: Event as unknown as typeof globalThis.Event,
+    target,
+    focusCalls,
+    scrollCalls,
+    restore() {
+      for (const key of GLOBAL_DOM_KEYS) {
+        const desc = savedDescriptors.get(key);
+        if (desc) {
+          Object.defineProperty(globalThis, key, desc);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    },
+  };
+}
+
+function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
+  for (const el of root.querySelectorAll('button, a, summary')) {
+    const ariaLabel = el.getAttribute('aria-label');
+    if (!ariaLabel) continue;
+    const clone = el.cloneNode(true) as HTMLElement;
+    for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
+      hidden.remove();
+    }
+    const visibleText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!visibleText) continue;
+    expect(
+      hasExactVisibleLabelPrefix(ariaLabel, visibleText),
+      `Expected aria-label "${ariaLabel}" to start with exact visible text "${visibleText}"`,
+    ).toBe(true);
+  }
+}
+
+function makeDigestArticle(
+  id: string,
+  feedId: string,
+  feedTitle: string,
+  title: string,
+  rankScore: number,
+  now = 1_700_000_000_000,
+): DigestArticle {
+  return {
+    id,
+    feed_id: feedId,
+    feed_title: feedTitle,
+    url: `https://example.com/${id}`,
+    title,
+    author: 'Staff',
+    summary: `Summary for ${title}.`,
+    published_at: now - 3_600_000,
+    fetched_at: now - 3_600_000,
+    read: 0,
+    saved: 0,
+    hidden: 0,
+    rank_score: rankScore,
+  };
+}
+
+function makeBriefingFixture(
+  overrides: Partial<WeeklyDigestResult> = {},
+): WeeklyDigestResult {
+  const now = overrides.generatedAt ?? 1_700_000_000_000;
+  const windowDays = overrides.windowDays ?? 7;
+  const a1 = makeDigestArticle(
+    'art-1',
+    'feed-alpha',
+    'Alpha Systems',
+    'Regional grid storage expands capacity',
+    96,
+    now,
+  );
+  const a2 = makeDigestArticle(
+    'art-2',
+    'feed-beta',
+    'Beta Policy',
+    'Regional grid storage expands capacity across states',
+    88,
+    now,
+  );
+  const a3 = makeDigestArticle(
+    'art-3',
+    'feed-gamma',
+    'Gamma Research',
+    'Compiler verification pass reduces latency',
+    82,
+    now,
+  );
+  const allArticles = overrides.allArticles ?? [a1, a2, a3];
+  const headline = overrides.headline ?? `Briefing for ${windowDays}d`;
+  const summary = overrides.summary ?? 'Calm synthesis across your feeds.';
+  return {
+    totalArticles: overrides.totalArticles ?? allArticles.length,
+    totalFeeds: overrides.totalFeeds ?? 3,
+    unreadArticles: allArticles.length,
+    savedArticles: 0,
+    windowStart: now - windowDays * 86_400_000,
+    windowEnd: now,
+    generatedAt: now,
+    cacheHit: false,
+    aiEnabled: true,
+    aiGenerated: true,
+    synthesisStatus: 'ai',
+    windowDays,
+    category: overrides.category ?? null,
+    feedId: overrides.feedId ?? null,
+    signature: overrides.signature ?? `sig-${windowDays}`,
+    isHistorical: overrides.isHistorical ?? false,
+    headline,
+    summary,
+    takeaways: ['Grid storage deployment accelerated across two feeds.'],
+    themes: [
+      {
+        name: 'Grid Storage',
+        summary: '2 articles centered on Grid Storage.',
+        articles: [a1, a2],
+      },
+    ],
+    topStories: [
+      {
+        article: a1,
+        reason: 'Covered by two independent feeds.',
+        status: 'ongoing',
+        sourceCount: 2,
+        relatedArticleIds: ['art-1', 'art-2'],
+      },
+    ],
+    missedStories: [
+      {
+        article: a3,
+        reason: 'Unread technical deep dive.',
+        status: 'new',
+        sourceCount: 1,
+        relatedArticleIds: ['art-3'],
+      },
+    ],
+    activeFeeds: [
+      { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+      { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+    ],
+    allArticles,
+    totalPages: Math.max(1, Math.ceil(allArticles.length / 60)),
+    limit: 60,
+    briefing: {
+      headline,
+      summary,
+      topSignal: [
+        {
+          article: a1,
+          reason: 'Covered by two independent feeds.',
+          status: 'ongoing',
+          sourceCount: 2,
+          relatedArticleIds: ['art-1', 'art-2'],
+        },
+      ],
+      worthYourTime: [
+        {
+          article: a3,
+          reason: 'Unread technical deep dive.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-3'],
+        },
+      ],
+      whatChanged: [],
+      uncertainty: [],
+    },
+    inclusionCounts: {
+      ...EMPTY_DIGEST_INCLUSION_COUNTS,
+      windowArticles: allArticles.length,
+      eligibleArticles: allArticles.length,
+      visibleUnread: allArticles.length,
+      unread: allArticles.length,
+      duplicateArticles: 1,
+      deduplicatedArticles: Math.max(1, allArticles.length - 1),
+    },
+    history: [
+      {
+        generatedAt: now,
+        windowDays,
+        headline: `Briefing for ${windowDays}d`,
+        totalArticles: allArticles.length,
+        deduplicatedArticles: 2,
+        signature: `sig-${windowDays}`,
+      },
+    ],
+    deduplicatedArticles: Math.max(1, allArticles.length - 1),
+    ...overrides,
+  };
+}
+
+function makeLargePaginationFixture(count = 130): WeeklyDigestResult {
+  const now = 1_760_000_000_000;
+  const allArticles: DigestArticle[] = Array.from(
+    { length: count },
+    (_, idx) => {
+      const n = idx + 1;
+      const feedIdx = ((idx % 3) + 1) as 1 | 2 | 3;
+      const feedTitle =
+        feedIdx === 1
+          ? 'Systems Journal'
+          : feedIdx === 2
+            ? 'Kernel Weekly'
+            : 'Compiler Notes';
+      return makeDigestArticle(
+        `art-${n}`,
+        `feed-${feedIdx}`,
+        feedTitle,
+        `Included Story ${n}`,
+        200 - idx,
+        now - n * 30_000,
+      );
+    },
+  );
+  const countFor = (fid: string) =>
+    allArticles.filter((a) => a.feed_id === fid).length;
+  return makeBriefingFixture({
+    generatedAt: now,
+    windowDays: 7,
+    headline: 'Systems & Runtime Briefing',
+    allArticles,
+    totalArticles: count,
+    activeFeeds: [
+      { feedId: 'feed-1', title: 'Systems Journal', count: countFor('feed-1') },
+      { feedId: 'feed-2', title: 'Kernel Weekly', count: countFor('feed-2') },
+      { feedId: 'feed-3', title: 'Compiler Notes', count: countFor('feed-3') },
+    ],
+    topStories: [
+      {
+        article: allArticles[0],
+        reason: 'Covered across multiple engineering sources.',
+        status: 'new',
+        sourceCount: 3,
+        relatedArticleIds: ['art-1', 'art-4', 'art-7'],
+      },
+    ],
+    missedStories: [
+      {
+        article: allArticles[1],
+        reason: 'Deep dive on scheduler latency.',
+        status: 'ongoing',
+        sourceCount: 1,
+        relatedArticleIds: ['art-2', 'art-5'],
+      },
+    ],
+    briefing: {
+      headline: 'Systems & Runtime Briefing',
+      summary: 'Key updates across systems, kernels, and compilers.',
+      topSignal: [
+        {
+          article: allArticles[0],
+          reason: 'Covered across multiple engineering sources.',
+          status: 'new',
+          sourceCount: 3,
+          relatedArticleIds: ['art-1', 'art-4', 'art-7'],
+        },
+      ],
+      worthYourTime: [
+        {
+          article: allArticles[1],
+          reason: 'Deep dive on scheduler latency.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['art-2', 'art-5'],
+        },
+      ],
+      whatChanged: [],
+      uncertainty: [],
+    },
+  });
+}
+
+describe('PaginationControl summary prop', () => {
+  it('omits summary paragraph when empty and renders story counts with aria-disabled focus support when provided', () => {
+    const withoutSummary = render(PaginationControl, {
+      props: {
+        label: 'Load more',
+        onActivate: () => undefined,
+      },
+    });
+    expect(withoutSummary.body).not.toContain('<p');
+    expect(withoutSummary.body).toContain('aria-disabled="false"');
+
+    const withSummary = render(PaginationControl, {
+      props: {
+        summary: 'Showing 60 of 130 stories',
+        label: 'Show 60 more',
+        disabled: true,
+        onActivate: () => undefined,
+      },
+    });
+    expect(withSummary.body).toContain('Showing 60 of 130 stories');
+    expect(withSummary.body).toContain('Show 60 more');
+    expect(withSummary.body).toContain('aria-disabled="true"');
+    expect(withSummary.body).not.toContain(' disabled');
+  });
+});
+
+describe('Calm Daily Briefing consolidated client controls, snapshots, offline bounds, and focus', () => {
+  let tempDir = '';
+  let bundlePath = '';
+  const memoryOfflineDb = createMemoryOfflineDb();
+  const cleanupFns: Array<() => Promise<void> | void> = [];
+
+  beforeAll(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fmm-digest-page-test-'));
+    bundlePath = join(tempDir, 'digest-page-bundle.mjs');
+    const pagePath = resolve(process.cwd(), 'src/routes/digest/+page.svelte');
+    const offlineStorePath = resolve(process.cwd(), 'src/lib/offline/store.ts');
+    const offlineDbPath = resolve(process.cwd(), 'src/lib/offline/db.ts');
+
+    const wrapperSource = `
+      import { mount, unmount, flushSync, tick } from 'svelte';
+      import Page from ${JSON.stringify(pagePath)};
+      import { cacheDigest, getCachedDigests } from ${JSON.stringify(offlineStorePath)};
+      export { mount, unmount, flushSync, tick, Page, cacheDigest, getCachedDigests };
+    `;
+
+    const result = await build({
+      stdin: {
+        contents: wrapperSource,
+        resolveDir: process.cwd(),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'browser',
+      conditions: ['browser', 'svelte'],
+      plugins: [
+        {
+          name: 'digest-page-stubs',
+          setup(builder) {
+            builder.onResolve({ filter: /^\$app\/state$/ }, () => ({
+              path: '$app/state',
+              namespace: 'app-stub',
+            }));
+            builder.onLoad(
+              { filter: /^\$app\/state$/, namespace: 'app-stub' },
+              () => ({
+                contents: `
+                  export const page = {
+                    get url() { return globalThis.__digestPageBridge.page.url; },
+                    get data() { return globalThis.__digestPageBridge.page.data; },
+                  };
+                `,
+                loader: 'ts',
+              }),
+            );
+            builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
+              path: '$app/navigation',
+              namespace: 'app-stub',
+            }));
+            builder.onLoad(
+              { filter: /^\$app\/navigation$/, namespace: 'app-stub' },
+              () => ({
+                contents: `
+                  export const goto = async (href, opts) => {
+                    const str = String(href);
+                    globalThis.__digestPageBridge.gotoCalls.push(str);
+                    const nextUrl = new URL(str, 'http://localhost');
+                    if (opts && opts.shallow) {
+                      globalThis.__digestPageBridge.page.shallow = { url: nextUrl };
+                    } else {
+                      globalThis.__digestPageBridge.page.shallow = null;
+                      globalThis.__digestPageBridge.page.url = nextUrl;
+                    }
+                  };
+                  export const invalidate = async () => {};
+                  export const refreshAll = async () => {};
+                  export const beforeNavigate = () => {};
+                `,
+                loader: 'ts',
+              }),
+            );
+            builder.onResolve({ filter: /^#lib\/feeds\.ts$/ }, () => ({
+              path: '#lib/feeds.ts',
+              namespace: 'app-stub',
+            }));
+            builder.onLoad(
+              { filter: /^#lib\/feeds\.ts$/, namespace: 'app-stub' },
+              () => ({
+                contents: `
+                  export const syncFeeds = (...args) =>
+                    globalThis.__digestPageBridge.syncFeeds(...args);
+                `,
+                loader: 'ts',
+              }),
+            );
+            builder.onLoad(
+              {
+                filter: new RegExp(
+                  `^${offlineDbPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+                ),
+              },
+              () => ({
+                contents: `
+                  const getBridge = () => globalThis.__digestOfflineMemory;
+                  const keyFor = (record) => record?.key ?? record?.id ?? '';
+                  export const OFFLINE_STORE_NAMES = ['meta', 'articles', 'digests', 'outbox'];
+                  export const openOfflineDatabase = async () => null;
+                  export const normalizeOfflineScope = (scope) => String(scope || '').trim();
+                  export const scopedKey = (scope, id) => \`\${scope}\\u0000\${id}\`;
+                  export async function getAllRecords(name) {
+                    return [...(getBridge().stores.get(name)?.values() ?? [])];
+                  }
+                  export async function getMetaValue(key) {
+                    return getBridge().meta.get(key);
+                  }
+                  export async function putMetaValue(key, value) {
+                    getBridge().meta.set(key, value);
+                  }
+                  export async function clearOfflineStores() {
+                    getBridge().reset();
+                  }
+                  export async function putRecords(name, records) {
+                    const map = getBridge().stores.get(name);
+                    for (const record of records) map.set(keyFor(record), record);
+                  }
+                  export async function replaceRecords(name, records, removed) {
+                    const map = getBridge().stores.get(name);
+                    for (const key of removed) map.delete(key);
+                    for (const record of records) map.set(keyFor(record), record);
+                  }
+                  export async function settleOutboxReplay(updated, removedIds) {
+                    const map = getBridge().stores.get('outbox');
+                    for (const id of removedIds) map.delete(id);
+                    for (const mutation of updated) {
+                      if (map.has(mutation.id)) map.set(mutation.id, mutation);
+                    }
+                  }
+                `,
+                loader: 'js',
+              }),
+            );
+            builder.onLoad({ filter: /\.svelte\.(js|ts)$/ }, (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const stripped = args.path.endsWith('.ts')
+                ? transformSync(source, { loader: 'ts', format: 'esm' }).code
+                : source;
+              const compiled = compileModule(stripped, {
+                filename: args.path,
+                generate: 'client',
+              });
+              return {
+                contents: compiled.js.code,
+                loader: 'js',
+              };
+            });
+            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const compiled = compile(source, {
+                filename: args.path,
+                generate: 'client',
+                css: 'injected',
+              });
+              return {
+                contents: compiled.js.code,
+                loader: 'js',
+              };
+            });
+          },
+        },
+      ],
+    });
+
+    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
+  });
+
+  beforeEach(() => {
+    memoryOfflineDb.reset();
+    globalThis.__digestOfflineMemory = memoryOfflineDb;
+  });
+
+  afterEach(async () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    globalThis.__digestOfflineMemory = undefined;
+    globalThis.__digestPageBridge = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  async function mountDigestPage(
+    fetchHandler: (url: URL, init?: RequestInit) => Promise<Response>,
+    options: {
+      initialUrl?: string;
+      pageData?: Record<string, unknown>;
+      ssrData?: Record<string, unknown>;
+    } = {},
+  ) {
+    const dom = installLinkedomDom();
+    cleanupFns.push(() => dom.restore());
+
+    const bridge: DigestPageBridge = {
+      page: {
+        url: new URL(options.initialUrl ?? 'http://localhost/digest'),
+        shallow: null,
+        data: {
+          userId: 'reader',
+          feedCategories: ['Work', 'News'],
+          feeds: [
+            { id: 'feed-alpha', title: 'Alpha Systems', category: 'Work' },
+            { id: 'feed-beta', title: 'Beta Policy', category: 'News' },
+          ],
+          ...options.pageData,
+        },
+      },
+      syncFeeds: vi.fn().mockResolvedValue(undefined),
+      gotoCalls: [],
+    };
+    globalThis.__digestPageBridge = bridge;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = new URL(String(input), 'http://localhost');
+      return fetchHandler(parsed, init);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mod = (await import(
+      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
+    )) as ClientBundleModule;
+
+    const instance = mod.mount(mod.Page, {
+      target: dom.target,
+      props: options.ssrData ? { data: options.ssrData } : {},
+    });
+    let unmounted = false;
+    const unmountPage = async () => {
+      if (unmounted) return;
+      unmounted = true;
+      await mod.unmount(instance);
+    };
+    cleanupFns.push(unmountPage);
+    mod.flushSync();
+
+    async function flushUi() {
+      mod.flushSync();
+      for (let i = 0; i < 6; i += 1) {
+        await mod.tick();
+        await Promise.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      mod.flushSync();
+    }
+
+    function activateButton(button: HTMLButtonElement) {
+      button.focus();
+      button.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    }
+
+    function findButtonByText(label: string): HTMLButtonElement {
+      const match = Array.from(dom.target.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === label,
+      );
+      if (!match) throw new Error(`Button "${label}" not found`);
+      return match as HTMLButtonElement;
+    }
+
+    function findButtonByAriaLabel(ariaLabel: string): HTMLButtonElement {
+      const match = Array.from(dom.target.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === ariaLabel,
+      );
+      if (!match) {
+        throw new Error(`Button with aria-label="${ariaLabel}" not found`);
+      }
+      return match as HTMLButtonElement;
+    }
+
+    return {
+      ...dom,
+      mod,
+      bridge,
+      fetchMock,
+      unmountPage,
+      flushUi,
+      activateButton,
+      findButtonByText,
+      findButtonByAriaLabel,
+    };
+  }
+
+  it('displays "Past 7 days" immediately on mount, opens historical snapshots, prunes zero-story history, and renders explicit Snapshot unavailable without live fallback', async () => {
+    let resolveInitial!: (res: Response) => void;
+    const requestedUrls: string[] = [];
+
+    const { target, mod, Event, flushUi, activateButton, findButtonByText } =
+      await mountDigestPage((url) => {
+        requestedUrls.push(url.search);
+        const sig = url.searchParams.get('signature');
+        if (sig === 'sig-expired') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: 'SNAPSHOT_UNAVAILABLE',
+                error: 'This saved briefing snapshot is no longer available.',
+              }),
+              {
+                status: 404,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            ),
+          );
+        }
+        const days = Number(url.searchParams.get('days') || '7');
+        if (requestedUrls.length === 1) {
+          return new Promise<Response>((res) => {
+            resolveInitial = res;
+          });
+        }
+        return Promise.resolve(
+          Response.json(
+            makeBriefingFixture({
+              windowDays: days,
+              signature: sig || `sig-${days}`,
+              isHistorical: Boolean(sig),
+              headline: sig
+                ? `Saved ${days}-day snapshot`
+                : `Live ${days}-day briefing`,
+            }),
+          ),
+        );
+      });
+
+    const select = target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe('7');
+    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
+      'Past 7 days',
+    );
+
+    resolveInitial(
+      Response.json(
+        makeBriefingFixture({
+          windowDays: 7,
+          history: [
+            {
+              generatedAt: 1_700_000_000_000,
+              windowDays: 7,
+              headline: 'Briefing for 7d',
+              totalArticles: 3,
+              deduplicatedArticles: 2,
+              signature: 'sig-7',
+            },
+            {
+              generatedAt: 1_699_990_000_000,
+              windowDays: 1,
+              headline: 'Empty 1d run',
+              totalArticles: 0,
+              deduplicatedArticles: 0,
+              signature: 'sig-0',
+            },
+            {
+              generatedAt: 1_699_980_000_000,
+              windowDays: 5,
+              headline: 'Custom five-day digest',
+              totalArticles: 9,
+              deduplicatedArticles: 7,
+              signature: 'sig-5',
+            },
+            {
+              generatedAt: 1_699_970_000_000,
+              windowDays: 14,
+              headline: 'Evicted older snapshot',
+              totalArticles: 4,
+              deduplicatedArticles: 4,
+              signature: 'sig-expired',
+            },
+          ],
+        }),
+      ),
+    );
+    await flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+    const historyButtons = [
+      ...target.querySelectorAll('button[data-history-window]'),
+    ];
+    expect(
+      historyButtons.map((btn) => btn.getAttribute('data-history-window')),
+    ).toEqual(['7', '5', '14']);
+    expect(target.textContent).not.toContain('Empty 1d run');
+
+    // Clicking the custom 5-day history entry opens the saved snapshot (?days=5&signature=sig-5)
+    const fiveDayHistoryBtn = target.querySelector(
+      'button[data-history-window="5"]',
+    ) as HTMLButtonElement;
+    fiveDayHistoryBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+
+    expect(requestedUrls).toEqual(['?days=7', '?days=5&signature=sig-5']);
+    expect(select.value).toBe('5');
+    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
+      'Past 5 days',
+    );
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Saved 5-day snapshot',
+    );
+
+    // Clicking an evicted snapshot (404 SNAPSHOT_UNAVAILABLE) renders Snapshot unavailable and does NOT fall through to live generation
+    const expiredHistoryBtn = target.querySelector(
+      'button[data-history-window="14"]',
+    ) as HTMLButtonElement;
+    if (expiredHistoryBtn) {
+      expiredHistoryBtn.dispatchEvent(new Event('click', { bubbles: true }));
+      await flushUi();
+      expect(target.textContent).toContain('Snapshot unavailable');
+      const returnBtn = findButtonByText('Return to live briefing');
+      activateButton(returnBtn);
+      await flushUi();
+      expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live 14-day briefing',
+      );
+    }
+
+    // Also verify SSR snapshotUnavailable initial state renders zero /api/digest fetches until user clicks Return to live briefing
+    const ssrFetches: string[] = [];
+    const ssrCtx = await mountDigestPage(
+      async (url) => {
+        ssrFetches.push(url.search);
+        return Response.json(
+          makeBriefingFixture({
+            windowDays: 7,
+            category: 'Work',
+            headline: 'Live Work Briefing',
+          }),
+        );
+      },
+      {
+        initialUrl:
+          'http://localhost/digest?category=Work&signature=gone-sig-42',
+        ssrData: {
+          snapshotUnavailable: true,
+          requestedSignature: 'gone-sig-42',
+          windowDays: 7,
+          category: 'Work',
+          feedId: null,
+        },
+      },
+    );
+    await ssrCtx.flushUi();
+    expect(ssrFetches).toEqual([]);
+    expect(
+      ssrCtx.target.querySelector('[data-snapshot-unavailable]'),
+    ).not.toBeNull();
+    expect(ssrCtx.target.textContent).toContain(
+      'Saved briefing snapshot unavailable',
+    );
+    ssrCtx.activateButton(ssrCtx.findButtonByText('Return to live briefing'));
+    await ssrCtx.flushUi();
+    expect(ssrFetches).toEqual(['?days=7&category=Work']);
+    expect(ssrCtx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live Work Briefing',
+    );
+    expect(ssrCtx.document.activeElement).toBe(
+      ssrCtx.findButtonByAriaLabel('Refresh briefing'),
+    );
+    await mod.tick();
+  });
+
+  it('syncs #briefing-window, renders cross-window offline banner, retains tail cluster siblings, reconciles offline counts, and selects newer heuristic caches', async () => {
+    const now = 1_700_000_000_000;
+    const manyArticles: DigestArticle[] = Array.from({ length: 75 }, (_, i) => {
+      const idx = i + 1;
+      const feedId =
+        idx === 70 ? 'feed-beta' : idx > 60 ? 'feed-tail-empty' : 'feed-alpha';
+      const feedTitle =
+        feedId === 'feed-alpha'
+          ? 'Alpha Systems'
+          : feedId === 'feed-beta'
+            ? 'Beta Policy'
+            : 'Tail Only Weekly';
+      return makeDigestArticle(
+        `art-${idx}`,
+        feedId,
+        feedTitle,
+        `Story ${idx} headline`,
+        100 - idx,
+        now,
+      );
+    });
+
+    const onlineSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now,
+      totalArticles: 75,
+      totalFeeds: 3,
+      allArticles: manyArticles,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 60 },
+        { feedId: 'feed-tail-empty', title: 'Tail Only Weekly', count: 14 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      topStories: [
+        {
+          article: manyArticles[0],
+          reason: 'Clustered across Alpha and Beta.',
+          status: 'ongoing',
+          sourceCount: 2,
+          relatedArticleIds: ['art-1', 'art-70'],
+        },
+      ],
+      briefing: {
+        headline: 'AI Seven Day Briefing',
+        summary: 'Online AI synthesis.',
+        topSignal: [
+          {
+            article: manyArticles[0],
+            reason: 'Clustered across Alpha and Beta.',
+            status: 'ongoing',
+            sourceCount: 2,
+            relatedArticleIds: ['art-1', 'art-70'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    let isOffline = false;
+    let currentSevenDayPayload = onlineSevenDay;
+
+    const { target, Event, flushUi } = await mountDigestPage(async (url) => {
+      if (isOffline) {
+        throw new TypeError('Failed to fetch');
+      }
+      const days = Number(url.searchParams.get('days') || '7');
+      if (days === 7) {
+        return Response.json(currentSevenDayPayload);
+      }
+      return Response.json(makeBriefingFixture({ windowDays: days }));
+    });
+    await flushUi();
+
+    expect(onlineSevenDay.allArticles).toHaveLength(75);
+    expect(onlineSevenDay.activeFeeds).toHaveLength(3);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+
+    // Go offline and request uncached 30-day window -> falls back to cached 7-day window in same scope
+    isOffline = true;
+    const select = target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    select.value = '30';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(select.value).toBe('7');
+    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
+      'Past 7 days',
+    );
+    const offlineBanner = target.querySelector('[data-offline-banner]');
+    expect(offlineBanner).not.toBeNull();
+    expect(offlineBanner?.textContent).toContain('Past 30 days');
+    expect(offlineBanner?.textContent).toContain('Past 7 days');
+
+    const browseBtn = [
+      ...target.querySelectorAll(
+        'section[aria-labelledby="all-included"] button',
+      ),
+    ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
+    expect(browseBtn?.textContent?.trim()).toBe('Browse 61');
+    expect(target.textContent).not.toContain('Tail Only Weekly');
+
+    const clusterButtons = target.querySelectorAll(
+      'article button[data-cluster-filter]',
+    );
+    expect(clusterButtons).toHaveLength(1);
+    (clusterButtons[0] as HTMLButtonElement).dispatchEvent(
+      new Event('click', { bubbles: true }),
+    );
+    await flushUi();
+
+    const includedSection = target.querySelector(
+      'section[aria-labelledby="all-included"]',
+    )!;
+    expect(includedSection.textContent).toContain('Story 1 headline');
+    expect(includedSection.textContent).toContain('Story 70 headline');
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    // Reconnect, disable AI, load fresh deterministic 7d briefing, then go offline again
+    isOffline = false;
+    currentSevenDayPayload = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now + 50_000,
+      aiEnabled: false,
+      aiGenerated: false,
+      synthesisStatus: 'heuristic',
+      headline: 'Fresh Deterministic 7d',
+      briefing: {
+        headline: 'Fresh Deterministic 7d',
+        summary: 'Deterministic summary after disabling AI.',
+        topSignal: onlineSevenDay.briefing.topSignal,
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const refreshBtn = target.querySelector(
+      'button[aria-label="Refresh briefing"]',
+    ) as HTMLButtonElement;
+    refreshBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Fresh Deterministic 7d',
+    );
+
+    isOffline = true;
+    refreshBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+
+    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Fresh Deterministic 7d',
+    );
+  });
+
+  it('renders one cluster button per card, preserves active filters on Hide list, restores chip dismissal focus, and clears stale filters on window change', async () => {
+    const sevenDay = makeBriefingFixture({ windowDays: 7 });
+    const onlyGamma = makeDigestArticle(
+      'art-gamma-only',
+      'feed-gamma',
+      'Gamma Research',
+      'Fresh day-one compiler note',
+      91,
+    );
+    const oneDay = makeBriefingFixture({
+      windowDays: 1,
+      allArticles: [onlyGamma],
+      activeFeeds: [
+        { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+      ],
+      topStories: [
+        {
+          article: onlyGamma,
+          reason: 'Today only.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-gamma-only'],
+        },
+      ],
+      briefing: {
+        headline: 'One Day Briefing',
+        summary: 'Single feed window.',
+        topSignal: [
+          {
+            article: onlyGamma,
+            reason: 'Today only.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-gamma-only'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const { document, target, Event, flushUi, activateButton } =
+      await mountDigestPage(async (url) => {
+        const days = Number(url.searchParams.get('days') || '7');
+        return Response.json(days === 1 ? oneDay : sevenDay);
+      });
+    await flushUi();
+
+    const firstCard = target.querySelector(
+      'section[aria-labelledby="start-here"] article',
+    )!;
+    expect(firstCard.querySelectorAll('[data-cluster-filter]')).toHaveLength(1);
+    expect(firstCard.textContent).toContain('2 sources');
+    expect(firstCard.textContent).not.toContain('+1 related');
+
+    const clusterBtn = firstCard.querySelector(
+      '[data-cluster-filter]',
+    ) as HTMLButtonElement;
+    activateButton(clusterBtn);
+    await flushUi();
+
+    const heading = document.getElementById('all-included') as HTMLElement;
+    expect(document.activeElement).toBe(heading);
+
+    const searchInput = target.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    searchInput.value = 'Beta';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
+    expect(target.querySelector('[data-filter-chip="query"]')).not.toBeNull();
+
+    const includedSection = target.querySelector(
+      'section[aria-labelledby="all-included"]',
+    )!;
+    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
+
+    // Hide list collapses list while keeping focus on Browse {N} AND preserving active filters
+    const toggleListBtn = [...includedSection.querySelectorAll('button')].find(
+      (btn) => btn.textContent?.trim() === 'Hide list',
+    ) as HTMLButtonElement;
+    activateButton(toggleListBtn);
+    await flushUi();
+
+    expect(includedSection.querySelectorAll('article')).toHaveLength(0);
+    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
+    expect(target.querySelector('[data-filter-chip="query"]')).not.toBeNull();
+    expect(document.activeElement).toBe(toggleListBtn);
+
+    activateButton(toggleListBtn);
+    await flushUi();
+    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
+
+    // Dismiss Filter: chip -> focus moves to Clear all while Cluster: chip remains active
+    const queryChip = target.querySelector(
+      '[data-filter-chip="query"]',
+    ) as HTMLButtonElement;
+    activateButton(queryChip);
+    await flushUi();
+
+    const clearAllBtn = target.querySelector(
+      '[data-clear-all-filters]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(clearAllBtn);
+    expect(target.querySelector('[data-filter-chip="query"]')).toBeNull();
+    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
+
+    // Dismiss remaining Cluster: chip -> chip bar unmounts and focus moves to #all-included-search
+    const clusterChip = target.querySelector(
+      '[data-filter-chip="cluster"]',
+    ) as HTMLButtonElement;
+    activateButton(clusterChip);
+    await flushUi();
+    expect(target.querySelector('[data-filter-chip="cluster"]')).toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+
+    // Activate Alpha Systems source filter, then switch to 1d window where Alpha has 0 stories -> clears stale source filter
+    const alphaSourceBtn = target.querySelector(
+      'button[aria-label^="Alpha Systems, filter included stories"]',
+    ) as HTMLButtonElement;
+    activateButton(alphaSourceBtn);
+    await flushUi();
+    expect(target.querySelector('[data-filter-chip="source"]')).not.toBeNull();
+
+    const select = target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    select.focus();
+    select.value = '1';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(select.value).toBe('1');
+    expect(document.activeElement).toBe(select);
+    expect(target.querySelector('[data-filter-chip="source"]')).toBeNull();
+    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
+  });
+
+  it('moves focus across filter jumps, focuses newly revealed story links on pagination, and preserves Refresh/Retry focus via aria-disabled', async () => {
+    let pendingResolve: ((res: Response) => void) | null = null;
+    let pendingReject: ((err: Error) => void) | null = null;
+    let callCount = 0;
+
+    const {
+      document,
+      target,
+      focusCalls,
+      scrollCalls,
+      fetchMock,
+      unmountPage,
+      flushUi,
+      activateButton,
+      findButtonByText,
+      findButtonByAriaLabel,
+    } = await mountDigestPage(async (_url, _init) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Response.json(makeLargePaginationFixture(130));
+      }
+      return new Promise<Response>((resolvePromise, rejectPromise) => {
+        pendingResolve = resolvePromise;
+        pendingReject = rejectPromise;
+      });
+    });
+    await flushUi();
+
+    const heading = document.getElementById('all-included') as HTMLElement;
+    expect(heading.getAttribute('tabindex')).toBe('-1');
+
+    // 1. Story source button jumps focus to <h2 id="all-included" tabindex="-1"> with preventScroll
+    focusCalls.length = 0;
+    scrollCalls.length = 0;
+    const storySourceBtn = findButtonByAriaLabel(
+      'Systems Journal, filter included stories by source',
+    );
+    activateButton(storySourceBtn);
+    await flushUi();
+    expect(document.activeElement).toBe(heading);
+    expect(scrollCalls).toContainEqual({
+      element: heading,
+      options: { behavior: 'smooth', block: 'start' },
+    });
+    expect(focusCalls.at(-1)).toEqual({
+      element: heading,
+      options: { preventScroll: true },
+    });
+
+    // Clear source filter and test PaginationControl focus restoration across intermediate & final pages
+    activateButton(
+      target.querySelector('[data-clear-all-filters]') as HTMLButtonElement,
+    );
+    await flushUi();
+
+    expect(target.textContent).toContain('Showing 60 of 130 stories');
+    const show60MoreBtn = findButtonByText('Show 60 more');
+    activateButton(show60MoreBtn);
+    await flushUi();
+
+    expect(target.textContent).toContain('Showing 120 of 130 stories');
+    expect(document.activeElement).toBe(
+      document.getElementById('digest-included-title-art-61'),
+    );
+
+    const show10MoreBtn = findButtonByText('Show 10 more');
+    activateButton(show10MoreBtn);
+    await flushUi();
+    expect(document.activeElement).toBe(
+      document.getElementById('digest-included-title-art-121'),
+    );
+
+    // 2. Refresh keeps focus via aria-disabled="true", blocks duplicate clicks, and respects user tab-away
+    const refreshBtn = findButtonByAriaLabel('Refresh briefing');
+    activateButton(refreshBtn);
+    await flushUi();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(refreshBtn.hasAttribute('disabled')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(refreshBtn);
+
+    refreshBtn.dispatchEvent(
+      new target.ownerDocument.defaultView!.Event('click', { bubbles: true }),
+    );
+    await flushUi();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    pendingResolve!(Response.json(makeLargePaginationFixture(20)));
+    await flushUi();
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(document.activeElement).toBe(refreshBtn);
+
+    // Tab away during in-flight refresh -> focus is NOT stolen back
+    activateButton(refreshBtn);
+    await flushUi();
+    const windowSelect = document.getElementById(
+      'briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.focus();
+    pendingResolve!(Response.json(makeLargePaginationFixture(20)));
+    await flushUi();
+    expect(document.activeElement).toBe(windowSelect);
+
+    // 3. Refresh error when no offline cache exists -> swaps to error card and focuses Retry, then recovers to Refresh
+    memoryOfflineDb.reset();
+    activateButton(refreshBtn);
+    await flushUi();
+    pendingReject!(new Error('Upstream briefing timeout'));
+    await flushUi();
+
+    const retryBtn = findButtonByText('Retry');
+    expect(document.activeElement).toBe(retryBtn);
+
+    activateButton(retryBtn);
+    await flushUi();
+    pendingResolve!(Response.json(makeLargePaginationFixture(20)));
+    await flushUi();
+
+    const recoveredRefreshBtn = findButtonByAriaLabel('Refresh briefing');
+    expect(document.activeElement).toBe(recoveredRefreshBtn);
+
+    await unmountPage();
+  });
+
+  it('preserves saved-story membership and order across SSR signature hydration, history switches, and offline restore', async () => {
+    memoryOfflineDb.reset();
+    const now = 1_760_000_000_000;
+    // Build 65 snapshot stories where saved generation order intentionally disagrees with current rank_score:
+    // snap-1 has rank_score 1 (demoted after generation), snap-2 has rank_score 999 (boosted after generation),
+    // and snap-61..snap-65 have higher rank_score (500+) than snap-3..snap-60 so any client score re-sort would corrupt both membership and order!
+    const snapshotArticles: DigestArticle[] = Array.from(
+      { length: 65 },
+      (_, idx) => {
+        const n = idx + 1;
+        const driftedRankScore =
+          n === 1 ? 1 : n === 2 ? 999 : n > 60 ? 500 + n : 200 - n;
+        return makeDigestArticle(
+          `snap-${n}`,
+          'feed-alpha',
+          'Alpha Systems',
+          `Saved Snapshot Story ${n}`,
+          driftedRankScore,
+          now - n * 60_000,
+        );
+      },
+    );
+    const savedSnapshot = makeBriefingFixture({
+      generatedAt: now - 86_400_000,
+      windowDays: 7,
+      signature: 'sig-saved-65',
+      isHistorical: true,
+      headline: 'Saved 65-Story Snapshot',
+      totalArticles: 65,
+      allArticles: snapshotArticles,
+      themes: [
+        {
+          name: 'Alpha Coverage',
+          summary: '2 articles centered on Alpha Coverage.',
+          articles: [snapshotArticles[0], snapshotArticles[1]],
+        },
+      ],
+      topStories: [
+        {
+          article: snapshotArticles[0],
+          reason: 'Original lead story.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['snap-1'],
+        },
+      ],
+      missedStories: [
+        {
+          article: snapshotArticles[2],
+          reason: 'Original third story.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['snap-3'],
+        },
+      ],
+      briefing: {
+        headline: 'Saved 65-Story Snapshot',
+        summary: 'Saved historical summary.',
+        topSignal: [
+          {
+            article: snapshotArticles[0],
+            reason: 'Original lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['snap-1'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: snapshotArticles[2],
+            reason: 'Original third story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['snap-3'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 65 },
+      ],
+      history: [
+        {
+          generatedAt: now,
+          windowDays: 7,
+          headline: 'Live 7-Day Briefing',
+          totalArticles: 3,
+          deduplicatedArticles: 2,
+          signature: 'sig-live-7',
+        },
+        {
+          generatedAt: now - 86_400_000,
+          windowDays: 7,
+          headline: 'Saved 65-Story Snapshot',
+          totalArticles: 65,
+          deduplicatedArticles: 65,
+          signature: 'sig-saved-65',
+        },
+      ],
+    });
+    const liveSevenDay = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      signature: 'sig-live-7',
+      isHistorical: false,
+      headline: 'Live 7-Day Briefing',
+      history: savedSnapshot.history,
+    });
+
+    let isOffline = false;
+    const fetchedSearches: string[] = [];
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        fetchedSearches.push(url.search);
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        const sig = url.searchParams.get('signature');
+        if (sig === 'sig-saved-65') {
+          return Response.json(savedSnapshot);
+        }
+        return Response.json(liveSevenDay);
+      },
+      {
+        initialUrl:
+          'http://localhost/digest?days=7&signature=sig-saved-65&refresh=1',
+        ssrData: savedSnapshot,
+      },
+    );
+    await ctx.flushUi();
+
+    // SSR ?signature= with &refresh=1 must NOT trigger a redundant client fetch on mount
+    expect(fetchedSearches).toEqual([]);
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Saved 65-Story Snapshot',
+    );
+
+    // Return to live briefing while online -> caches live 7d without overwriting sig-saved-65
+    ctx.activateButton(ctx.findButtonByText('Return to live briefing'));
+    await ctx.flushUi();
+    expect(fetchedSearches).toEqual(['?days=7']);
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live 7-Day Briefing',
+    );
+
+    // Go offline and click Saved 65-Story Snapshot in Briefing history -> restores exact 1..60 order and membership!
+    isOffline = true;
+    const savedHistoryBtn = ctx.target.querySelector(
+      'button[data-history-signature="sig-saved-65"]',
+    ) as HTMLButtonElement;
+    expect(savedHistoryBtn).not.toBeNull();
+    ctx.activateButton(savedHistoryBtn);
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Saved 65-Story Snapshot',
+    );
+
+    const browseBtn = [
+      ...ctx.target.querySelectorAll(
+        'section[aria-labelledby="all-included"] button',
+      ),
+    ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
+    expect(browseBtn?.textContent?.trim()).toBe('Browse 60');
+    ctx.activateButton(browseBtn);
+    await ctx.flushUi();
+
+    const renderedIncludedIds = [
+      ...ctx.target.querySelectorAll(
+        'section[aria-labelledby="all-included"] article[data-article-id]',
+      ),
+    ].map((el) => el.getAttribute('data-article-id'));
+    expect(renderedIncludedIds).toEqual(
+      Array.from({ length: 60 }, (_, idx) => `snap-${idx + 1}`),
+    );
+
+    // Clicking the latest history item (sig-live-7, cached with isHistorical: false) while offline still renders [data-snapshot-banner],
+    // and Return to live briefing restores the live cached 7d briefing without [data-snapshot-banner]!
+    const latestHistoryBtn = ctx.target.querySelector(
+      'button[data-history-signature="sig-live-7"]',
+    ) as HTMLButtonElement;
+    ctx.activateButton(latestHistoryBtn);
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+    ctx.activateButton(ctx.findButtonByText('Return to live briefing'));
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live 7-Day Briefing',
+    );
+
+    await ctx.unmountPage();
+  });
+});

@@ -114,4 +114,32 @@ describe('fetchWithCsrf', () => {
       'mutation-token',
     );
   });
+
+  it('retries once on HTTP 403 when the CSRF cookie rotated and stops if token did not change', async () => {
+    const cookieDoc = { cookie: 'feed-me-maybe-csrf=stale-token' };
+    vi.stubGlobal('document', cookieDoc);
+
+    fetchMock
+      .mockImplementationOnce(async () => {
+        cookieDoc.cookie = 'feed-me-maybe-csrf=rotated-token';
+        return new Response('Forbidden', { status: 403 });
+      })
+      .mockResolvedValueOnce(new Response('OK', { status: 200 }));
+
+    const retried = await fetchWithCsrf('/api/logout', { method: 'POST' });
+    expect(retried.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('stale-token');
+    expect(
+      new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('rotated-token');
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response('Forbidden', { status: 403 }));
+    const unretried = await fetchWithCsrf('/api/logout', { method: 'POST' });
+    expect(unretried.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
