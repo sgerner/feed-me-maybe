@@ -19,6 +19,20 @@ import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
+import {
+  buildFeedAuthCacheFingerprint,
+  extractFeedUrlCredentials,
+  protectFeedSecret,
+  redactFeedSecrets,
+  redactUrlCredentials,
+  resolvePlainFeedOutboundHeaders,
+  revealFeedSecret,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  validateFeedCookieHeader,
+  validateFeedUserAgent,
+} from '#lib/server/feed-auth.ts';
+import { isSameFeedAuthScope } from '#lib/server/feed-preview.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
@@ -26,6 +40,7 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
   enqueueArticleCrawlBackfill,
+  enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
@@ -38,13 +53,14 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 function readFeedWithCounts(feedId: string) {
   const db = getDb();
-  return db
+  const row = db
     .prepare(
       `SELECT f.*,
               (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
        FROM feeds f WHERE f.id = ?`,
     )
-    .get(feedId);
+    .get(feedId) as Record<string, unknown> | undefined;
+  return row ? redactFeedSecrets(row) : undefined;
 }
 
 export const GET: RequestHandler = async ({ params, locals }) => {
@@ -67,9 +83,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
+  const feedCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, poll_suspended_reason, redirected_from_url, error_count FROM feeds WHERE id = ?',
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -81,6 +102,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         use_proxy: number;
         fetch_full_text: number;
         css_selector: string | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        user_agent: string | null;
+        remove_selector: string | null;
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
@@ -103,10 +129,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
+  const existingCssSelector = (existing.css_selector ?? '').trim();
+  const existingRemoveSelector = (existing.remove_selector ?? '').trim();
+  let nextCssSelector = existingCssSelector;
+  let nextRemoveSelector = existingRemoveSelector;
   let useProxyChanged = false;
+  let authOrHeadersChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
+  let removeSelectorChanged = false;
+  let reloadArticles = false;
   let reEnabled = false;
   let resumedSuspended = false;
   let pollIntervalChanged = false;
@@ -194,11 +227,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
-  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
-        { error: 'css_selector must be a string or null' },
+        {
+          error: 'css_selector must be a string or null',
+          field: 'css_selector',
+        },
         { status: 400 },
       );
     }
@@ -210,10 +245,249 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextCssSelector = validation.normalized;
-    cssSelectorChanged =
-      validation.normalized !== (existing.css_selector ?? '').trim();
+    cssSelectorChanged = nextCssSelector !== existingCssSelector;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
+  }
+
+  if (body.remove_selector !== undefined) {
+    if (
+      body.remove_selector !== null &&
+      typeof body.remove_selector !== 'string'
+    ) {
+      return Response.json(
+        {
+          error: 'remove_selector must be a string or null',
+          field: 'remove_selector',
+        },
+        { status: 400 },
+      );
+    }
+    const validation = validateCssSelector(body.remove_selector ?? '');
+    if (!validation.valid) {
+      return Response.json(
+        { error: validation.error, field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    nextRemoveSelector = validation.normalized;
+    removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
+    updates.push('remove_selector = ?');
+    values.push(validation.normalized);
+  }
+
+  if (body.reload_articles !== undefined) {
+    if (typeof body.reload_articles !== 'boolean') {
+      return Response.json(
+        { error: 'reload_articles must be a boolean' },
+        { status: 400 },
+      );
+    }
+    reloadArticles = body.reload_articles;
+  }
+
+  if (
+    body.clear_auth_password !== undefined &&
+    typeof body.clear_auth_password !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_auth_password must be a boolean',
+        field: 'auth_password',
+      },
+      { status: 400 },
+    );
+  }
+
+  if (
+    body.clear_cookie_header !== undefined &&
+    typeof body.clear_cookie_header !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_cookie_header must be a boolean',
+        field: 'cookie_header',
+      },
+      { status: 400 },
+    );
+  }
+
+  const explicitUsernameValidation = validateFeedAuthUsername(
+    body.auth_username,
+  );
+  if (!explicitUsernameValidation.valid) {
+    return Response.json(
+      {
+        error: explicitUsernameValidation.error,
+        field: explicitUsernameValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const explicitPasswordValidation = validateFeedAuthPassword(
+    body.auth_password,
+  );
+  if (!explicitPasswordValidation.valid) {
+    return Response.json(
+      {
+        error: explicitPasswordValidation.error,
+        field: explicitPasswordValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
+  if (!cookieValidation.valid) {
+    return Response.json(
+      { error: cookieValidation.error, field: cookieValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const userAgentValidation = validateFeedUserAgent(body.user_agent);
+  if (!userAgentValidation.valid) {
+    return Response.json(
+      { error: userAgentValidation.error, field: userAgentValidation.field },
+      { status: 400 },
+    );
+  }
+
+  let parsedBodyUrl: string | undefined;
+  let embeddedUsername = '';
+  let embeddedPassword = '';
+  let hadEmbeddedUrlCredentials = false;
+  if (body.url !== undefined) {
+    if (typeof body.url !== 'string') {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+    const extracted = extractFeedUrlCredentials(
+      normalizeFeedInputUrl(body.url),
+    );
+    hadEmbeddedUrlCredentials = extracted.hadEmbeddedCredentials;
+    const urlUserValidation = validateFeedAuthUsername(extracted.username);
+    if (!urlUserValidation.valid) {
+      return Response.json(
+        { error: urlUserValidation.error, field: 'auth_username' },
+        { status: 400 },
+      );
+    }
+    const urlPassValidation = validateFeedAuthPassword(extracted.password);
+    if (!urlPassValidation.valid) {
+      return Response.json(
+        { error: urlPassValidation.error, field: 'auth_password' },
+        { status: 400 },
+      );
+    }
+    embeddedUsername = urlUserValidation.value;
+    embeddedPassword = urlPassValidation.value;
+    try {
+      parsedBodyUrl = normalizeFeedUrl(
+        validatePublicUrl(extracted.cleanUrl).href,
+      );
+    } catch {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+  }
+
+  const crossOriginUrlChange =
+    parsedBodyUrl !== undefined &&
+    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
+  const newPasswordExplicitlyProvided =
+    (typeof body.auth_password === 'string' &&
+      explicitPasswordValidation.value.length > 0) ||
+    embeddedPassword.length > 0;
+  const newCookieExplicitlyProvided =
+    typeof body.cookie_header === 'string' && cookieValidation.value.length > 0;
+  const clearPasswordRequested =
+    body.auth_password === null || body.clear_auth_password === true;
+  const clearCookieRequested =
+    body.cookie_header === null || body.clear_cookie_header === true;
+
+  let nextAuthUsername = existing.auth_username ?? '';
+  let shouldWriteAuthUsername = false;
+  if (body.auth_username === null) {
+    nextAuthUsername = '';
+    shouldWriteAuthUsername = true;
+  } else if (
+    crossOriginUrlChange &&
+    !newPasswordExplicitlyProvided &&
+    !hadEmbeddedUrlCredentials &&
+    (body.auth_username === undefined ||
+      explicitUsernameValidation.value === (existing.auth_username ?? ''))
+  ) {
+    nextAuthUsername = '';
+    shouldWriteAuthUsername = Boolean(existing.auth_username);
+  } else if (body.auth_username !== undefined) {
+    nextAuthUsername =
+      explicitUsernameValidation.value.length > 0
+        ? explicitUsernameValidation.value
+        : embeddedUsername;
+    shouldWriteAuthUsername = true;
+  } else if (embeddedUsername.length > 0 || hadEmbeddedUrlCredentials) {
+    nextAuthUsername = embeddedUsername;
+    shouldWriteAuthUsername = true;
+  }
+
+  let effectivePlainPassword = crossOriginUrlChange
+    ? ''
+    : revealFeedSecret(existing.auth_password);
+  let passwordUpdateMode: 'set' | 'clear' | 'noop' | 'none' = 'none';
+  if (
+    typeof body.auth_password === 'string' &&
+    explicitPasswordValidation.value.length > 0
+  ) {
+    effectivePlainPassword = explicitPasswordValidation.value;
+    passwordUpdateMode = 'set';
+  } else if (clearPasswordRequested) {
+    effectivePlainPassword = '';
+    passwordUpdateMode = 'clear';
+  } else if (embeddedPassword.length > 0) {
+    effectivePlainPassword = embeddedPassword;
+    passwordUpdateMode = 'set';
+  } else if (crossOriginUrlChange && existing.auth_password) {
+    effectivePlainPassword = '';
+    passwordUpdateMode = 'clear';
+  } else if (
+    body.auth_password !== undefined ||
+    body.clear_auth_password !== undefined
+  ) {
+    passwordUpdateMode = 'noop';
+  }
+
+  let effectivePlainCookie = crossOriginUrlChange
+    ? ''
+    : revealFeedSecret(existing.cookie_header);
+  let cookieUpdateMode: 'set' | 'clear' | 'noop' | 'none' = 'none';
+  if (newCookieExplicitlyProvided) {
+    effectivePlainCookie = cookieValidation.value;
+    cookieUpdateMode = 'set';
+  } else if (clearCookieRequested) {
+    effectivePlainCookie = '';
+    cookieUpdateMode = 'clear';
+  } else if (crossOriginUrlChange && existing.cookie_header) {
+    effectivePlainCookie = '';
+    cookieUpdateMode = 'clear';
+  } else if (
+    body.cookie_header !== undefined ||
+    body.clear_cookie_header !== undefined
+  ) {
+    cookieUpdateMode = 'noop';
+  }
+
+  let nextUserAgent = existing.user_agent ?? '';
+  if (body.user_agent !== undefined) {
+    nextUserAgent = userAgentValidation.value;
+    authOrHeadersChanged ||= nextUserAgent !== (existing.user_agent ?? '');
+    updates.push('user_agent = ?');
+    values.push(nextUserAgent);
   }
 
   if (body.open_mode !== undefined) {
@@ -249,21 +523,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   let urlChanged = false;
   let validatedUrlResult: FetchResult | null = null;
+  let resolvedUrlCrossedOrigin = false;
   let consumedPreviewUrls: string[] = [];
   let resolvedProxyBaseUrl: string | undefined;
-  if (body.url !== undefined) {
-    let url: string;
-    try {
-      if (typeof body.url !== 'string') throw new Error('Invalid URL');
-      url = normalizeFeedUrl(
-        validatePublicUrl(normalizeFeedInputUrl(body.url)).href,
-      );
-    } catch {
-      return Response.json(
-        { error: 'Enter a public HTTP or HTTPS feed URL' },
-        { status: 400 },
-      );
-    }
+  let consumedAuthFingerprint = '';
+  if (parsedBodyUrl !== undefined) {
+    let url = parsedBodyUrl;
     const requestedNormalizedUrl = url;
     const shouldResolveInterruptedRedirect =
       nextEnabled &&
@@ -271,6 +536,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         existing.poll_suspended_reason === 'duplicate_redirect');
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
       let resolvedRedirectedFromUrl: string | null;
+
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
       resolvedProxyBaseUrl = proxyBaseUrl;
       const requestedUseProxy =
@@ -291,13 +557,29 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
 
-      const cached = getCachedFeedPreview(url, proxyBaseUrl);
+      const outboundHeaders = resolvePlainFeedOutboundHeaders({
+        authUsername: nextAuthUsername,
+        authPassword: effectivePlainPassword,
+        cookieHeader: effectivePlainCookie,
+        userAgent: nextUserAgent,
+      });
+      const authFingerprint = buildFeedAuthCacheFingerprint(outboundHeaders);
+      consumedAuthFingerprint = authFingerprint;
+
+      const cached = getCachedFeedPreview(
+        url,
+        proxyBaseUrl,
+        Date.now(),
+        authFingerprint,
+      );
       const canReuseCachedPreview =
         cached !== null &&
-        (requestedUseProxy
-          ? cached.useProxy
-          : !cached.useProxy ||
-            (allowProxyFallback && cached.autoEnabledProxy));
+        (outboundHeaders.hasSensitiveAuthHeaders
+          ? !cached.useProxy
+          : requestedUseProxy
+            ? cached.useProxy
+            : !cached.useProxy ||
+              (allowProxyFallback && cached.autoEnabledProxy));
 
       let resolvedSourceType: 'reddit' | 'rss';
       let resolvedSourceMetadata: string;
@@ -306,8 +588,21 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       let protectStreamTitle: boolean;
 
       if (canReuseCachedPreview && cached) {
+        if (cached.normalizedUrl !== existing.url) {
+          const duplicate = db
+            .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
+            .get(cached.normalizedUrl, params.id) as { id: string } | undefined;
+          if (duplicate) {
+            return Response.json(
+              { error: 'Feed URL already exists', field: 'url' },
+              { status: 409 },
+            );
+          }
+        }
         consumedPreviewUrls = [url, cached.normalizedUrl];
         url = cached.normalizedUrl;
+        resolvedUrlCrossedOrigin =
+          url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
         validatedUrlResult = cached.fetchResult;
         resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
@@ -328,9 +623,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           requestedUseProxy,
           allowProxyFallback,
           discover,
+          ...(outboundHeaders.authorization
+            ? { authorization: outboundHeaders.authorization }
+            : {}),
+          ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+          ...(outboundHeaders.userAgent
+            ? { userAgent: outboundHeaders.userAgent }
+            : {}),
         });
         if (!discovered.ok) {
-          return Response.json({ error: discovered.error }, { status: 422 });
+          return Response.json(
+            { error: redactUrlCredentials(discovered.error) },
+            { status: 422 },
+          );
         }
 
         if (
@@ -338,46 +643,76 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           discovered.sourceType === 'rss' &&
           discovered.candidates.length > 1
         ) {
-          const placeholders = discovered.candidates.map(() => '?').join(', ');
+          const cleanCandidateUrls = discovered.candidates.map((candidate) =>
+            redactUrlCredentials(candidate.url),
+          );
+          const placeholders = cleanCandidateUrls.map(() => '?').join(', ');
           const existingRows = db
             .prepare(
               `SELECT url FROM feeds WHERE id != ? AND url IN (${placeholders})`,
             )
-            .all(
-              params.id,
-              ...discovered.candidates.map((candidate) => candidate.url),
-            ) as Array<{ url: string }>;
+            .all(params.id, ...cleanCandidateUrls) as Array<{ url: string }>;
           const existingUrls = new Set(existingRows.map((row) => row.url));
           cacheDiscoveredFeedPreview({
             requestedUrl: url,
             discovered,
             proxyBaseUrl,
+            outboundHeaders,
           });
 
           return Response.json(
             {
-              candidates: discovered.candidates.map((candidate) => ({
-                url: candidate.url,
-                ...(candidate.redirectedFromUrl
-                  ? { redirectedFromUrl: candidate.redirectedFromUrl }
-                  : {}),
-                title: candidate.title,
-                type: candidate.type,
-                format: candidate.format,
-                ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-                ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
-                ...(candidate.description
-                  ? { description: candidate.description }
-                  : {}),
-                alreadySubscribed: existingUrls.has(candidate.url),
-              })),
+              candidates: discovered.candidates.map((candidate) => {
+                const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+                return {
+                  url: cleanCandidateUrl,
+                  ...(candidate.redirectedFromUrl
+                    ? {
+                        redirectedFromUrl: redactUrlCredentials(
+                          candidate.redirectedFromUrl,
+                        ),
+                      }
+                    : {}),
+                  title:
+                    candidate.title === candidate.url
+                      ? cleanCandidateUrl
+                      : candidate.title,
+                  type: candidate.type,
+                  format: candidate.format,
+                  ...(candidate.mimeType
+                    ? { mimeType: candidate.mimeType }
+                    : {}),
+                  ...(candidate.siteUrl
+                    ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
+                    : {}),
+                  ...(candidate.description
+                    ? { description: candidate.description }
+                    : {}),
+                  alreadySubscribed: existingUrls.has(cleanCandidateUrl),
+                };
+              }),
             },
             { status: 200 },
           );
         }
 
+        if (discovered.normalizedUrl !== existing.url) {
+          const duplicate = db
+            .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
+            .get(discovered.normalizedUrl, params.id) as
+            { id: string } | undefined;
+          if (duplicate) {
+            return Response.json(
+              { error: 'Feed URL already exists', field: 'url' },
+              { status: 409 },
+            );
+          }
+        }
+
         consumedPreviewUrls = [url, discovered.normalizedUrl];
         url = discovered.normalizedUrl;
+        resolvedUrlCrossedOrigin =
+          url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
         validatedUrlResult = discovered.fetchResult;
         resolvedRedirectedFromUrl =
           discovered.candidates[0]?.redirectedFromUrl ?? null;
@@ -444,19 +779,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           crossesOrigin = true;
         }
         if (crossesOrigin) {
-          const existingCols = new Set(
-            (
-              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
-                name: string;
-              }>
-            ).map((col) => col.name),
-          );
           for (const credCol of [
             'auth_username',
             'auth_password',
             'cookie_header',
           ] as const) {
-            if (existingCols.has(credCol) && body[credCol] === undefined) {
+            if (feedCols.has(credCol) && body[credCol] === undefined) {
               updates.push(`${credCol} = ''`);
             }
           }
@@ -499,13 +827,83 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
+  if (resolvedUrlCrossedOrigin) {
+    nextAuthUsername = '';
+    shouldWriteAuthUsername = Boolean(
+      existing.auth_username ||
+      body.auth_username !== undefined ||
+      hadEmbeddedUrlCredentials,
+    );
+    effectivePlainPassword = '';
+    passwordUpdateMode =
+      existing.auth_password ||
+      body.auth_password !== undefined ||
+      body.clear_auth_password !== undefined ||
+      embeddedPassword.length > 0
+        ? 'clear'
+        : 'none';
+    effectivePlainCookie = '';
+    cookieUpdateMode =
+      existing.cookie_header ||
+      body.cookie_header !== undefined ||
+      body.clear_cookie_header !== undefined
+        ? 'clear'
+        : 'none';
+  }
+
+  if (shouldWriteAuthUsername) {
+    authOrHeadersChanged ||=
+      nextAuthUsername !== (existing.auth_username ?? '');
+    updates.push('auth_username = ?');
+    values.push(nextAuthUsername);
+  }
+
+  if (passwordUpdateMode === 'set') {
+    authOrHeadersChanged = true;
+    updates.push('auth_password = ?');
+    values.push(protectFeedSecret(effectivePlainPassword));
+  } else if (passwordUpdateMode === 'clear') {
+    authOrHeadersChanged ||= Boolean(existing.auth_password);
+    updates.push('auth_password = ?');
+    values.push('');
+  } else if (passwordUpdateMode === 'noop') {
+    updates.push('auth_password = auth_password');
+  }
+
+  if (cookieUpdateMode === 'set') {
+    authOrHeadersChanged = true;
+    updates.push('cookie_header = ?');
+    values.push(protectFeedSecret(effectivePlainCookie));
+  } else if (cookieUpdateMode === 'clear') {
+    authOrHeadersChanged ||= Boolean(existing.cookie_header);
+    updates.push('cookie_header = ?');
+    values.push('');
+  } else if (cookieUpdateMode === 'noop') {
+    updates.push('cookie_header = cookie_header');
+  }
+
   if (nextUseProxy !== undefined) {
     useProxyChanged = (nextUseProxy ? 1 : 0) !== existing.use_proxy;
     updates.push('use_proxy = ?');
     values.push(nextUseProxy ? 1 : 0);
   }
 
-  if (!urlChanged && (useProxyChanged || reEnabled || resumedSuspended)) {
+  if (
+    !urlChanged &&
+    (reloadArticles ||
+      (fullTextEnabledNow &&
+        (cssSelectorChanged ||
+          removeSelectorChanged ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))))
+  ) {
+    updates.push('etag = NULL', 'last_modified_header = NULL');
+  }
+
+  if (
+    !urlChanged &&
+    (authOrHeadersChanged || useProxyChanged || reEnabled || resumedSuspended)
+  ) {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
@@ -518,7 +916,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   if (updates.length === 0) {
     if (!discover && body.url !== undefined) {
       for (const previewUrl of consumedPreviewUrls) {
-        deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
+        deleteCachedFeedPreview(
+          previewUrl,
+          resolvedProxyBaseUrl,
+          consumedAuthFingerprint,
+        );
       }
       const feed = readFeedWithCounts(params.id);
       return Response.json({ feed, health: getFeedHealth(params.id) });
@@ -531,11 +933,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const shouldForceOverwriteBackfill =
+    nextEnabled &&
+    !disabledNow &&
+    !fullTextDisabledNow &&
+    (reloadArticles ||
+      (removeSelectorChanged &&
+        body.fetch_full_text !== false &&
+        (nextFetchFullText ||
+          Boolean(nextCssSelector) ||
+          Boolean(nextRemoveSelector))));
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
 
-  let crawlsQueued = 0;
+  let queuedCrawls = 0;
+
   try {
     const changed = db
       .transaction(() => {
@@ -600,17 +1013,23 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], { now, db });
           } else if (
-            (useProxyChanged || resumedSuspended) &&
+            (authOrHeadersChanged || useProxyChanged || resumedSuspended) &&
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
           ) {
             enqueueFeedFetch(params.id, {
-              force: Boolean(existing.error_count || resumedSuspended),
+              force: Boolean(
+                existing.error_count ||
+                resumedSuspended ||
+                authOrHeadersChanged,
+              ),
               resetAttempts: true,
               now,
             });
           }
-          if (
+          if (shouldForceOverwriteBackfill) {
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+          } else if (
             nextEnabled &&
             nextFetchFullText &&
             (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
@@ -625,7 +1044,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 db,
               );
             }
-            crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
+            queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow || cssSelectorChanged,
@@ -662,6 +1081,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         fetchCountSinceChange: 0,
       });
     }
+    if (shouldForceOverwriteBackfill && urlChanged) {
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+    }
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint')) {
       return Response.json(
@@ -673,18 +1095,24 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   for (const previewUrl of consumedPreviewUrls) {
-    deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
+    deleteCachedFeedPreview(
+      previewUrl,
+      resolvedProxyBaseUrl,
+      consumedAuthFingerprint,
+    );
   }
 
   if (
     (urlChanged ||
       useProxyChanged ||
       reEnabled ||
+      authOrHeadersChanged ||
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       (nextFetchFullText && cssSelectorChanged) ||
-      crawlsQueued > 0) &&
+      shouldForceOverwriteBackfill ||
+      queuedCrawls > 0) &&
     nextEnabled
   ) {
     wakePoller();
@@ -692,7 +1120,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     scheduleNextPoll();
   }
   const feed = readFeedWithCounts(params.id);
-  return Response.json({ feed, health: getFeedHealth(params.id) });
+  return Response.json({
+    feed,
+    health: getFeedHealth(params.id),
+    queuedCrawls,
+  });
 };
 
 export const DELETE: RequestHandler = async ({ params, locals }) => {

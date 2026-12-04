@@ -344,6 +344,120 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
 
+  it('replaces 2,682-character noisy Readability output with shorter clean selector output without HTTP 422 when feed selector rules are active or force is true', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const noisyPlainText = 'N'.repeat(2682);
+    const noisyHtml = `<p>${noisyPlainText}</p>`;
+    expect(noisyPlainText).toHaveLength(2682);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, remove_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-clean-selectors',
+      'https://example.com/noisy-rss',
+      'Selector Cleaned Feed',
+      'article .entry-content',
+      '.related-posts, .newsletter-signup',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-noisy-readability',
+      'feed-clean-selectors',
+      'https://example.com/noisy-story',
+      'Clean Story',
+      'Short feed summary',
+      noisyHtml,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Story',
+      content:
+        '<p>Concise clean article body after stripping related widgets and newsletter blocks.</p>',
+      imageUrl: undefined,
+    });
+
+    const selectorRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-noisy-readability' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(selectorRes.status).toBe(200);
+    expect(fetchPublisherArticle).toHaveBeenCalledWith(
+      'https://example.com/noisy-story',
+      undefined,
+      'article .entry-content',
+      '.related-posts, .newsletter-signup',
+    );
+    const storedAfterSelector = db
+      .prepare('SELECT content FROM articles WHERE id = ?')
+      .get('art-noisy-readability') as { content: string };
+    expect(storedAfterSelector.content).toContain(
+      'Concise clean article body after stripping related widgets',
+    );
+
+    // Also replaces longer HTML on a plain feed when force: true is passed
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-force-reload',
+      'https://example.com/plain-rss',
+      'Plain',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)`,
+    ).run(
+      'art-force-reload',
+      'feed-force-reload',
+      'https://example.com/force-story',
+      'Force Story',
+      noisyHtml,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Force Story',
+      content: '<p>Clean reloaded article text.</p>',
+      imageUrl: undefined,
+    });
+
+    const forceRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-reload' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-reload/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+      url: new URL('http://localhost/api/articles/art-force-reload/content'),
+    } as Parameters<typeof POST>[0]);
+
+    expect(forceRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get('art-force-reload'),
+    ).toEqual({ content: '<p>Clean reloaded article text.</p>' });
+  });
+
   it('allows forced shorter CSS-selector replacement over bloated RSS HTML (#170) and returns 502 on transient publisher errors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
@@ -1046,5 +1160,90 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db.prepare(`SELECT status FROM jobs WHERE id = 'job-perm-404'`).get(),
     ).toEqual({ status: 'completed' });
+  });
+  it('forwards feed User-Agent and attaches decrypted Authorization and Cookie only to matching feed origins', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, site_url, title, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-auth-content',
+      'https://members.example.com/feed.xml',
+      'https://external.example.net',
+      'Members Feed',
+      'alice',
+      protectFeedSecret('secret-pw'),
+      protectFeedSecret('sid=999'),
+      'ReaderUA/2.0',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Stub', '<p>Stub</p>', ?, ?, ?),
+              (?, ?, ?, ?, 'Stub', '<p>Stub</p>', ?, ?, ?)`,
+    ).run(
+      'art-auth-same',
+      'feed-auth-content',
+      'https://members.example.com/stories/42',
+      'Protected Story',
+      now,
+      now,
+      now,
+      'art-auth-cross',
+      'feed-auth-content',
+      'https://external.example.net/stories/42',
+      'Outbound Link Story',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'Full Story',
+      content:
+        '<p>Full authenticated story body extracted from publisher with detailed paragraphs.</p>',
+      imageUrl: undefined,
+    });
+
+    const sameRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-auth-same' },
+    } as Parameters<typeof POST>[0]);
+    expect(sameRes.status).toBe(200);
+    expect(fetchPublisherArticle).toHaveBeenLastCalledWith(
+      'https://members.example.com/stories/42',
+      undefined,
+      undefined,
+      {
+        authorization: buildBasicAuthorizationHeader('alice', 'secret-pw'),
+        cookie: 'sid=999',
+        userAgent: 'ReaderUA/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
+
+    const crossRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-auth-cross' },
+    } as Parameters<typeof POST>[0]);
+    expect(crossRes.status).toBe(200);
+    expect(fetchPublisherArticle).toHaveBeenLastCalledWith(
+      'https://external.example.net/stories/42',
+      undefined,
+      undefined,
+      {
+        userAgent: 'ReaderUA/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+    );
   });
 });

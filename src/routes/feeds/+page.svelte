@@ -67,6 +67,10 @@
     unread_count: number;
     saved_count?: number;
     visible_count: number;
+    auth_username?: string | null;
+    has_auth_password?: boolean;
+    has_cookie_header?: boolean;
+    user_agent?: string | null;
     last_published_at?: number | null;
   };
 

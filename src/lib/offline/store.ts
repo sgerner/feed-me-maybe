@@ -640,6 +640,7 @@ function hasCachedArticleChanged(
     Boolean(previous.history_cached) !== Boolean(next.history_cached) ||
     Boolean(previous.rejected) !== Boolean(next.rejected) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
+    (previous.boosted ?? null) !== (next.boosted ?? null) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
@@ -694,6 +695,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(rest as T),
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
+      : {}),
+    ...(article.boosted !== undefined && article.boosted !== null
+      ? { boosted: Boolean(article.boosted) }
       : {}),
     ...(article.hide_on_open !== undefined && article.hide_on_open !== null
       ? { hide_on_open: Boolean(article.hide_on_open) }

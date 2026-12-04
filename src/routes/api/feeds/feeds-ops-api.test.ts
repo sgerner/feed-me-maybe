@@ -1207,6 +1207,296 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
+  it('preserves saved secrets when blank, replaces or clears each secret independently, resets error counters, queues refresh, and redacts secrets in PATCH /api/feeds/[id]', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { protectFeedSecret, revealFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, error_count, last_error, last_fetch_status,
+        auth_username, auth_password, cookie_header, user_agent,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 4, 'HTTP 401 Unauthorized', 'error', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-secrets',
+      'https://members.example.com/rss',
+      'Members Feed',
+      'alice',
+      protectFeedSecret('initial-pass'),
+      protectFeedSecret('sid=initial-cookie'),
+      'InitialUA/1.0',
+      now,
+      now,
+    );
+
+    // 1. Keeping password and cookie inputs blank/omitted preserves saved secrets while updating non-secret settings
+    const keepRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          category: 'VIP',
+          auth_username: 'alice',
+          auth_password: '',
+          cookie_header: '',
+          user_agent: 'InitialUA/1.0',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(keepRes.status).toBe(200);
+    const keepBody = await keepRes.json();
+    expect(keepBody.feed).toMatchObject({
+      category: 'VIP',
+      auth_username: 'alice',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'InitialUA/1.0',
+      // Unchanged auth/headers should not reset error_count yet
+      error_count: 4,
+    });
+    expect('auth_password' in keepBody.feed).toBe(false);
+    expect('cookie_header' in keepBody.feed).toBe(false);
+    expect(JSON.stringify(keepBody)).not.toContain('initial-pass');
+    expect(JSON.stringify(keepBody)).not.toContain('v1:');
+
+    const afterKeep = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get('feed-secrets') as { auth_password: string; cookie_header: string };
+    expect(revealFeedSecret(afterKeep.auth_password)).toBe('initial-pass');
+    expect(revealFeedSecret(afterKeep.cookie_header)).toBe(
+      'sid=initial-cookie',
+    );
+
+    // 2. Replacing password alone preserves cookie, resets error_count & last_error, and queues a forced refresh
+    pollerMocks.wakePoller.mockClear();
+    const replacePassRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { auth_password: 'rotated-pass' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(replacePassRes.status).toBe(200);
+    const replacePassBody = await replacePassRes.json();
+    expect(replacePassBody.feed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+      error_count: 0,
+      last_error: null,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    const queuedAfterRotate = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-secrets'",
+      )
+      .pluck()
+      .get();
+    expect(queuedAfterRotate).toBe(1);
+
+    const afterRotate = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get('feed-secrets') as { auth_password: string; cookie_header: string };
+    expect(revealFeedSecret(afterRotate.auth_password)).toBe('rotated-pass');
+    expect(revealFeedSecret(afterRotate.cookie_header)).toBe(
+      'sid=initial-cookie',
+    );
+
+    // 3. Clearing cookie independently via null keeps password intact
+    const clearCookieRes = await PATCH(
+      requestEvent('PATCH', { cookie_header: null }, { id: 'feed-secrets' }),
+    );
+    expect(clearCookieRes.status).toBe(200);
+    const clearCookieBody = await clearCookieRes.json();
+    expect(clearCookieBody.feed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: false,
+    });
+
+    // 4. Clearing password independently via clear_auth_password: true
+    db.prepare(
+      "UPDATE feeds SET error_count = 2, last_error = 'HTTP 403' WHERE id = 'feed-secrets'",
+    ).run();
+    const clearPassRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { clear_auth_password: true, user_agent: 'UpdatedUA/2.0' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(clearPassRes.status).toBe(200);
+    const clearPassBody = await clearPassRes.json();
+    expect(clearPassBody.feed).toMatchObject({
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'UpdatedUA/2.0',
+      error_count: 0,
+      last_error: null,
+    });
+
+    // 5. Rejects CR/LF or oversized headers in PATCH with HTTP 400
+    const badPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        { cookie_header: 'sid=1\r\nX-Evil: 1' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(badPatch.status).toBe(400);
+    expect((await badPatch.json()).field).toBe('cookie_header');
+
+    // 6. Changing URL to a different origin without supplying new credentials drops previous origin's saved secrets
+    db.prepare(
+      `UPDATE feeds
+       SET auth_username = ?, auth_password = ?, cookie_header = ?, user_agent = ?
+       WHERE id = 'feed-secrets'`,
+    ).run(
+      'alice',
+      protectFeedSecret('members-only-pass'),
+      protectFeedSecret('sid=members-only-cookie'),
+      'PortableUA/1.0',
+    );
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://other-publisher.example.org/rss.xml');
+      expect(opts?.authorization).toBeUndefined();
+      expect(opts?.cookie).toBeUndefined();
+      expect(opts?.userAgent).toBe('PortableUA/1.0');
+      return {
+        success: true,
+        subscriptionUrl: url,
+        title: 'Other Publisher',
+        items: [],
+      };
+    });
+
+    const crossOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://other-publisher.example.org/rss.xml',
+          auth_username: 'alice',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(crossOriginPatch.status).toBe(200);
+    const crossOriginBody = await crossOriginPatch.json();
+    expect(crossOriginBody.feed).toMatchObject({
+      url: 'https://other-publisher.example.org/rss.xml',
+      auth_username: '',
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'PortableUA/1.0',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-secrets'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+    });
+
+    // 7. URL edit that permanently 301-redirects across origins drops sensitive headers (even if submitted for the pre-redirect URL) and requires explicit reauthorization on the redirected origin
+    db.prepare(
+      `UPDATE feeds
+       SET url = 'https://members.example.com/rss',
+           auth_username = ?, auth_password = ?, cookie_header = ?, user_agent = ?
+       WHERE id = 'feed-secrets'`,
+    ).run(
+      'alice',
+      protectFeedSecret('same-origin-pass'),
+      protectFeedSecret('sid=same-origin-cookie'),
+      'PortableUA/2.0',
+    );
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://members.example.com/moved-away.xml');
+      expect(opts?.authorization).toBeDefined();
+      expect(opts?.cookie).toBe('sid=rotated-origin-a-cookie');
+      return {
+        success: true,
+        permanentRedirect: true,
+        subscriptionUrl: 'https://cdn-other.example.net/public.xml',
+        title: 'Moved Public Feed',
+        items: [],
+      };
+    });
+
+    const redirectedCrossOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://members.example.com/moved-away.xml',
+          auth_username: 'alice',
+          auth_password: 'rotated-origin-a-pass',
+          cookie_header: 'sid=rotated-origin-a-cookie',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(redirectedCrossOriginPatch.status).toBe(200);
+    const redirectedPatchRaw = await redirectedCrossOriginPatch.text();
+    expect(redirectedPatchRaw).not.toContain('same-origin-pass');
+    expect(redirectedPatchRaw).not.toContain('rotated-origin-a-pass');
+    expect(redirectedPatchRaw).not.toContain('rotated-origin-a-cookie');
+    const redirectedPatchBody = JSON.parse(redirectedPatchRaw);
+    expect(redirectedPatchBody.feed).toMatchObject({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: '',
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'PortableUA/2.0',
+    });
+    expect('auth_password' in redirectedPatchBody.feed).toBe(false);
+    expect('cookie_header' in redirectedPatchBody.feed).toBe(false);
+    expect(
+      db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('feed-secrets'),
+    ).toEqual({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'PortableUA/2.0',
+    });
+
+    // Explicit reauthorization targeting the new origin stores encrypted credentials and returns masked booleans
+    const reauthorizeNewOrigin = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          auth_username: 'cdn-member',
+          auth_password: 'cdn-explicit-password',
+          cookie_header: 'cdn_sid=explicit-reauth',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(reauthorizeNewOrigin.status).toBe(200);
+    const reauthRaw = await reauthorizeNewOrigin.text();
+    expect(reauthRaw).not.toContain('cdn-explicit-password');
+    expect(reauthRaw).not.toContain('explicit-reauth');
+    expect(reauthRaw).not.toContain('v1:');
+    const reauthBody = JSON.parse(reauthRaw);
+    expect(reauthBody.feed).toMatchObject({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: 'cdn-member',
+      has_auth_password: true,
+      has_cookie_header: true,
+    });
+    expect('auth_password' in reauthBody.feed).toBe(false);
+    expect('cookie_header' in reauthBody.feed).toBe(false);
+  });
+
   it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('./[id]/+server');
@@ -2305,6 +2595,161 @@ describe('feed settings, refresh, and batch APIs', () => {
     ]);
   });
 
+  it('requires explicit reauthorization after a cross-origin permanent redirect while preserving masked settings and excluding secrets from OPML export', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET: listFeeds } = await import('./+server');
+    const { GET: getFeed, PATCH } = await import('./[id]/+server');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { exportOpml } = await import('#lib/server/opml.ts');
+    const { buildBasicAuthorizationHeader, protectFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-reauth-redirect',
+      'https://old-members.example.com/private.xml',
+      'Members Dispatch',
+      'member-old',
+      protectFeedSecret('old-secret-password'),
+      protectFeedSecret('sid=old-secret-cookie'),
+      'MembersReader/1.0',
+      now,
+      now,
+    );
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 401,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://new-members.example.org/private.xml',
+      error: 'HTTP error 401',
+    });
+
+    const suspended = await ingestFeed({ feedId: 'feed-reauth-redirect' });
+    expect(suspended).toMatchObject({
+      success: false,
+      permanentFailure: true,
+      error:
+        'Feed permanently redirects to a new origin (https://new-members.example.org/private.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+    });
+
+    // Masked settings remain intact on both GET /api/feeds/[id] and GET /api/feeds
+    const singleGetRes = await getFeed(
+      requestEvent('GET', undefined, { id: 'feed-reauth-redirect' }),
+    );
+    expect(singleGetRes.status).toBe(200);
+    const singleGetBody = await singleGetRes.json();
+    expect(singleGetBody.feed).toMatchObject({
+      id: 'feed-reauth-redirect',
+      url: 'https://old-members.example.com/private.xml',
+      auth_username: 'member-old',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'MembersReader/1.0',
+      poll_suspended_reason: 'auth_redirect',
+      last_http_status: 401,
+    });
+    expect(singleGetBody.feed.auth_password).toBeUndefined();
+    expect(singleGetBody.feed.cookie_header).toBeUndefined();
+
+    const listRes = await listFeeds(requestEvent('GET'));
+    const listBody = await listRes.json();
+    const listedFeed = listBody.feeds.find(
+      (f: { id: string }) => f.id === 'feed-reauth-redirect',
+    );
+    expect(listedFeed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+    });
+    expect(listedFeed.auth_password).toBeUndefined();
+    expect(listedFeed.cookie_header).toBeUndefined();
+
+    // OPML export excludes all sensitive credentials while preserving safe User-Agent
+    const opmlXml = exportOpml();
+    expect(opmlXml).toContain(
+      'xmlUrl="https://old-members.example.com/private.xml"',
+    );
+    expect(opmlXml).toContain('fmmUserAgent="MembersReader/1.0"');
+    expect(opmlXml).not.toContain('member-old');
+    expect(opmlXml).not.toContain('old-secret-password');
+    expect(opmlXml).not.toContain('old-secret-cookie');
+    expect(opmlXml).not.toContain('CURLOPT_COOKIE');
+
+    // Updating URL to the new origin WITHOUT re-entering credentials never forwards old-origin secrets
+    const seenPatchOpts: Array<Record<string, unknown>> = [];
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (_url, opts) => {
+      seenPatchOpts.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        success: false,
+        items: [],
+        httpStatus: 401,
+        error: 'HTTP error 401',
+      };
+    });
+    const unauthPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://new-members.example.org/private.xml' },
+        { id: 'feed-reauth-redirect' },
+      ),
+    );
+    expect(unauthPatchRes.status).toBe(422);
+    expect(seenPatchOpts[0]?.authorization).toBeUndefined();
+    expect(seenPatchOpts[0]?.cookie).toBeUndefined();
+
+    // Explicitly re-entering credentials for the new origin authorizes forwarding, clears suspension, and preserves masked settings
+    seenPatchOpts.length = 0;
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (_url, opts) => {
+      seenPatchOpts.push((opts ?? {}) as Record<string, unknown>);
+      return {
+        success: true,
+        subscriptionUrl: 'https://new-members.example.org/private.xml',
+        title: 'Members Dispatch v2',
+        items: [],
+      };
+    });
+    const reauthPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://new-members.example.org/private.xml',
+          auth_username: 'member-new',
+          auth_password: 'new-secret-password',
+          cookie_header: 'sid=new-secret-cookie',
+        },
+        { id: 'feed-reauth-redirect' },
+      ),
+    );
+    expect(reauthPatchRes.status).toBe(200);
+    expect(seenPatchOpts[0]).toMatchObject({
+      authorization: buildBasicAuthorizationHeader(
+        'member-new',
+        'new-secret-password',
+      ),
+      cookie: 'sid=new-secret-cookie',
+      userAgent: 'MembersReader/1.0',
+    });
+
+    const reauthBody = await reauthPatchRes.json();
+    expect(reauthBody.feed).toMatchObject({
+      url: 'https://new-members.example.org/private.xml',
+      auth_username: 'member-new',
+      has_auth_password: true,
+      has_cookie_header: true,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      redirected_from_url: null,
+    });
+    expect(reauthBody.feed.auth_password).toBeUndefined();
+    expect(reauthBody.feed.cookie_header).toBeUndefined();
+  });
+
   it('queues crawls only for unread visible stubs on PATCH /api/feeds/[id], preserves ETag/Last-Modified, and ignores tombstones from older extraction settings', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
@@ -3307,5 +3752,451 @@ describe('feed settings, refresh, and batch APIs', () => {
       result: { retryAt: publisherDeadline },
     });
     expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+  });
+  it('previews css_selector and remove_selector on a stored feed article without DB writes and blocks non-feed URLs', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-preview',
+      'https://preview-feed.example/rss',
+      'Preview Feed',
+      'article',
+      '.ads',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-other',
+      'https://other-feed.example/rss',
+      'Other Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-prev-1', 'feed-preview', 'https://preview-feed.example/post-1', 'Preview Story', 'Original summary', '<p>Original untouched HTML</p>', ?, ?, ?),
+              ('art-other-1', 'feed-other', 'https://other-feed.example/secret', 'Other Story', 'Other', '<p>Other</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValue({
+        title: 'Preview Story',
+        content: '<p>Cleaned preview paragraph without sponsor widgets.</p>',
+        plainTextLength: 50,
+        selectorMatches: 1,
+        removedMatches: 3,
+        matchCounts: { selector: 1, removed: 3 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://preview-feed.example/post-1',
+      });
+
+    try {
+      // Blocks arbitrary external/internal URLs not belonging to stored articles of this feed (SSRF guard)
+      const arbitraryUrlRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            url: 'http://169.254.169.254/latest/meta-data',
+            css_selector: 'body',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(arbitraryUrlRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Blocks URL belonging to a different feed
+      const crossFeedRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            url: 'https://other-feed.example/secret',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(crossFeedRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Rejects invalid selector syntax with 400
+      const invalidSelRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-prev-1',
+            remove_selector: 'div[broken',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(invalidSelRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Valid preview succeeds and leaves DB completely untouched
+      const okRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-prev-1',
+            css_selector: 'article .post-body',
+            remove_selector: '.ads, .newsletter-cta',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = await okRes.json();
+      expect(okBody).toMatchObject({
+        article: {
+          id: 'art-prev-1',
+          title: 'Preview Story',
+          url: 'https://preview-feed.example/post-1',
+        },
+        content: '<p>Cleaned preview paragraph without sponsor widgets.</p>',
+        plainTextLength: 50,
+        selectorMatches: 1,
+        removedMatches: 3,
+        matchCounts: { selector: 1, removed: 3 },
+        mode: 'selector',
+        usedFallback: false,
+      });
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://preview-feed.example/post-1',
+        {
+          proxyBaseUrl: undefined,
+          cssSelector: 'article .post-body',
+          removeSelector: '.ads, .newsletter-cta',
+        },
+      );
+
+      // Verify zero DB writes to articles or feeds
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .get('art-prev-1'),
+      ).toEqual({ content: '<p>Original untouched HTML</p>' });
+      expect(
+        db
+          .prepare(
+            'SELECT css_selector, remove_selector FROM feeds WHERE id = ?',
+          )
+          .get('feed-preview'),
+      ).toEqual({ css_selector: 'article', remove_selector: '.ads' });
+    } finally {
+      previewSpy.mockRestore();
+    }
+  });
+
+  it('executes queued backfill on extraction settings changes end-to-end and coordinates schema-tolerantly with #172 credentials, #222 suspension, and #188 body_origin', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+
+    const db = getDb();
+    const now = Date.now();
+
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(feeds)').all() as { name: string }[]).map(
+        (col) => col.name,
+      ),
+    );
+    for (const name of [
+      'auth_username',
+      'auth_password',
+      'cookie_header',
+      'user_agent',
+    ]) {
+      if (!columns.has(name))
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${name} TEXT DEFAULT ''`);
+    }
+
+    const secretPass = ['sub', 'secret-token-99'].join('-');
+    const secretCookie = ['session', 'private-cookie-88'].join('=');
+    const encPass = encrypt(secretPass);
+    const encCookie = encrypt(secretCookie);
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector,
+        auth_username, auth_password, cookie_header, user_agent,
+        poll_suspended_reason, last_http_status, redirected_from_url,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 1, 1, 'article.entry', '', ?, ?, ?, ?, 'gone_410', 410, 'https://old-member.example/rss', ?, ?)`,
+    ).run(
+      'feed-coord',
+      'https://member.example/rss',
+      'Member Feed',
+      'subscriber',
+      `v1:${encPass.nonce}:${encPass.encrypted}`,
+      `v1:${encCookie.nonce}:${encCookie.encrypted}`,
+      'MemberReader/1.0',
+      now,
+      now,
+    );
+
+    const bloatedStoredHtml =
+      '<p>' +
+      'Bloated stored article body with sponsor banners and newsletter widgets repeated. '.repeat(
+        8,
+      ) +
+      '</p>';
+    const curatedSavedHtml = '<p>Curated saved body that must never change</p>';
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, external_url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-same-origin', 'feed-coord', 'https://member.example/posts/1', NULL, 'Same Origin Post', 'Short teaser', ?, 'summary', 0, 0, 0, ?, ?, ?),
+        ('art-cross-origin', 'feed-coord', 'https://member.example/posts/2', 'https://external-pub.example/story', 'Cross Origin Post', 'Short teaser', ?, 'summary', 0, 0, 0, ?, ?, ?),
+        ('art-saved-guard', 'feed-coord', 'https://member.example/posts/3', NULL, 'Saved Post', 'Short teaser', ?, 'crawled', 0, 1, 0, ?, ?, ?)`,
+    ).run(
+      bloatedStoredHtml,
+      now,
+      now,
+      now,
+      bloatedStoredHtml,
+      now - 1000,
+      now - 1000,
+      now - 1000,
+      curatedSavedHtml,
+      now - 2000,
+      now - 2000,
+      now - 2000,
+    );
+
+    const expectedBasic = `Basic ${Buffer.from(`subscriber:${secretPass}`, 'utf8').toString('base64')}`;
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Same Origin Post',
+        content: '<p>Clean same-origin preview.</p>',
+        plainTextLength: 26,
+        selectorMatches: 1,
+        removedMatches: 2,
+        matchCounts: { selector: 1, removed: 2 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://member.example/posts/1',
+      })
+      .mockResolvedValueOnce({
+        title: 'Cross Origin Post',
+        content: '<p>Clean cross-origin preview.</p>',
+        plainTextLength: 27,
+        selectorMatches: 1,
+        removedMatches: 1,
+        matchCounts: { selector: 1, removed: 1 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://external-pub.example/story',
+      })
+      .mockRejectedValueOnce(
+        new Error(`Upstream leaked ${secretPass} and ${secretCookie}`),
+      );
+
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(
+        async (targetUrl, _proxyBaseUrl, _cssSelector, opts) => {
+          const removeRule =
+            typeof opts === 'string' ? opts : (opts?.removeSelector ?? '');
+          return {
+            title: 'Extracted Title',
+            content: removeRule
+              ? `<p>Clean shorter body for ${targetUrl} stripped(${removeRule})</p>`
+              : `<p>Unstripped full body for ${targetUrl} after clearing remove_selector</p>`,
+            selectorMatched: true,
+          };
+        },
+      );
+
+    try {
+      // 1. Same-origin preview forwards decrypted Authorization + Cookie + User-Agent and bypasses proxyBaseUrl
+      const sameOriginPreviewRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-same-origin',
+            remove_selector: '.sponsor-card',
+            use_proxy: true,
+          },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(sameOriginPreviewRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenNthCalledWith(
+        1,
+        'https://member.example/posts/1',
+        {
+          proxyBaseUrl: undefined,
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor-card',
+          feedOrigin: 'https://member.example',
+          authorization: expectedBasic,
+          cookie: secretCookie,
+          userAgent: 'MemberReader/1.0',
+        },
+      );
+
+      // 2. Cross-origin external_url preview withholds Authorization & Cookie, keeps User-Agent & proxyBaseUrl
+      const crossOriginPreviewRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-cross-origin',
+            remove_selector: '.sponsor-card',
+            use_proxy: true,
+          },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(crossOriginPreviewRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenNthCalledWith(
+        2,
+        'https://external-pub.example/story',
+        {
+          proxyBaseUrl: 'https://proxy.test',
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor-card',
+          feedOrigin: 'https://member.example',
+          userAgent: 'MemberReader/1.0',
+        },
+      );
+
+      // 3. Thrown preview errors redact stored secrets before returning 422
+      const redactedErrRes = await previewPost(
+        requestEvent(
+          'POST',
+          { article_id: 'art-same-origin' },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(redactedErrRes.status).toBe(422);
+      const redactedErrText = JSON.stringify(await redactedErrRes.json());
+      expect(redactedErrText).not.toContain(secretPass);
+      expect(redactedErrText).not.toContain(secretCookie);
+
+      // 4. PATCH remove_selector preserves #222 poll_suspended_reason/redirected_from_url, queues forced backfill, and runDueJobs overwrites shorter clean HTML + sets #188 body_origin = 'crawled'
+      pollerMocks.wakePoller.mockClear();
+      const patchAddRemove = await PATCH(
+        requestEvent(
+          'PATCH',
+          { remove_selector: '.sponsor-card, .newsletter-modal' },
+          { id: 'feed-coord' },
+        ),
+      );
+      expect(patchAddRemove.status).toBe(200);
+      const patchAddBody = await patchAddRemove.json();
+      expect(patchAddBody.queuedCrawls).toBe(2);
+      expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, last_http_status, redirected_from_url, remove_selector FROM feeds WHERE id = ?',
+          )
+          .get('feed-coord'),
+      ).toEqual({
+        poll_suspended_reason: 'gone_410',
+        last_http_status: 410,
+        redirected_from_url: 'https://old-member.example/rss',
+        remove_selector: '.sponsor-card, .newsletter-modal',
+      });
+
+      const jobRun1 = await runDueJobs({ now: now + 50, maxJobs: 10 });
+      expect(jobRun1.completed).toBeGreaterThanOrEqual(2);
+
+      const afterStripRows = db
+        .prepare(
+          'SELECT id, content, body_origin FROM articles WHERE feed_id = ? ORDER BY id ASC',
+        )
+        .all('feed-coord') as Array<{
+        id: string;
+        content: string;
+        body_origin: string;
+      }>;
+      expect(afterStripRows).toEqual([
+        {
+          id: 'art-cross-origin',
+          content:
+            '<p>Clean shorter body for https://external-pub.example/story stripped(.sponsor-card, .newsletter-modal)</p>',
+          body_origin: 'crawled',
+        },
+        {
+          id: 'art-same-origin',
+          content:
+            '<p>Clean shorter body for https://member.example/posts/1 stripped(.sponsor-card, .newsletter-modal)</p>',
+          body_origin: 'crawled',
+        },
+        {
+          id: 'art-saved-guard',
+          content: curatedSavedHtml,
+          body_origin: 'crawled',
+        },
+      ]);
+
+      // Verify same-origin crawl received credentials & bypassed proxy while cross-origin crawl did not receive credentials
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://member.example/posts/1',
+        undefined,
+        'article.entry',
+        {
+          feedOrigin: 'https://member.example',
+          authorization: expectedBasic,
+          cookie: secretCookie,
+          userAgent: 'MemberReader/1.0',
+          removeSelector: '.sponsor-card, .newsletter-modal',
+        },
+      );
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://external-pub.example/story',
+        'https://proxy.test',
+        'article.entry',
+        {
+          feedOrigin: 'https://member.example',
+          userAgent: 'MemberReader/1.0',
+          removeSelector: '.sponsor-card, .newsletter-modal',
+        },
+      );
+
+      // 5. Clearing remove_selector back to '' on a full-text feed ALSO queues forced backfill and restores unstripped content
+      pollerMocks.wakePoller.mockClear();
+      const patchClearRemove = await PATCH(
+        requestEvent('PATCH', { remove_selector: '' }, { id: 'feed-coord' }),
+      );
+      expect(patchClearRemove.status).toBe(200);
+      expect((await patchClearRemove.json()).queuedCrawls).toBe(2);
+      expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+      await runDueJobs({ now: now + 100, maxJobs: 10 });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .get('art-same-origin'),
+      ).toEqual({
+        content:
+          '<p>Unstripped full body for https://member.example/posts/1 after clearing remove_selector</p>',
+      });
+    } finally {
+      previewSpy.mockRestore();
+      publisherSpy.mockRestore();
+    }
   });
 });

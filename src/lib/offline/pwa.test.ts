@@ -1212,6 +1212,55 @@ describe('offline PWA contract', () => {
       ) as HTMLElement;
       expect(recoveryEmpty.getAttribute('tabindex')).toBe('-1');
       expect(recoveryEnv.document.activeElement).toBe(recoveryEmpty);
+
+      // hide_reason is cleared on offline restore and set to manual_hide on offline hide
+      const reasonEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'pm-offline-1',
+            title: 'Auto Hidden Offline',
+            hidden: true,
+            hide_reason: 'preference_model',
+          },
+          {
+            id: 'vis-offline-1',
+            title: 'Visible Offline',
+            hidden: false,
+            hide_reason: null,
+          },
+        ],
+      });
+      const pmRestoreBtn = reasonEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      pmRestoreBtn.click();
+      await reasonEnv.flush();
+      expect(
+        reasonEnv.articleStore.get('admin\u0000pm-offline-1')?.hide_reason,
+      ).toBeNull();
+
+      const inboxReasonEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: [
+          {
+            id: 'vis-offline-2',
+            title: 'Visible Inbox Story',
+            read: false,
+            hidden: false,
+            hide_reason: null,
+          },
+        ],
+      });
+      const inboxHideBtn = inboxReasonEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      inboxHideBtn.click();
+      await inboxReasonEnv.flush();
+      expect(
+        inboxReasonEnv.articleStore.get('admin\u0000vis-offline-2')
+          ?.hide_reason,
+      ).toBe('manual_hide');
     });
 
     it('restores reader focus without overwriting an explicit Mark unread action and falls back to #heading', async () => {
@@ -1295,6 +1344,106 @@ describe('offline PWA contract', () => {
 
       expect(env.document.activeElement).toBe(env.heading);
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+
+      // Opening a hidden/rejected cached article in the offline reader must not auto-queue 'read'
+      const hiddenReaderEnv = await bootOfflinePage({
+        pathname: '/articles/reader-rejected',
+        articles: [
+          {
+            id: 'reader-rejected',
+            title: 'Rejected Cached Story',
+            read: false,
+            saved: true,
+            hidden: true,
+            thumbs_down: true,
+            rejected: true,
+          },
+        ],
+      });
+      expect(
+        hiddenReaderEnv.results.querySelector('button[data-action="read"]')
+          ?.textContent,
+      ).toBe('Mark read');
+      expect(Array.from(hiddenReaderEnv.outboxStore.values())).toEqual([]);
+    });
+
+    it('offers Hide on hide_on_open offline reader items, switches to Restore with preserved focus, and clears open-hide on Mark unread', async () => {
+      const openHiddenEnv = await bootOfflinePage({
+        pathname: '/articles/open-hidden-1',
+        articles: [
+          {
+            id: 'open-hidden-1',
+            title: 'Open Hidden Offline Story',
+            read: true,
+            saved: false,
+            hidden: true,
+            hide_reason: 'hide_on_open',
+          },
+        ],
+      });
+
+      const initialHideBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(initialHideBtn.textContent).toBe('Hide');
+
+      // Explicit Mark unread clears hide_on_open while keeping keyboard focus on [data-action="read"]
+      const initialReadBtn = openHiddenEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      initialReadBtn.focus();
+      initialReadBtn.click();
+      await openHiddenEnv.flush();
+
+      const readBtnAfterUnread = openHiddenEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readBtnAfterUnread.textContent).toBe('Mark read');
+      expect(openHiddenEnv.document.activeElement).toBe(readBtnAfterUnread);
+      const recordAfterUnread = Array.from(
+        openHiddenEnv.articleStore.values(),
+      ).find((item) => item.id === 'open-hidden-1');
+      expect(recordAfterUnread?.hidden).toBe(false);
+      expect(recordAfterUnread?.hide_reason).toBeNull();
+
+      // Explicit Hide on an open-hidden story queues 'hide', switches button to 'Restore', and keeps focus on [data-action="hide"]
+      const explicitHideEnv = await bootOfflinePage({
+        pathname: '/articles/open-hidden-2',
+        articles: [
+          {
+            id: 'open-hidden-2',
+            title: 'Explicitly Hidden From Open Hide',
+            read: true,
+            saved: false,
+            hidden: true,
+            hide_reason: 'hide_on_open',
+          },
+        ],
+      });
+
+      const hideBtn = explicitHideEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(hideBtn.textContent).toBe('Hide');
+      hideBtn.focus();
+      hideBtn.click();
+      await explicitHideEnv.flush();
+
+      const restoreBtn = explicitHideEnv.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(restoreBtn.textContent).toBe('Restore');
+      expect(explicitHideEnv.document.activeElement).toBe(restoreBtn);
+      expect(
+        Array.from(explicitHideEnv.outboxStore.values()).map(
+          (item) => item.type,
+        ),
+      ).toEqual(['hide']);
+      expect(
+        Array.from(explicitHideEnv.articleStore.values()).find(
+          (item) => item.id === 'open-hidden-2',
+        )?.hide_reason,
+      ).toBe('manual_hide');
     });
 
     it('matches category: and is:unread saved-search operators on /search in static/offline.js', async () => {

@@ -222,7 +222,8 @@ export function applyMutationToArticle(
         (article.hide_on_open === true ||
           article.hide_reason === 'hide_on_open') &&
         !article.thumbs_down &&
-        !article.rejected;
+        !article.rejected &&
+        article.cleared_at == null;
       return {
         ...article,
         read: false,
@@ -261,22 +262,37 @@ export function applyMutationToArticle(
         hide_on_open: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
-    case 'thumbs_up':
+    case 'thumbs_up': {
+      const wasRejected = Boolean(article.thumbs_down || article.rejected);
       return {
         ...article,
         thumbs_up: true,
-        thumbs_down: false,
-        rejected: false,
-        ...(article.hide_reason === 'rejected'
-          ? { hide_reason: article.hidden ? 'manual_hide' : null }
+        ...(wasRejected && article.boosted !== undefined
+          ? { boosted: false }
           : {}),
+        thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        hidden: wasRejected ? false : article.hidden,
+        ...(wasRejected
+          ? article.hide_reason !== undefined
+            ? { hide_reason: null }
+            : {}
+          : article.hide_reason === 'rejected'
+            ? { hide_reason: article.hidden ? 'manual_hide' : null }
+            : {}),
       };
+    }
     case 'unthumbs_up':
-      return { ...article, thumbs_up: false };
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
+      };
     case 'boost':
       return {
         ...article,
         thumbs_up: true,
+        ...(article.boosted !== undefined ? { boosted: true } : {}),
         thumbs_down: false,
         rejected: false,
         hidden: false,
@@ -289,6 +305,8 @@ export function applyMutationToArticle(
         thumbs_down: true,
         rejected: true,
         thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
+        ...(article.rejected !== undefined ? { rejected: true } : {}),
         hidden: true,
         hide_on_open: false,
         history_cached: false,
