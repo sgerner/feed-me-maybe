@@ -4,16 +4,21 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedHistoryArticles,
+  getCachedSavedArticles,
   OFFLINE_ARTICLES_CHANGED_EVENT,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
+  scheduleOfflineArticleBodyRefresh,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
   type ReconcileCachedFeedAction,
@@ -39,6 +44,11 @@ export {
   type OfflineVisibilityFilter,
   type OfflineVisibilityOptions,
 } from './state';
+export {
+  searchCachedArticles,
+  type CachedSearchResult,
+  type SearchCachedArticlesOptions,
+} from '../search-query';
 export type {
   GetCachedArticlesOptions,
   OfflineArticle,

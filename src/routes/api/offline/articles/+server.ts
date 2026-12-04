@@ -6,12 +6,28 @@ import {
   buildRecoveryHideReasonExpression,
 } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  buildHistoryVisibleWhereClause,
+  buildPureHideOnOpenWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
+import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
+const HISTORY_ARTICLE_LIMIT = 50;
 const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
+const MAX_TARGETED_IDS = 50;
+const MAX_TARGETED_BODY_CHARS = 512 * 1024;
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'private, no-store, max-age=0',
+  Pragma: 'no-cache',
+  Vary: 'Cookie',
+} as const;
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
@@ -25,7 +41,9 @@ export const GET: RequestHandler = async ({ locals }) => {
   const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved, a.saved_at,
+                   a.body_origin,
+                   a.image_url, a.categories, a.published_at, a.fetched_at, a.updated_at,
+                   a.read, a.read_at, a.saved, a.saved_at,
                    a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
@@ -36,6 +54,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT ${baseColumns},
               (${optionalHideReasonExpr}) AS hide_reason,
+              CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
                 THEN ${stateChangedExpr}
@@ -74,6 +93,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        )
        SELECT ${baseColumns},
               NULL AS hide_reason,
+              0 AS hide_on_open,
               (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
        FROM ranked_unread r
        JOIN articles a ON a.id = r.id
@@ -83,6 +103,20 @@ export const GET: RequestHandler = async ({ locals }) => {
                 a.id DESC`,
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
+
+  const historyOrder = readOrderExpression('a');
+  const historyArticles = db
+    .prepare(
+      `SELECT ${baseColumns},
+              CASE WHEN a.hidden = 1 THEN 'hide_on_open' ELSE NULL END AS hide_reason,
+              CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE ${buildHistoryVisibleWhereClause('a')}
+       ORDER BY ${historyOrder} DESC, a.id DESC
+       LIMIT ?`,
+    )
+    .all(MAX_BODY_CHARS, HISTORY_ARTICLE_LIMIT) as OfflineArticle[];
 
   // Stream over idx_articles_recovery_uncleared_order using two co-routine legs
   // (actionable items first, then hide_on_open fallback) so SQLite stops early
@@ -132,6 +166,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        )
        SELECT ${baseColumns},
               r.hide_reason AS hide_reason,
+              CASE WHEN r.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END AS hide_on_open,
               r.state_changed_at AS state_changed_at
        FROM top_recovery r
        CROSS JOIN articles a ON a.id = r.id
@@ -145,13 +180,85 @@ export const GET: RequestHandler = async ({ locals }) => {
     ) as OfflineArticle[];
 
   return Response.json(
-    { articles, savedArticles, recoveryArticles },
+    { articles, savedArticles, historyArticles, recoveryArticles },
     {
-      headers: {
-        'Cache-Control': 'private, no-store, max-age=0',
-        Pragma: 'no-cache',
-        Vary: 'Cookie',
-      },
+      headers: NO_STORE_HEADERS,
     },
   );
+};
+
+export const POST: RequestHandler = async ({ locals, request }) => {
+  if (!locals.sessionId) throw error(401, 'Unauthorized');
+
+  const body = await readJsonObject(request);
+  const rawIds = Array.isArray(body?.ids) ? body.ids : [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawIds) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > 128 ||
+      seen.has(entry)
+    ) {
+      continue;
+    }
+    seen.add(entry);
+    ids.push(entry);
+    if (ids.length >= MAX_TARGETED_IDS) break;
+  }
+
+  if (ids.length === 0) {
+    return Response.json({ articles: [] }, { headers: NO_STORE_HEADERS });
+  }
+
+  const db = getDb();
+  const hideReasonExpr = buildOptionalHideReasonExpression('a');
+  const rows = db
+    .prepare(
+      `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
+              substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
+              CASE WHEN length(a.content) <= ? THEN a.content END AS content,
+              a.body_origin,
+              a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
+              a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.cleared_at,
+              (${hideReasonExpr}) AS hide_reason,
+              a.heuristic_score, a.combined_score,
+              f.title AS feed_title, f.url AS feed_url,
+              f.site_url AS feed_site_url, f.category AS feed_category,
+              f.open_mode AS feed_open_mode,
+              f.enabled AS feed_enabled,
+              (
+                SELECT CASE
+                  WHEN j.status IN ('queued', 'processing') THEN 'pending'
+                  WHEN j.status = 'failed' THEN 'failed'
+                  ELSE 'idle'
+                END
+                FROM jobs j
+                WHERE j.type = ?
+                  AND CASE WHEN json_valid(j.payload) = 1
+                           THEN json_extract(j.payload, '$.articleId') END = a.id
+                ORDER BY CASE WHEN j.status IN ('processing', 'queued') THEN 0 ELSE 1 END ASC,
+                         COALESCE(j.completed_at, j.created_at) DESC,
+                         j.rowid DESC
+                LIMIT 1
+              ) AS crawl_status
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE a.id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(
+      MAX_TARGETED_BODY_CHARS,
+      ARTICLE_CRAWL_JOB_TYPE,
+      JSON.stringify(ids),
+    ) as Array<
+    OfflineArticle & { crawl_status?: 'pending' | 'failed' | 'idle' | null }
+  >;
+
+  const articles = rows.map((row) => ({
+    ...row,
+    crawl_status: row.crawl_status ?? 'idle',
+  }));
+
+  return Response.json({ articles }, { headers: NO_STORE_HEADERS });
 };

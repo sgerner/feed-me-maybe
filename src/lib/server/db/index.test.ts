@@ -307,9 +307,11 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22,
-      ]);
+      const expectedVersions = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+      ];
+      expect(versions).toEqual(expectedVersions);
+      expect(db.pragma('recursive_triggers', { simple: true })).toBe(1);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -320,6 +322,8 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).toContain('idx_articles_url');
       expect(articleIndexes).toContain('idx_articles_normalized_title');
+      expect(articleIndexes).toContain('idx_articles_read_order');
+      expect(articleIndexes).toContain('idx_articles_search_counts');
       expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
       expect(articleIndexes).toContain(
         'idx_articles_feed_recovery_uncleared_order',
@@ -353,6 +357,30 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+
+      // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+          (id, feed_id, url, title, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'backup-article',
+        'backup-feed',
+        'https://example.com/story',
+        'Replaced backup story keyword',
+        now,
+        now,
+        now,
+      );
+      db.exec('VACUUM');
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM article_search WHERE article_search MATCH 'Replaced'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['backup-article']);
       initializeDatabase();
       expect(
         db
@@ -375,7 +403,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual(versions);
+      ).toEqual(expectedVersions);
       expect(
         db
           .prepare(
@@ -440,7 +468,7 @@ describe('Database initialization', () => {
         });
         const matchHits = restored
           .prepare(
-            'SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid WHERE article_search MATCH ?',
+            'SELECT COUNT(*) AS count FROM article_search JOIN article_search_map m ON m.fts_rowid = article_search.rowid JOIN articles a ON a.id = m.article_id JOIN feeds f ON f.id = a.feed_id WHERE article_search MATCH ?',
           )
           .get('"quorumrestorecheck"') as { count: number };
         expect(matchHits.count).toBe(1);
@@ -495,13 +523,29 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
 
+      const orphanMapPath = join(directory, 'orphan-map.db');
+      copyFileSync(stagedPath, orphanMapPath);
+      const orphanMapDb = new Database(orphanMapPath);
+      try {
+        orphanMapDb
+          .prepare('DELETE FROM article_search_map WHERE article_id = ?')
+          .run('backup-fts-article');
+      } finally {
+        orphanMapDb.close();
+      }
+      expect(() => dockerHarness.run(orphanMapPath)).toThrow(
+        /article_search row parity mismatch/,
+      );
+
       const blankFtsPath = join(directory, 'blank-fts.db');
       copyFileSync(stagedPath, blankFtsPath);
       const blankFtsDb = new Database(blankFtsPath);
       try {
         registerDbFunctions(blankFtsDb);
         const row = blankFtsDb
-          .prepare('SELECT rowid FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT fts_rowid AS rowid FROM article_search_map WHERE article_id = ?',
+          )
           .get('backup-fts-article') as { rowid: number };
         blankFtsDb
           .prepare('DELETE FROM article_search WHERE rowid = ?')
@@ -528,7 +572,7 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades a populated production v13 database to migration 22 without touching credential/config policy and survives a second startup', async () => {
+  it('upgrades a populated production v13 database to migration 23 without touching credential/config policy and survives a second startup', async () => {
     const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
     const upgradeDbPath = join(upgradeDir, 'prod-v13.db');
     const previousDbUrl = process.env.DATABASE_URL;
@@ -536,7 +580,7 @@ describe('Database initialization', () => {
     const { initializeDatabase } = await import('./migrate');
 
     try {
-      // Seed a baseline schema, then strip Migration 22 columns/triggers/indexes
+      // Seed a baseline schema, then strip Migration 23 columns/triggers/indexes
       // to match the exact production Migration 13 database layout.
       closeDb();
       process.env.DATABASE_URL = upgradeDbPath;
@@ -644,7 +688,7 @@ describe('Database initialization', () => {
         rawV13.close();
       }
 
-      // Run startup upgrade from Migration 13 -> Migrations 14, 15, 16, and 22
+      // Run startup upgrade from Migration 13 -> Migrations 14, 15, 16, and 23
       initializeDatabase();
       const upgraded = getDb();
 
@@ -653,7 +697,9 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22]);
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+      ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
       // Existing v13 titles and Reddit comments_url backfilled accurately
@@ -721,25 +767,25 @@ describe('Database initialization', () => {
         .prepare(
           `INSERT INTO articles
            (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
-           VALUES ('v22-inserted', 'v13-feed', 'g-4', 'https://example.com/v22-4', '<em>New &amp; Improved</em>', ?, ?, ?)`,
+           VALUES ('v23-inserted', 'v13-feed', 'g-4', 'https://example.com/v23-4', '<em>New &amp; Improved</em>', ?, ?, ?)`,
         )
         .run(postNow, postNow, postNow);
       expect(
         upgraded
           .prepare(
-            "SELECT normalized_title FROM articles WHERE id = 'v22-inserted'",
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
           )
           .pluck()
           .get(),
       ).toBe('new & improved');
 
       upgraded
-        .prepare("UPDATE articles SET title = ? WHERE id = 'v22-inserted'")
+        .prepare("UPDATE articles SET title = ? WHERE id = 'v23-inserted'")
         .run('<h2>Updated Headline</h2>');
       expect(
         upgraded
           .prepare(
-            "SELECT normalized_title FROM articles WHERE id = 'v22-inserted'",
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
           )
           .pluck()
           .get(),
@@ -754,11 +800,13 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22]);
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+      ]);
       expect(
         secondStartup
           .prepare(
-            "SELECT normalized_title FROM articles WHERE id = 'v22-inserted'",
+            "SELECT normalized_title FROM articles WHERE id = 'v23-inserted'",
           )
           .pluck()
           .get(),
@@ -775,7 +823,7 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades a populated live v16 database to v22, survives a second startup, preserves #266 revision/snapshot evidence, and uses indexed query plans', async () => {
+  it('upgrades a populated live v19 database to v23, survives a second startup, preserves #266 revision/snapshot evidence, and uses indexed query plans', async () => {
     const liveDir = mkdtempSync(join(tmpdir(), 'feed-db-live-v16-upgrade-'));
     const liveDbPath = join(liveDir, 'live-v16.db');
     const previousDbUrl = process.env.DATABASE_URL;
@@ -830,7 +878,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version = 22;
+          DELETE FROM schema_migrations WHERE version = 23;
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -839,7 +887,7 @@ describe('Database initialization', () => {
             .prepare('SELECT version FROM schema_migrations ORDER BY version')
             .pluck()
             .all(),
-        ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
+        ).toEqual(Array.from({ length: 19 }, (_, i) => i + 1));
 
         const insFeed = rawV16.prepare(
           'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
@@ -945,7 +993,7 @@ describe('Database initialization', () => {
         rawV16.close();
       }
 
-      // First startup upgrades v16 -> v22
+      // First startup upgrades v19 -> v23
       initializeDatabase();
       // Second startup verifies idempotency on upgraded database
       closeDb();
@@ -958,7 +1006,9 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22]);
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23,
+      ]);
       expect(
         db
           .prepare(
@@ -1116,8 +1166,8 @@ describe('Database initialization', () => {
       ).toBe(true);
       expect(failuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
 
-      // End-to-end #266 + v22 integration on upgraded live DB:
-      // 1. Syndicated mirror of pre-v22 #266-evidenced live-art-0 reuses cache with zero LLM calls and stamps v22 scope columns
+      // End-to-end #266 + v23 integration on upgraded live DB:
+      // 1. Syndicated mirror of pre-v23 #266-evidenced live-art-0 reuses cache with zero LLM calls and stamps v23 scope columns
       db.prepare(
         `INSERT INTO articles
          (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
@@ -1140,7 +1190,7 @@ describe('Database initialization', () => {
         analysis_status: 'ready',
       });
 
-      // 2. Self-reusing pre-v22 live-art-0 preserves summary and backfills v22 scope columns on live-meta-0
+      // 2. Self-reusing pre-v23 live-art-0 preserves summary and backfills v23 scope columns on live-meta-0
       const selfHit = await processArticle('live-art-0');
       expect(selfHit).toEqual({ cached: true });
       expect(
@@ -1167,9 +1217,9 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades an existing v16 production database through the coordinated v17..v22 combined schema and survives a second startup', async () => {
-    const combinedDir = mkdtempSync(join(tmpdir(), 'feed-db-combined-v22-'));
-    const combinedDbPath = join(combinedDir, 'combined-v16-to-v22.db');
+  it('upgrades an existing v16 production database through the coordinated v17..v23 combined schema and survives a second startup', async () => {
+    const combinedDir = mkdtempSync(join(tmpdir(), 'feed-db-combined-v23-'));
+    const combinedDbPath = join(combinedDir, 'combined-v16-to-v23.db');
     const previousDbUrl = process.env.DATABASE_URL;
     const { closeDb, getDb, registerDbFunctions } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
@@ -1198,7 +1248,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version = 22;
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 23);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -1373,7 +1423,7 @@ describe('Database initialization', () => {
           17,
           'body_origin_backfill_and_crawl_evidence_prune',
           `
-            ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT 'rss';
+            UPDATE articles SET body_origin = 'rss';
             UPDATE articles
             SET body_origin = 'crawled'
             WHERE EXISTS (
@@ -1398,6 +1448,8 @@ describe('Database initialization', () => {
                 content = REPLACE(REPLACE(REPLACE(content, '&lt;', '<'), '&gt;', '>'), '&amp;', '&')
             WHERE title LIKE '%&lt;%' OR summary LIKE '%&lt;%' OR content LIKE '%&lt;%';
 
+            DROP TRIGGER IF EXISTS feeds_search_after_update;
+            DROP TABLE IF EXISTS article_search_map;
             CREATE TABLE article_search_map (
               fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
               article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE
@@ -1543,14 +1595,14 @@ describe('Database initialization', () => {
         rawDb.close();
       }
 
-      // 3. First app startup upgrades v22 on top of the coordinated schema
+      // 3. First app startup upgrades v23 on top of the coordinated schema
       initializeDatabase();
       const firstCombined = getDb();
       firstCombined.pragma('recursive_triggers = ON');
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 222,
+        21, 23, 222,
       ];
       expect(
         firstCombined
@@ -1559,7 +1611,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(expectedVersions);
 
-      // v22 normalized_title backfill does not churn v18's single final FTS5 rebuild
+      // v23 normalized_title backfill does not churn v18's single final FTS5 rebuild
       expect(
         firstCombined
           .prepare(
@@ -1614,7 +1666,7 @@ describe('Database initialization', () => {
           .get(),
       ).toEqual({ strength: 1, raw_mass: 1.6 });
 
-      // 4. Second startup on the combined v1..v22 schema is idempotent and preserves
+      // 4. Second startup on the combined v1..v23 schema is idempotent and preserves
       //    all coordinated columns, indexes, FTS row keys, and trigger cooperation.
       closeDb();
       initializeDatabase();
@@ -1733,7 +1785,7 @@ describe('Database initialization', () => {
           .get(),
       ).toBe(0);
 
-      // Verify query plans on the ANALYZEd combined v1..v22 (+ v222) schema after second startup
+      // Verify query plans on the ANALYZEd combined v1..v23 (+ v222) schema after second startup
       const { buildReusableAnalysisQuery: buildCombinedQuery } =
         await import('#lib/server/ai/processor.ts');
       secondCombined.exec('ANALYZE');
