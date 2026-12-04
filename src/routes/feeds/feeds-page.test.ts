@@ -21,19 +21,20 @@ import {
   isEditableTarget,
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
-import {
-  applyFeedStateMutationToFeeds,
-  completeFeedStateMutation,
-  emitFeedStateMutation,
-  removeSidebarCategory,
-  renameSidebarCategory,
-} from '#lib/utils/sidebar-state.ts';
 import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
 import {
   formatSavedBookmarkDeleteWarning,
   isErroredFeed,
   resolveFeedDisplayStatus,
 } from '#lib/feeds.ts';
+import {
+  applyFeedStateMutationToFeeds,
+  completeFeedStateMutation,
+  emitFeedStateMutation,
+  removeSidebarCategory,
+  renameSidebarCategory,
+  SHELL_FEED_STATE_CONTEXT_KEY,
+} from '#lib/utils/sidebar-state.ts';
 import FeedsPage from './+page.svelte';
 
 type TestFeed = {
@@ -60,7 +61,6 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  refreshOfflineArticleBodies: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
@@ -68,15 +68,15 @@ type FeedsPageMocks = {
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  isBrokenThumbnailElement: typeof isBrokenThumbnailElement;
+  formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
+  isErroredFeed: typeof isErroredFeed;
+  resolveFeedDisplayStatus: typeof resolveFeedDisplayStatus;
   removeSidebarCategory: typeof removeSidebarCategory;
   renameSidebarCategory: typeof renameSidebarCategory;
   applyFeedStateMutationToFeeds: typeof applyFeedStateMutationToFeeds;
   completeFeedStateMutation: typeof completeFeedStateMutation;
   emitFeedStateMutation: typeof emitFeedStateMutation;
-  isBrokenThumbnailElement: typeof isBrokenThumbnailElement;
-  formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
-  isErroredFeed: typeof isErroredFeed;
-  resolveFeedDisplayStatus: typeof resolveFeedDisplayStatus;
 };
 
 declare global {
@@ -653,22 +653,22 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
-        'export const refreshOfflineArticleBodies = (...args) => globalThis.__feedsPageTestMocks.refreshOfflineArticleBodies(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
         'export const isEditableTarget = (...args) => globalThis.__feedsPageTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
+        'export const isBrokenThumbnailElement = (...args) => globalThis.__feedsPageTestMocks.isBrokenThumbnailElement(...args);',
+        'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedsPageTestMocks.formatSavedBookmarkDeleteWarning(...args);',
+        'export const isErroredFeed = (...args) => globalThis.__feedsPageTestMocks.isErroredFeed(...args);',
+        'export const resolveFeedDisplayStatus = (...args) => globalThis.__feedsPageTestMocks.resolveFeedDisplayStatus(...args);',
+        `export const SHELL_FEED_STATE_CONTEXT_KEY = ${JSON.stringify(SHELL_FEED_STATE_CONTEXT_KEY)};`,
         'export const removeSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.removeSidebarCategory(...args);',
         'export const renameSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.renameSidebarCategory(...args);',
         'export const applyFeedStateMutationToFeeds = (...args) => globalThis.__feedsPageTestMocks.applyFeedStateMutationToFeeds(...args);',
         'export const completeFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.completeFeedStateMutation(...args);',
         'export const emitFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.emitFeedStateMutation(...args);',
-        'export const isBrokenThumbnailElement = (...args) => globalThis.__feedsPageTestMocks.isBrokenThumbnailElement(...args);',
-        'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedsPageTestMocks.formatSavedBookmarkDeleteWarning(...args);',
-        'export const isErroredFeed = (...args) => globalThis.__feedsPageTestMocks.isErroredFeed(...args);',
-        'export const resolveFeedDisplayStatus = (...args) => globalThis.__feedsPageTestMocks.resolveFeedDisplayStatus(...args);',
       ].join('\n'),
       'utf8',
     );
@@ -723,6 +723,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/category\.ts['"]/g,
+          `from ${JSON.stringify(categoryModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -749,10 +753,6 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/category\.ts['"]/g,
-          `from ${JSON.stringify(categoryModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/utils\/sidebar-state\.ts['"]/g,
@@ -820,7 +820,6 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
-      refreshOfflineArticleBodies: vi.fn().mockResolvedValue(true),
       cancelFeedSync: vi.fn(),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
@@ -828,15 +827,15 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       hasShortcutModifiers,
       isEditableTarget,
       isModalTargetOrOpen,
+      isBrokenThumbnailElement,
+      formatSavedBookmarkDeleteWarning,
+      isErroredFeed,
+      resolveFeedDisplayStatus,
       removeSidebarCategory,
       renameSidebarCategory,
       applyFeedStateMutationToFeeds,
       completeFeedStateMutation,
       emitFeedStateMutation,
-      isBrokenThumbnailElement,
-      formatSavedBookmarkDeleteWarning,
-      isErroredFeed,
-      resolveFeedDisplayStatus,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });
@@ -1077,6 +1076,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const feedsHeading = document.getElementById('feeds-heading');
     expect(feedsHeading).not.toBeNull();
     expect(document.activeElement).toBe(feedsHeading);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'admin',
+      ['feed-1'],
+      { type: 'delete' },
+      { resumed: false },
+    );
   });
 
   it('restores focus to Delete when a batch delete request fails and keeps selection intact', async () => {
@@ -2339,5 +2344,47 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'No feeds found in Curated to rename.',
       'info',
     );
+  });
+
+  it('hydrates /feeds from ShellFeedStateContext when offline navigation returns empty server feeds without throwing on missing feed URLs', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds: [], userId: 'offline-reader' } },
+      context: new Map<string, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'shell-feed-1',
+                title: 'Offline Systems Digest',
+                category: 'Systems',
+                icon_url: null,
+                unread_count: 5,
+              },
+            ],
+            getFeedCategories: () => ['Systems'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-reader',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 0,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(target.textContent).toContain('Offline Systems Digest');
+    expect(target.textContent).toContain('1 feeds · 5 unread stories.');
+    expect(
+      target.querySelector('[data-feed-category-section="Systems"]'),
+    ).not.toBeNull();
+    expect(
+      target.querySelector('a[href="/?category=Systems"]')?.textContent,
+    ).toBe('Systems');
   });
 });

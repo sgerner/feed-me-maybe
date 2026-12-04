@@ -6,6 +6,7 @@ export {
   cacheArticles,
   cacheDigest,
   cacheLayoutFeedSummary,
+  cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
   cancelScheduledOfflineArticleBodyRefresh,
@@ -20,6 +21,7 @@ export {
   getProtectedSavedState,
   getServerStateWatermark,
   IMMUTABLE_CHUNKS_CACHE_NAME,
+  getCachedHistoryArticles,
   OFFLINE_ARTICLES_CHANGED_EVENT,
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
   PRIVATE_CACHE_NAMES,
@@ -72,10 +74,16 @@ export {
   type OfflineVisibilityFilter,
   type OfflineVisibilityOptions,
 } from './state';
+export {
+  searchCachedArticles,
+  type CachedSearchResult,
+  type SearchCachedArticlesOptions,
+} from '../search-query';
 export type {
   CachedLayoutFeedItem,
   CachedLayoutFeedSummary,
   CacheSavedArticlesOptions,
+  CachedDigest,
   GetCachedArticlesOptions,
   OfflineArticle,
   OfflineArticleSort,

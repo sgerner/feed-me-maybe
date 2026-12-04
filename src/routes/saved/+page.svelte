@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { getContext, untrack } from 'svelte';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -18,6 +18,10 @@
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   let { data } = $props<{
     data: {
@@ -31,6 +35,9 @@
       offlineFallback?: boolean;
     };
   }>();
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   let articles = $state<OfflineArticle[]>([]);
   let snapshotCountDelta = $state(0);
   let baseSavedCount = $state(0);

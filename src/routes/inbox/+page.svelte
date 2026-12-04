@@ -6,6 +6,7 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import { normalizeCategory } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     hasSyntheticOfflineFallback,
@@ -16,6 +17,8 @@
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';

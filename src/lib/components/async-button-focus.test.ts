@@ -465,6 +465,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const hasSyntheticOfflineFallback = () => false;',
         'export const shouldIgnoreStaleOfflineFallback = () => false;',
         'export const isOfflineQueueDrained = (result) => (result?.remaining ?? 0) === 0;',
+        'export const getCachedHistoryArticles = async () => [];',
         'export const matchesOfflineVisibility = () => true;',
         'export const reconcileArticlesWithOfflineState = async (_scope, articles) => articles;',
         'export const reconcileCachedFeed = async () => undefined;',

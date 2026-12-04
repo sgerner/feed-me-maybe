@@ -30,6 +30,7 @@ const offlineMocks = vi.hoisted(() => ({
   activateOfflineUser: vi.fn(async () => undefined),
   applyMutationToArticle: vi.fn((a) => a),
   cacheLayoutFeedSummary: vi.fn(async () => undefined),
+  OFFLINE_ARTICLES_CHANGED_EVENT: 'offline-articles-changed',
   OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
   dismissBlockedOfflineMutations: vi.fn(async () => ({
     dismissed: 0,
@@ -78,6 +79,7 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
   return {
     ...actual,
+    cancelFeedSync: vi.fn(),
     importOpmlWithToasts: vi.fn(),
     reconcileOpmlOfflineCache: vi.fn(async () => undefined),
     openOpmlImportPicker: vi.fn(),

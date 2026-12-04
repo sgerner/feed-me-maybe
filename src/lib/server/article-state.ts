@@ -5,6 +5,10 @@ import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
+  getPureHideOnOpenArticleIds,
+  markHideOnOpenInteractionsUndoneBatch,
+} from '#lib/server/history.ts';
+import {
   refreshRankingAfterFeedback,
   refreshRankingAfterProfileMutations,
   refreshRankingAfterReversal,
@@ -1260,6 +1264,16 @@ export function applyArticleState(
             articleIds.filter((id) => beforeStates.get(id)?.hidden),
           )
         : new Set<string>();
+    const checkAutoHideOnUnread =
+      input.action === 'unread' ||
+      (input.action === 'state_change' &&
+        input.patch?.read === false &&
+        input.patch?.hidden === undefined);
+    const pureHideOnOpenIds = checkAutoHideOnUnread
+      ? getPureHideOnOpenArticleIds(
+          articleIds.filter((id) => beforeStates.get(id)?.hidden),
+        )
+      : new Set<string>();
 
     const planned = articleIds.map((articleId) => {
       const before = beforeStates.get(articleId)!;
@@ -1269,6 +1283,14 @@ export function applyArticleState(
         stateTimestamp,
         input.patch,
       );
+      const clearAutoHideOnUnread =
+        checkAutoHideOnUnread &&
+        before.hidden &&
+        pureHideOnOpenIds.has(articleId);
+      if (clearAutoHideOnUnread) {
+        next.hidden = false;
+        next.hiddenAt = null;
+      }
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
       // delta and heuristic penalty are recorded independently.
@@ -1280,14 +1302,18 @@ export function applyArticleState(
         next.hiddenAt = Math.max(stateTimestamp, (before.hiddenAt ?? 0) + 1);
       }
       const changed = !sameState(before, next);
-      return { articleId, before, next, changed };
+      return { articleId, before, next, changed, clearAutoHideOnUnread };
     });
 
     const pendingUpdates: ArticleStateUpdateRow[] = [];
     const changedLookupIds: string[] = [];
+    const clearAutoHideIds: string[] = [];
     for (const item of planned) {
       if (!item.changed) continue;
       changedLookupIds.push(item.articleId);
+      if (item.clearAutoHideOnUnread) {
+        clearAutoHideIds.push(item.articleId);
+      }
       pendingUpdates.push({
         id: item.articleId,
         state: item.next,
@@ -1296,6 +1322,9 @@ export function applyArticleState(
     }
 
     batchUpdateArticles(pendingUpdates, now);
+    if (clearAutoHideIds.length > 0) {
+      markHideOnOpenInteractionsUndoneBatch(clearAutoHideIds, now, operationId);
+    }
 
     // Compatibility triggers can fill missing timestamps on older rows.
     const afterStates =
@@ -1724,11 +1753,17 @@ function restoreInteractionsUndoneByBatch(
     'thumbs_up',
     'boost',
   ]);
+  const parsedMetadataByRow = matchedRows.map((row) =>
+    parseInteractionMetadata(row.metadata),
+  );
   const learnableIndices: number[] = [];
   const learnableItems: Array<{ articleId: string; type: InteractionType }> =
     [];
   matchedRows.forEach((row, index) => {
-    if (reversibleTypes.has(row.interaction_type as InteractionType)) {
+    if (
+      !parsedMetadataByRow[index].auto &&
+      reversibleTypes.has(row.interaction_type as InteractionType)
+    ) {
       learnableIndices.push(index);
       learnableItems.push({
         articleId: row.article_id,
@@ -1745,7 +1780,7 @@ function restoreInteractionsUndoneByBatch(
   });
 
   const metadataUpdates = matchedRows.map((row, index) => {
-    const metadata = parseInteractionMetadata(row.metadata);
+    const metadata = parsedMetadataByRow[index];
     delete metadata.undone_at;
     delete metadata.undo_operation_id;
     if (deltasByRowIndex.has(index)) {

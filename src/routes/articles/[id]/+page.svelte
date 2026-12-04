@@ -73,6 +73,10 @@
     resolveArticlePrimaryExternalUrl,
     resolveRedditThreadPermalink,
   } from '#lib/utils/article-links.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+  } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -96,6 +100,7 @@
   } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
+    invalidateReaderCounts,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -123,6 +128,7 @@
     resolveReaderReturnPath,
     serializeReaderQueue,
     shouldPrefetchReaderQueue,
+    streamOriginsMatch,
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
@@ -135,6 +141,7 @@
     comments_url?: string | null;
     title: string;
     author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     content?: string | null;
     body_origin?: string | null;
@@ -142,14 +149,15 @@
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
-    feed_category?: string | null;
     feed_css_selector?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
@@ -166,6 +174,7 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
     };
   }>();
@@ -194,6 +203,7 @@
   let mediaPictureSources = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
@@ -231,6 +241,7 @@
   let returnPillEl = $state<HTMLDivElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
+  let lastInvalidatedReadOpenId: string | null = null;
   let restoringScroll = false;
   let mainScrollEl: HTMLElement | null = null;
   let cachedHeadingElements: CachedHeadingEntry[] = [];
@@ -345,6 +356,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const readerHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(preservedFrom),
   );
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
@@ -641,7 +655,12 @@
           return;
         }
         const payload: unknown = await response.json();
-        if (!readerQueue || readerQueue.source !== snapshotQueue.source) return;
+        if (
+          !readerQueue ||
+          !streamOriginsMatch(readerQueue.source, snapshotQueue.source)
+        ) {
+          return;
+        }
         const updatedQueue = applyQueuePageResponse(
           readerQueue,
           payload,
@@ -681,6 +700,13 @@
     hidden = !!article.hidden;
     explicitlyHidden = Boolean(article.explicitly_hidden);
     read = !!article.read;
+    if (
+      pageData.markedReadOnOpen &&
+      lastInvalidatedReadOpenId !== nextArticleId
+    ) {
+      lastInvalidatedReadOpenId = nextArticleId;
+      invalidateReaderCounts();
+    }
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
@@ -792,6 +818,9 @@
     hidden: boolean;
     thumbsUp: boolean;
     thumbsDown: boolean;
+    rejected?: boolean;
+    readAt?: number | null;
+    explicitlyHidden?: boolean;
   };
 
   async function cacheReaderState(
@@ -821,6 +850,25 @@
         }
       }
       if (article.id !== targetId) return;
+      const resolvedReadAt = state.read
+        ? (state.readAt ??
+          existing?.read_at ??
+          article.read_at ??
+          article.published_at ??
+          article.fetched_at ??
+          Date.now())
+        : null;
+      const resolvedExplicitlyHidden = Boolean(
+        state.explicitlyHidden ?? explicitlyHidden,
+      );
+      const resolvedRejected = Boolean(state.rejected ?? state.thumbsDown);
+      const isPureHideOnOpen =
+        state.hidden && !resolvedExplicitlyHidden && !resolvedRejected;
+      const isHistoryEligible =
+        state.read &&
+        !state.saved &&
+        !resolvedRejected &&
+        (!state.hidden || isPureHideOnOpen);
       await cacheArticles(scope, [
         {
           id: article.id,
@@ -829,6 +877,8 @@
           external_url: article.external_url,
           comments_url: article.comments_url,
           title: article.title,
+          author: article.author,
+          categories: article.categories,
           summary: article.summary ?? '',
           content: bestContent,
           body_origin: hasLoadedFullText
@@ -840,13 +890,17 @@
           feed_title: article.feed_title,
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
-          feed_open_mode: article.feed_open_mode,
           feed_category: article.feed_category,
+          feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: resolvedReadAt,
           saved: state.saved,
           hidden: state.hidden,
+          rejected: resolvedRejected,
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
+          hide_on_open: isPureHideOnOpen,
+          history_cached: isHistoryEligible,
         },
       ]);
     } catch {
@@ -1193,7 +1247,7 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
+      streamOriginsMatch(currentQueue.source, expectedSource) &&
       (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
     ) {
       return;
@@ -1243,6 +1297,9 @@
         hidden,
         thumbsUp: liked,
         thumbsDown: disliked,
+        rejected: Boolean(article.rejected || disliked),
+        readAt: read ? (article.read_at ?? null) : null,
+        explicitlyHidden,
       },
       currentId,
     );
@@ -2375,6 +2432,40 @@
   });
 
   $effect(() => {
+    const terms = readerHighlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive || terms.length === 0) {
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  });
+
+  $effect(() => {
     const container = readerArticleEl;
     if (!container) return;
 
@@ -2788,6 +2879,8 @@
       external_url: article.external_url,
       comments_url: article.comments_url,
       title: article.title,
+      author: article.author,
+      categories: article.categories,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
       body_origin: hasLoadedFullText
@@ -2799,8 +2892,8 @@
       feed_title: article.feed_title,
       feed_url: article.feed_url,
       feed_site_url: article.feed_site_url,
-      feed_open_mode: article.feed_open_mode,
       feed_category: article.feed_category,
+      feed_open_mode: article.feed_open_mode,
     };
     const visibleArticleIds =
       type === 'thumbs_up' ||
@@ -2893,10 +2986,19 @@
             {
               ...targetArticleSnapshot,
               read: prevRead,
+              read_at: prevRead ? (article.read_at ?? Date.now()) : null,
               saved: prevSaved,
               hidden: prevHidden,
+              rejected: Boolean(prevDisliked),
               thumbs_up: prevLiked,
               thumbs_down: prevDisliked,
+              hide_on_open:
+                prevHidden && !prevExplicitlyHidden && !prevDisliked,
+              history_cached:
+                prevRead &&
+                !prevSaved &&
+                !prevDisliked &&
+                (!prevHidden || !prevExplicitlyHidden),
             },
           ]).catch(() => undefined);
           if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
@@ -2914,6 +3016,8 @@
               hidden: after.hidden,
               thumbsUp: after.thumbsUp,
               thumbsDown: after.thumbsDown,
+              rejected: after.thumbsDown,
+              readAt: after.read ? (article.read_at ?? Date.now()) : null,
             }
           : {
               read,
@@ -2921,6 +3025,8 @@
               hidden,
               thumbsUp: liked,
               thumbsDown: disliked,
+              rejected: disliked,
+              readAt: read ? (article.read_at ?? Date.now()) : null,
             };
         read = state.read;
         if (after) {
@@ -2940,16 +3046,20 @@
         ) {
           explicitlyHidden = false;
         }
-        void cacheReaderState(state, targetArticleId);
+        void cacheReaderState({ ...state, explicitlyHidden }, targetArticleId);
       } else if (result.mode === 'offline') {
         void cacheArticles(offlineScope(), [
           {
             ...targetArticleSnapshot,
             read,
+            read_at: read ? (article.read_at ?? Date.now()) : null,
             saved,
             hidden,
+            rejected: disliked,
             thumbs_up: liked,
             thumbs_down: disliked,
+            hide_on_open: false,
+            history_cached: read && !saved && !disliked && !hidden,
           },
         ]).catch(() => undefined);
       }
@@ -3004,9 +3114,14 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
+    const wasPureHideOnOpen = prevHidden && !explicitlyHidden && !disliked;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
     pendingAction = nextAction;
     read = !prevRead;
+    if (nextAction === 'unread' && wasPureHideOnOpen) {
+      hidden = false;
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -3015,14 +3130,18 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
               thumbsDown: disliked,
+              rejected: disliked,
+              readAt: prevRead ? (article.read_at ?? Date.now()) : null,
+              explicitlyHidden,
             },
             targetArticleId,
           );
@@ -3034,10 +3153,25 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
+        void cacheReaderState(
+          {
+            read: result.after.read,
+            saved: result.after.saved,
+            hidden: result.after.hidden,
+            thumbsUp: result.after.thumbsUp,
+            thumbsDown: result.after.thumbsDown,
+            rejected: result.after.thumbsDown,
+            readAt: result.after.read ? Date.now() : null,
+            explicitlyHidden,
+          },
+          targetArticleId,
+        );
       }
     } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -3137,6 +3271,9 @@
             hidden,
             thumbsUp: liked,
             thumbsDown: disliked,
+            rejected: disliked,
+            readAt: read ? (article.read_at ?? null) : null,
+            explicitlyHidden,
           },
           requestedId,
         );
@@ -3472,7 +3609,9 @@
                     r="4"
                   /></svg
                 >
-                {article.author}
+                {#key `${article.id}:${article.author}`}
+                  <span bind:this={readerAuthorEl}>{article.author}</span>
+                {/key}
               </span>
             {/if}
             <span class="flex items-center gap-1">
@@ -3557,15 +3696,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            bind:this={articleTitleEl}
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={articleTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if article.ai_summary}

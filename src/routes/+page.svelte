@@ -1,18 +1,24 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { getContext, untrack } from 'svelte';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
+  import { getCachedArticles } from '#lib/offline/index.ts';
   import {
     hasSyntheticOfflineFallback,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
-  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
+  import {
+    buildCategoryStreamHref,
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -41,6 +47,9 @@
     };
   }>();
 
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
   let articles = $state<Article[]>([]);
   let activeSnapshotAt = $state(0);
   let activeInitialHasMore = $state(false);

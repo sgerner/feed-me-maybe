@@ -435,6 +435,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       query: 'category:Tech is:unread',
       pinned: true,
     });
+    expect(pinnedCategorySearch.sort).toBe('relevance');
     const topicCategorySearch = createSavedSearch({
       name: 'Rust in Tech',
       query: 'rust category:tech -hype',
@@ -444,6 +445,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     const unrelatedSearch = createSavedSearch({
       name: 'AI Queue',
       query: 'category:AI is:unread',
+      sort: 'recent',
       pinned: true,
     });
     const quotedPhraseSearch = createSavedSearch({
@@ -526,7 +528,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     );
     expect(searchesById.get(pinnedCategorySearch.id)).toMatchObject({
       query: 'category:"Engineering & Infra" is:unread',
-      sort: 'recent',
+      sort: 'relevance',
       pinned: true,
       unreadCount: 1,
     });
@@ -536,9 +538,10 @@ describe('feed settings, refresh, and batch APIs', () => {
       pinned: false,
       unreadCount: 1,
     });
-    expect(searchesById.get(unrelatedSearch.id)?.query).toBe(
-      'category:AI is:unread',
-    );
+    expect(searchesById.get(unrelatedSearch.id)).toMatchObject({
+      query: 'category:AI is:unread',
+      sort: 'recent',
+    });
     expect(searchesById.get(quotedPhraseSearch.id)?.query).toBe(
       '"category:Tech"',
     );
@@ -2317,7 +2320,57 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(perFeedBody.retriedCrawls).toBeGreaterThanOrEqual(1);
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    // Global /api/feeds/crawl-retry requeues failed crawls across enabled feeds
+    // Global /api/feeds/crawl-retry validates auth & payload, scopes feedId/limit, and skips disabled feeds & SSRF blocks
+    const unauthRes = await globalRetryPost(
+      requestEvent('POST', {}, { sessionId: '' }) as never,
+    );
+    expect(unauthRes.status).toBe(401);
+
+    const invalidLimitRes = await globalRetryPost(
+      requestEvent('POST', { limit: 0 }) as never,
+    );
+    expect(invalidLimitRes.status).toBe(400);
+
+    const invalidFeedIdRes = await globalRetryPost(
+      requestEvent('POST', { feedId: '   ' }) as never,
+    );
+    expect(invalidFeedIdRes.status).toBe(400);
+
+    const malformedJsonRes = await globalRetryPost(
+      requestEvent('POST', '{bad-json') as never,
+    );
+    expect(malformedJsonRes.status).toBe(400);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-retry-disabled', 'https://disabled.example/rss', 'Disabled Feed', 0, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-r-disabled', 'feed-retry-disabled', 'https://disabled.example/1', 'Disabled Fail', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-r2-ssrf', 'feed-retry-ctrl-2', 'http://127.0.0.1/admin', 'SSRF Blocked', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES
+         ('j-r-disabled', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":503}', 'HTTP 503', 3, 3, ?, ?),
+         ('j-r2-ssrf', 'article_crawl', 'failed', ?, '{"retryable":false,"ssrfBlocked":true}', 'Blocked private address', 1, 1, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-r-disabled',
+        feedId: 'feed-retry-disabled',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-r2-ssrf',
+        feedId: 'feed-retry-ctrl-2',
+      }),
+      now,
+      now,
+    );
+
     db.prepare(
       `UPDATE jobs
        SET status = 'failed',
@@ -2325,6 +2378,18 @@ describe('feed settings, refresh, and batch APIs', () => {
            completed_at = ?
        WHERE id = 'j-r1-perm'`,
     ).run(now);
+
+    const scopedRes = await globalRetryPost(
+      requestEvent('POST', { feedId: 'feed-retry-ctrl-1', limit: 1 }) as never,
+    );
+    expect(scopedRes.status).toBe(200);
+    expect(await scopedRes.json()).toMatchObject({
+      success: true,
+      queued: 1,
+      retried: 1,
+      limit: 1,
+    });
+
     const globalRes = await globalRetryPost(requestEvent('POST', {}) as never);
     expect(globalRes.status).toBe(200);
     const globalBody = (await globalRes.json()) as {
@@ -2341,6 +2406,12 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'j-r2-trans'").get(),
     ).toEqual({ status: 'queued' });
+    expect(
+      db.prepare("SELECT status FROM jobs WHERE id = 'j-r-disabled'").get(),
+    ).toEqual({ status: 'failed' });
+    expect(
+      db.prepare("SELECT status FROM jobs WHERE id = 'j-r2-ssrf'").get(),
+    ).toEqual({ status: 'failed' });
     await new Promise((resolve) => setTimeout(resolve, 25));
   });
 

@@ -1,3 +1,4 @@
+import { stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
@@ -93,15 +94,16 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
+    expect(serviceWorker).toContain("routePath === '/history'");
+    expect(serviceWorker).toContain("routePath === '/search'");
+    expect(serviceWorker).toContain('savedSearches: 1');
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain(
       "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
     );
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
-    expect(serviceWorker).toContain(
-      "routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved'",
-    );
+    expect(serviceWorker).toContain("routePath === '/history'");
 
     expect(layoutSvelte).toContain('registerAuthenticatedServiceWorker({');
     expect(layoutSvelte).toContain('sessionId: effectiveSessionId');
@@ -151,6 +153,7 @@ describe('offline PWA contract', () => {
     expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
+    expect(offlinePage).toContain('<a href="/history">History</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
@@ -161,8 +164,11 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain("'feed-me-maybe-offline'");
     expect(offlineScript).toContain("get('active-scope')");
     expect(offlineScript).toContain('item.scope === scope');
+    expect(offlineScript).toContain("'/history': 'Reading history'");
+    expect(offlineScript).toContain("path === '/history'");
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
@@ -310,6 +316,29 @@ describe('offline PWA contract', () => {
     expect(results.textContent).toContain('Calm AI summary kept offline.');
     expect(results.textContent).toContain('AI Lead Story');
     expect(results.textContent).not.toContain('Fallback Story');
+  });
+
+  it('caches briefings per window/scope slot and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('id: `briefing-${nextDays}`');
+    expect(digestPage).not.toContain(
+      'id: `briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(digestPage).toContain(
+      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    );
+    expect(digestPage).toContain('summary: article.summary ?? null');
+    expect(layoutPage).toContain(
+      'summary: matched.summary || article.summary || null',
+    );
   });
 
   it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
@@ -521,6 +550,7 @@ describe('offline PWA contract', () => {
       withServiceWorker?: boolean;
       articles?: Array<Record<string, unknown>>;
       fetchImpl?: typeof fetch;
+      digests?: Array<Record<string, unknown>>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -645,6 +675,19 @@ describe('offline PWA contract', () => {
         articleStore.set(record.key, record);
       }
       const digestStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.digests ?? []) {
+        const scope = String(raw.scope ?? options.scope ?? 'admin');
+        const id = String(raw.id);
+        const record = {
+          key: `${scope}\u0000${id}`,
+          scope,
+          cacheVersion: 'v1',
+          cachedAt: 1000,
+          updatedAt: 1000,
+          ...raw,
+        };
+        digestStore.set(record.key, record);
+      }
       const outboxStore = new Map<string, Record<string, unknown>>();
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
@@ -1286,6 +1329,120 @@ describe('offline PWA contract', () => {
       const cards = env.results.querySelectorAll('article');
       expect(cards.length).toBe(1);
       expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
+    });
+
+    it('enforces strict is: validation, last-recognized-state-wins, pure hide_on_open read visibility, and read-order sorting on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=is%3Aunread+is%3Aread',
+        articles: [
+          {
+            id: 'unread-1',
+            title: 'Unread Systems Story',
+            read: false,
+            offline_rank_score: 50,
+          },
+          {
+            id: 'read-older',
+            title: 'Older Read Story',
+            read: true,
+            read_at: 1_000,
+            offline_rank_score: 90,
+          },
+          {
+            id: 'read-hide-on-open',
+            title: 'Newer Hide On Open Read Story',
+            read: true,
+            read_at: 5_000,
+            hidden: true,
+            hide_on_open: true,
+            hide_reason: 'hide_on_open',
+            offline_rank_score: 10,
+          },
+          {
+            id: 'saved-paused',
+            title: 'Saved Paused Feed Story',
+            read: false,
+            saved: true,
+            feed_enabled: 0,
+            offline_rank_score: 30,
+          },
+          {
+            id: 'manual-hidden',
+            title: 'Manually Hidden Story',
+            read: true,
+            read_at: 9_000,
+            hidden: true,
+            hide_reason: 'manual_hide',
+            offline_rank_score: 40,
+          },
+          {
+            id: 'rejected-item',
+            title: 'Rejected Story',
+            read: false,
+            rejected: true,
+            offline_rank_score: 20,
+          },
+        ],
+      });
+
+      // Last recognized state wins (`is:unread is:read` -> `read`), includes pure hide_on_open reads,
+      // excludes manual_hide, and orders by read_at DESC rather than offline_rank_score
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-hide-on-open', 'read-older']);
+      expect(env.status.textContent).toBe('2 cached matches');
+
+      // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
+      env.query.value = 'is:unread,saved';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['saved-paused']);
+
+      // `-is:hidden` excludes pure hide_on_open hidden stories as well
+      env.query.value = '-is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['read-older', 'unread-1']);
+
+      // `is:hidden` and `is:rejected` target recovery scopes explicitly
+      env.query.value = 'is:hidden';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['manual-hidden', 'read-hide-on-open']);
+
+      env.query.value = 'is:rejected';
+      env.query.dispatchEvent(new env.LinkedomEvent('input'));
+      expect(
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['rejected-item']);
+
+      // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
+      for (const [invalidQuery, expectedMessage] of [
+        ['is:starred', 'Unsupported is:starred filter'],
+        ['is:unread,unknown', 'Unsupported is:unknown filter'],
+        ['is:', 'is requires a value'],
+        ['-is:saved', 'Unsupported -is:saved filter'],
+        ['NOT is:saved', 'Unsupported -is:saved filter'],
+      ] as const) {
+        env.query.value = invalidQuery;
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        expect(env.results.querySelectorAll('article').length).toBe(0);
+        expect(env.status.textContent).toBe(expectedMessage);
+      }
     });
 
     it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
@@ -2044,6 +2201,143 @@ describe('offline PWA contract', () => {
         value: 'bob',
       });
     });
+    it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
+      const catInboxEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        search: '?category=Systems&sort=newest',
+        articles: [
+          {
+            id: 'sys-older',
+            title: 'Older High Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 1000,
+            offline_rank_score: 99,
+          },
+          {
+            id: 'sys-newer',
+            title: 'Newer Low Rank',
+            feed_category: 'Systems',
+            read: false,
+            published_at: 5000,
+            offline_rank_score: 5,
+          },
+          {
+            id: 'sys-read',
+            title: 'Already Read',
+            feed_category: 'Systems',
+            read: true,
+            published_at: 9000,
+            offline_rank_score: 100,
+          },
+        ],
+      });
+      expect(catInboxEnv.heading.textContent).toBe('Systems inbox');
+      expect(
+        Array.from(catInboxEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sys-newer', 'sys-older']);
+
+      const feedUnreadEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-1',
+        search: '?unread=1&sort=oldest',
+        articles: [
+          {
+            id: 'f1-unread-new',
+            feed_id: 'feed-1',
+            title: 'Unread Newer',
+            read: false,
+            published_at: 4000,
+          },
+          {
+            id: 'f1-unread-old',
+            feed_id: 'feed-1',
+            title: 'Unread Older',
+            read: false,
+            published_at: 1000,
+          },
+          {
+            id: 'f1-read',
+            feed_id: 'feed-1',
+            title: 'Read Story',
+            read: true,
+            published_at: 500,
+          },
+        ],
+      });
+      expect(
+        Array.from(feedUnreadEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['f1-unread-old', 'f1-unread-new']);
+    });
+    it('prefers live briefings on /digest while serving saved historical snapshots on /digest?signature=... in static/offline.js', async () => {
+      const sharedDigests = [
+        {
+          id: 'briefing-snap-sig-old-ai',
+          updatedAt: 9_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-old-ai',
+            isHistorical: true,
+            aiEnabled: true,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            headline: 'Superseded AI Snapshot',
+            summary: 'Historical snapshot summary.',
+            topStories: [
+              { article: { id: 'snap-1', title: 'Saved Snapshot Lead' } },
+              { article: { id: 'snap-2', title: 'Saved Snapshot Second' } },
+            ],
+          },
+        },
+        {
+          id: 'briefing-7',
+          updatedAt: 5_000,
+          payload: {
+            windowDays: 7,
+            signature: 'sig-live-heur',
+            isHistorical: false,
+            aiEnabled: false,
+            aiGenerated: false,
+            synthesisStatus: 'heuristic',
+            headline: 'Current Live Heuristic Briefing',
+            summary: 'Current live summary.',
+            topStories: [{ article: { id: 'live-1', title: 'Current Lead' } }],
+          },
+        },
+      ];
+
+      const liveDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '',
+        digests: sharedDigests,
+      });
+      expect(
+        liveDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Current Live Heuristic Briefing');
+      expect(liveDigestEnv.results.textContent).toContain('Current Lead');
+      expect(liveDigestEnv.results.textContent).not.toContain(
+        'Saved Snapshot Lead',
+      );
+
+      const snapshotDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?days=7&signature=sig-old-ai',
+        digests: sharedDigests,
+      });
+      expect(
+        snapshotDigestEnv.document.getElementById('heading')?.textContent,
+      ).toBe('Superseded AI Snapshot');
+      const renderedTitles = Array.from(
+        snapshotDigestEnv.results.querySelectorAll('li a'),
+      ).map((a) => a.textContent);
+      expect(renderedTitles).toEqual([
+        'Saved Snapshot Lead',
+        'Saved Snapshot Second',
+      ]);
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
@@ -2208,6 +2502,114 @@ describe('offline PWA contract', () => {
         updateViaCache: 'none',
       });
       cleanup();
+    });
+
+    it('returns devalue-compatible offline __data.json envelopes in src/sw.ts for stream, search, feeds, and feed detail routes with activeScope userId', async () => {
+      const { unflatten } = await import('devalue');
+      const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+      const fnStart = swSource.indexOf(
+        'function buildOfflineSvelteKitDataResponse(',
+      );
+      const fnEnd = swSource.indexOf(
+        '// Keep authenticated SSR navigations',
+        fnStart,
+      );
+      expect(fnStart).toBeGreaterThan(-1);
+      expect(fnEnd).toBeGreaterThan(fnStart);
+      const fnJs = stripTypeScriptTypes(swSource.slice(fnStart, fnEnd));
+      const buildResponse = vm.runInNewContext(
+        fnJs + '\nbuildOfflineSvelteKitDataResponse;',
+        { URL, Response },
+      ) as (url: URL, options: { scope: string }) => Response | null;
+      const buildFallback = (url: URL, scope: string) =>
+        buildResponse(url, { scope });
+
+      const inboxRes = buildFallback(
+        new URL(
+          'http://localhost/inbox/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      expect(inboxRes).not.toBeNull();
+      const inboxJson = (await inboxRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(inboxJson.nodes[0]!.data)).toMatchObject({
+        sessionId: 'offline',
+        userId: 'user-42',
+        feeds: [],
+      });
+      expect(unflatten(inboxJson.nodes[1]!.data)).toEqual({
+        category: 'Systems',
+        sort: 'newest',
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        snapshotAt: 0,
+        offlineFallback: true,
+      });
+
+      const searchRes = buildFallback(
+        new URL(
+          'http://localhost/search/__data.json?q=category%3ASystems&x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      const searchJson = (await searchRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
+        userId: 'user-42',
+      });
+      expect(searchJson.nodes[1]).toMatchObject({
+        type: 'data',
+        data: [{ savedSearches: 1 }, []],
+      });
+
+      const feedsRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/__data.json?x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      const feedsJson = (await feedsRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(feedsJson.nodes[0]).toBeNull();
+      expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
+        feeds: [],
+        userId: 'user-42',
+      });
+
+      const detailRes = buildFallback(
+        new URL(
+          'http://localhost/feeds/feed%20alpha/__data.json?unread=1&sort=oldest',
+        ),
+        'user-42',
+      );
+      const detailJson = (await detailRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(detailJson.nodes[1]!.data)).toEqual({
+        feed: {
+          id: 'feed alpha',
+          error_count: 0,
+          enabled: true,
+          saved_count: 0,
+        },
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        hiddenContentLimit: null,
+        showHiddenContent: false,
+        unreadOnly: true,
+        sort: 'oldest',
+        snapshotAt: 0,
+        feedId: 'feed alpha',
+        proxyAvailable: false,
+      });
     });
   });
 });

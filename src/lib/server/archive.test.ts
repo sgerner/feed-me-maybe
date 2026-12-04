@@ -2,6 +2,7 @@ import dns from 'node:dns/promises';
 import { performance } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PublisherFetchError,
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
@@ -2445,5 +2446,88 @@ describe('archive fetching safety and challenge detection', () => {
     expect(throttled?.retryAt).toBeGreaterThanOrEqual(
       before429 + 7_195 * 1_000,
     );
+
+    const retryAt = Date.now() + 45_000;
+    const publisherErr = new PublisherFetchError(
+      'Publisher rate limited requests (HTTP 429)',
+      {
+        retryable: true,
+        httpStatus: 429,
+        retryAt,
+      },
+    );
+    expect(publisherErr).toBeInstanceOf(Error);
+    expect(publisherErr.name).toBe('PublisherFetchError');
+    expect(publisherErr.retryable).toBe(true);
+    expect(publisherErr.httpStatus).toBe(429);
+    expect(publisherErr.retryAt).toBe(retryAt);
+  });
+
+  it('drops button, form, label, select, and closed dialog elements during CSS selector extraction and sets selectorMatched accurately', async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Selector Story</title></head>
+        <body>
+          <div class="post-body">
+            <button class="share">Share this story</button>
+            <p>Concise clean paragraph extracted via custom CSS selector without surrounding newsletter bloat.</p>
+            <form><label>Subscribe</label><select><option>Weekly</option></select><button>Join</button></form>
+            <dialog><p>Popup subscribe prompt</p></dialog>
+            <dialog open><p>Editorial callout note.</p><button>Dismiss</button></dialog>
+            <pre><button>Copy</button><code>let ok = true;</code></pre>
+          </div>
+          <article>
+            <h1>Selector Story</h1>
+            <p>${'Fallback Readability paragraph one with plenty of editorial prose to score highest. '.repeat(3)}</p>
+            <p>${'Fallback Readability paragraph two continuing the article narrative cleanly. '.repeat(3)}</p>
+            <p>${'Fallback Readability paragraph three concluding the full story text. '.repeat(3)}</p>
+          </article>
+        </body>
+      </html>`;
+
+    const matched = extractWithCssSelector(
+      html,
+      'https://93.184.216.34/selector-post',
+      '.post-body',
+    );
+    expect(matched?.selectorMatched).toBe(true);
+    expect(matched?.content).toContain(
+      'Concise clean paragraph extracted via custom CSS selector',
+    );
+    expect(matched?.content).toContain('Editorial callout note.');
+    expect(matched?.content).toContain('let ok = true;');
+    expect(matched?.content).not.toContain('Share this story');
+    expect(matched?.content).not.toContain('Subscribe');
+    expect(matched?.content).not.toContain('Weekly');
+    expect(matched?.content).not.toContain('Popup subscribe prompt');
+    expect(matched?.content).not.toContain('Dismiss');
+    expect(matched?.content).not.toContain('Copy');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        ),
+      ),
+    );
+
+    const directHit = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-post',
+      undefined,
+      '.post-body',
+    );
+    expect(directHit?.selectorMatched).toBe(true);
+
+    const fallbackHit = await fetchPublisherArticle(
+      'https://93.184.216.34/selector-post',
+      undefined,
+      '.missing-selector',
+    );
+    expect(fallbackHit?.selectorMatched).toBe(false);
+    expect(fallbackHit?.content).toContain('Fallback Readability paragraph');
   });
 });
