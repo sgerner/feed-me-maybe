@@ -567,14 +567,6 @@ function extractImageFromLower(
   }
 }
 
-function extractImageFromHtml(
-  html: string,
-  pageUrl: string,
-): string | undefined {
-  const cleaned = cleanArchiveHtml(html);
-  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
 function stripTags(value: string): string {
   let openIndex = value.indexOf('<');
   if (openIndex === -1) {
@@ -728,9 +720,10 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
-function extractCandidateHtml(html: string): string {
-  const cleaned = cleanArchiveHtml(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
+function extractCandidateHtmlFromLower(
+  cleaned: string,
+  lowerCleaned: string,
+): string {
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
     ? cleaned.slice(bodyRange.start, bodyRange.end)
@@ -1279,13 +1272,12 @@ function extractFromDocumentWithReadability(
   }
 }
 
-function extractWithReadability(
-  html: string,
+function extractWithReadabilityFromDomHtml(
+  domHtml: string,
   pageUrl: string,
   originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
-    const domHtml = stripDoctypeDeclarations(html);
     if (!domHtml.trim()) return null;
     const { document } = parseHTML(domHtml);
     return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
@@ -1388,17 +1380,20 @@ export async function fetchPublisherArticleDetailed(
   return { article: value, failure };
 }
 
-function extractWithFallback(
-  html: string,
+function extractWithFallbackFromLower(
+  cleanedHtml: string,
+  lowerHtml: string,
   pageUrl: string,
   fallbackTitle: string,
+  imageUrl: string | undefined,
   originalUrl?: string,
+  cachedTitle?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
-  const title = extractTitleFromHtml(html, fallbackTitle);
-  const imageUrl = extractImageFromHtml(html, pageUrl);
-  const extractedHtml = extractCandidateHtml(html);
+  const extractedHtml = extractCandidateHtmlFromLower(cleanedHtml, lowerHtml);
   const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
+  const title =
+    cachedTitle ?? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
   return { title, content, imageUrl };
 }
 
@@ -1440,28 +1435,38 @@ function extractFromSnapshotPage(
   useHtmlTitleFallback = true,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const readabilityFallbackTitle = useHtmlTitleFallback
-    ? extractTitleFromHtml(html, fallbackTitle)
-    : fallbackTitle;
-  const imageUrl = extractImageFromHtml(html, pageUrl);
+  const domHtml = stripDoctypeDeclarations(html);
+  const cleanedHtml = stripHtmlComments(domHtml);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const htmlTitle = useHtmlTitleFallback
+    ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
+    : undefined;
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl, originalUrl);
+  const readability = extractWithReadabilityFromDomHtml(
+    domHtml,
+    pageUrl,
+    originalUrl,
+  );
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || readabilityFallbackTitle,
+      title: readability.title || (htmlTitle ?? fallbackTitle),
       content: readability.content,
       imageUrl,
     };
   }
 
   // Fallback to regex extraction
-  const fallback = extractWithFallback(
-    html,
+  const fallback = extractWithFallbackFromLower(
+    cleanedHtml,
+    lowerHtml,
     pageUrl,
     fallbackTitle,
+    imageUrl,
     originalUrl,
+    htmlTitle,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {

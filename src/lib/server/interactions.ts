@@ -310,7 +310,7 @@ export function recordInteraction(
         type === 'save' ||
         type === 'hide'
       ) {
-        refreshRankingAfterFeedback({
+        const refresh = refreshRankingAfterFeedback({
           articleIds: [articleId],
           type,
           visibleArticleIds: options.visibleArticleIds,
@@ -318,15 +318,19 @@ export function recordInteraction(
           includeFeedSiblings:
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
+          wakePoller: false,
         });
-        return { skipped: false as const };
+        return {
+          skipped: false as const,
+          shouldWakePoller: refresh.enabledArticleIds.length > 0,
+        };
       }
 
       if (type === 'open' && !firstOpen) {
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
-        return { skipped: false as const };
+        return { skipped: false as const, shouldWakePoller: false };
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
