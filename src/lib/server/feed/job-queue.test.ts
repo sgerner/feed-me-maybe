@@ -4750,4 +4750,288 @@ describe('feed job queue', () => {
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
   });
+
+  it('replaces bloated bodies on forced crawl, preserves backoff on reader open, and separates automatic cooldown/tombstone suppression from manual retry (#170)', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      enqueueArticleCrawl,
+      enqueueArticleCrawlBackfill,
+      enqueueArticleCrawlBatch,
+      enqueueUnreadStubCrawlsForFeed,
+      getJob,
+      retryFailedArticleCrawls,
+      retryFailedArticleCrawlsForFeed,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { load: loadArticlePage } =
+      await import('../../../routes/articles/[id]/+page.server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-retry-170', 'https://retry170.example/rss', 'Retry 170 Feed', 1, 1, '.clean-entry', ?, ?)`,
+    ).run(now, now);
+
+    // 1. Forced crawl recovers from transient 503 with Retry-After, preserves both Retry-After and exponential backoff
+    // across automatic reader opens, and replaces a bloated Readability body with shorter clean selector text.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES (
+         'art-force-170', 'feed-retry-170', 'https://retry170.example/force-shorter',
+         'Force Shorter', 'Brief stub.',
+         '<p>Bloated Readability article body containing newsletter signup forms, related links, and sidebar noise that inflates character count.</p>',
+         'crawled', 0, ?, ?, ?
+       )`,
+    ).run(now, now, now);
+
+    const retryAtFloor = now + 45_000;
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockRejectedValueOnce(
+        new archiveMod.PublisherFetchError('Publisher overloaded (HTTP 503)', {
+          retryable: true,
+          httpStatus: 503,
+          retryAt: retryAtFloor,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new archiveMod.PublisherFetchError(
+          'Publisher still overloaded without Retry-After (HTTP 503)',
+          {
+            retryable: true,
+            httpStatus: 503,
+          },
+        ),
+      )
+      .mockResolvedValueOnce({
+        title: 'Force Shorter',
+        content: '<p>Clean concise selector text.</p>',
+        selectorMatched: true,
+      });
+
+    try {
+      const forcedJob = enqueueArticleCrawl('art-force-170', {
+        feedId: 'feed-retry-170',
+        force: true,
+        now,
+      });
+      expect(forcedJob?.maxAttempts).toBe(DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS);
+
+      // Attempt 1 fails with Retry-After = now + 45s
+      await runDueJobs({ now, maxJobs: 5 });
+      const afterAttempt1 = getJob(forcedJob!.id);
+      expect(afterAttempt1?.status).toBe('queued');
+      expect(afterAttempt1?.attempts).toBe(1);
+      expect(afterAttempt1?.scheduledAt).toBeGreaterThanOrEqual(retryAtFloor);
+
+      // Opening the article in app mode during Retry-After must NOT reset scheduledAt or attempts
+      await loadArticlePage({
+        params: { id: 'art-force-170' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-force-170?mode=app'),
+      } as never);
+      expect(getJob(forcedJob!.id)?.scheduledAt).toBe(
+        afterAttempt1?.scheduledAt,
+      );
+      expect(getJob(forcedJob!.id)?.attempts).toBe(1);
+      expect(crawlSpy).toHaveBeenCalledTimes(1);
+
+      // Attempt 2 runs after Retry-After and fails WITHOUT Retry-After -> exponential backoff (> retryAtFloor)
+      const attempt2At = afterAttempt1!.scheduledAt!;
+      await runDueJobs({ now: attempt2At, maxJobs: 5 });
+      const afterAttempt2 = getJob(forcedJob!.id);
+      expect(afterAttempt2?.status).toBe('queued');
+      expect(afterAttempt2?.attempts).toBe(2);
+      expect(afterAttempt2?.scheduledAt).toBeGreaterThan(attempt2At);
+
+      // Reset read=0 so reader open invokes enqueueArticleCrawl(..., { interactive: true }) against an exponential-backoff retry
+      db.prepare(
+        `UPDATE articles SET read = 0 WHERE id = 'art-force-170'`,
+      ).run();
+      await loadArticlePage({
+        params: { id: 'art-force-170' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-force-170?mode=app'),
+      } as never);
+      expect(getJob(forcedJob!.id)?.scheduledAt).toBe(
+        afterAttempt2?.scheduledAt,
+      );
+      expect(getJob(forcedJob!.id)?.attempts).toBe(2);
+      expect(crawlSpy).toHaveBeenCalledTimes(2);
+
+      // Attempt 3 succeeds and replaces longer bloated prose with shorter clean selector text
+      await runDueJobs({ now: afterAttempt2!.scheduledAt!, maxJobs: 5 });
+      expect(getJob(forcedJob!.id)?.status).toBe('completed');
+      expect(
+        db
+          .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+          .get('art-force-170'),
+      ).toEqual({
+        content: '<p>Clean concise selector text.</p>',
+        body_origin: 'crawled',
+      });
+
+      // 2. Manual versus automatic retry across transient cooldown, permanent 404 tombstone, SSRF block, and superseded failure
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+         VALUES
+           ('art-exhaust-503', 'feed-retry-170', 'https://retry170.example/exhaust-503', 'Exhaust 503', 'Stub', '<p>Stub</p>', 'summary', 0, ?, ?, ?),
+           ('art-perm-404-q', 'feed-retry-170', 'https://retry170.example/perm-404', 'Perm 404', 'Stub', '<p>Stub</p>', 'summary', 0, ?, ?, ?),
+           ('art-ssrf-block', 'feed-retry-170', 'http://127.0.0.1/private', 'SSRF Block', 'Stub', '<p>Stub</p>', 'summary', 0, ?, ?, ?),
+           ('art-superseded-ok', 'feed-retry-170', 'https://retry170.example/superseded', 'Superseded', 'Stub', '<p>Stub</p>', 'summary', 0, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+      crawlSpy.mockClear();
+      crawlSpy.mockImplementation(async (url: string) => {
+        if (url.endsWith('/exhaust-503')) {
+          throw new archiveMod.PublisherFetchError('HTTP 503', {
+            retryable: true,
+            httpStatus: 503,
+          });
+        }
+        if (url.endsWith('/perm-404')) {
+          return null;
+        }
+        throw new archiveMod.PublisherFetchError('Blocked private address', {
+          retryable: false,
+          ssrfBlocked: true,
+        });
+      });
+
+      enqueueArticleCrawlBatch(
+        ['art-exhaust-503', 'art-perm-404-q', 'art-ssrf-block'],
+        { feedId: 'feed-retry-170', now },
+      );
+
+      // Perm 404 and SSRF settle immediately on attempt 1 (max_attempts = 1); transient 503 exhausts 3 attempts
+      let cursor = now + 10_000;
+      for (let step = 0; step < 4; step += 1) {
+        await runDueJobs({ now: cursor, maxJobs: 10 });
+        cursor += 15 * 60_000;
+      }
+
+      const settledAt = cursor;
+      db.prepare(
+        `UPDATE jobs SET completed_at = ?
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') IN ('art-exhaust-503', 'art-perm-404-q', 'art-ssrf-block')`,
+      ).run(settledAt);
+      // Stamp explicit 5m transient cooldown matching settledAt on art-exhaust-503
+      const futureRetryFloor = settledAt + 90_000;
+      db.prepare(
+        `UPDATE jobs
+         SET result = ?
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-exhaust-503'`,
+      ).run(
+        JSON.stringify({
+          status: 'failed',
+          upgraded: false,
+          retryable: true,
+          httpStatus: 503,
+          retryAt: futureRetryFloor,
+          cooldownUntil: settledAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+        }),
+      );
+
+      // Also insert a superseded failed job + newer completed job for art-superseded-ok
+      const matchingPayload = JSON.stringify({
+        articleId: 'art-superseded-ok',
+        feedId: 'feed-retry-170',
+        cssSelector: '.clean-entry',
+        useProxy: false,
+      });
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES
+           ('j-super-old-fail', 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":503}', 'HTTP 503', 3, 3, ?, ?),
+           ('j-super-new-ok', 'article_crawl', 'completed', ?, '{"status":"unchanged","upgraded":false}', '', 1, 3, ?, ?)`,
+      ).run(
+        matchingPayload,
+        settledAt - 10_000,
+        settledAt - 10_000,
+        matchingPayload,
+        settledAt,
+        settledAt,
+      );
+
+      // Automatic paths during the 5m cooldown window skip ALL four articles
+      const insideCooldown = settledAt + 60_000;
+      expect(
+        enqueueArticleCrawlBatch(
+          [
+            'art-exhaust-503',
+            'art-perm-404-q',
+            'art-ssrf-block',
+            'art-superseded-ok',
+          ],
+          { feedId: 'feed-retry-170', now: insideCooldown },
+        ),
+      ).toBe(0);
+      expect(
+        enqueueUnreadStubCrawlsForFeed('feed-retry-170', {
+          now: insideCooldown,
+        }),
+      ).toBe(0);
+      expect(enqueueArticleCrawlBackfill({ now: insideCooldown })).toBe(0);
+
+      // Even AFTER 5m cooldown expires, permanent 404 and SSRF remain suppressed on automatic paths under unchanged settings
+      const afterCooldown =
+        settledAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS + 5_000;
+      expect(
+        enqueueArticleCrawlBatch(['art-perm-404-q', 'art-ssrf-block'], {
+          feedId: 'feed-retry-170',
+          now: afterCooldown,
+        }),
+      ).toBe(0);
+
+      // Default manual retryFailedArticleCrawls (includePermanent: false) inside cooldown retries ONLY transient art-exhaust-503
+      // (ignoring superseded art-superseded-ok, permanent 404, and SSRF) AND preserves Retry-After floor!
+      expect(
+        retryFailedArticleCrawls({
+          feedId: 'feed-retry-170',
+          now: settledAt + 10_000,
+        }),
+      ).toBe(1);
+      const retriedTransient = db
+        .prepare(
+          `SELECT status, scheduled_at FROM jobs
+           WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-exhaust-503'`,
+        )
+        .get() as { status: string; scheduled_at: number };
+      expect(retriedTransient.status).toBe('queued');
+      expect(retriedTransient.scheduled_at).toBe(futureRetryFloor);
+      expect(
+        db.prepare(`SELECT status FROM jobs WHERE id = 'j-super-new-ok'`).get(),
+      ).toEqual({ status: 'completed' });
+
+      // Per-feed manual retryFailedArticleCrawlsForFeed (includePermanent: true) retries permanent 404 too, while still blocking SSRF!
+      expect(
+        retryFailedArticleCrawlsForFeed('feed-retry-170', {
+          now: settledAt + 10_000,
+        }),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT status FROM jobs
+             WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-perm-404-q'`,
+          )
+          .get(),
+      ).toEqual({ status: 'queued' });
+      expect(
+        db
+          .prepare(
+            `SELECT status FROM jobs
+             WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-ssrf-block'`,
+          )
+          .get(),
+      ).toEqual({ status: 'failed' });
+    } finally {
+      crawlSpy.mockRestore();
+    }
+  });
 });
