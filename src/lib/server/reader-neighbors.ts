@@ -7,6 +7,10 @@ import {
   HIDDEN_FEED_CONTENT_LIMIT,
 } from '#lib/server/feed/articles.ts';
 import {
+  buildHistoryVisibleWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
+import {
   parseArticleSort,
   rankingOrderExpression,
   rankingScoreExpression,
@@ -265,6 +269,38 @@ function querySavedNeighbors(
   };
 }
 
+function queryHistoryNeighbors(
+  db: Database.Database,
+  articleId: string,
+): ArticleNeighbors {
+  const readExpr = readOrderExpression('a');
+  const row = db
+    .prepare(
+      `
+      WITH ordered AS (
+        SELECT a.id,
+               LAG(a.id) OVER (
+                 ORDER BY ${readExpr} DESC, a.id DESC
+               ) AS previous_id,
+               LEAD(a.id) OVER (
+                 ORDER BY ${readExpr} DESC, a.id DESC
+               ) AS next_id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${buildHistoryVisibleWhereClause('a')}
+      )
+      SELECT previous_id, next_id FROM ordered WHERE id = ?
+    `,
+    )
+    .get(articleId) as
+    { previous_id: string | null; next_id: string | null } | undefined;
+
+  return {
+    previous: row?.previous_id ?? null,
+    next: row?.next_id ?? null,
+  };
+}
+
 function queryRecoveryNeighbors(
   db: Database.Database,
   articleId: string,
@@ -373,6 +409,13 @@ export function resolveStreamNeighbors(
     };
   }
 
+  if (pathname === '/history') {
+    return {
+      returnPath: validFrom,
+      neighbors: queryHistoryNeighbors(db, article.id),
+    };
+  }
+
   if (pathname === '/recovery') {
     const rawKind = (fromUrl.searchParams.get('kind') || 'all').toLowerCase();
     return {
@@ -393,6 +436,7 @@ export function resolveStreamNeighbors(
           fromUrl.searchParams.get('query') ||
           '',
         sort: fromUrl.searchParams.get('sort'),
+        db,
       }),
     };
   }

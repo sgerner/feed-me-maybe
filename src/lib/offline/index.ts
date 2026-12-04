@@ -4,13 +4,16 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
   clearPrivateCacheStorage,
   clearReaderWebStorage,
   getCachedArticles,
   getCachedDigests,
+  getCachedHistoryArticles,
   getCachedSavedArticles,
   OFFLINE_ARTICLES_CHANGED_EVENT,
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -20,6 +23,7 @@ export {
   reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
   resolveWritableScope,
+  scheduleOfflineArticleBodyRefresh,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
   type ReconcileCachedFeedAction,
@@ -54,6 +58,11 @@ export {
   type OfflineVisibilityFilter,
   type OfflineVisibilityOptions,
 } from './state';
+export {
+  searchCachedArticles,
+  type CachedSearchResult,
+  type SearchCachedArticlesOptions,
+} from '../search-query';
 export type {
   GetCachedArticlesOptions,
   OfflineArticle,

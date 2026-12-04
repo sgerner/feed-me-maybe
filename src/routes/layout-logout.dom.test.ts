@@ -18,6 +18,7 @@ const csrfMocks = vi.hoisted(() => ({
 const offlineMocks = vi.hoisted(() => ({
   activateOfflineUser: vi.fn(async (_scope: string) => 'admin'),
   applyMutationToArticle: vi.fn((a) => a),
+  cancelScheduledOfflineArticleBodyRefresh: vi.fn(() => undefined),
   OFFLINE_OUTBOX_CHANGE_EVENT: 'feed-me-maybe:outbox-changed',
   dismissBlockedOfflineMutations: vi.fn(async () => ({
     dismissed: 0,
@@ -60,6 +61,7 @@ const offlineMocks = vi.hoisted(() => ({
     lastError: null,
   })),
   reconcileCachedFeed: vi.fn(async () => undefined),
+  scheduleOfflineArticleBodyRefresh: vi.fn(() => undefined),
 }));
 
 const pageState = vi.hoisted(() => ({

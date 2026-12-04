@@ -992,6 +992,143 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     }
   });
 
+  it('preserves cached preview streams across css_selector validation errors and queues provenance-aware crawls on multi-stream confirmation', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const longTeaser = 'Summary teaser exceeding 500 characters. '.repeat(15);
+
+    const summaryResult = {
+      success: true,
+      subscriptionUrl: 'https://multi.example.com/summary.xml',
+      title: 'Summary Stream',
+      format: 'rss' as const,
+      items: [
+        {
+          guid: 'sum-1',
+          url: 'https://multi.example.com/posts/sum-1',
+          title: 'Long Teaser Entry',
+          summary: longTeaser.slice(0, 500),
+          content: `<p>${longTeaser}</p>`,
+          bodyOrigin: 'summary' as const,
+          categories: [],
+        },
+      ],
+    };
+    const fullResult = {
+      success: true,
+      subscriptionUrl: 'https://multi.example.com/full.atom',
+      title: 'Full Stream',
+      format: 'atom' as const,
+      items: [
+        {
+          guid: 'full-1',
+          url: 'https://multi.example.com/posts/full-1',
+          title: 'Full Body Entry',
+          summary: 'Short abstract.',
+          content:
+            '<p>Short abstract.</p><p>Complete inline body from Atom content.</p>',
+          bodyOrigin: 'full' as const,
+          categories: [],
+        },
+      ],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...summaryResult,
+      discoveredFeeds: [
+        {
+          url: 'https://multi.example.com/summary.xml',
+          linkTitle: 'Summary Stream',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: summaryResult,
+        },
+        {
+          url: 'https://multi.example.com/full.atom',
+          linkTitle: 'Full Stream',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: fullResult,
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({ url: 'https://multi.example.com' });
+    expect(previewRes.status).toBe(200);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Invalid css_selector returns 400 without evicting cached preview streams
+    const badSelectorRes = await sendCreate({
+      urls: [
+        'https://multi.example.com/summary.xml',
+        'https://multi.example.com/full.atom',
+      ],
+      fetch_full_text: true,
+      css_selector: 'article[unclosed',
+    });
+    expect(badSelectorRes.status).toBe(400);
+    expect(await badSelectorRes.json()).toMatchObject({
+      field: 'css_selector',
+    });
+
+    // Subsequent confirmation with valid css_selector reuses cached streams with zero extra fetches
+    const createRes = await sendCreate({
+      urls: [
+        'https://multi.example.com/summary.xml',
+        'https://multi.example.com/full.atom',
+      ],
+      category: 'Deep Dives',
+      fetch_full_text: true,
+      css_selector: '  article .post-body  ',
+    });
+    expect(createRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    const created = (await createRes.json()) as {
+      feeds: Array<{
+        id: string;
+        url: string;
+        fetch_full_text: number;
+        css_selector: string;
+      }>;
+    };
+    expect(created.feeds).toHaveLength(2);
+    expect(created.feeds).toEqual([
+      expect.objectContaining({
+        url: 'https://multi.example.com/summary.xml',
+        fetch_full_text: 1,
+        css_selector: 'article .post-body',
+      }),
+      expect.objectContaining({
+        url: 'https://multi.example.com/full.atom',
+        fetch_full_text: 1,
+        css_selector: 'article .post-body',
+      }),
+    ]);
+
+    const storedArticles = db
+      .prepare('SELECT guid, body_origin FROM articles ORDER BY guid ASC')
+      .all();
+    expect(storedArticles).toEqual([
+      { guid: 'full-1', body_origin: 'full' },
+      { guid: 'sum-1', body_origin: 'summary' },
+    ]);
+
+    // Both the summary stub AND the selector-configured full inline article queued crawls
+    const crawlJobs = db
+      .prepare(
+        `SELECT json_extract(payload, '$.cssSelector') AS css_selector, status
+         FROM jobs
+         WHERE type = 'article_crawl'`,
+      )
+      .all();
+    expect(crawlJobs).toEqual([
+      { css_selector: 'article .post-body', status: 'queued' },
+      { css_selector: 'article .post-body', status: 'queued' },
+    ]);
+  });
+
   it('preserves lazy sanitization getters in consolidated preview cache and protects distinct stream link titles across polls', async () => {
     const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
     vi.useFakeTimers();

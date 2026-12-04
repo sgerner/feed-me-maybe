@@ -76,6 +76,7 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
+    bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
@@ -110,7 +111,9 @@ export const articles = sqliteTable(
   (table) => {
     const visibleRankExpr = sql`CASE WHEN ${table.combinedScore} IS NOT NULL AND ${table.combinedScore} != 0 THEN ${table.combinedScore} WHEN ${table.heuristicScore} IS NOT NULL THEN ${table.heuristicScore} ELSE 0 END DESC`;
     const savedOrderExpr = sql`CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
+    const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
+    const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
     return [
       index('idx_articles_feed_id').on(table.feedId),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
@@ -126,9 +129,23 @@ export const articles = sqliteTable(
       index('idx_articles_saved_order')
         .on(savedOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.saved} = 1`),
-      index('idx_articles_effective_publication').on(
-        sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`,
-      ),
+      index('idx_articles_read_order')
+        .on(table.read, readOrderExpr, sql`${table.id} DESC`)
+        .where(sql`${table.read} = 1`),
+      index('idx_articles_effective_publication').on(effectivePublicationExpr),
+      index('idx_articles_search_counts')
+        .on(
+          table.read,
+          table.hidden,
+          table.rejected,
+          table.thumbsDown,
+          table.saved,
+          table.feedId,
+          effectivePublicationExpr,
+          table.categories,
+          table.id,
+        )
+        .where(sql`${table.read} = 0`),
       uniqueIndex('idx_articles_feed_url_noguid')
         .on(table.feedId, table.url)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
@@ -149,13 +166,13 @@ export const articles = sqliteTable(
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
         ),
-      index('idx_articles_recovery_uncleared_order')
-        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
-      index('idx_articles_feed_recovery_uncleared_order')
-        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
@@ -226,7 +243,20 @@ export const savedSearches = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },
-  (table) => [index('idx_saved_searches_updated').on(table.updatedAt)],
+  (table) => [
+    index('idx_saved_searches_updated').on(table.updatedAt),
+    index('idx_saved_searches_pinned_order').on(
+      sql`${table.pinned} DESC`,
+      sql`lower(${table.name}) ASC`,
+      sql`${table.updatedAt} DESC`,
+      table.id,
+      table.name,
+      table.query,
+      table.description,
+      table.sort,
+      table.createdAt,
+    ),
+  ],
 );
 
 // ── Feed Fetch Logs ──
