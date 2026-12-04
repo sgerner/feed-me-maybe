@@ -5559,4 +5559,77 @@ describe('feed job queue', () => {
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
   });
+
+  it('short-circuits deleted feed_fetch processing leases without logging Feed not found while still failing genuine missing feeds', async () => {
+    const { deleteJobsForFeeds, enqueueFeedFetch, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-del-race',
+      'https://del-race.example/rss',
+      'Del Race',
+      now,
+      now,
+    );
+
+    // 1. Simulate DELETE removing the processing lease and feed row right after claim
+    const claimed = enqueueFeedFetch('feed-del-race', { force: true, now });
+    const errorsBefore = Number(
+      db.prepare('SELECT COUNT(*) FROM app_error_logs').pluck().get() || 0,
+    );
+    const prepareOrig = db.prepare.bind(db);
+    let intercepted = false;
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        !intercepted &&
+        sql.includes('SELECT enabled FROM feeds WHERE id = ?')
+      ) {
+        intercepted = true;
+        deleteJobsForFeeds(['feed-del-race'], db);
+        prepareOrig('DELETE FROM feeds WHERE id = ?').run('feed-del-race');
+      }
+      return prepareOrig(sql);
+    }) as typeof db.prepare);
+
+    try {
+      const raceRes = await runDueJobs({ now: now + 10, maxJobs: 2 });
+      expect(raceRes).toMatchObject({
+        processed: 1,
+        completed: 0,
+        retried: 0,
+        failed: 0,
+      });
+      expect(getJob(claimed.id)).toBeNull();
+      expect(
+        Number(
+          db.prepare('SELECT COUNT(*) FROM app_error_logs').pluck().get() || 0,
+        ),
+      ).toBe(errorsBefore);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // 2. Genuine missing feed whose lease is still active fails permanently with 'Feed not found'
+    const missingJob = enqueueFeedFetch('genuinely-missing-feed', {
+      force: true,
+      now: now + 50,
+    });
+    const missingRes = await runDueJobs({ now: now + 60, maxJobs: 2 });
+    expect(missingRes).toMatchObject({
+      processed: 1,
+      failed: 1,
+    });
+    expect(getJob(missingJob.id)).toMatchObject({
+      status: 'failed',
+      attempts: 1,
+      errorMessage: 'Feed not found',
+    });
+  });
 });

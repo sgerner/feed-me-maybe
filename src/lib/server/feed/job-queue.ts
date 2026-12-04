@@ -2639,7 +2639,9 @@ export function enqueueAiBackfill(
       );
       if (batchSize === 0) return 0;
 
-      markTrackedReadyRowsWithChangedPromptsStale(db, now);
+      if (!onlyWhenIdle) {
+        markTrackedReadyRowsWithChangedPromptsStale(db, now);
+      }
 
       const candidates = db
         .prepare(
@@ -4077,13 +4079,20 @@ async function executeJob(
     const feedId = typeof payload.feedId === 'string' ? payload.feedId : '';
     if (!feedId)
       throw new FeedJobError('Feed fetch job is missing feedId', true);
-    const feed = getDb()
+    const db = getDb();
+    if (!isProcessingLeaseActive(db, job.id, job.startedAt)) {
+      return { feedId, skipped: true, reason: 'fetch_canceled' };
+    }
+    const feed = db
       .prepare('SELECT enabled FROM feeds WHERE id = ?')
       .get(feedId) as { enabled: number } | undefined;
     if (feed && !feed.enabled) {
       return { feedId, skipped: true, reason: 'feed_disabled' };
     }
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    if (!isProcessingLeaseActive(db, job.id, job.startedAt)) {
+      return { feedId, skipped: true, reason: 'fetch_canceled' };
+    }
     const result = await ingestFeed({
       feedId,
       force: payload.force === true || payload.force === 1,

@@ -379,18 +379,7 @@ export async function ingestFeed(
     .immediate();
 
   if (startOutcome.kind === 'missing') {
-    recordAppError({
-      source: 'feed.ingester',
-      error: new Error(`Feed not found: ${feedId}`),
-      details: { feedId },
-    });
-    return {
-      success: false,
-      articlesFound: 0,
-      articlesNew: 0,
-      error: 'Feed not found',
-      permanentFailure: true,
-    };
+    return makeCanceledIngestResult(false);
   }
   if (startOutcome.kind === 'disabled') {
     return {
