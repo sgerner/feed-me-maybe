@@ -1,11 +1,89 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMutationToArticle,
+  hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  shouldIgnoreStaleOfflineFallback,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
+  it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 2,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: true,
+        hasLiveSnapshot: true,
+        recoveredCount: 2,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: false,
+        recoveredCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: false,
+        viewChanged: false,
+        hasLiveSnapshot: true,
+        recoveredCount: 3,
+      }),
+    ).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(true, true)).toBe(true);
+    expect(shouldIgnoreStaleOfflineFallback(true, false)).toBe(false);
+    expect(shouldIgnoreStaleOfflineFallback(false, true)).toBe(false);
+  });
+
+  it('supersedes conflicting cross-group reaction and visibility mutations', () => {
+    expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('boost', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'restore')).toBe(true);
+    expect(supersedesMutationType('save', 'hide')).toBe(false);
+    expect(supersedesMutationType('read', 'thumbs_up')).toBe(false);
+  });
+
+  it('distinguishes synthetic fallback payloads from real server responses', () => {
+    expect(hasSyntheticOfflineFallback({ offlineFallback: true })).toBe(true);
+    expect(hasSyntheticOfflineFallback({ sessionId: 'offline' })).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 0 },
+        { sessionId: 'real-session' },
+      ),
+    ).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 1_700_000_000_000 },
+        { sessionId: 'real-session', totalFeeds: 3 },
+      ),
+    ).toBe(false);
+    expect(hasSyntheticOfflineFallback(null, undefined)).toBe(false);
+  });
+
   it('hides rejected and hidden articles from ordinary views', () => {
     expect(
       matchesOfflineVisibility({ hidden: false, thumbs_down: false }),

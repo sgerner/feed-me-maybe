@@ -40,7 +40,11 @@
 </script>
 
 <script lang="ts">
-  import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    addToast,
+    getToasts,
+    removeToast,
+  } from '#lib/stores/toast.svelte.ts';
   import {
     closeDisclosureMenu,
     disclosureMenu,
@@ -51,7 +55,7 @@
     resolveArticlePrimaryExternalUrl,
     resolveOverflowMenuDiscussionHeightAllowance,
   } from '#lib/utils/article-links.ts';
-  import { getContext, onMount, tick } from 'svelte';
+  import { getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
@@ -104,9 +108,14 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    reconcileArticlesWithOfflineState,
+    type CachedLayoutFeedSummary,
     getCachedHistoryArticles,
     matchesOfflineVisibility,
     type OfflineArticle,
+    type OfflineArticleSort,
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
@@ -144,12 +153,14 @@
     author?: string | null;
     categories?: string | null;
     summary?: string | null;
+    content?: string | null;
     title_highlight?: string | null;
     summary_highlight?: string | null;
     content_highlight?: string | null;
     image_url?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
+    feed_id?: string | null;
     feed_title?: string | null;
     feed_title_highlight?: string | null;
     feed_category?: string | null;
@@ -165,6 +176,10 @@
     hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
+    heuristic_score?: number | null;
+    combined_score?: number | null;
+    offline_rank_score?: number | null;
+    local_only?: boolean;
   };
 
   let {
@@ -177,6 +192,8 @@
     queuePagination = undefined,
     streamOrigin = undefined,
     showInfiniteScroll = true,
+    hasLiveSnapshot = false,
+    isOfflineFallback = false,
     liveUpdates = false,
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
@@ -204,6 +221,8 @@
     queuePagination?: ReaderQueuePagination | null;
     streamOrigin?: string | null;
     showInfiniteScroll?: boolean;
+    hasLiveSnapshot?: boolean;
+    isOfflineFallback?: boolean;
     liveUpdates?: boolean;
     onLiveArticlesAdded?: (articleIds: string[]) => void;
     onLiveArticleVisibilityChanged?: (
@@ -229,6 +248,18 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const getLayoutFeedSummary = getContext<
+    (() => CachedLayoutFeedSummary) | undefined
+  >('layoutFeedSummary');
+  const layoutSummary = $derived(getLayoutFeedSummary?.());
+  const isSyntheticFallback = $derived(
+    isOfflineFallback || hasSyntheticOfflineFallback(pageStore.data),
+  );
+  const effectiveHasLiveSnapshot = $derived.by(() => {
+    if (hasLiveSnapshot) return true;
+    const snap = Number(loadMoreSearchParams.snapshotAt);
+    return Number.isFinite(snap) && snap > 0;
+  });
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
@@ -254,31 +285,73 @@
   );
 
   const totalFeedsCount = $derived(
-    pageStore.data.sessionId === 'offline' && shellFeedState
-      ? shellFeedState.getTotalFeeds()
+    isSyntheticFallback
+      ? Number(
+          pageStore.data.totalFeeds ||
+            layoutSummary?.totalFeeds ||
+            pageStore.data.feeds?.length ||
+            layoutSummary?.feeds?.length ||
+            0,
+        )
       : Number(
           pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0),
         ),
   );
   const pausedFeedsCount = $derived(
-    pageStore.data.sessionId === 'offline' && shellFeedState
-      ? shellFeedState.getPausedFeeds()
+    isSyntheticFallback
+      ? Number(pageStore.data.pausedFeeds || layoutSummary?.pausedFeeds || 0)
       : Number(pageStore.data.pausedFeeds ?? 0),
   );
   const activeFeedsCount = $derived(
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const categoryFilter = $derived(
-    feedId ? '' : normalizeCategory(pageStore.url.searchParams.get('category')),
+    feedId || savedOnly
+      ? ''
+      : loadMoreSearchParams.category?.trim() ||
+          (typeof pageStore.data.category === 'string'
+            ? pageStore.data.category.trim()
+            : '') ||
+          pageStore.url.searchParams.get('category')?.trim() ||
+          '',
   );
+  const sortOrder = $derived.by((): OfflineArticleSort => {
+    if (savedOnly) return 'ranked';
+    const raw =
+      loadMoreSearchParams.sort ||
+      (typeof pageStore.data.sort === 'string' ? pageStore.data.sort : '') ||
+      pageStore.url.searchParams.get('sort') ||
+      'ranked';
+    return raw === 'newest' || raw === 'oldest' ? raw : 'ranked';
+  });
+  const feedCategoryById = $derived.by(() => {
+    const map: Record<string, string | null | undefined> = Object.create(null);
+    const feeds =
+      Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
+        ? pageStore.data.feeds
+        : (layoutSummary?.feeds ?? []);
+    for (const feed of feeds) {
+      if (feed && typeof feed.id === 'string') {
+        map[feed.id] = feed.category;
+      }
+    }
+    return map;
+  });
   const activeScopedFeedsCount = $derived.by(() => {
     if (!categoryFilter) return activeFeedsCount;
+    const pageFeeds = Array.isArray(pageStore.data.feeds)
+      ? pageStore.data.feeds
+      : [];
     const activeFeeds =
-      pageStore.data.sessionId === 'offline' && shellFeedState
-        ? shellFeedState.getFeeds()
-        : Array.isArray(pageStore.data.feeds)
-          ? pageStore.data.feeds
-          : [];
+      isSyntheticFallback && pageFeeds.length === 0
+        ? (layoutSummary?.feeds ?? [])
+        : pageFeeds;
+    if (isSyntheticFallback && activeFeeds.length === 0) {
+      const categories = Array.isArray(pageStore.data.feedCategories)
+        ? pageStore.data.feedCategories
+        : (layoutSummary?.feedCategories ?? []);
+      return categories.includes(categoryFilter) ? 1 : 0;
+    }
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
         normalizeCategory(feed.category) === categoryFilter,
@@ -371,7 +444,7 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (navigator.onLine === false) {
+    if (navigator.onLine === false || (!forceTab && article.local_only)) {
       if (openCachedArticle) {
         const now = Date.now();
         const nextReadArticle = article.read
@@ -383,25 +456,31 @@
               hide_on_open: false,
             };
         await openCachedArticle(nextReadArticle);
-        try {
-          if (!article.read) {
-            await enqueueOfflineMutation(offlineScope(), {
-              articleId: article.id,
-              type: 'read',
-            });
-            if (isUnreadOnlyView) {
-              const wasPresent = articles.some(
-                (item: Article) => item.id === article.id,
-              );
-              articles = articles.filter(
-                (item: Article) => item.id !== article.id,
-              );
-              if (wasPresent) {
-                if (liveOnlyArticleIds.has(article.id)) {
-                  onLiveArticleVisibilityChanged?.(article.id, false);
-                } else {
-                  onSnapshotCountDelta?.(-1);
+        if (!article.local_only) {
+          try {
+            if (!article.read) {
+              await enqueueOfflineMutation(offlineScope(), {
+                articleId: article.id,
+                type: 'read',
+              });
+              if (isUnreadOnlyView) {
+                const wasPresent = articles.some(
+                  (item: Article) => item.id === article.id,
+                );
+                articles = articles.filter(
+                  (item: Article) => item.id !== article.id,
+                );
+                if (wasPresent) {
+                  if (liveOnlyArticleIds.has(article.id)) {
+                    onLiveArticleVisibilityChanged?.(article.id, false);
+                  } else {
+                    onSnapshotCountDelta?.(-1);
+                  }
                 }
+              } else {
+                articles = articles.map((item: Article) =>
+                  item.id === article.id ? { ...item, read: true } : item,
+                );
               }
             } else {
               articles = articles.map((item: Article) =>
@@ -410,9 +489,9 @@
                   : item,
               );
             }
+          } catch {
+            addToast('Could not queue this article as read', 'error');
           }
-        } catch {
-          addToast('Could not queue this article as read', 'error');
         }
       } else {
         addToast('Could not open article offline', 'error');
@@ -497,24 +576,28 @@
         );
       }
 
-      try {
-        const res = await fetchWithCsrf('/api/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ articleId: article.id, type: 'open' }),
-          keepalive: true,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        void invalidate('app:reader-counts');
-      } catch (err) {
-        console.error('Failed to record open interaction', err);
-        await enqueueOfflineMutation(offlineScope(), {
-          articleId: article.id,
-          type: 'read',
-        }).catch(() => undefined);
+      if (!article.local_only) {
+        try {
+          const res = await fetchWithCsrf('/api/interactions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ articleId: article.id, type: 'open' }),
+            keepalive: true,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          void invalidate('app:reader-counts');
+        } catch (err) {
+          console.error('Failed to record open interaction', err);
+          await enqueueOfflineMutation(offlineScope(), {
+            articleId: article.id,
+            type: 'read',
+          }).catch(() => undefined);
+        }
       }
     } else {
       isRestoringScroll = true;
+      const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
+      const previousScrollLeft = scrollContainerEl?.scrollLeft ?? 0;
       // The app shell keeps the <main> element mounted between routes, so
       // SvelteKit's document-level scroll handling does not reset this
       // container for us. Reset it before the reader route renders.
@@ -532,12 +615,41 @@
         );
       } catch (err) {
         console.error('Failed to navigate to article', err);
+        if (scrollContainerEl) {
+          scrollContainerEl.scrollTop = previousScrollTop;
+          scrollContainerEl.scrollLeft = previousScrollLeft;
+        }
+        clearScrollRestoreState();
         if (openCachedArticle) {
-          await openCachedArticle(
-            article.read
-              ? article
-              : { ...article, read: true, read_at: Date.now() },
-          );
+          const nextReadArticle = article.read
+            ? article
+            : { ...article, read: true };
+          await openCachedArticle(nextReadArticle);
+          if (!article.read && !article.local_only) {
+            await enqueueOfflineMutation(offlineScope(), {
+              articleId: article.id,
+              type: 'read',
+            }).catch(() => undefined);
+            if (isUnreadOnlyView) {
+              const wasPresent = articles.some(
+                (item: Article) => item.id === article.id,
+              );
+              articles = articles.filter(
+                (item: Article) => item.id !== article.id,
+              );
+              if (wasPresent) {
+                if (liveOnlyArticleIds.has(article.id)) {
+                  onLiveArticleVisibilityChanged?.(article.id, false);
+                } else {
+                  onSnapshotCountDelta?.(-1);
+                }
+              }
+            } else {
+              articles = articles.map((item: Article) =>
+                item.id === article.id ? { ...item, read: true } : item,
+              );
+            }
+          }
         } else {
           addToast('Could not open article offline', 'error');
         }
@@ -576,6 +688,8 @@
   let openingTimeout: ReturnType<typeof setTimeout> | null = null;
   let isRestoringScroll = $state(false);
   let scrollWriteTimeout: ReturnType<typeof setTimeout> | null = null;
+  let suppressStorageWrites = false;
+  let hydratedFromOfflineShelf = false;
 
   function rememberVisibleArticle(articleId: string): void {
     const now = Date.now();
@@ -687,7 +801,9 @@
   }
 
   function writeScrollRestoreState(): void {
-    if (!scrollContainerEl || isRestoringScroll) return;
+    if (suppressStorageWrites || !scrollContainerEl || isRestoringScroll) {
+      return;
+    }
     try {
       const state: ScrollRestoreState = {
         scrollTop: scrollContainerEl.scrollTop,
@@ -750,12 +866,71 @@
     }
   });
 
-  $effect(() => {
-    if (articleIds.length === 0) {
-      focusedIndex = -1;
-    } else if (focusedIndex >= articleIds.length) {
-      focusedIndex = articleIds.length - 1;
+  let previousArticleIds: string[] = [];
+  let pendingFocusRestoreIndex: number | null = null;
+
+  $effect.pre(() => {
+    const nextIds = articleIds;
+    if (typeof document !== 'undefined' && previousArticleIds.length > 0) {
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const activeId =
+        active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
+      if (activeId && !nextIds.includes(activeId)) {
+        const prevIdx = previousArticleIds.indexOf(activeId);
+        pendingFocusRestoreIndex =
+          prevIdx >= 0
+            ? prevIdx
+            : Math.max(
+                0,
+                untrack(() => focusedIndex),
+              );
+      }
     }
+    previousArticleIds = nextIds;
+  });
+
+  $effect(() => {
+    const ids = articleIds;
+    if (ids.length === 0) {
+      focusedIndex = -1;
+    } else if (focusedIndex >= ids.length) {
+      focusedIndex = ids.length - 1;
+    }
+    if (pendingFocusRestoreIndex === null || typeof document === 'undefined') {
+      return;
+    }
+    const targetIndex = pendingFocusRestoreIndex;
+    pendingFocusRestoreIndex = null;
+    void tick().then(() => {
+      if (
+        typeof document === 'undefined' ||
+        (document.activeElement &&
+          document.activeElement !== document.body &&
+          document.activeElement !== document.documentElement &&
+          document.activeElement.isConnected)
+      ) {
+        return;
+      }
+      if (articles.length === 0) {
+        emptyState?.focus({ preventScroll: true });
+        return;
+      }
+      const clampedIndex = Math.max(
+        0,
+        Math.min(targetIndex, articles.length - 1),
+      );
+      focusedIndex = clampedIndex;
+      const nextArticle = articles[clampedIndex];
+      const nextLink = nextArticle
+        ? document
+            .getElementById(`article-${nextArticle.id}`)
+            ?.querySelector<HTMLElement>('a.article-card-link')
+        : null;
+      nextLink?.focus({ preventScroll: true });
+    });
   });
 
   // Keep the most recently rendered library available for a fast, private
@@ -765,15 +940,17 @@
       typeof window === 'undefined' ||
       !pageStore.data.sessionId ||
       savedOnly ||
-      isHistoryView ||
-      keepHiddenCards
+      isSyntheticFallback ||
+      articles.length === 0
     )
       return;
-    void cacheArticles(offlineScope(), articles.slice(0, 150)).catch(
-      (error) => {
-        console.debug('Offline article cache unavailable', error);
-      },
-    );
+    const batch = articles
+      .filter((article: Article) => !article.local_only)
+      .slice(0, 150);
+    if (batch.length === 0) return;
+    void cacheArticles(offlineScope(), batch).catch((error) => {
+      console.debug('Offline article cache unavailable', error);
+    });
   });
 
   $effect(() => {
@@ -1013,7 +1190,7 @@
                 appliedSnapshotRemoval = false;
                 if (liveOnlyArticleIds.has(articleId)) {
                   onLiveArticleVisibilityChanged?.(articleId, true);
-                } else {
+                } else if (!previousArticle.local_only) {
                   removedFromPage = Math.max(0, removedFromPage - 1);
                   onSnapshotCountDelta?.(1);
                 }
@@ -1022,12 +1199,13 @@
           : undefined,
       });
 
-      if (shouldRemove && !liveOnlyArticleIds.has(articleId)) {
-        if (result.mode === 'online') {
-          removedFromPage++;
-        }
-        if (!appliedSnapshotRemoval) {
-          appliedSnapshotRemoval = true;
+      if (shouldRemove) {
+        if (liveOnlyArticleIds.has(articleId)) {
+          onLiveArticleVisibilityChanged?.(articleId, false);
+        } else if (!previousArticle?.local_only) {
+          if (result.mode === 'online') {
+            removedFromPage++;
+          }
           onSnapshotCountDelta?.(-1);
         }
       }
@@ -1296,9 +1474,12 @@
   }
 
   function writeReaderQueue(): void {
+    if (suppressStorageWrites) return;
     try {
       const serialized = serializeReaderQueue({
-        ids: articles.map((item: Article) => item.id),
+        ids: articles
+          .filter((item: Article) => !item.local_only)
+          .map((item: Article) => item.id),
         source: currentStreamOrigin(),
         pagination: currentQueuePagination(),
       });
@@ -1629,30 +1810,37 @@
     return url;
   }
 
-  async function appendCachedFallbackArticles(): Promise<boolean> {
+  let fallbackHydrationSeq = 0;
+
+  async function appendCachedFallbackArticles(
+    options: { replace?: boolean; allowEmpty?: boolean } = {},
+  ): Promise<boolean> {
     if (!allowOfflineFallback) return false;
+    const requestSeq = ++fallbackHydrationSeq;
     try {
       const cached = isHistoryView
-        ? await getCachedHistoryArticles(offlineScope())
+        ? await getCachedHistoryArticles(offlineScope(), 50)
         : await getCachedArticles(offlineScope(), {
             limit: 150,
             savedOnly,
+            visibleOnly: !savedOnly && feedbackMode !== 'boost',
+            unreadOnly: isUnreadOnlyView,
+            feedId,
+            category: savedOnly ? '' : categoryFilter,
+            feedCategoryById,
+            sort: savedOnly ? 'ranked' : sortOrder,
           });
-      const categoryFilter =
-        typeof loadMoreSearchParams.category === 'string'
-          ? normalizeCategory(loadMoreSearchParams.category)
-          : '';
-      const feedsSource =
-        Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0
-          ? pageStore.data.feeds
-          : (shellFeedState?.getFeeds() ?? []);
-      const feedCategoryById: Record<string, string> = Object.create(null);
-      if (categoryFilter) {
-        for (const feed of feedsSource) {
-          if (feed?.id && typeof feed.category === 'string') {
-            feedCategoryById[feed.id] = normalizeCategory(feed.category);
-          }
+      if (liveUpdatesDisposed || suppressStorageWrites) return false;
+      if (options.replace) {
+        if (requestSeq !== fallbackHydrationSeq || effectiveHasLiveSnapshot) {
+          return false;
         }
+        if (cached.length === 0 && articles.length > 0 && !options.allowEmpty) {
+          return false;
+        }
+        articles = cached;
+        hydratedFromOfflineShelf = cached.length > 0;
+        return cached.length > 0;
       }
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
@@ -1689,6 +1877,56 @@
     return false;
   }
 
+  const OFFLINE_SHELF_TOAST = 'Showing your saved offline reading shelf';
+
+  function showOfflineShelfToast(): void {
+    if (getToasts().some((toast) => toast.message === OFFLINE_SHELF_TOAST)) {
+      return;
+    }
+    addToast(OFFLINE_SHELF_TOAST, 'info');
+  }
+
+  function clearOfflineShelfToast(): void {
+    for (const toast of [...getToasts()]) {
+      if (toast.message === OFFLINE_SHELF_TOAST) {
+        removeToast(toast.id);
+      }
+    }
+  }
+
+  let wasSyntheticFallback = untrack(() => isSyntheticFallback);
+
+  $effect(() => {
+    if (effectiveHasLiveSnapshot) {
+      fallbackHydrationSeq += 1;
+      hydratedFromOfflineShelf = false;
+      clearOfflineShelfToast();
+    }
+  });
+
+  $effect(() => {
+    const enteredFallback = isSyntheticFallback && !wasSyntheticFallback;
+    const exitedFallback = !isSyntheticFallback && wasSyntheticFallback;
+    wasSyntheticFallback = isSyntheticFallback;
+    if (exitedFallback) {
+      clearOfflineShelfToast();
+      return;
+    }
+    if (enteredFallback && !effectiveHasLiveSnapshot && !hasMore) {
+      void appendCachedFallbackArticles({
+        replace: articles.length === 0,
+      }).then((loadedFromCache) => {
+        if (
+          loadedFromCache &&
+          isSyntheticFallback &&
+          !effectiveHasLiveSnapshot
+        ) {
+          showOfflineShelfToast();
+        }
+      });
+    }
+  });
+
   async function loadMore(
     options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
   ) {
@@ -1707,7 +1945,9 @@
     let advanced = false;
     let firstNewItemId: string | null = null;
     try {
-      const existingIds = articles.map((article: Article) => article.id);
+      const existingIds = articles
+        .filter((article: Article) => !article.local_only)
+        .map((article: Article) => article.id);
       const url = buildArticlesUrl({
         page: page + 1,
         offset: Math.max(0, page * 25 - removedFromPage),
@@ -1721,25 +1961,41 @@
       if (res.ok) {
         const data = await res.json();
         if (buildPaginationKey() !== requestPaginationKey) return;
-        if (data.articles.length === 0) {
+        const rawArticles = (data.articles ?? []) as Article[];
+        if (rawArticles.length === 0) {
           hasMore = false;
           writeReaderQueue();
         } else {
+          const reconciledArticles = await reconcileArticlesWithOfflineState(
+            offlineScope(),
+            rawArticles,
+            {
+              savedOnly,
+              unreadOnly: isUnreadOnlyView,
+              visibleOnly: !savedOnly && feedbackMode !== 'boost',
+            },
+          ).catch(() => rawArticles);
+          if (buildPaginationKey() !== requestPaginationKey) return;
+          const filteredOutCount = Math.max(
+            0,
+            rawArticles.length - reconciledArticles.length,
+          );
+          if (savedOnly && filteredOutCount > 0) {
+            onSnapshotCountDelta?.(-filteredOutCount);
+          }
           const seen = new SvelteSet(
             articles.map((article: Article) => article.id),
           );
-          const nextArticles = (data.articles as Article[]).filter(
-            (article) => {
-              if (seen.has(article.id)) return false;
-              seen.add(article.id);
-              return true;
-            },
-          );
+          const nextArticles = reconciledArticles.filter((article) => {
+            if (seen.has(article.id)) return false;
+            seen.add(article.id);
+            return true;
+          });
           firstNewItemId = nextArticles[0]?.id ?? null;
           articles = [...articles, ...nextArticles];
           page += 1;
           advanced = true;
-          if (data.articles.length < 25) hasMore = false;
+          if (rawArticles.length < 25) hasMore = false;
           writeReaderQueue();
         }
         loadingMore = false;
@@ -1977,14 +2233,14 @@
           keepHiddenCards,
         })
       ) {
-        const wasPresent = articles.some(
+        const removedItem = articles.find(
           (item: Article) => item.id === updated.id,
         );
         articles = articles.filter((item: Article) => item.id !== updated.id);
-        if (wasPresent) {
+        if (removedItem) {
           if (liveOnlyArticleIds.has(updated.id)) {
             onLiveArticleVisibilityChanged?.(updated.id, false);
-          } else {
+          } else if (!removedItem.local_only) {
             onSnapshotCountDelta?.(-1);
           }
         }
@@ -1997,6 +2253,7 @@
                 read_at: updated.read_at,
                 saved: updated.saved,
                 hidden: updated.hidden,
+                thumbs_up: updated.thumbs_up,
                 rejected: updated.rejected,
                 hide_on_open: updated.hide_on_open,
                 thumbs_down: updated.thumbs_down,
@@ -2008,6 +2265,51 @@
     window.addEventListener(
       'feed-me-maybe:offline-article-updated',
       handleOfflineArticleUpdated,
+    );
+
+    const handleOfflineArticlesChanged = () => {
+      if (
+        liveUpdatesDisposed ||
+        suppressStorageWrites ||
+        effectiveHasLiveSnapshot ||
+        hasMore ||
+        !(isSyntheticFallback || navigator.onLine === false)
+      ) {
+        return;
+      }
+      void appendCachedFallbackArticles({
+        replace: true,
+        allowEmpty: hydratedFromOfflineShelf,
+      }).then((loadedFromCache) => {
+        if (
+          loadedFromCache &&
+          (isSyntheticFallback || navigator.onLine === false) &&
+          !effectiveHasLiveSnapshot &&
+          !liveUpdatesDisposed
+        ) {
+          showOfflineShelfToast();
+        }
+      });
+    };
+    window.addEventListener(
+      'feed-me-maybe:offline-articles-changed',
+      handleOfflineArticlesChanged,
+    );
+
+    const handlePrivateDataCleared = () => {
+      suppressStorageWrites = true;
+      fallbackHydrationSeq += 1;
+      hydratedFromOfflineShelf = false;
+      if (scrollWriteTimeout) {
+        clearTimeout(scrollWriteTimeout);
+        scrollWriteTimeout = null;
+      }
+      articles = [];
+      clearOfflineShelfToast();
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
     );
 
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
@@ -2048,22 +2350,27 @@
     window.addEventListener('auxclick', onWindowClickCapture, true);
     scrollContainerEl = document.querySelector('main');
 
-    const isOfflineFallback =
-      navigator.onLine === false ||
-      pageStore.data.sessionId === 'offline' ||
-      pageStore.data.snapshotAt === 0;
-    if (
-      allowOfflineFallback &&
-      isOfflineFallback &&
+    const isOfflineFallback = navigator.onLine === false || isSyntheticFallback;
+    const shouldHydrateFallback =
+      !effectiveHasLiveSnapshot &&
       !hasMore &&
-      articles.length === 0
-    ) {
-      void appendCachedFallbackArticles().then((loadedFromCache) => {
-        if (loadedFromCache && isOfflineFallback) {
-          addToast('Showing your saved offline reading shelf', 'info');
-        }
-      });
-    }
+      (isSyntheticFallback ||
+        (navigator.onLine === false && articles.length === 0));
+    const fallbackHydrationPromise = shouldHydrateFallback
+      ? appendCachedFallbackArticles({
+          replace: isSyntheticFallback && articles.length === 0,
+        }).then((loadedFromCache) => {
+          if (
+            loadedFromCache &&
+            isOfflineFallback &&
+            !effectiveHasLiveSnapshot &&
+            !liveUpdatesDisposed
+          ) {
+            showOfflineShelfToast();
+          }
+          return loadedFromCache;
+        })
+      : null;
 
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted && navigator.onLine !== false) {
@@ -2144,7 +2451,9 @@
 
       isRestoringScroll = true;
       try {
-        if (restoreState.page > page && hasMore) {
+        if (fallbackHydrationPromise) {
+          await fallbackHydrationPromise;
+        } else if (restoreState.page > page && hasMore) {
           const pagesNeeded = restoreState.page - page;
           const fetchLimit = Math.min(200, pagesNeeded * 25);
           const url = buildArticlesUrl({
@@ -2179,14 +2488,20 @@
               if (data.articles.length < fetchLimit) {
                 hasMore = false;
               }
+            } else {
+              loadMoreError = true;
+              await appendCachedFallbackArticles();
             }
           } catch {
             loadMoreError = true;
+            await appendCachedFallbackArticles();
           }
         }
         await tick();
-        scrollContainerEl.scrollTop = restoreState.scrollTop;
-        clearScrollRestoreState();
+        if (!liveUpdatesDisposed && scrollContainerEl) {
+          scrollContainerEl.scrollTop = restoreState.scrollTop;
+          clearScrollRestoreState();
+        }
       } finally {
         isRestoringScroll = false;
         maybeLoadMore();
@@ -2207,6 +2522,14 @@
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-articles-changed',
+        handleOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
       );
       if (liveArticleFetchTimer) {
         clearTimeout(liveArticleFetchTimer);

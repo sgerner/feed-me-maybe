@@ -818,6 +818,7 @@
   function resolveBatchOfflineAction(
     action: string,
     category: string,
+    deletedArticleIds?: string[],
   ): ReconcileCachedFeedAction | null {
     switch (action) {
       case 'enable':
@@ -827,7 +828,9 @@
       case 'set_category':
         return { type: 'update', category };
       case 'delete':
-        return { type: 'delete' };
+        return deletedArticleIds?.length
+          ? { type: 'delete', articleIds: deletedArticleIds }
+          : { type: 'delete' };
       default:
         return null;
     }
@@ -860,6 +863,7 @@
     let mutationId: number | null = null;
     batchPending = true;
     try {
+      const targetFeedIds = [...selectedIds];
       const payload: Record<string, unknown> = {
         feedIds: targetFeedIds,
         action,
@@ -904,9 +908,20 @@
           category: nextBatchCategory,
         });
       }
+
+      if (action === 'disable' || action === 'delete') {
+        cancelFeedSync(targetFeedIds);
+      }
+      const deletedArticleIds =
+        action === 'delete' && Array.isArray(result?.deletedArticleIds)
+          ? result.deletedArticleIds.filter(
+              (id: unknown): id is string => typeof id === 'string',
+            )
+          : undefined;
       const offlineAction = resolveBatchOfflineAction(
         action,
         nextBatchCategory,
+        deletedArticleIds,
       );
       if (offlineAction) {
         await syncOfflineFeedAction(
@@ -918,7 +933,6 @@
           },
         ).catch(() => undefined);
       }
-
       const count = Number(result?.updated ?? targetFeedIds.length);
       const label =
         action === 'enable'

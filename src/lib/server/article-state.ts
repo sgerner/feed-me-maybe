@@ -826,8 +826,8 @@ function latestServerStateMutationMap(
     ),
   ];
   const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
-
   const db = getDb();
+
   for (
     let offset = 0;
     offset < uniqueIds.length;
@@ -961,7 +961,40 @@ function latestServerStateMutationMap(
       }
     }
   }
+
   return latestById;
+}
+
+export function getServerStateWatermark(): number {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const row = db
+    .prepare(
+      `SELECT MAX(
+        COALESCE((
+          SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
+          FROM article_state_history
+        ), 0),
+        COALESCE((
+          SELECT MAX(COALESCE(timestamp, 0))
+          FROM user_interactions
+          WHERE COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        ), 0),
+        COALESCE((
+          SELECT MAX(
+            MAX(
+              COALESCE(saved_at, 0),
+              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+              COALESCE(rejected_at, 0),
+              CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
+            )
+          )
+          FROM articles
+        ), 0)
+      ) AS watermark`,
+    )
+    .get() as { watermark: number | null } | undefined;
+  return Math.max(0, Math.floor(Number(row?.watermark || 0)));
 }
 
 type ArticleStateUpdateRow = {

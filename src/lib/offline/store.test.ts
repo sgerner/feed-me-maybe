@@ -53,14 +53,17 @@ import { matchesOfflineVisibility } from './state';
 import {
   cacheArticles,
   cacheDigest,
+  cacheLayoutFeedSummary,
   cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedLayoutFeedSummary,
   getCachedHistoryArticles,
   getCachedSavedArticles,
+  getProtectedSavedState,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -429,6 +432,181 @@ describe('offline article cache', () => {
       },
     ]);
     replaceSpy.mockRestore();
+  });
+
+  it('guards synced saved articles against synthetic fallback payloads and reconciles on real snapshots', async () => {
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'saved-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved One',
+          published_at: 2_000,
+          saved: true,
+          feed_category: 'Tech',
+        },
+        {
+          id: 'saved-2',
+          url: 'https://example.com/saved-2',
+          title: 'Saved Two',
+          published_at: 1_000,
+          saved: true,
+          feed_category: 'Design',
+        },
+      ],
+      { snapshotAt: 1_700_000_000_000 },
+    );
+
+    await cacheSavedArticles('reader', [], {
+      snapshotAt: 0,
+      offlineFallback: true,
+    });
+    await cacheSavedArticles('reader', [], { snapshotAt: 0 });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-1',
+      'saved-2',
+    ]);
+
+    await cacheSavedArticles('reader', [], { snapshotAt: 1_700_000_005_000 });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('filters cached shelves by category and sorts by ranked, newest, and oldest while preserving feed_category', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'tech-old-high',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-1',
+        title: 'Tech Old High Rank',
+        published_at: 1_000,
+        read: false,
+        offline_rank_score: 95,
+      },
+      {
+        id: 'tech-new-low',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-2',
+        title: 'Tech New Low Rank',
+        published_at: 5_000,
+        read: false,
+        offline_rank_score: 20,
+      },
+      {
+        id: 'news-mid',
+        feed_id: 'f-news',
+        feed_category: 'News',
+        url: 'https://example.com/news-1',
+        title: 'News Mid',
+        published_at: 3_000,
+        read: false,
+        offline_rank_score: 60,
+      },
+      {
+        id: 'tech-hidden',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-hidden',
+        title: 'Tech Hidden',
+        published_at: 9_000,
+        read: false,
+        hidden: true,
+        offline_rank_score: 99,
+      },
+    ]);
+
+    // Partial update without feed_category preserves stored feed_category and rank score
+    await cacheArticles('reader', [
+      {
+        id: 'tech-old-high',
+        url: 'https://example.com/tech-1',
+        title: 'Tech Old High Rank',
+        read: false,
+      },
+    ]);
+
+    const techRanked = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(techRanked.map((a) => a.id)).toEqual([
+      'tech-old-high',
+      'tech-new-low',
+    ]);
+
+    const techNewest = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'newest',
+    });
+    expect(techNewest.map((a) => a.id)).toEqual([
+      'tech-new-low',
+      'tech-old-high',
+    ]);
+
+    const techOldest = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'oldest',
+    });
+    expect(techOldest.map((a) => a.id)).toEqual([
+      'tech-old-high',
+      'tech-new-low',
+    ]);
+
+    await reconcileCachedFeed('reader', 'f-tech', {
+      type: 'update',
+      enabled: true,
+      category: 'Systems',
+    });
+    const systems = await getCachedArticles('reader', {
+      category: 'Systems',
+      visibleOnly: true,
+    });
+    expect(systems.map((a) => a.id)).toEqual(['tech-old-high', 'tech-new-low']);
+  });
+
+  it('stores layout feed summaries in IndexedDB meta and wipes them on logout', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 4,
+      pausedFeeds: 1,
+      feedCategories: ['Tech', 'News', 'Tech'],
+      feeds: [
+        {
+          id: 'f-1',
+          title: 'Example Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 3,
+        },
+      ],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: true },
+    });
+
+    expect(await getCachedLayoutFeedSummary('reader')).toEqual({
+      totalFeeds: 4,
+      pausedFeeds: 1,
+      feedCategories: ['News', 'Tech'],
+      feeds: [
+        {
+          id: 'f-1',
+          title: 'Example Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 3,
+        },
+      ],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: true },
+    });
+
+    await clearOfflinePrivateData();
+    expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
   });
 
   it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {
@@ -1261,6 +1439,204 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('ignores synthetic fallback snapshots and preserves saved bookmarks on partial or paginated refreshes', async () => {
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_000_000,
+      articles: [
+        {
+          id: 'inbox-1',
+          url: 'https://example.com/inbox-1',
+          title: 'Inbox 1',
+          read: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'saved-page-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved Page 1',
+          saved: true,
+        },
+        {
+          id: 'saved-page-2',
+          url: 'https://example.com/saved-2',
+          title: 'Saved Page 2',
+          saved: true,
+        },
+      ],
+    });
+
+    // Synthetic fallback snapshots must never overwrite IndexedDB shelves
+    await cacheOfflineSnapshot('reader', {
+      offlineFallback: true,
+      snapshotAt: 0,
+      articles: [],
+      savedArticles: [],
+    });
+    await cacheOfflineSnapshot('reader', {
+      sessionId: 'offline',
+      articles: [],
+      savedArticles: [],
+    });
+    await expect(
+      refreshOfflineArticleBodies('reader', async () =>
+        Response.json({
+          offlineFallback: true,
+          snapshotAt: 0,
+          articles: [],
+          savedArticles: [],
+        }),
+      ),
+    ).resolves.toBe(false);
+
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+
+    // Partial snapshot omitting savedArticles preserves existing saved bookmarks
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_010_000,
+      articles: [
+        {
+          id: 'inbox-2',
+          url: 'https://example.com/inbox-2',
+          title: 'Inbox 2',
+          read: false,
+        },
+      ],
+    });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+
+    // Paginated /saved page 1 slice (hasMore: true / totalPages: 2) keeps bookmarks from page 2
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'saved-page-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved Page 1',
+          saved: true,
+        },
+      ],
+      {
+        snapshotAt: 1_700_000_020_000,
+        page: 1,
+        totalPages: 2,
+        hasMore: true,
+      },
+    );
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-page-1',
+      'saved-page-2',
+    ]);
+  });
+
+  it('preserves pending-save and local_only bookmarks across snapshot replacements and caps without spilling evicted saves into recent', async () => {
+    const localBookmark: CachedArticle = {
+      ...cachedArticle('local-only-save', 100),
+      published_at: 2_000,
+      local_only: true,
+    };
+    const pendingBookmark: CachedArticle = {
+      ...cachedArticle('queued-save', 90),
+      published_at: 1_000,
+    };
+    memory.stores.get('articles')!.set(localBookmark.key, localBookmark);
+    memory.stores.get('articles')!.set(pendingBookmark.key, pendingBookmark);
+
+    const saveMutation: OfflineMutation = {
+      id: 'mut-save',
+      idempotencyKey: 'idem-save',
+      scope: 'reader',
+      articleId: 'queued-save',
+      type: 'save',
+      dedupeKey: 'queued-save:save',
+      sequence: 1,
+      queuedAt: 90,
+      attempts: 0,
+      nextAttemptAt: 90,
+      state: 'pending',
+    };
+    const unsaveMutation: OfflineMutation = {
+      id: 'mut-unsave',
+      idempotencyKey: 'idem-unsave',
+      scope: 'reader',
+      articleId: 'server-unsaved-offline',
+      type: 'unsave',
+      dedupeKey: 'server-unsaved-offline:save',
+      sequence: 2,
+      queuedAt: 95,
+      attempts: 0,
+      nextAttemptAt: 95,
+      state: 'pending',
+    };
+    memory.stores.get('outbox')!.set(saveMutation.id, saveMutation);
+    memory.stores.get('outbox')!.set(unsaveMutation.id, unsaveMutation);
+
+    // Full snapshot omits both protected saves and still lists server-unsaved-offline
+    await cacheOfflineSnapshot(
+      'reader',
+      {
+        snapshotAt: 1_700_000_050_000,
+        articles: [],
+        savedArticles: [
+          {
+            id: 'server-save-1',
+            url: 'https://example.com/s1',
+            title: 'Server Save 1',
+            saved: true,
+            published_at: 500,
+          },
+          {
+            id: 'server-save-2',
+            url: 'https://example.com/s2',
+            title: 'Server Save 2',
+            saved: true,
+            published_at: 400,
+          },
+          {
+            id: 'server-unsaved-offline',
+            url: 'https://example.com/s3',
+            title: 'Server Unsaved Offline',
+            saved: true,
+            published_at: 300,
+          },
+        ],
+      },
+      { savedArticles: 2, articles: 5 },
+    );
+
+    // Protected saves win the 2-slot saved cap; evicted server-save-1/2 and unsaved server-unsaved-offline do NOT leak into recent articles
+    const allCached = await getCachedArticles('reader');
+    expect(allCached.map((a) => a.id)).toEqual([
+      'local-only-save',
+      'queued-save',
+    ]);
+
+    const protectedState = await getProtectedSavedState('reader');
+    expect(protectedState.protectedSavedArticles.map((a) => a.id)).toEqual([
+      'local-only-save',
+      'queued-save',
+    ]);
+    expect(protectedState.pendingUnsaveIds).toEqual(['server-unsaved-offline']);
+
+    // Feed clear preserves protected saved bookmarks, while feed delete purges target feed items
+    localBookmark.feed_id = 'feed-del';
+    memory.stores.get('articles')!.set(localBookmark.key, localBookmark);
+    await reconcileCachedFeed('reader', 'feed-del', { type: 'clear' });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toContain(
+      'local-only-save',
+    );
+    await reconcileCachedFeed('reader', 'feed-del', { type: 'delete' });
+    expect(
+      (await getCachedSavedArticles('reader')).map((a) => a.id),
+    ).not.toContain('local-only-save');
   });
 
   it('protects cached crawled bodies against feed teaser regressions while accepting shorter CSS-selector crawled replacements and coalescing debounced body refreshes', async () => {
@@ -2186,6 +2562,72 @@ describe('offline article cache', () => {
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
 
+  it('rejects out-of-order older snapshots and pre-logout in-flight article body refreshes', async () => {
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_100_000,
+      articles: [
+        {
+          id: 'newer-unread',
+          url: 'https://example.com/newer-unread',
+          title: 'Newer Unread',
+          read: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'newer-saved',
+          url: 'https://example.com/newer-saved',
+          title: 'Newer Saved',
+          saved: true,
+        },
+      ],
+    });
+
+    // Older out-of-order snapshots must not overwrite newer IndexedDB state
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_700_000_050_000,
+      articles: [],
+      savedArticles: [],
+    });
+    await cacheSavedArticles('reader', [], {
+      snapshotAt: 1_700_000_050_000,
+    });
+
+    expect((await getCachedArticles('reader')).map((item) => item.id)).toEqual(
+      expect.arrayContaining(['newer-unread', 'newer-saved']),
+    );
+
+    // Start an in-flight /api/offline/articles refresh before logout, then clear private data before it settles
+    let resolveResponse!: (value: Response) => void;
+    const delayedFetch = vi.fn<typeof fetch>(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveResponse = resolve;
+        }),
+    );
+
+    const refreshPromise = refreshOfflineArticleBodies('reader', delayedFetch);
+    await clearOfflinePrivateData();
+
+    resolveResponse(
+      Response.json({
+        snapshotAt: 1_700_000_200_000,
+        articles: [
+          {
+            id: 'stale-post-logout',
+            url: 'https://example.com/stale',
+            title: 'Stale Post Logout',
+          },
+        ],
+        savedArticles: [],
+      }),
+    );
+
+    expect(await refreshPromise).toBe(false);
+    expect(await getCachedArticles('reader')).toEqual([]);
+    expect(memory.meta.get('active-scope')).toBe('');
+  });
+
   it('produces zero NaN sort comparisons on scoreless or scored payloads, accepts intentional heuristic updates, and preserves 1, 3, 7, 14, and 30-day windows', async () => {
     let nanComparisons = 0;
     const originalSort = Array.prototype.sort;
@@ -3000,5 +3442,224 @@ describe('offline article cache', () => {
       replaceSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('prevents stale in-flight and delayed async writes across store and outbox from recreating an old user state after logout or account switch', async () => {
+    const {
+      activateOfflineUser,
+      advanceServerStateWatermark,
+      cacheDigest,
+      cacheLayoutFeedSummary,
+      getCachedDigests,
+      getCachedLayoutFeedSummary,
+      getServerStateWatermark,
+      recordServerMutationWatermark,
+    } = await import('./store');
+    const {
+      enqueueOfflineMutation,
+      getOfflineMutations,
+      replayOfflineMutations,
+    } = await import('./outbox');
+
+    await activateOfflineUser('alice');
+    await cacheOfflineSnapshot('alice', {
+      snapshotAt: 1_700_000_000_000,
+      serverStateAt: 500,
+      articles: [
+        {
+          id: 'alice-unread',
+          url: 'https://example.com/alice-1',
+          title: 'Alice Story',
+          read: false,
+        },
+      ],
+      savedArticles: [],
+    });
+    await enqueueOfflineMutation('alice', {
+      articleId: 'alice-unread',
+      type: 'save',
+    });
+
+    // 1. Start in-flight replay + body refresh for 'alice', then log out BEFORE network responses settle
+    let resolveReplayFetch!: (value: Response) => void;
+    const inFlightReplayPromise = replayOfflineMutations('alice', {
+      fetchImpl: () =>
+        new Promise<Response>((resolve) => {
+          resolveReplayFetch = resolve;
+        }),
+    });
+    let resolveRefreshFetch!: (value: Response) => void;
+    const inFlightRefreshPromise = refreshOfflineArticleBodies(
+      'alice',
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRefreshFetch = resolve;
+        }),
+    );
+
+    await vi.waitFor(() => {
+      expect(resolveReplayFetch).toBeTypeOf('function');
+      expect(resolveRefreshFetch).toBeTypeOf('function');
+    });
+
+    // Also queue concurrent store/outbox writes right before clearOfflinePrivateData()
+    const preLogoutCachePromise = cacheArticles('alice', [
+      {
+        id: 'alice-concurrent',
+        url: 'https://example.com/alice-concurrent',
+        title: 'Alice Concurrent',
+      },
+    ]);
+    const preLogoutEnqueuePromise = enqueueOfflineMutation('alice', {
+      articleId: 'alice-unread',
+      type: 'read',
+    });
+
+    await clearOfflinePrivateData();
+    await Promise.all([preLogoutCachePromise, preLogoutEnqueuePromise]);
+
+    resolveReplayFetch(
+      Response.json({
+        ok: true,
+        previousServerStateAt: 400,
+        serverStateAt: 600,
+      }),
+    );
+    resolveRefreshFetch(
+      Response.json({
+        snapshotAt: 1_700_000_100_000,
+        serverStateAt: 600,
+        articles: [
+          {
+            id: 'alice-zombie-refresh',
+            url: 'https://example.com/alice-zombie',
+            title: 'Alice Zombie Refresh',
+          },
+        ],
+        savedArticles: [],
+      }),
+    );
+
+    const replayAfterLogout = await inFlightReplayPromise;
+    expect(replayAfterLogout.synced).toBe(0);
+    expect(await inFlightRefreshPromise).toBe(false);
+
+    // 2. Delayed async callbacks invoked AFTER sign-out completes must not recreate 'alice' state
+    await cacheArticles('alice', [
+      {
+        id: 'alice-delayed',
+        url: 'https://example.com/alice-delayed',
+        title: 'Alice Delayed',
+      },
+    ]);
+    await cacheSavedArticles('alice', [
+      {
+        id: 'alice-delayed-saved',
+        url: 'https://example.com/alice-delayed-saved',
+        title: 'Alice Delayed Saved',
+        saved: true,
+      },
+    ]);
+    await cacheOfflineSnapshot('alice', {
+      snapshotAt: 1_700_000_200_000,
+      serverStateAt: 700,
+      articles: [
+        {
+          id: 'alice-delayed-snap',
+          url: 'https://example.com/alice-delayed-snap',
+          title: 'Alice Delayed Snap',
+        },
+      ],
+      savedArticles: [],
+    });
+    await cacheDigest('alice', {
+      id: 'digest-alice',
+      payload: {
+        headline: 'Alice Digest',
+        summary: 'Private summary',
+        topStories: [{ article: { id: 'a1', title: 'Story' } }],
+      },
+    });
+    await cacheLayoutFeedSummary('alice', {
+      totalFeeds: 3,
+      pausedFeeds: 1,
+      feedCategories: ['Private'],
+    });
+    await advanceServerStateWatermark('alice', 900);
+    await recordServerMutationWatermark('alice', 300, 950);
+    await enqueueOfflineMutation('alice', {
+      articleId: 'alice-delayed',
+      type: 'save',
+    });
+
+    expect(memory.meta.get('active-scope')).toBe('');
+    expect([...memory.meta.keys()]).toEqual(['active-scope']);
+    expect(memory.stores.get('articles')!.size).toBe(0);
+    expect(memory.stores.get('digests')!.size).toBe(0);
+    expect(memory.stores.get('outbox')!.size).toBe(0);
+
+    // 3. Switch account: activate 'alice', start an in-flight replay returning 404 save rollback, switch to 'bob' mid-flight
+    await activateOfflineUser('alice');
+    await enqueueOfflineMutation('alice', {
+      articleId: 'alice-404-save',
+      type: 'save',
+    });
+    let resolveAliceSwitchReplay!: (value: Response) => void;
+    const aliceSwitchReplayPromise = replayOfflineMutations('alice', {
+      fetchImpl: () =>
+        new Promise<Response>((resolve) => {
+          resolveAliceSwitchReplay = resolve;
+        }),
+    });
+    await vi.waitFor(() => {
+      expect(resolveAliceSwitchReplay).toBeTypeOf('function');
+    });
+
+    await activateOfflineUser('bob');
+    await cacheArticles('bob', [
+      {
+        id: 'bob-story',
+        url: 'https://example.com/bob-1',
+        title: 'Bob Story',
+        read: false,
+      },
+    ]);
+
+    resolveAliceSwitchReplay(new Response('Not found', { status: 404 }));
+    await aliceSwitchReplayPromise;
+
+    // Delayed 'alice' writes after 'bob' is active must be rejected without touching 'bob'
+    await cacheOfflineSnapshot('alice', {
+      snapshotAt: 1_700_000_300_000,
+      articles: [
+        {
+          id: 'alice-over-bob',
+          url: 'https://example.com/alice-over-bob',
+          title: 'Alice Over Bob',
+        },
+      ],
+      savedArticles: [],
+    });
+    await enqueueOfflineMutation('alice', {
+      articleId: 'alice-over-bob',
+      type: 'save',
+    });
+    await cacheLayoutFeedSummary('alice', {
+      totalFeeds: 9,
+      pausedFeeds: 0,
+      feedCategories: ['AliceOnly'],
+    });
+
+    expect(memory.meta.get('active-scope')).toBe('bob');
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(await getCachedDigests('alice')).toEqual([]);
+    expect(await getOfflineMutations('alice')).toEqual([]);
+    expect(await getCachedLayoutFeedSummary('alice')).toBeNull();
+    expect(await getServerStateWatermark('alice')).toBeNull();
+    expect(memory.meta.has('save-404-rollback:alice')).toBe(false);
+    expect(memory.meta.has('outbox-sequence:alice')).toBe(false);
+    expect((await getCachedArticles('bob')).map((a) => a.id)).toEqual([
+      'bob-story',
+    ]);
   });
 });

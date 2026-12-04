@@ -9,6 +9,7 @@ import {
 import {
   buildOptionalHideReasonExpression,
   buildRecoveryHideReasonExpression,
+  getServerStateWatermark,
 } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getCachedOfflineDigests } from '#lib/server/digest.ts';
@@ -301,8 +302,19 @@ export const GET: RequestHandler = async ({ locals }) => {
       MAX_BODY_CHARS,
     ) as OfflineArticle[];
 
+  const snapshotAt = Date.now();
+  const serverStateAt = getServerStateWatermark();
+
   return Response.json(
-    { articles, savedArticles, historyArticles, recoveryArticles, digests },
+    {
+      articles,
+      savedArticles,
+      historyArticles,
+      digests,
+      recoveryArticles,
+      snapshotAt,
+      serverStateAt,
+    },
     {
       headers: NO_STORE_HEADERS,
     },
