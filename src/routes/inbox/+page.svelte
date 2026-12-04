@@ -17,8 +17,6 @@
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
-    SHELL_FEED_STATE_CONTEXT_KEY,
-    type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
@@ -130,7 +128,7 @@
     }
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
-        (feed.category?.trim() || '') === activeCategory,
+        normalizeCategory(feed.category) === normalizeCategory(activeCategory),
     ).length;
   });
   const inboxPausedEmpty = $derived(
