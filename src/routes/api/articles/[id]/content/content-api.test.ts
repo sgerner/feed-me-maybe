@@ -822,7 +822,7 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({ status: 'queued', interactive: 1 });
     expect(canAnalyzeExistingArticle('art-hide-open', { db })).toBe(true);
 
-    // 1b. Already-ready unsaved hide_on_open article (#219/#221) -> preserves ready metadata & jev_score with 0 AI jobs
+    // 1b. Already-ready unsaved hide_on_open article -> marks ready metadata stale (processed_at = NULL), preserves last-good summary & jev_score, and queues 1 interactive AI job
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, jev_score, fetched_at, created_at, updated_at)
        VALUES ('art-hide-open-ready', 'feed-int', 'https://example.com/ho-ready', 'Hide On Open Ready', 'Short stub', '<p>Short stub</p>', 1, 1, 0, 0.88, ?, ?, ?)`,
@@ -855,7 +855,7 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({
       analysis_status: 'ready',
       summary: 'Preserved hide_on_open summary',
-      processed_at: now,
+      processed_at: null,
     });
     expect(
       db
@@ -866,11 +866,10 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hide-open-ready'",
+          "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hide-open-ready'",
         )
-        .pluck()
-        .get(),
-    ).toBe(0);
+        .all(),
+    ).toEqual([{ status: 'queued', interactive: 1 }]);
 
     // 2a. Explicitly hidden unsaved article (manual_hide) -> saves text & FTS5, queues 0 AI jobs
     db.prepare(
@@ -1045,12 +1044,13 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
         )
         .get('art-hoo-scored'),
     ).toEqual({
       analysis_status: 'ready',
       summary: 'Cached AI summary',
+      processed_at: null,
     });
     expect(
       db
@@ -1062,14 +1062,14 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+          "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
         )
         .get('art-hoo-scored'),
-    ).toBeUndefined();
+    ).toEqual({ status: 'queued', interactive: 1 });
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'crawl-hoo-scored'").get(),
     ).toEqual({ status: 'completed' });
-    expect(wakePoller).not.toHaveBeenCalled();
+    expect(wakePoller).toHaveBeenCalledTimes(1);
   });
 
   it('queues one ai_process job when upgrading an unanalyzed hide_on_open article and leaves zero stranded pending rows', async () => {

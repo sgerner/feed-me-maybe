@@ -152,7 +152,18 @@ function markAnalysisFailed(
     { id: string; analysis_status: string | null } | undefined;
 
   if (existing) {
-    if (existing.analysis_status === 'ready') return;
+    if (existing.analysis_status === 'ready') {
+      if (status === 'skipped') {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '',
+               processed_at = ?
+           WHERE article_id = ?
+             AND analysis_status = 'ready'`,
+        ).run(now, articleId);
+      }
+      return;
+    }
     if (hasMetadataScopeColumns) {
       db.prepare(
         `UPDATE article_ai_metadata

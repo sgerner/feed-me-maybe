@@ -1811,4 +1811,224 @@ describe('AI configuration API', () => {
       ),
     ).toBe(true);
   });
+
+  it('filters textless stale ready and skipped rows on retryFailed without starving failed jobs and includes interactive hide_on_open crawl upgrades', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key' },
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('retry-batch-feed', 'https://example.com/retry-batch.xml', now, now);
+
+    // Seed 30 newer textless stale ready rows and 30 newer textless skipped rows (> LIMIT 50 and > batch limit 25)
+    for (let i = 0; i < 30; i += 1) {
+      const readyId = `textless-ready-${i}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'retry-batch-feed', ?, ?, '', '<img src="https://example.com/p.jpg">', ?, ?, ?)`,
+      ).run(
+        readyId,
+        `https://example.com/${readyId}`,
+        `Image Only Ready ${i}`,
+        now + i,
+        now + i,
+        now + i,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Preserved summary', 'ready', NULL, ?)`,
+      ).run(`meta-${readyId}`, readyId, now + 10_000 + i);
+
+      const skippedId = `textless-skipped-${i}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'retry-batch-feed', ?, ?, '', '<div></div>', ?, ?, ?)`,
+      ).run(
+        skippedId,
+        `https://example.com/${skippedId}`,
+        `Empty Markup Skipped ${i}`,
+        now + i,
+        now + i,
+        now + i,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, '', 'skipped', 'Article does not contain readable text', ?, ?)`,
+      ).run(`meta-${skippedId}`, skippedId, now + 20_000 + i, now + 20_000 + i);
+    }
+
+    // Older legitimate failed row behind the 60 newer textless rows -> must NOT be starved
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-legit-failed', 'retry-batch-feed', 'https://example.com/legit-failed', 'Legitimate Failed Story', 'Readable summary', '<p>Readable body</p>', ?, ?, ?)`,
+    ).run(now - 20_000, now - 20_000, now - 20_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-legit-failed', 'art-legit-failed', 'failed', '503 Service Unavailable', ?, ?)`,
+    ).run(now - 20_000, now - 20_000);
+
+    // Interactive hide_on_open crawl upgrade on a ready row with older processed_at -> retried as interactive
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-crawl-retry', 'retry-batch-feed', 'https://example.com/hoo-retry', 'HOO Crawl Retry', 'Short teaser', '<p>Full crawled publisher body loaded on open.</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now - 15_000, now - 15_000, now - 15_000);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-hoo-retry-open', 'art-hoo-crawl-retry', 'open', ?, '{}'),
+         ('ui-hoo-retry-hide', 'art-hoo-crawl-retry', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now - 14_000, now - 14_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-crawl-retry', 'art-hoo-crawl-retry', 'Stale teaser summary', 'ready', ?, ?)`,
+    ).run(now - 15_000, now - 15_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-hoo-retry', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-hoo-crawl-retry',
+        feedId: 'retry-batch-feed',
+      }),
+      JSON.stringify({
+        upgraded: true,
+        status: 'upgraded',
+        source: 'app_open',
+      }),
+      now - 10_000,
+      now - 10_000,
+    );
+
+    // Unupgraded hide_on_open ready row -> skipped
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-settled', 'retry-batch-feed', 'https://example.com/hoo-settled', 'HOO Settled', 'Summary', '<p>Inline body</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now - 15_000, now - 15_000, now - 15_000);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-hoo-settled-open', 'art-hoo-settled', 'open', ?, '{}'),
+         ('ui-hoo-settled-hide', 'art-hoo-settled', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now - 14_000, now - 14_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-settled', 'art-hoo-settled', 'Already accurate summary', 'ready', ?, ?)`,
+    ).run(now - 12_000, now - 12_000);
+
+    // Tracked bookmark with unchanged 1,600-char prefix and newer crawl -> skipped
+    const prefix1700 =
+      'Database storage engine WAL checkpoint throughput. '.repeat(35);
+    const expandedTail = `<p>${prefix1700} Appendix beyond character 1700.</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-1600-same-retry', 'retry-batch-feed', 'https://example.com/1600-same', 'WAL Study', 'Short summary', ?, 1, ?, ?, ?)`,
+    ).run(expandedTail, now - 15_000, now - 15_000, now - 5_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-1600-same-retry', 'art-1600-same-retry', 'Valid 1600 summary', 'ready', ?, ?)`,
+    ).run(now - 12_000, now - 12_000);
+    recordPromptSnapshot(
+      db,
+      'art-1600-same-retry',
+      {
+        metadataId: 'meta-1600-same-retry',
+        createdAt: now - 12_000,
+        revision: 1,
+        promptInput: normalizeArticlePromptInput({
+          title: 'WAL Study',
+          summary: 'Short summary',
+          content: `<p>${prefix1700}</p>`,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'WAL Study',
+          summary: 'Short summary',
+          aiSummary: 'Valid 1600 summary',
+          content: `<p>${prefix1700}</p>`,
+        }),
+      },
+      now - 12_000,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-1600-same', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-1600-same-retry',
+        feedId: 'retry-batch-feed',
+      }),
+      JSON.stringify({ upgraded: true, status: 'upgraded', source: 'manual' }),
+      now - 5_000,
+      now - 5_000,
+    );
+
+    const firstRetry = await post({ retryFailed: true });
+    expect(firstRetry.status).toBe(200);
+    expect(await firstRetry.json()).toEqual({
+      success: true,
+      queued: 2,
+      limit: 25,
+    });
+
+    const queuedJobs = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                COALESCE(json_extract(payload, '$.interactive'), 0) AS interactive
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id`,
+      )
+      .all();
+    expect(queuedJobs).toEqual([
+      { article_id: 'art-hoo-crawl-retry', interactive: 1 },
+      { article_id: 'art-legit-failed', interactive: 0 },
+    ]);
+
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-crawl-retry'),
+    ).toEqual({
+      summary: 'Stale teaser summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-hoo-settled'),
+    ).toBe(now - 12_000);
+    expect(
+      db
+        .prepare(
+          'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-1600-same-retry'),
+    ).toBe(now - 12_000);
+
+    // Second retryFailed call does not loop on any of the 60 textless rows
+    const secondRetry = await post({ retryFailed: true });
+    expect(secondRetry.status).toBe(200);
+    expect(await secondRetry.json()).toEqual({
+      success: true,
+      queued: 0,
+      limit: 25,
+    });
+  });
 });

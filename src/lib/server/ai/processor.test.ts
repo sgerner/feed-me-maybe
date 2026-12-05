@@ -2823,4 +2823,497 @@ describe('article enrichment', () => {
     ).toBe(true);
     expect(recentFailuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
   });
+
+  it('refreshes stale ready summaries across interactive hide_on_open crawls while preserving last-good summaries and skipping unupgraded opens', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { applyArticleContentUpgrade } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { canAnalyzeExistingArticle } = await import('./eligibility');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now);
+
+    insertTestFeed(db, {
+      id: 'feed-hoo-sources',
+      url: 'https://example.com/hoo-sources.xml',
+      enabled: true,
+      now,
+    });
+
+    const sources = ['app_open', 'manual', 'archive'] as const;
+    for (const source of sources) {
+      const id = `hoo-${source}`;
+      insertTestArticle(db, {
+        id,
+        feedId: 'feed-hoo-sources',
+        url: `https://example.com/${id}`,
+        title: `Teaser ${source}`,
+        summary: 'Brief RSS teaser.',
+        content: '<p>Brief RSS teaser.</p>',
+        jevScore: 0.84,
+        now,
+      });
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, '["teaser"]', 0.6, 'ready', ?, ?)`,
+      ).run(
+        `meta-${id}`,
+        id,
+        `Teaser AI summary (${source})`,
+        now - 5_000,
+        now - 5_000,
+      );
+
+      applyArticleState({ articleIds: [id], action: 'open' });
+      expect(
+        db
+          .prepare('SELECT read, hidden, saved FROM articles WHERE id = ?')
+          .get(id),
+      ).toEqual({ read: 1, hidden: 1, saved: 0 });
+      // Before crawl upgrade, settled ready hide_on_open row stays ineligible
+      expect(canAnalyzeExistingArticle(id, { interactive: true, db })).toBe(
+        false,
+      );
+
+      const outcome = applyArticleContentUpgrade(id, {
+        content: `<article><p>Full extracted ${source} investigation body with concrete benchmark findings.</p></article>`,
+        source,
+        now: now + 100,
+      });
+      expect(outcome.status).toBe('upgraded');
+      expect(outcome.queuedWork).toBe(true);
+
+      // Last-good summary and jev_score remain intact while processed_at is null and interactive job is queued
+      expect(
+        db
+          .prepare(
+            'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(id),
+      ).toEqual({
+        summary: `Teaser AI summary (${source})`,
+        analysis_status: 'ready',
+        processed_at: null,
+      });
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get(id),
+      ).toBe(0.84);
+      expect(
+        db
+          .prepare(
+            "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+          )
+          .all(id),
+      ).toEqual([{ status: 'queued', interactive: 1 }]);
+    }
+
+    // Unupgraded ready article opened under hide_on_open keeps processed_at set and queues 0 AI jobs
+    insertTestArticle(db, {
+      id: 'hoo-no-crawl',
+      feedId: 'feed-hoo-sources',
+      url: 'https://example.com/hoo-no-crawl',
+      title: 'Already Full Story',
+      summary: 'Summary',
+      content: '<p>Full inline RSS body that does not run a crawl upgrade.</p>',
+      jevScore: 0.79,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoo-no-crawl', 'hoo-no-crawl', 'Settled summary', 'ready', ?, ?)`,
+    ).run(now - 2_000, now - 2_000);
+    applyArticleState({ articleIds: ['hoo-no-crawl'], action: 'open' });
+    expect(
+      canAnalyzeExistingArticle('hoo-no-crawl', { interactive: true, db }),
+    ).toBe(false);
+
+    const analyzeMock = vi.fn(
+      async (input: { title: string; content: string }) => ({
+        summary: `Grounded summary for ${input.title}: ${input.content.slice(0, 32)}`,
+        topics: ['full-text'],
+        relevanceScore: 0.91,
+      }),
+    );
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    await runDueJobs({ now: now + 500, maxJobs: 10 });
+    expect(analyzeMock).toHaveBeenCalledTimes(3);
+
+    for (const source of sources) {
+      const id = `hoo-${source}`;
+      const refreshed = db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(id) as {
+        summary: string;
+        analysis_status: string;
+        processed_at: number | null;
+      };
+      expect(refreshed.analysis_status).toBe('ready');
+      expect(refreshed.summary).toContain(
+        `Grounded summary for Teaser ${source}`,
+      );
+      expect(refreshed.processed_at).toBeTypeOf('number');
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get(id),
+      ).toBe(0.84);
+      // Settled again after refresh: no repeat eligibility without another upgrade
+      expect(canAnalyzeExistingArticle(id, { interactive: true, db })).toBe(
+        false,
+      );
+    }
+  });
+
+  it('recovers unhidden or restored read items and older untracked bookmarks while skipping unchanged 1,600-character prefixes', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { enqueueAiBackfill, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-recover',
+      url: 'https://example.com/recover.xml',
+      enabled: true,
+      now,
+    });
+
+    let callIndex = 0;
+    const analyzeMock = vi.fn(async (input: { title: string }) => {
+      callIndex += 1;
+      return {
+        summary: `Summary #${callIndex} for ${input.title}`,
+        topics: ['recovered'],
+        relevanceScore: 0.85,
+      };
+    });
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    // 1. Tracked teaser articles later hidden on open and upgraded without clearing processed_at -> recovered on unhide and restore
+    for (const [id, action] of [
+      ['art-unhide-read', 'unhide'],
+      ['art-restore-read', 'restore'],
+    ] as const) {
+      insertTestArticle(db, {
+        id,
+        feedId: 'feed-recover',
+        url: `https://example.com/${id}`,
+        title: `Read ${action}`,
+        summary: 'Initial short teaser.',
+        content: '<p>Initial short teaser.</p>',
+        now: now - 10_000,
+      });
+      await processArticle(id);
+      applyArticleState({ articleIds: [id], action: 'open' });
+      applyArticleState({ articleIds: [id], action: 'hide' });
+      // Simulate body upgraded while hidden with processed_at still non-null
+      db.prepare(
+        'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+      ).run(
+        `<p>Expanded full body text for ${id} after reader extraction.</p>`,
+        now - 6_000,
+        id,
+      );
+
+      applyArticleState({ articleIds: [id], action });
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(id),
+      ).toEqual({
+        analysis_status: 'ready',
+        processed_at: null,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT status FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = ?",
+          )
+          .get(id),
+      ).toEqual({ status: 'queued' });
+    }
+
+    // 2. Pre-#266 untracked articles (absent from ai_prompt_snapshots) with newer upgraded article_crawl:
+    //    (a) recovered when user saves bookmark, (b) recovered by enqueueAiBackfill when already saved
+    insertTestArticle(db, {
+      id: 'art-untracked-save',
+      feedId: 'feed-recover',
+      url: 'https://example.com/untracked-save',
+      title: 'Untracked Save Bookmark',
+      summary: 'Old teaser',
+      content: '<p>Full crawled text for untracked bookmark saved later.</p>',
+      read: true,
+      hidden: true,
+      saved: false,
+      now: now - 10_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-untracked-save', 'art-untracked-save', 'Legacy teaser summary', 'ready', ?, ?)`,
+    ).run(now - 9_000, now - 9_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-untracked-save', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-untracked-save',
+        feedId: 'feed-recover',
+      }),
+      JSON.stringify({
+        upgraded: true,
+        status: 'upgraded',
+        source: 'app_open',
+      }),
+      now - 4_000,
+      now - 4_000,
+    );
+
+    applyArticleState({
+      articleIds: ['art-untracked-save'],
+      action: 'save',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-untracked-save'),
+    ).toEqual({
+      summary: 'Legacy teaser summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+
+    insertTestArticle(db, {
+      id: 'art-untracked-older-bookmark',
+      feedId: 'feed-recover',
+      url: 'https://example.com/untracked-older',
+      title: 'Older Saved Bookmark',
+      summary: 'Old teaser',
+      content:
+        '<p>Full crawled text for older pre-snapshot saved bookmark.</p>',
+      read: true,
+      hidden: true,
+      saved: true,
+      now: now - 10_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-untracked-older', 'art-untracked-older-bookmark', 'Older bookmark teaser summary', 'ready', ?, ?)`,
+    ).run(now - 9_000, now - 9_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-untracked-older', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-untracked-older-bookmark',
+        feedId: 'feed-recover',
+      }),
+      JSON.stringify({ upgraded: true, status: 'upgraded', source: 'manual' }),
+      now - 4_000,
+      now - 4_000,
+    );
+
+    // 3. Tracked bookmark with unchanged 1,600-character prefix and newer crawl upgrade skips re-analysis
+    const prefix1700 =
+      'Deterministic compiler optimization pass analysis. '.repeat(36);
+    expect(prefix1700.length).toBeGreaterThan(1650);
+    insertTestArticle(db, {
+      id: 'art-tracked-1600-same',
+      feedId: 'feed-recover',
+      url: 'https://example.com/tracked-1600',
+      title: 'Compiler Pass Notes',
+      summary: 'Short summary',
+      content: `<p>${prefix1700}</p>`,
+      saved: true,
+      now: now - 10_000,
+    });
+    await processArticle('art-tracked-1600-same');
+    const settled1600ProcessedAt = db
+      .prepare(
+        'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .pluck()
+      .get('art-tracked-1600-same') as number;
+    db.prepare(
+      'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+    ).run(
+      `<p>${prefix1700} Tail appendix after character 1700 that does not alter prompt input.</p>`,
+      now + 1_000,
+      'art-tracked-1600-same',
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-tracked-1600', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-tracked-1600-same',
+        feedId: 'feed-recover',
+      }),
+      JSON.stringify({ upgraded: true, status: 'upgraded', source: 'manual' }),
+      settled1600ProcessedAt + 5_000,
+      settled1600ProcessedAt + 5_000,
+    );
+
+    analyzeMock.mockClear();
+    expect(enqueueAiBackfill({ now: settled1600ProcessedAt + 6_000 })).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-tracked-1600-same'),
+    ).toBe(settled1600ProcessedAt);
+
+    await runDueJobs({ now: settled1600ProcessedAt + 7_000, maxJobs: 10 });
+    expect(analyzeMock).toHaveBeenCalledTimes(4);
+    for (const id of [
+      'art-unhide-read',
+      'art-restore-read',
+      'art-untracked-save',
+      'art-untracked-older-bookmark',
+    ]) {
+      const meta = db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(id) as {
+        summary: string;
+        analysis_status: string;
+        processed_at: number | null;
+      };
+      expect(meta.analysis_status).toBe('ready');
+      expect(meta.processed_at).toBeTypeOf('number');
+      expect(meta.summary).toMatch(/^Summary #\d+ for /);
+    }
+  });
+
+  it('settles processed_at when skipping textless stale ready rows and keeps processed_at set on textless feed updates', async () => {
+    const { processArticle } = await import('./processor');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const fetcherMod = await import('#lib/server/feed/fetcher.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-textless-ready',
+      url: 'https://example.com/textless-ready.xml',
+      enabled: true,
+      now,
+    });
+
+    // 1. Stale ready row (processed_at = NULL) with HTML-only markup settles processed_at on skip while preserving ready summary
+    insertTestArticle(db, {
+      id: 'art-stale-textless-ready',
+      feedId: 'feed-textless-ready',
+      url: 'https://example.com/photo-1',
+      title: 'Photo Post',
+      summary: '',
+      content: '<figure><img src="https://example.com/photo.jpg"></figure>',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-stale-textless', 'art-stale-textless-ready', 'Preserved photo summary', 'ready', NULL, ?)`,
+    ).run(now - 5_000);
+
+    await processArticle('art-stale-textless-ready');
+    const settledMeta = db
+      .prepare(
+        'SELECT summary, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-stale-textless-ready') as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(settledMeta.analysis_status).toBe('ready');
+    expect(settledMeta.summary).toBe('Preserved photo summary');
+    expect(settledMeta.analysis_error).toBe('');
+    expect(settledMeta.processed_at).toBeTypeOf('number');
+    expect(enqueueAiBackfill({ now: now + 1_000 })).toBe(0);
+
+    // 2. Feed update that mutates title/markup on a ready article with zero readable text does NOT clear processed_at
+    const initialProcessedAt = now - 2_000;
+    db.prepare(
+      `INSERT INTO articles
+       (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-feed-textless-update', 'feed-textless-ready', 'guid-photo-2', 'https://example.com/photo-2', 'Original Gallery Title', '', '<div><img src="https://example.com/one.jpg"></div>', ?, ?, ?)`,
+    ).run(now - 3_000, now - 3_000, now - 3_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-feed-textless', 'art-feed-textless-update', 'Keep gallery summary', 'ready', ?, ?)`,
+    ).run(initialProcessedAt, initialProcessedAt);
+
+    const fetchFeedSpy = vi
+      .spyOn(fetcherMod, 'fetchFeed')
+      .mockResolvedValueOnce({
+        status: 'ok',
+        feed: {
+          title: 'Gallery Feed',
+          description: '',
+          siteUrl: 'https://example.com',
+          items: [
+            {
+              guid: 'guid-photo-2',
+              title: 'Updated Gallery Title Without Body Text',
+              url: 'https://example.com/photo-2',
+              summary: '',
+              content: '<div><img src="https://example.com/two.jpg"></div>',
+              author: '',
+              publishedAt: now - 3_000,
+              categories: [],
+            },
+          ],
+        },
+      } as never);
+    try {
+      await ingestFeed({ feedId: 'feed-textless-ready', now: now + 2_000 });
+    } finally {
+      fetchFeedSpy.mockRestore();
+    }
+
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-feed-textless-update'),
+    ).toEqual({
+      summary: 'Keep gallery summary',
+      analysis_status: 'ready',
+      processed_at: initialProcessedAt,
+    });
+  });
 });

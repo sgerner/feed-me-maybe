@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  hasArticleAnalysisText,
   normalizeArticlePromptInput,
   normalizeArticleRankingInput,
   type NormalizedArticlePromptInput,
@@ -289,6 +290,36 @@ export function readPersistedPromptSnapshotForRow(
   return entry;
 }
 
+export function hasMatchingPersistedPromptSnapshot(
+  db: Database.Database,
+  articleId: string,
+  row: {
+    metadataId: string;
+    metadataCreatedAt: number;
+    title?: string | null;
+    author?: string | null;
+    categories?: readonly string[] | string | null;
+    summary?: string | null;
+    content?: string | null;
+  },
+): boolean {
+  const snapshot = readPersistedPromptSnapshotForRow(db, articleId, {
+    metadataId: row.metadataId,
+    createdAt: row.metadataCreatedAt,
+  });
+  if (!snapshot) return false;
+  return (
+    snapshot.p ===
+    hashPromptEquivalenceInput({
+      title: row.title,
+      author: row.author,
+      categories: row.categories,
+      summary: row.summary,
+      content: row.content,
+    })
+  );
+}
+
 export function isSnapshotCompatibleWithScopeAndRevision(
   entry: PersistedPromptSnapshot | null,
   options: {
@@ -344,10 +375,14 @@ export function readVerifiedPromptSnapshot(
 export function markTrackedReadyRowsWithChangedPromptsStale(
   db = getDb(),
   now = Date.now(),
+  articleIds?: readonly string[],
 ): number {
   const entries = getHydratedStore(db);
   if (entries.size === 0) return 0;
 
+  const targetIdSet = new Set(
+    (articleIds ?? []).map((id) => id.trim()).filter(Boolean),
+  );
   const trackedIds = [...entries.keys()];
   const rows = db
     .prepare(
@@ -401,11 +436,13 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       continue;
     }
     const eligibleForBackgroundRefresh =
-      (!row.hidden || Boolean(row.saved)) && (!row.read || Boolean(row.saved));
+      (!row.hidden || Boolean(row.saved)) &&
+      (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
     if (
       eligibleForBackgroundRefresh &&
       row.analysis_status === 'ready' &&
-      row.processed_at != null
+      row.processed_at != null &&
+      hasArticleAnalysisText(row.summary, row.content)
     ) {
       const currentHash = hashPromptEquivalenceInput({
         title: row.title,
