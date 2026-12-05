@@ -129,6 +129,19 @@ function getExistingIds(ids: string[], enabledOnly = false): string[] {
   return ids.filter((id) => found.has(id));
 }
 
+function getHiddenArticleIds(ids: string[]): string[] {
+  if (!ids.length) return [];
+  const rows = getDb()
+    .prepare(
+      `SELECT id FROM articles
+       WHERE COALESCE(hidden, 0) = 1
+         AND id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify(ids)) as Array<{ id: string }>;
+  const hidden = new Set(rows.map((row) => row.id));
+  return ids.filter((id) => hidden.has(id));
+}
+
 function getFeedbackTargets(
   articleIds: string[],
   visibleArticleIds: string[],
@@ -272,7 +285,12 @@ export function markArticleForRankingRefresh(
       `SELECT a.ranking_refreshed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ? AND f.enabled = 1 AND a.cleared_at IS NULL`,
+       WHERE a.id = ?
+         AND f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
   if (!article) return;
@@ -319,7 +337,16 @@ export function refreshRankingAfterProfileMutations(
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT a.id, COALESCE(f.enabled, 0) AS enabled
+      `SELECT a.id,
+              CASE
+                WHEN COALESCE(f.enabled, 0) = 1
+                  AND a.cleared_at IS NULL
+                  AND COALESCE(a.hidden, 0) = 0
+                  AND COALESCE(a.rejected, 0) = 0
+                  AND COALESCE(a.thumbs_down, 0) = 0
+                THEN 1
+                ELSE 0
+              END AS enabled
        FROM articles a
        LEFT JOIN feeds f ON f.id = a.feed_id
        WHERE a.id IN (SELECT value FROM json_each(?))`,
@@ -424,6 +451,7 @@ function refreshCohortTargets(input: {
   includeFeedSiblings: boolean;
   allowAutoHideReconcileUnhide?: boolean;
   preserveHiddenArticleIds?: string[];
+  preserveCachedRankingIds?: string[];
   revision: number;
   now: number;
   wakePoller?: boolean;
@@ -455,7 +483,12 @@ function refreshCohortTargets(input: {
     const combinedTargets = [
       ...new Set([...targetIds, ...reconciled.unhiddenArticleIds]),
     ];
-    const enabledTargetIds = getExistingIds(combinedTargets, true);
+    const preserveCachedRankingIds = new Set(
+      input.preserveCachedRankingIds || [],
+    );
+    const enabledTargetIds = getExistingIds(combinedTargets, true).filter(
+      (id) => !preserveCachedRankingIds.has(id),
+    );
     if (enabledTargetIds.length) {
       const enabledJson = JSON.stringify(enabledTargetIds);
       db.prepare(
@@ -614,6 +647,8 @@ export function refreshRankingAfterFeedback(input: {
       input.includeFeedSiblings ??
       (input.type !== 'read' && input.type !== 'open'),
     preserveHiddenArticleIds: input.preserveHiddenArticleIds,
+    preserveCachedRankingIds:
+      input.type === 'open' ? getHiddenArticleIds(articleIds) : [],
     allowAutoHideReconcileUnhide:
       input.type === 'thumbs_up' ||
       input.type === 'boost' ||
