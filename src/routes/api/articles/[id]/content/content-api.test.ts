@@ -20,9 +20,15 @@ vi.mock('#lib/server/archive.ts', async (importOriginal) => {
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
-vi.mock('#lib/server/ai/runtime.ts', () => ({
-  isAiProcessingConfigured: vi.fn(() => true),
-}));
+vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/ai/runtime.ts')>();
+  return {
+    ...actual,
+    isAiProcessingConfigured: vi.fn(() => true),
+    getConfiguredAiClient: vi.fn(),
+  };
+});
 
 import { POST } from './+server';
 
@@ -36,7 +42,9 @@ describe('POST /api/articles/[id]/content', () => {
   beforeEach(async () => {
     testDb.reset();
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
     vi.mocked(fetchPublisherArticle).mockReset();
+    vi.mocked(wakePoller).mockClear();
   });
 
   afterAll(() => {
@@ -84,6 +92,11 @@ describe('POST /api/articles/[id]/content', () => {
     } as Parameters<typeof POST>[0]);
 
     expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      ai_summary: string | null;
+    };
+    expect(body.ai_summary).toBe('Old AI summary');
 
     const art = db
       .prepare(
@@ -830,6 +843,9 @@ describe('POST /api/articles/[id]/content', () => {
       params: { id: 'art-hide-open-ready' },
     } as Parameters<typeof POST>[0]);
     expect(hoReadyRes.status).toBe(200);
+    expect(await hoReadyRes.json()).toMatchObject({
+      ai_summary: 'Preserved hide_on_open summary',
+    });
     expect(
       db
         .prepare(
@@ -919,6 +935,9 @@ describe('POST /api/articles/[id]/content', () => {
       params: { id: 'art-ai-off' },
     } as Parameters<typeof POST>[0]);
     expect(offRes.status).toBe(200);
+    expect(await offRes.json()).toMatchObject({
+      ai_summary: 'Summary before offline edit',
+    });
     expect(
       db
         .prepare(
@@ -948,6 +967,255 @@ describe('POST /api/articles/[id]/content', () => {
         )
         .get(),
     ).toEqual({ status: 'queued' });
+  });
+
+  it('preserves jev_score, combined_score, and ready AI metadata when upgrading a hide_on_open article via recordInteraction', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-hoo', 'https://example.com/hoo-rss', 'HOO Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 60, 0.88, 86, ?, ?, ?)`,
+    ).run(
+      'art-hoo-scored',
+      'feed-hoo',
+      'https://example.com/hoo-post',
+      'Already Scored Story',
+      'Short teaser',
+      '<p>Short teaser</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, signals, ai_relevance_score, novelty_score, quality_score, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Cached AI summary', '["compilers"]', '["llvm"]', '["benchmark"]', 0.9, 0.8, 0.85, 'ready', ?, ?)`,
+    ).run('meta-hoo-scored', 'art-hoo-scored', now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('crawl-hoo-scored', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-hoo-scored', feedId: 'feed-hoo' }),
+      now,
+    );
+
+    recordInteraction('art-hoo-scored', 'open');
+    vi.mocked(wakePoller).mockClear();
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Already Scored Story',
+      content:
+        '<p>Expanded full article body after opening in reader under hide_on_open without losing cached scores.</p>',
+      imageUrl: 'https://example.com/hoo.jpg',
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hoo-scored' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ai_summary: 'Cached AI summary',
+    });
+
+    const updated = db
+      .prepare(
+        'SELECT hidden, read, jev_score, combined_score FROM articles WHERE id = ?',
+      )
+      .get('art-hoo-scored') as {
+      hidden: number;
+      read: number;
+      jev_score: number | null;
+      combined_score: number | null;
+    };
+    expect(updated.hidden).toBe(1);
+    expect(updated.read).toBe(1);
+    expect(updated.jev_score).toBe(0.88);
+    expect(updated.combined_score).not.toBeNull();
+    expect(updated.combined_score!).toBeGreaterThan(80);
+
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-scored'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Cached AI summary',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('art-hoo-scored'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hoo-scored'),
+    ).toBeUndefined();
+    expect(
+      db.prepare("SELECT status FROM jobs WHERE id = 'crawl-hoo-scored'").get(),
+    ).toEqual({ status: 'completed' });
+    expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('queues one ai_process job when upgrading an unanalyzed hide_on_open article and leaves zero stranded pending rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const runtimeMod = await import('#lib/server/ai/runtime.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { GET: getAiConfig } = await import('../../../ai/config/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-unanalyzed', 'https://example.com/u-rss', 'U Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '', '', ?, ?, ?)`,
+    ).run(
+      'art-hoo-unanalyzed',
+      'feed-unanalyzed',
+      'https://example.com/u-post',
+      'Summaryless Story',
+      now,
+      now,
+      now,
+    );
+
+    recordInteraction('art-hoo-unanalyzed', 'open');
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Summaryless Story',
+      content:
+        '<p>Newly fetched full body text for an article that initially had no summary at ingestion time.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hoo-unanalyzed' },
+    } as Parameters<typeof POST>[0]);
+    expect(response.status).toBe(200);
+
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hoo-unanalyzed'),
+    ).toEqual({ status: 'queued' });
+
+    vi.mocked(runtimeMod.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => ({
+        summary: 'Analyzed after open upgrade',
+        topics: ['distributed-systems'],
+        entities: ['raft'],
+        signals: ['deep_dive'],
+        contentType: 'technical',
+        relevanceScore: 0.91,
+        noveltyScore: 0.82,
+        qualityScore: 0.88,
+      }),
+    } as never);
+
+    const jobRun = await runDueJobs({ now: Date.now() + 10, maxJobs: 4 });
+    expect(jobRun.completed).toBe(1);
+
+    const aiConfigRes = await getAiConfig({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof getAiConfig>[0]);
+    const aiConfigJson = (await aiConfigRes.json()) as {
+      analysisCounts: { pending: number; ready: number };
+    };
+    expect(aiConfigJson.analysisCounts.pending).toBe(0);
+    expect(aiConfigJson.analysisCounts.ready).toBe(1);
+
+    const scored = db
+      .prepare(
+        'SELECT combined_score, heuristic_score FROM articles WHERE id = ?',
+      )
+      .get('art-hoo-unanalyzed') as {
+      combined_score: number | null;
+      heuristic_score: number | null;
+    };
+    expect(scored.combined_score).not.toBeNull();
+    expect(scored.combined_score!).toBeGreaterThan(50);
+  });
+
+  it('allows { force: true } to replace boilerplate-heavy stored content with cleaner shorter >= 80-char extracted prose', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-force-sel', 'https://example.com/sel-rss', 'Force Refresh Feed', ?, ?)`,
+    ).run(now, now);
+    const bloatedHtml = `<p>${'Navigation chrome and footer boilerplate clutter. '.repeat(12)}</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-force-clean', 'feed-force-sel', 'https://example.com/sel-post', 'Clean Selector Story', 'Short teaser.', ?, ?, ?, ?)`,
+    ).run(bloatedHtml, now, now, now);
+
+    const cleanExtracted =
+      '<p>Clean selector-targeted article prose exceeding eighty characters without any surrounding navigation boilerplate.</p>';
+
+    // Without force, shorter extracted text is rejected with 422 alreadyFullText
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Selector Story',
+      content: cleanExtracted,
+      imageUrl: undefined,
+    });
+    const unforced = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-clean' },
+    } as Parameters<typeof POST>[0]);
+    expect(unforced.status).toBe(422);
+    expect(await unforced.json()).toMatchObject({ alreadyFullText: true });
+
+    // With { force: true }, cleaner shorter prose (> summary and >= 80 chars) replaces the bloated feed HTML
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clean Selector Story',
+      content: cleanExtracted,
+      imageUrl: undefined,
+    });
+    const forced = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-clean' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-clean/content',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forced.status).toBe(200);
+    const body = (await forced.json()) as { content: string };
+    expect(body.content).toContain(
+      'Clean selector-targeted article prose exceeding eighty characters',
+    );
   });
 
   it('enforces manual versus automatic retry boundaries and forced-shorter replacement even below 65 chars (#170)', async () => {

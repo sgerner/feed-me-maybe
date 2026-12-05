@@ -222,7 +222,7 @@ export async function replayMutationBatch(
   let retried = 0;
   let blocked = 0;
   let conflicts = 0;
-  const retainedSaves = 0;
+  let retainedSaves = 0;
   let stopped = false;
   let lastError: string | null = null;
 
@@ -238,7 +238,10 @@ export async function replayMutationBatch(
     if (mutation.state !== 'pending') {
       continue;
     }
-    if (mutation.nextAttemptAt > currentTime) {
+    if (
+      mutation.nextAttemptAt > currentTime &&
+      mutation.blockedStatus !== 404
+    ) {
       stopped = true;
       break;
     }
@@ -267,6 +270,25 @@ export async function replayMutationBatch(
     if (response.ok || (response.status >= 200 && response.status < 300)) {
       removedIds.push(mutation.id);
       synced += 1;
+      continue;
+    }
+
+    if (response.status === 404) {
+      if (mutation.type === 'save') {
+        const attempts = mutation.attempts + 1;
+        byId.set(mutation.id, {
+          ...mutation,
+          attempts,
+          state: 'pending',
+          processingAt: undefined,
+          blockedStatus: 404,
+          nextAttemptAt: currentTime + calculateRetryDelay(attempts),
+          lastError: undefined,
+        });
+        retainedSaves += 1;
+      } else {
+        removedIds.push(mutation.id);
+      }
       continue;
     }
 
@@ -1136,7 +1158,8 @@ async function replayScopedMutations(
     if (
       !firstPending ||
       firstPending.state !== 'pending' ||
-      firstPending.nextAttemptAt > checkTime
+      (firstPending.nextAttemptAt > checkTime &&
+        firstPending.blockedStatus !== 404)
     ) {
       break;
     }

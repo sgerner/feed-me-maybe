@@ -98,9 +98,7 @@ import {
 import { mutationDedupeKey } from './state';
 import {
   cacheArticles,
-  cacheOfflineSnapshot,
   getCachedArticles,
-  getCachedSavedArticles,
   persistOfflineGlobalSettings,
 } from './store';
 import { installOfflineSync } from './sync';
@@ -439,11 +437,12 @@ describe('offline mutation outbox', () => {
     expect(result.updated).toEqual([]);
   });
 
-  it('marks missing items visibly blocked on HTTP 404 without halting surviving items behind them', async () => {
-    const missingItem = mutation(1, 'deleted-article', 'read');
-    const survivingItem = mutation(2, 'surviving-article', 'save');
+  it('drops mutations for deleted articles on HTTP 404 without blocking the outbox', async () => {
     const result = await replayMutationBatch(
-      [missingItem, survivingItem],
+      [
+        mutation(1, 'deleted-article', 'read'),
+        mutation(2, 'surviving-article', 'save'),
+      ],
       async (item) =>
         item.articleId === 'deleted-article'
           ? { ok: false, status: 404, error: 'Article not found' }
@@ -451,19 +450,10 @@ describe('offline mutation outbox', () => {
       { now: 10 },
     );
 
-    expect(result.blocked).toBe(1);
+    expect(result.blocked).toBe(0);
     expect(result.synced).toBe(1);
-    expect(result.stopped).toBe(false);
-    expect(result.removedIds).toEqual([survivingItem.id]);
-    expect(result.updated).toEqual([
-      expect.objectContaining({
-        id: missingItem.id,
-        articleId: 'deleted-article',
-        state: 'blocked',
-        blockedStatus: 404,
-        lastError: 'Article not found',
-      }),
-    ]);
+    expect(result.removedIds).toHaveLength(2);
+    expect(result.updated).toEqual([]);
   });
 
   it('coalesces repeated open mutations while keeping later unread and restore overrides in sequence', () => {
@@ -572,200 +562,6 @@ describe('offline mutation outbox', () => {
     );
     expect(removedByBoost).toEqual([queuedHide.id]);
     expect([...memory.stores.get('outbox')!.keys()]).toEqual([queuedOpen.id]);
-  });
-
-  it('surfaces visibly blocked missing items (HTTP 404) with explicit retry and discard while preserving cached save bodies until resolved', async () => {
-    await cacheOfflineSnapshot('test-user', {
-      articles: [
-        {
-          id: 'missing-open',
-          url: 'https://example.com/missing-open',
-          title: 'Missing Open Story',
-          read: false,
-          saved: false,
-          hidden: false,
-        },
-        {
-          id: 'missing-save',
-          url: 'https://example.com/missing-save',
-          title: 'Missing Saved Story',
-          content: '<article><p>Offline full HTML body</p></article>',
-          read: false,
-          saved: false,
-          hidden: false,
-        },
-        {
-          id: 'healthy-item',
-          url: 'https://example.com/healthy',
-          title: 'Healthy Story',
-          read: false,
-          saved: false,
-          hidden: false,
-        },
-      ],
-      savedArticles: [],
-    });
-
-    const openQueued = await enqueueOfflineMutation('test-user', {
-      articleId: 'missing-open',
-      type: 'open',
-      idempotencyKey: 'missing-open:idem-1',
-      queuedAt: 1_100,
-      hideOnOpen: true,
-    });
-    await enqueueOfflineMutation('test-user', {
-      articleId: 'missing-save',
-      type: 'save',
-      idempotencyKey: 'missing-save:idem-1',
-      queuedAt: 1_200,
-    });
-    await enqueueOfflineMutation('test-user', {
-      articleId: 'healthy-item',
-      type: 'read',
-      queuedAt: 1_300,
-    });
-
-    let serverRestoredMissingOpen = false;
-    const seenOpenPayloads: Array<Record<string, unknown>> = [];
-
-    const fetchImpl: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url !== '/api/interactions') {
-        return Response.json({
-          articles: [
-            {
-              id: 'healthy-item',
-              url: 'https://example.com/healthy',
-              title: 'Healthy Story',
-              read: true,
-              saved: false,
-              hidden: false,
-            },
-            ...(serverRestoredMissingOpen
-              ? [
-                  {
-                    id: 'missing-open',
-                    url: 'https://example.com/missing-open',
-                    title: 'Missing Open Story',
-                    read: true,
-                    saved: false,
-                    hidden: true,
-                  },
-                ]
-              : []),
-          ],
-          savedArticles: [],
-        });
-      }
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<
-        string,
-        unknown
-      >;
-      if (body.articleId === 'missing-open') {
-        seenOpenPayloads.push({
-          ...body,
-          idempotencyHeader: new Headers(init?.headers).get(
-            'X-Offline-Idempotency-Key',
-          ),
-        });
-        return serverRestoredMissingOpen
-          ? Response.json({ ok: true }, { status: 200 })
-          : new Response('Article not found', { status: 404 });
-      }
-      if (body.articleId === 'missing-save') {
-        return new Response('Article not found', { status: 404 });
-      }
-      return Response.json({ ok: true }, { status: 200 });
-    };
-
-    const replayResult = await replayOfflineMutations('test-user', {
-      fetchImpl,
-      now: 2_000,
-    });
-    expect(replayResult).toMatchObject({
-      state: 'blocked',
-      synced: 1,
-      blocked: 2,
-      conflicts: 0,
-      remaining: 2,
-    });
-
-    const syncStatus = await getOfflineSyncStatus('test-user');
-    expect(syncStatus).toMatchObject({
-      state: 'blocked',
-      needsSignIn: false,
-      pendingCount: 0,
-      lastError: 'Article not found',
-    });
-
-    // Snapshot refresh while 404-blocked retains missing-save's full HTML body
-    await cacheOfflineSnapshot('test-user', {
-      articles: [
-        {
-          id: 'healthy-item',
-          url: 'https://example.com/healthy',
-          title: 'Healthy Story',
-          read: true,
-          saved: false,
-          hidden: false,
-        },
-      ],
-      savedArticles: [],
-    });
-    expect(await getCachedSavedArticles('test-user')).toMatchObject([
-      {
-        id: 'missing-save',
-        saved: true,
-        content: '<article><p>Offline full HTML body</p></article>',
-      },
-    ]);
-
-    // Flip client hideOnOpen setting before explicit Retry to verify captured open intent stays preserved
-    await persistOfflineGlobalSettings('test-user', { hideOnOpen: false });
-    serverRestoredMissingOpen = true;
-
-    const retryResult = await retryBlockedOfflineMutations('test-user', {
-      fetchImpl,
-      now: 3_000,
-    });
-    expect(retryResult).toMatchObject({
-      state: 'blocked',
-      synced: 1,
-      blocked: 1,
-      remaining: 1,
-    });
-    expect(seenOpenPayloads).toEqual([
-      {
-        articleId: 'missing-open',
-        type: 'open',
-        queuedAt: 1_100,
-        hideOnOpen: true,
-        idempotencyHeader: openQueued.idempotencyKey,
-      },
-      {
-        articleId: 'missing-open',
-        type: 'open',
-        queuedAt: 1_100,
-        hideOnOpen: true,
-        idempotencyHeader: openQueued.idempotencyKey,
-      },
-    ]);
-
-    // Explicit Dismiss discards the remaining permanently-missing 404 save and drops its cached shadow
-    const dismissed = await dismissBlockedOfflineMutations('test-user', {
-      fetchImpl,
-    });
-    expect(dismissed).toEqual({
-      dismissed: 1,
-      remaining: 0,
-      refreshed: true,
-    });
-    expect(await getOfflineSyncStatus('test-user')).toMatchObject({
-      state: 'idle',
-      needsSignIn: false,
-      pendingCount: 0,
-    });
-    expect(await getCachedSavedArticles('test-user')).toEqual([]);
   });
 
   it('preserves captured hideOnOpen intent and idempotencyKey when hideOnOpen changes while offline across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {
