@@ -120,7 +120,6 @@ export function getArticleCrawlJobCooldownUntil(
   }
   return null;
 }
-
 export type CrawlExtractionSettings = {
   cssSelector: string;
   useProxy: boolean;
@@ -3487,7 +3486,7 @@ export function settleArticleCrawlJob(
     cssSelector: feedMeta?.css_selector,
     useProxy: feedMeta?.use_proxy,
   });
-  const effectiveFeedId = options.feedId ?? feedMeta?.feed_id;
+  const effectiveFeedId = options.feedId || feedMeta?.feed_id;
   const payloadObj: ArticleCrawlJobPayload = {
     articleId,
     ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
@@ -3505,6 +3504,13 @@ export function settleArticleCrawlJob(
       'queued',
     );
     if (queued) {
+      const mergedQueuedPayload = JSON.stringify({
+        ...queued.payload,
+        articleId,
+        ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
+        cssSelector: settings.cssSelector,
+        useProxy: settings.useProxy,
+      } satisfies ArticleCrawlJobPayload);
       db.prepare(
         `
           UPDATE jobs
@@ -3514,7 +3520,7 @@ export function settleArticleCrawlJob(
         `,
       ).run(
         disposition,
-        serializedPayload,
+        mergedQueuedPayload,
         serializedResult,
         errorMessage,
         now,
@@ -3581,7 +3587,7 @@ export function settleArticleCrawlJob(
           `
             UPDATE jobs
             SET payload = ?, result = ?, error_message = ?, completed_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status != 'processing'
           `,
         ).run(
           serializedPayload,
@@ -3597,7 +3603,7 @@ export function settleArticleCrawlJob(
           UPDATE jobs
           SET status = ?, payload = ?, result = ?, error_message = ?,
               attempts = MAX(attempts, 1), completed_at = ?, started_at = NULL, scheduled_at = NULL
-          WHERE id = ?
+          WHERE id = ? AND status != 'processing'
         `,
       ).run(
         disposition,
