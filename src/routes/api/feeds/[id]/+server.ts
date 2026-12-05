@@ -5,6 +5,7 @@ import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
   cancelActiveFetchLogsForFeeds,
   discoverAndValidateFeedSource,
+  extractSuspendedRedirectTargetUrl,
   getFeedHealth,
   isGenericFeedFormatLabel,
   normalizeFeedInputUrl,
@@ -39,6 +40,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   cancelQueuedFeedFetchJobsForFeeds,
+  clearFailedArticleCrawlTombstonesForFeed,
   deleteJobsForFeeds,
   enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
@@ -90,7 +92,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   );
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -111,6 +113,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
         error_count: number | null;
+        last_error: string | null;
       }
     | undefined;
   if (!existing) {
@@ -288,6 +291,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (
+    body.confirm_redirect !== undefined &&
+    typeof body.confirm_redirect !== 'boolean'
+  ) {
+    return Response.json(
+      { error: 'confirm_redirect must be a boolean' },
+      { status: 400 },
+    );
+  }
+  const confirmRedirect = body.confirm_redirect === true;
+
+  if (
     body.clear_auth_password !== undefined &&
     typeof body.clear_auth_password !== 'boolean'
   ) {
@@ -398,9 +412,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
-  const crossOriginUrlChange =
-    parsedBodyUrl !== undefined &&
-    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
+  const isRedirectSuspended =
+    existing.poll_suspended_reason === 'auth_redirect' ||
+    existing.poll_suspended_reason === 'duplicate_redirect';
+  const knownRedirectTargetUrl = isRedirectSuspended
+    ? extractSuspendedRedirectTargetUrl(existing.last_error)
+    : null;
   const newPasswordExplicitlyProvided =
     (typeof body.auth_password === 'string' &&
       explicitPasswordValidation.value.length > 0) ||
@@ -411,6 +428,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     body.auth_password === null || body.clear_auth_password === true;
   const clearCookieRequested =
     body.cookie_header === null || body.clear_cookie_header === true;
+  const submittingCredentialsForAuthRedirect =
+    existing.poll_suspended_reason === 'auth_redirect' &&
+    nextEnabled &&
+    (newPasswordExplicitlyProvided ||
+      newCookieExplicitlyProvided ||
+      hadEmbeddedUrlCredentials) &&
+    (parsedBodyUrl === undefined ||
+      parsedBodyUrl === existing.url ||
+      (knownRedirectTargetUrl !== null &&
+        parsedBodyUrl === knownRedirectTargetUrl));
+  const shouldResolveInterruptedRedirect =
+    nextEnabled &&
+    isRedirectSuspended &&
+    (confirmRedirect || submittingCredentialsForAuthRedirect);
+  const targetOriginAuthorized =
+    confirmRedirect || submittingCredentialsForAuthRedirect;
+
+  const crossOriginUrlChange =
+    !targetOriginAuthorized &&
+    parsedBodyUrl !== undefined &&
+    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
 
   let nextAuthUsername = existing.auth_username ?? '';
   let shouldWriteAuthUsername = false;
@@ -528,16 +566,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let consumedPreviewUrls: string[] = [];
   let resolvedProxyBaseUrl: string | undefined;
   let consumedAuthFingerprint = '';
-  if (parsedBodyUrl !== undefined) {
-    let url = parsedBodyUrl;
-    const requestedNormalizedUrl = url;
-    const shouldResolveInterruptedRedirect =
-      nextEnabled &&
-      (existing.poll_suspended_reason === 'auth_redirect' ||
-        existing.poll_suspended_reason === 'duplicate_redirect');
+  const effectiveRequestedUrl =
+    parsedBodyUrl !== undefined
+      ? shouldResolveInterruptedRedirect &&
+        parsedBodyUrl === existing.url &&
+        knownRedirectTargetUrl !== null
+        ? knownRedirectTargetUrl
+        : parsedBodyUrl
+      : shouldResolveInterruptedRedirect
+        ? (knownRedirectTargetUrl ?? existing.url)
+        : undefined;
+  if (effectiveRequestedUrl !== undefined) {
+    let url = effectiveRequestedUrl;
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
-      let resolvedRedirectedFromUrl: string | null;
-
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
       resolvedProxyBaseUrl = proxyBaseUrl;
       const requestedUseProxy =
@@ -601,11 +642,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         }
         consumedPreviewUrls = [url, cached.normalizedUrl];
+        const validationInputUrl = url;
         url = cached.normalizedUrl;
         resolvedUrlCrossedOrigin =
-          url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
+          !targetOriginAuthorized &&
+          url !== validationInputUrl &&
+          !isSameFeedAuthScope(url, validationInputUrl);
         validatedUrlResult = cached.fetchResult;
-        resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
         resolvedSourceMetadata = cached.sourceMetadata;
         resolvedAutoEnabledProxy =
@@ -624,6 +667,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           requestedUseProxy,
           allowProxyFallback,
           discover,
+          authorizeCrossOriginRedirect: targetOriginAuthorized,
           ...(outboundHeaders.authorization
             ? { authorization: outboundHeaders.authorization }
             : {}),
@@ -711,12 +755,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
 
         consumedPreviewUrls = [url, discovered.normalizedUrl];
+        const validationInputUrl = url;
         url = discovered.normalizedUrl;
         resolvedUrlCrossedOrigin =
-          url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
+          !targetOriginAuthorized &&
+          url !== validationInputUrl &&
+          !isSameFeedAuthScope(url, validationInputUrl);
         validatedUrlResult = discovered.fetchResult;
-        resolvedRedirectedFromUrl =
-          discovered.candidates[0]?.redirectedFromUrl ?? null;
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
@@ -779,27 +824,39 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         } catch {
           crossesOrigin = true;
         }
-        if (crossesOrigin) {
-          for (const credCol of [
-            'auth_username',
-            'auth_password',
-            'cookie_header',
-          ] as const) {
-            if (feedCols.has(credCol) && body[credCol] === undefined) {
-              updates.push(`${credCol} = ''`);
-            }
+        if (crossesOrigin && !targetOriginAuthorized) {
+          if (
+            feedCols.has('auth_username') &&
+            body.auth_username === undefined &&
+            !hadEmbeddedUrlCredentials &&
+            !newPasswordExplicitlyProvided &&
+            !shouldWriteAuthUsername
+          ) {
+            nextAuthUsername = '';
+            shouldWriteAuthUsername = Boolean(existing.auth_username);
+          }
+          if (
+            feedCols.has('auth_password') &&
+            passwordUpdateMode === 'none' &&
+            existing.auth_password
+          ) {
+            effectivePlainPassword = '';
+            passwordUpdateMode = 'clear';
+          }
+          if (
+            feedCols.has('cookie_header') &&
+            cookieUpdateMode === 'none' &&
+            existing.cookie_header
+          ) {
+            effectivePlainCookie = '';
+            cookieUpdateMode = 'clear';
           }
         }
-        const priorOriginUrl =
-          requestedNormalizedUrl === existing.url &&
-          existing.redirected_from_url
-            ? normalizeFeedUrl(existing.redirected_from_url)
-            : null;
-        const nextRedirectedFromUrl = priorOriginUrl
-          ? priorOriginUrl === url
-            ? null
-            : priorOriginUrl
-          : resolvedRedirectedFromUrl;
+        const priorOriginUrl = existing.redirected_from_url
+          ? normalizeFeedUrl(existing.redirected_from_url)
+          : normalizeFeedUrl(existing.url);
+        const nextRedirectedFromUrl =
+          priorOriginUrl === url ? null : priorOriginUrl;
         updates.push(
           'url = ?',
           'etag = ?',
@@ -820,7 +877,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           nextRedirectedFromUrl,
         );
       } else if (existing.poll_suspended_reason && nextEnabled) {
-        // Submitting an interrupted redirect URL that now resolves back to the
+        // Confirming an interrupted redirect URL that now resolves back to the
         // current canonical URL clears suspension without treating an already
         // enabled feed as disabled.
         resumedSuspended = Boolean(existing.enabled);
@@ -901,10 +958,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     updates.push('etag = NULL', 'last_modified_header = NULL');
   }
 
-  if (
-    !urlChanged &&
-    (authOrHeadersChanged || useProxyChanged || reEnabled || resumedSuspended)
-  ) {
+  const canClearSuspensionWithoutUrlChange =
+    reEnabled ||
+    resumedSuspended ||
+    ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended);
+
+  if (!urlChanged && canClearSuspensionWithoutUrlChange) {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
@@ -915,7 +974,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (updates.length === 0) {
-    if (!discover && body.url !== undefined) {
+    if (
+      Object.keys(body).length === 0 ||
+      body.url !== undefined ||
+      confirmRedirect
+    ) {
       for (const previewUrl of consumedPreviewUrls) {
         deleteCachedFeedPreview(
           previewUrl,
@@ -948,6 +1011,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   values.push(now);
   values.push(params.id);
 
+  const shouldClearCrawlTombstonesForAuth =
+    authOrHeadersChanged ||
+    (targetOriginAuthorized &&
+      existing.poll_suspended_reason === 'auth_redirect');
+
   let queuedCrawls = 0;
 
   try {
@@ -971,6 +1039,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           if (fullTextDisabledNow) {
             cancelQueuedCrawlWorkForFeeds([params.id], db);
           }
+        }
+
+        if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
+          clearFailedArticleCrawlTombstonesForFeed(params.id, { now, db });
         }
 
         if (urlChanged || useProxyChanged) {
@@ -1015,7 +1087,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], { now, db });
           } else if (
-            (authOrHeadersChanged || useProxyChanged || resumedSuspended) &&
+            canClearSuspensionWithoutUrlChange &&
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
           ) {
@@ -1030,7 +1102,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           } else if (
             nextEnabled &&
             nextFetchFullText &&
-            (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
+            (fullTextEnabledNow ||
+              cssSelectorChanged ||
+              useProxyChanged ||
+              shouldClearCrawlTombstonesForAuth)
           ) {
             if (cssSelectorChanged || useProxyChanged) {
               stampLegacyCrawlJobSettingsForFeed(
@@ -1045,7 +1120,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
-                fullTextEnabledNow || cssSelectorChanged,
+                fullTextEnabledNow ||
+                cssSelectorChanged ||
+                shouldClearCrawlTombstonesForAuth,
               ),
               reextractCrawledWithSelector: Boolean(
                 cssSelectorChanged && nextCssSelector,
@@ -1078,6 +1155,26 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     if (shouldForceOverwriteBackfill && urlChanged) {
       queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+    } else if (
+      urlChanged &&
+      nextEnabled &&
+      nextFetchFullText &&
+      (fullTextEnabledNow ||
+        cssSelectorChanged ||
+        useProxyChanged ||
+        shouldClearCrawlTombstonesForAuth)
+    ) {
+      queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
+        now,
+        clearTombstones: Boolean(
+          fullTextEnabledNow ||
+          cssSelectorChanged ||
+          shouldClearCrawlTombstonesForAuth,
+        ),
+        reextractCrawledWithSelector: Boolean(
+          cssSelectorChanged && nextCssSelector,
+        ),
+      });
     }
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint')) {

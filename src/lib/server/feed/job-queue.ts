@@ -2557,6 +2557,137 @@ export function stampLegacyCrawlJobSettingsForFeed(
   return result.changes;
 }
 
+export function clearFailedArticleCrawlTombstonesForFeed(
+  feedId: string,
+  options: {
+    now?: number;
+    force?: boolean;
+    db?: ReturnType<typeof getDb>;
+  } = {},
+): number {
+  if (!feedId) return 0;
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const feed = db
+    .prepare('SELECT css_selector, use_proxy FROM feeds WHERE id = ?')
+    .get(feedId) as
+    | {
+        css_selector: string | null;
+        use_proxy: number | null;
+      }
+    | undefined;
+  if (!feed) return 0;
+
+  const settings = normalizeCrawlSettings({
+    cssSelector: feed.css_selector,
+    useProxy: feed.use_proxy,
+  });
+
+  const runClear = (): number => {
+    const deleted = db
+      .prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = ?
+            AND status IN ('completed', 'failed')
+            AND json_valid(payload) = 1
+            AND (
+              json_extract(payload, '$.feedId') = ?
+              OR EXISTS (
+                SELECT 1 FROM articles a
+                WHERE a.id = json_extract(jobs.payload, '$.articleId')
+                  AND a.feed_id = ?
+              )
+            )
+            AND NOT (
+              status = 'completed'
+              AND CASE
+                    WHEN json_valid(result) = 1
+                    THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                    ELSE 0
+                  END = 1
+            )
+            AND NOT (
+              ? = 0
+              AND status = 'failed'
+              AND CASE
+                    WHEN json_extract(payload, '$.useProxy') IN (1, true)
+                    THEN 1 ELSE 0
+                  END = ?
+              AND CASE
+                    WHEN json_valid(result) = 1
+                    THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                    ELSE 0
+                  END > ?
+            )
+        `,
+      )
+      .run(
+        ARTICLE_CRAWL_JOB_TYPE,
+        feedId,
+        feedId,
+        options.force ? 1 : 0,
+        settings.useProxy ? 1 : 0,
+        now,
+      ).changes;
+
+    const queuedRows = db
+      .prepare(
+        `
+          SELECT j.id, j.payload, j.result, j.attempts, j.scheduled_at
+          FROM jobs j
+          LEFT JOIN articles a
+            ON a.id = CASE WHEN json_valid(j.payload) = 1
+                           THEN json_extract(j.payload, '$.articleId') END
+          WHERE j.type = ?
+            AND j.status = 'queued'
+            AND json_valid(j.payload) = 1
+            AND (
+              json_extract(j.payload, '$.feedId') = ?
+              OR a.feed_id = ?
+            )
+            AND COALESCE(j.attempts, 0) > 0
+        `,
+      )
+      .all(ARTICLE_CRAWL_JOB_TYPE, feedId, feedId) as Array<{
+      id: string;
+      payload: string | null;
+      result: string | null;
+      attempts: number | null;
+      scheduled_at: number | null;
+    }>;
+
+    let resetQueued = 0;
+    for (const row of queuedRows) {
+      const parsedPayload = parseJsonObject(row.payload);
+      const sameProxy = Boolean(parsedPayload.useProxy) === settings.useProxy;
+      const retryFloor =
+        !options.force && sameProxy
+          ? (parseRetryAt(parseJsonObject(row.result).retryAt) ?? 0)
+          : 0;
+      const nextSchedule = Math.max(now, retryFloor);
+      const nextResult =
+        retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+      resetQueued += db
+        .prepare(
+          `
+            UPDATE jobs
+            SET attempts = 0,
+                scheduled_at = ?,
+                error_message = '',
+                result = ?
+            WHERE id = ? AND status = 'queued'
+          `,
+        )
+        .run(nextSchedule, nextResult, row.id).changes;
+    }
+
+    return deleted + resetQueued;
+  };
+
+  return db.inTransaction ? runClear() : db.transaction(runClear).immediate();
+}
+
 export function enqueueUnreadStubCrawlsForFeed(
   feedId: string,
   options: {
