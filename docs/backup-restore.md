@@ -542,7 +542,9 @@ After restarting the container, sign in from a browser and allow background sync
 4. **Encrypt backups** — the database contains your feed URLs and reading history
 5. **Keep multiple generations** — retain at least 7 days of daily backups
 
-The poller retains 30 days of app errors, finished feed fetch logs, and
-finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
-active jobs, and ranking jobs are excluded from this cleanup.
+The poller retains 30 days of app errors, finished feed fetch logs,
+finished webhook deliveries, and finished feed, article-enrichment, and
+`webhook_deliver` jobs. Each feed keeps its latest fetch log and latest
+successful fetch, and each webhook keeps its latest terminal delivery and
+latest delivered event for diagnostics. Reader history, active jobs, and
+ranking jobs are excluded from this cleanup.

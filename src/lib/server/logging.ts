@@ -110,7 +110,20 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare(
       `DELETE FROM webhook_deliveries
        WHERE status IN ('delivered', 'failed')
-         AND COALESCE(completed_at, updated_at, created_at) < ?`,
+         AND COALESCE(completed_at, updated_at, created_at) < ?
+         AND id NOT IN (
+           SELECT id FROM (
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY webhook_id ORDER BY updated_at DESC, created_at DESC, rowid DESC) AS newest
+             FROM webhook_deliveries
+             WHERE status IN ('delivered', 'failed')
+           ) WHERE newest = 1
+           UNION
+           SELECT id FROM (
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY webhook_id ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, updated_at DESC, created_at DESC, rowid DESC) AS newest
+             FROM webhook_deliveries
+             WHERE status = 'delivered'
+           ) WHERE newest = 1
+         )`,
     ).run(cutoff);
     db.prepare(
       `UPDATE articles

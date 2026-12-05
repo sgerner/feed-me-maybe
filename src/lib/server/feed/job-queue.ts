@@ -820,7 +820,7 @@ function settleProcessingJobOutcome(
             SET status = 'failed',
                 attempts = ?,
                 response_status = ?,
-                duration_ms = COALESCE(?, duration_ms),
+                duration_ms = ?,
                 error_message = ?,
                 next_retry_at = NULL,
                 completed_at = MAX(COALESCE(completed_at, 0), ?),
@@ -1040,7 +1040,7 @@ function settleProcessingJobOutcome(
           SET status = 'retrying',
               attempts = ?,
               response_status = ?,
-              duration_ms = COALESCE(?, duration_ms),
+              duration_ms = ?,
               error_message = ?,
               next_retry_at = ?,
               completed_at = NULL,
@@ -1063,6 +1063,26 @@ function settleProcessingJobOutcome(
         id,
         expectedAttempts,
       );
+    } else if (attempts === 0) {
+      db.prepare(
+        `
+          UPDATE webhook_deliveries
+          SET status = 'queued',
+              attempts = 0,
+              response_status = NULL,
+              duration_ms = NULL,
+              error_message = '',
+              next_retry_at = NULL,
+              completed_at = NULL,
+              updated_at = MAX(updated_at, ?)
+          WHERE id = ?
+            AND (job_id IS NULL OR job_id = ?)
+            AND (
+              status IN ('queued', 'retrying')
+              OR (status = 'processing' AND attempts = ?)
+            )
+        `,
+      ).run(now, webhookDeliveryId, id, expectedAttempts);
     } else {
       db.prepare(
         `
@@ -1316,6 +1336,18 @@ function recoverProcessingJobsInternal(
       const abandonedFeedStarts = new Map<string, number>();
       const exhaustedFeeds = new Map<string, number>();
       const exhaustedCrawlArticleIds: string[] = [];
+      const exhaustedLeaseFailures: Array<{
+        jobId: string;
+        jobType: string;
+        attempts: number;
+        message: string;
+        feedId?: string;
+        articleId?: string;
+        webhookId?: string;
+        deliveryId?: string;
+        target?: string;
+        event?: string;
+      }> = [];
 
       for (const job of candidates) {
         const startedAt = Number(
@@ -1345,7 +1377,11 @@ function recoverProcessingJobsInternal(
         const scheduledAt =
           capAiTimestamp(job.type, rawScheduledAt, now) ?? rawScheduledAt;
         const message = ignoreLease
-          ? `Reclaimed interrupted ${job.type} job on startup`
+          ? !exhausted && attempts === 0
+            ? ''
+            : !exhausted && job.error_message
+              ? job.error_message
+              : `Reclaimed interrupted ${job.type} job on startup`
           : `Recovered abandoned ${job.type} job after its lease expired`;
         const feedId = getFeedFetchPayloadId(job.type, jobPayload);
         if (feedId) {
@@ -1386,6 +1422,15 @@ function recoverProcessingJobsInternal(
             ignoreLease ? now : now + getRetryDelayMs(mergedAttempts),
           retryAt: jobRetryAt,
           preserveWebhookErrorOnRequeue: ignoreLease,
+          ...(!ignoreLease
+            ? {
+                webhookMeta: {
+                  hasResponseMeta: true,
+                  responseStatus: null,
+                  durationMs: null,
+                },
+              }
+            : {}),
           ...(jobRetryAt !== undefined
             ? { requeueResult: { ...jobResult, retryAt: jobRetryAt } }
             : {}),
@@ -1395,12 +1440,68 @@ function recoverProcessingJobsInternal(
           continue;
         }
         if (disposition === 'failed') {
-          if (job.type === ARTICLE_CRAWL_JOB_TYPE) {
-            const articleId =
-              typeof jobPayload.articleId === 'string' && jobPayload.articleId
-                ? jobPayload.articleId
-                : null;
-            if (articleId) exhaustedCrawlArticleIds.push(articleId);
+          const articleId =
+            typeof jobPayload.articleId === 'string' && jobPayload.articleId
+              ? jobPayload.articleId
+              : undefined;
+          if (job.type === ARTICLE_CRAWL_JOB_TYPE && articleId) {
+            exhaustedCrawlArticleIds.push(articleId);
+          }
+          if (!ignoreLease) {
+            const deliveryId =
+              getWebhookDeliveryPayloadId(job.type, jobPayload) || undefined;
+            let webhookId =
+              typeof jobPayload.webhookId === 'string' && jobPayload.webhookId
+                ? jobPayload.webhookId
+                : undefined;
+            let event: string | undefined;
+            let target: string | undefined;
+            if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+              const deliveryMeta = deliveryId
+                ? (db
+                    .prepare(
+                      `SELECT d.webhook_id, d.event_type, w.url
+                       FROM webhook_deliveries d
+                       LEFT JOIN webhooks w ON w.id = d.webhook_id
+                       WHERE d.id = ?`,
+                    )
+                    .get(deliveryId) as
+                    | {
+                        webhook_id: string | null;
+                        event_type: string | null;
+                        url: string | null;
+                      }
+                    | undefined)
+                : undefined;
+              webhookId = deliveryMeta?.webhook_id || webhookId;
+              event = deliveryMeta?.event_type || undefined;
+              let hookUrl = deliveryMeta?.url || undefined;
+              if (!hookUrl && webhookId) {
+                const hookRow = db
+                  .prepare('SELECT url FROM webhooks WHERE id = ?')
+                  .get(webhookId) as { url?: string | null } | undefined;
+                hookUrl = hookRow?.url || undefined;
+              }
+              if (hookUrl) {
+                try {
+                  target = new URL(hookUrl).origin;
+                } catch {
+                  target = 'invalid-webhook-url';
+                }
+              }
+            }
+            exhaustedLeaseFailures.push({
+              jobId: job.id,
+              jobType: job.type,
+              attempts,
+              message,
+              ...(feedId ? { feedId } : {}),
+              ...(articleId ? { articleId } : {}),
+              ...(webhookId ? { webhookId } : {}),
+              ...(deliveryId ? { deliveryId } : {}),
+              ...(target ? { target } : {}),
+              ...(event ? { event } : {}),
+            });
           }
           jobsFailed += 1;
         } else {
@@ -1607,9 +1708,41 @@ function recoverProcessingJobsInternal(
         jobsFailed,
         fetchLogsRecovered: staleFetchLogs.length,
         exhaustedCrawlArticleIds,
+        exhaustedLeaseFailures,
       };
     })
     .immediate();
+
+  for (const failure of recovered.exhaustedLeaseFailures) {
+    const err = new Error(failure.message);
+    if (failure.jobType === WEBHOOK_DELIVER_JOB_TYPE) {
+      recordAppError({
+        source: 'webhooks',
+        error: err,
+        details: {
+          ...(failure.webhookId ? { webhookId: failure.webhookId } : {}),
+          ...(failure.deliveryId ? { deliveryId: failure.deliveryId } : {}),
+          ...(failure.target ? { target: failure.target } : {}),
+          ...(failure.event ? { event: failure.event } : {}),
+          attempt: failure.attempts,
+        },
+      });
+    }
+    recordAppError({
+      source: 'jobs.worker',
+      error: err,
+      details: {
+        jobId: failure.jobId,
+        jobType: failure.jobType,
+        attempts: failure.attempts,
+        disposition: 'failed',
+        ...(failure.feedId ? { feedId: failure.feedId } : {}),
+        ...(failure.articleId ? { articleId: failure.articleId } : {}),
+        ...(failure.webhookId ? { webhookId: failure.webhookId } : {}),
+        ...(failure.deliveryId ? { deliveryId: failure.deliveryId } : {}),
+      },
+    });
+  }
 
   for (const articleId of recovered.exhaustedCrawlArticleIds) {
     queueFallbackScoringAfterTerminalCrawl(articleId, { now });

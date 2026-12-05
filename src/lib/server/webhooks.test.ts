@@ -850,14 +850,36 @@ describe('Webhooks', () => {
 
       const afterRecovery = db
         .prepare(
-          'SELECT status, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          'SELECT status, error_message, next_retry_at, response_status, duration_ms FROM webhook_deliveries WHERE id = ?',
         )
-        .get(crashDeliveryId) as { status: string; next_retry_at: number };
-      expect(afterRecovery.status).toBe('retrying');
-      expect(afterRecovery.next_retry_at).toBeGreaterThanOrEqual(now);
+        .get(crashDeliveryId) as {
+        status: string;
+        error_message: string;
+        next_retry_at: number | null;
+        response_status: number | null;
+        duration_ms: number | null;
+      };
+      expect(afterRecovery).toEqual({
+        status: 'queued',
+        error_message: '',
+        next_retry_at: null,
+        response_status: null,
+        duration_ms: null,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, error_message FROM jobs WHERE id = ?',
+          )
+          .get(crashJobId),
+      ).toEqual({
+        status: 'queued',
+        attempts: 0,
+        error_message: '',
+      });
 
       await runDueJobs({
-        now: afterRecovery.next_retry_at + 1_000,
+        now: now + 1_000,
         types: [WEBHOOK_DELIVER_JOB_TYPE],
       });
       const recoveredDelivery = db
@@ -995,8 +1017,11 @@ describe('Webhooks', () => {
         .get('already-saved'),
     ).toEqual({ read: 1, saved: 1 });
 
-    // Insert 31-day-old finished webhook_deliver job and delivery and verify pruneOperationalHistory cleans them
+    // Insert 31-day-old finished webhook_deliver job and delivery on an active webhook (which already has newer delivered rows)
+    // and verify pruneOperationalHistory cleans older rows while retaining newest terminal + newest delivered rows per webhook.
     const thirtyOneDaysAgo = now - 31 * 24 * 60 * 60 * 1000;
+    const thirtyTwoDaysAgo = now - 32 * 24 * 60 * 60 * 1000;
+    const thirtyFiveDaysAgo = now - 35 * 24 * 60 * 60 * 1000;
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
        VALUES ('old-wh-job', ?, 'completed', '{}', 1, 4, ?, ?)`,
@@ -1005,6 +1030,41 @@ describe('Webhooks', () => {
       `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
        VALUES ('old-wh-del', ?, NULL, 'article.manual_save', '{}', 'delivered', 1, 4, ?, ?, ?)`,
     ).run(hookId, thirtyOneDaysAgo, thirtyOneDaysAgo, thirtyOneDaysAgo);
+
+    const quietHookId = await createWebhook('Quiet Pruning Hook', WEBHOOK_URL, [
+      'article.saved',
+    ]);
+    db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, response_status, error_message, completed_at, created_at, updated_at)
+       VALUES ('quiet-oldest-ok', ?, NULL, 'article.saved', '{}', 'delivered', 1, 4, 200, '', ?, ?, ?),
+              ('quiet-latest-ok', ?, NULL, 'article.saved', '{}', 'delivered', 1, 4, 200, '', ?, ?, ?),
+              ('quiet-latest-fail', ?, NULL, 'article.saved', '{}', 'failed', 4, 4, 502, 'HTTP 502: Bad Gateway', ?, ?, ?)`,
+    ).run(
+      quietHookId,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      quietHookId,
+      thirtyTwoDaysAgo,
+      thirtyTwoDaysAgo,
+      thirtyTwoDaysAgo,
+      quietHookId,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+    );
+    db.prepare(
+      `INSERT INTO app_error_logs (id, source, message, details, path, method, stack, created_at)
+       VALUES ('quiet-old-err', 'webhooks', 'HTTP 502: Bad Gateway', ?, '', '', '', ?)`,
+    ).run(
+      JSON.stringify({
+        webhookId: quietHookId,
+        deliveryId: 'quiet-latest-fail',
+        target: 'https://1.1.1.1',
+        event: 'article.saved',
+      }),
+      thirtyOneDaysAgo,
+    );
 
     pruneOperationalHistory(now);
     expect(
@@ -1015,8 +1075,223 @@ describe('Webhooks', () => {
         .prepare("SELECT id FROM webhook_deliveries WHERE id = 'old-wh-del'")
         .get(),
     ).toBeUndefined();
+    expect(
+      db
+        .prepare("SELECT id FROM app_error_logs WHERE id = 'quiet-old-err'")
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT id FROM webhook_deliveries WHERE webhook_id = ? ORDER BY updated_at ASC',
+        )
+        .pluck()
+        .all(quietHookId),
+    ).toEqual(['quiet-latest-ok', 'quiet-latest-fail']);
+
+    // Even after 30-day app_error_logs cleanup (and across enabled toggles), the retained failed delivery keeps surfacing.
+    await updateWebhook(quietHookId, { enabled: false });
+    await updateWebhook(quietHookId, { enabled: true });
+    const quietHookAfterPrune = getWebhooks().find(
+      (h) => h.id === quietHookId,
+    )!;
+    expect(quietHookAfterPrune.last_error).toBe('HTTP 502: Bad Gateway');
+    expect(quietHookAfterPrune.last_failure).toMatchObject({
+      message: 'HTTP 502: Bad Gateway',
+      status: 'failed',
+      event: 'article.saved',
+      attempts: 4,
+      maxAttempts: 4,
+      responseStatus: 502,
+    });
+
+    // Deleting the webhook cascades retained webhook_deliveries rows.
+    deleteWebhook(quietHookId);
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ?')
+        .pluck()
+        .get(quietHookId),
+    ).toBe(0);
 
     deleteWebhook(hookId);
+  });
+
+  it('clears stale HTTP metadata on lease expiry, logs terminal lease timeouts, and keeps active failures visible while new deliveries are queued', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { enqueueWebhookEvent } = await import('./webhooks');
+    try {
+      const hookId = await createWebhook('Lease & Masking Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+      const baseNow = Date.now();
+
+      // Attempt 1 fails with HTTP 502 and records response_status + duration_ms.
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Gateway', { status: 502, statusText: 'Bad Gateway' }),
+      );
+      const first = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: baseNow,
+        payload: {
+          article: {
+            id: 'lease-timeout-art',
+            title: 'Lease Timeout Story',
+            url: 'https://example.com/lease-timeout',
+          },
+        },
+      });
+      const deliveryId = first.deliveryIds[0]!;
+      const afterAttempt1 = db
+        .prepare(
+          'SELECT job_id, status, attempts, response_status, duration_ms, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        job_id: string;
+        status: string;
+        attempts: number;
+        response_status: number | null;
+        duration_ms: number | null;
+        next_retry_at: number;
+      };
+      expect(afterAttempt1).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+        response_status: 502,
+      });
+      expect(afterAttempt1.duration_ms).not.toBeNull();
+
+      // Simulate Attempt 2 starting and its lease expiring without an HTTP response:
+      // response_status and duration_ms must both clear to null.
+      const attempt2Start = afterAttempt1.next_retry_at + 1_000;
+      db.prepare(
+        `UPDATE jobs SET status = 'processing', attempts = 2, started_at = ? WHERE id = ?`,
+      ).run(attempt2Start, afterAttempt1.job_id);
+      db.prepare(
+        `UPDATE webhook_deliveries SET status = 'processing', attempts = 2, duration_ms = 145, updated_at = ? WHERE id = ?`,
+      ).run(attempt2Start, deliveryId);
+
+      const attempt2Expiry = attempt2Start + WEBHOOK_DELIVER_LEASE_MS + 1_000;
+      expect(recoverAbandonedJobs(attempt2Expiry)).toMatchObject({
+        jobsRequeued: 1,
+        jobsFailed: 0,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, duration_ms FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 2,
+        response_status: null,
+        duration_ms: null,
+      });
+
+      // Simulate final Attempt 4 starting (with stale 502/duration metadata) and exhausting max_attempts on lease expiry.
+      db.prepare('DELETE FROM app_error_logs').run();
+      const attempt4Start = attempt2Expiry + 120_000;
+      db.prepare(
+        `UPDATE jobs SET status = 'processing', attempts = 4, started_at = ? WHERE id = ?`,
+      ).run(attempt4Start, afterAttempt1.job_id);
+      db.prepare(
+        `UPDATE webhook_deliveries SET status = 'processing', attempts = 4, response_status = 502, duration_ms = 210, updated_at = ? WHERE id = ?`,
+      ).run(attempt4Start, deliveryId);
+
+      const attempt4Expiry = attempt4Start + WEBHOOK_DELIVER_LEASE_MS + 1_000;
+      expect(recoverAbandonedJobs(attempt4Expiry)).toMatchObject({
+        jobsRequeued: 0,
+        jobsFailed: 1,
+      });
+      const afterFinalExpiry = db
+        .prepare(
+          'SELECT status, attempts, response_status, duration_ms, next_retry_at, error_message FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        status: string;
+        attempts: number;
+        response_status: number | null;
+        duration_ms: number | null;
+        next_retry_at: number | null;
+        error_message: string;
+      };
+      expect(afterFinalExpiry).toMatchObject({
+        status: 'failed',
+        attempts: 4,
+        response_status: null,
+        duration_ms: null,
+        next_retry_at: null,
+      });
+      expect(afterFinalExpiry.error_message).toContain('lease expired');
+
+      const loggedRows = db
+        .prepare(
+          'SELECT source, message, details FROM app_error_logs ORDER BY source ASC',
+        )
+        .all() as Array<{ source: string; message: string; details: string }>;
+      expect(loggedRows.map((row) => row.source)).toEqual([
+        'jobs.worker',
+        'webhooks',
+      ]);
+      expect(JSON.parse(loggedRows[0]!.details)).toMatchObject({
+        jobId: afterAttempt1.job_id,
+        jobType: WEBHOOK_DELIVER_JOB_TYPE,
+        attempts: 4,
+        disposition: 'failed',
+        webhookId: hookId,
+        deliveryId,
+      });
+      expect(JSON.parse(loggedRows[1]!.details)).toMatchObject({
+        webhookId: hookId,
+        deliveryId,
+        target: 'https://1.1.1.1',
+        event: 'article.saved',
+        attempt: 4,
+      });
+
+      // Enqueueing a new 'queued' delivery (and claiming it as 'processing') must NOT mask the active failure.
+      const nextQueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: attempt4Expiry + 5_000,
+        payload: {
+          article: {
+            id: 'queued-successor-art',
+            title: 'Queued Successor Story',
+            url: 'https://example.com/queued-successor',
+          },
+        },
+      });
+      const nextDeliveryId = nextQueued.deliveryIds[0]!;
+      expect(getWebhooks().find((h) => h.id === hookId)).toMatchObject({
+        last_error: afterFinalExpiry.error_message,
+        last_failure: {
+          message: afterFinalExpiry.error_message,
+          status: 'failed',
+          attempts: 4,
+          maxAttempts: 4,
+        },
+      });
+
+      db.prepare(
+        `UPDATE webhook_deliveries SET status = 'processing', attempts = 1, updated_at = ? WHERE id = ?`,
+      ).run(attempt4Expiry + 6_000, nextDeliveryId);
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBe(
+        afterFinalExpiry.error_message,
+      );
+
+      // Once the new delivery succeeds, activeFailure clears.
+      await runDueJobs({
+        now: attempt4Expiry + 7_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 
   it('surfaces unreadable signing secrets and headers before enqueueing or replaying while isolating healthy same-origin webhooks', async () => {
@@ -2282,17 +2557,18 @@ describe('Webhooks', () => {
         next_retry_at: baseNow + 7_200_000,
       });
 
-      // Verify interrupted Attempt 1 was refunded to attempts = 0 and ready immediately
+      // Verify interrupted Attempt 1 was refunded to attempts = 0 and kept queued without retry metadata
       expect(
         db
           .prepare(
-            'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+            'SELECT status, attempts, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
           )
           .get(interruptedInitialId),
       ).toEqual({
-        status: 'retrying',
+        status: 'queued',
         attempts: 0,
-        next_retry_at: restartNow,
+        error_message: '',
+        next_retry_at: null,
       });
 
       // Drive post-restart worker cycle: delivers both due initial deliveries on Attempt 1,

@@ -38,6 +38,19 @@
     feedTitle: string | null;
   };
 
+  type WebhookFailureItem = {
+    id: string;
+    name: string;
+    status: 'retrying' | 'failed' | string;
+    attempts: number | null;
+    maxAttempts: number | null;
+    responseStatus: number | null;
+    nextRetryAt: number | null;
+    event: string | null;
+    errorMessage: string;
+    failedAt: number;
+  };
+
   let { data: pageData } = $props<{
     data: {
       crawl?: {
@@ -50,12 +63,24 @@
         retryableFailedCount: number;
         recentFailures: CrawlFailureItem[];
       };
+      webhooks?: {
+        counts: {
+          queued: number;
+          processing: number;
+          retrying: number;
+          delivered: number;
+          failed: number;
+        };
+        oldestQueuedJobAt: number | null;
+        activeFailures: WebhookFailureItem[];
+      };
       jev?: {
         configured: boolean;
         activeProvider?: 'jev' | 'subq';
         activeProviderConfigured?: boolean;
         subqConfigured?: boolean;
         cooldownUntil?: number | null;
+        oldestQueuedJobAt?: number | null;
         errors?: Array<{
           id: string;
           title: string;
@@ -105,6 +130,19 @@
     if (reason === 'gone_410') return 'Retired (410)';
     if (reason === 'auth_redirect') return 'Reauth needed';
     return 'Auto-paused';
+  }
+
+  function formatQueuedAgo(timestamp: number): string {
+    const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+    if (seconds < 60) return 'just now';
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+    if (seconds < 2592000) return `${Math.floor(seconds / 86400)}d ago`;
+    return new Date(timestamp).toLocaleDateString();
+  }
+
+  function formatWebhookEvent(event: string): string {
+    return event.replace(/[._]+/g, ' ');
   }
 
   function suspensionSummary(feed: {
@@ -194,6 +232,14 @@
     >
       Pending Jobs
     </p>
+    {#if pageData.oldestQueuedJobAt}
+      <p
+        class="mt-0.5 text-[11px]"
+        style="color: var(--color-surface-400, var(--color-surface-300));"
+      >
+        Oldest queued {formatQueuedAgo(pageData.oldestQueuedJobAt)}
+      </p>
+    {/if}
   </div>
 </div>
 
@@ -357,6 +403,88 @@
   </div>
 {/if}
 
+{#if pageData.webhooks}
+  <h3 class="mb-3 mt-8 text-sm font-semibold">Webhook Deliveries</h3>
+  <div class="glass-card space-y-3 p-3 text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p>
+        <span class="mr-3">{pageData.webhooks.counts.queued} queued</span>
+        <span class="mr-3"
+          >{pageData.webhooks.counts.processing} processing</span
+        >
+        <span class="mr-3">{pageData.webhooks.counts.retrying} retrying</span>
+        <span>
+          {pageData.webhooks.counts.failed} failed
+          {#if pageData.webhooks.oldestQueuedJobAt}
+            · Oldest queued {formatQueuedAgo(
+              pageData.webhooks.oldestQueuedJobAt,
+            )}
+          {/if}
+        </span>
+      </p>
+      <a
+        href="/settings/webhooks"
+        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+      >
+        Manage webhooks
+      </a>
+    </div>
+    <p style="color: var(--color-surface-300);">
+      Outbound webhook deliveries retry up to 4 attempts and retain each
+      webhook's latest delivery across 30-day cleanup.
+    </p>
+    {#if pageData.webhooks.activeFailures.length > 0}
+      <div class="space-y-2 border-t border-white/10 pt-2">
+        <p class="font-medium">Active webhook issues</p>
+        {#each pageData.webhooks.activeFailures as failure (failure.id)}
+          <div class="border-t border-white/5 pt-2 first:border-t-0 first:pt-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center px-1.5 py-0.5 font-medium"
+                style={failure.status === 'failed'
+                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;'
+                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+              >
+                {failure.status}
+              </span>
+              {#if failure.responseStatus != null}
+                <span style="color: var(--color-surface-300);">
+                  HTTP {failure.responseStatus}
+                </span>
+              {/if}
+              {#if failure.attempts != null && failure.maxAttempts != null}
+                <span style="color: var(--color-surface-300);">
+                  attempt {failure.attempts}/{failure.maxAttempts}
+                  {#if failure.event}
+                    · {formatWebhookEvent(failure.event)}
+                  {/if}
+                </span>
+              {:else if failure.event}
+                <span style="color: var(--color-surface-300);">
+                  {formatWebhookEvent(failure.event)}
+                </span>
+              {/if}
+              {#if failure.status === 'retrying' && failure.nextRetryAt}
+                <span style="color: var(--color-surface-300);">
+                  next retry {new Date(failure.nextRetryAt).toLocaleString()}
+                </span>
+              {/if}
+            </div>
+            <p class="mt-1">
+              <a class="underline" href="/settings/webhooks"
+                >{failure.name || 'Untitled webhook'}</a
+              >
+              {#if failure.errorMessage}
+                <span class="ml-2 text-error-300">{failure.errorMessage}</span>
+              {/if}
+            </p>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/if}
+
 {#if pageData.jev}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Article Ranking</h3>
   <div class="glass-card space-y-2 p-3 text-xs">
@@ -388,19 +516,19 @@
           : 'Paused: API key not configured'}
       {/if} · {pageData.jev.scored} scored · {pageData.jev.missing ?? 0} missing scores
     </p>
-    {#if pageData.aiCooldownUntil || pageData.oldestQueuedJobAt}
+    {#if pageData.aiCooldownUntil || pageData.jev.oldestQueuedJobAt}
       <p>
         {#if pageData.aiCooldownUntil}
           AI enrichment cooldown until {new Date(
             pageData.aiCooldownUntil,
           ).toLocaleString()}
         {/if}
-        {#if pageData.aiCooldownUntil && pageData.oldestQueuedJobAt}
+        {#if pageData.aiCooldownUntil && pageData.jev.oldestQueuedJobAt}
           ·
         {/if}
-        {#if pageData.oldestQueuedJobAt}
+        {#if pageData.jev.oldestQueuedJobAt}
           Oldest queued job {new Date(
-            pageData.oldestQueuedJobAt,
+            pageData.jev.oldestQueuedJobAt,
           ).toLocaleString()}
         {/if}
       </p>
