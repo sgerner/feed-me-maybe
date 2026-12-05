@@ -4,5 +4,8 @@
   "tabWidth": 2,
   "trailingComma": "all",
   "plugins": ["prettier-plugin-svelte"],
-  "overrides": [{ "files": "*.svelte", "options": { "parser": "svelte" } }]
+  "overrides": [
+    { "files": "*.svelte", "options": { "parser": "svelte" } },
+    { "files": "captain-definition", "options": { "parser": "json" } }
+  ]
 }
