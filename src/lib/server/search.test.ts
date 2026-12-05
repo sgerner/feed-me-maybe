@@ -425,7 +425,7 @@ describe('personal search engine', () => {
       searchArticles({ query: 'legacyattr', sort: 'relevance' }).articles,
     ).toHaveLength(0);
 
-    // 2. Title-only match keeps summaryHighlight and contentHighlight null for Markdown fallback + escapes HTML in titleHighlight
+    // 2. Title-only match keeps summaryHighlight and contentHighlight null for Markdown fallback + strips HTML tags from titleHighlight
     const markdownSummary =
       '**Bold** summary with `inline code` and no title keyword.';
     db.prepare(
@@ -460,12 +460,56 @@ describe('personal search engine', () => {
       'article-title-markdown',
     ]);
     expect(titleOnly.articles[0]?.titleHighlight).toBe(
-      '<mark>Photonic</mark> &lt;chip&gt; architecture',
+      '<mark>Photonic</mark> architecture',
     );
     expect(titleOnly.articles[0]?.summaryHighlight).toBeNull();
     expect(titleOnly.articles[0]?.contentHighlight).toBeNull();
     expect(formatContent(titleOnly.articles[0]?.summary)).toContain(
       '<strong>Bold</strong>',
+    );
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 82, 82, ?, ?)`,
+    ).run(
+      'article-title-markup-entities',
+      'feed-science',
+      'https://example.com/title-attrs',
+      '<span class="decoytitleattr" data-hero="titleattrprobe">Cryogenic &amp; &lt;Qubit&gt; Array</span>',
+      'Lise Meitner',
+      'Plain summary without query words.',
+      'Plain body without query words.',
+      '["hardware"]',
+      now - 260,
+      now - 260,
+      now,
+      now,
+    );
+    expect(
+      searchArticles({ query: 'decoytitleattr', sort: 'relevance' }).articles,
+    ).toHaveLength(0);
+    expect(
+      searchArticles({ query: 'title:titleattrprobe', sort: 'relevance' })
+        .articles,
+    ).toHaveLength(0);
+    const cleanTitleMatch = searchArticles({
+      query: 'title:Cryogenic Qubit',
+      sort: 'relevance',
+    });
+    expect(cleanTitleMatch.articles.map((a) => a.id)).toEqual([
+      'article-title-markup-entities',
+    ]);
+    expect(cleanTitleMatch.articles[0]?.titleHighlight).toBe(
+      '<mark>Cryogenic</mark> &amp; &lt;<mark>Qubit</mark>&gt; Array',
+    );
+    expect(cleanTitleMatch.articles[0]?.titleHighlight).not.toMatch(
+      /&lt;span|decoytitleattr|titleattrprobe/i,
+    );
+    db.prepare('DELETE FROM articles WHERE id = ?').run(
+      'article-title-markup-entities',
     );
 
     // 3. Filter-only and standalone negation queries preserve sort=relevance with personalized ranking, while empty queries fall back to recent
@@ -1851,12 +1895,12 @@ describe('personal search engine', () => {
     );
     db.prepare(
       `INSERT INTO article_ai_metadata
-        (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+        (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
        VALUES
-         ('ai-legacy-escaped', 'article-legacy-escaped', 'completed', '', ?, ?),
-         ('ai-raw-generics', 'article-raw-generics', 'completed', '', ?, ?),
-         ('ai-hidden-escaped', 'article-hidden-escaped', 'completed', '', ?, ?),
-         ('ai-quantum', 'article-quantum', 'completed', '', ?, ?)`,
+         ('ai-legacy-escaped', 'article-legacy-escaped', '', 'completed', '', ?, ?),
+         ('ai-raw-generics', 'article-raw-generics', 'Rust Vec<String> ownership summary', 'ready', '', ?, ?),
+         ('ai-hidden-escaped', 'article-hidden-escaped', '', 'completed', '', ?, ?),
+         ('ai-quantum', 'article-quantum', '', 'completed', '', ?, ?)`,
     ).run(now, now, now, now, now, now, now, now);
     db.prepare('DELETE FROM ranking_refresh_queue').run();
     db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
@@ -1951,7 +1995,8 @@ describe('personal search engine', () => {
       ),
     ).toEqual(['article-raw-generics']);
 
-    // Affected rows marked AI metadata pending; only active visible rows queued for ranking refresh
+    // Only genuinely unwrapped unanalyzed rows mark AI metadata pending and enter ranking_refresh_queue;
+    // unchanged angle-bracket articles stay ready and skip the ranking refresh queue.
     const aiStatuses = db
       .prepare(
         'SELECT article_id, analysis_status FROM article_ai_metadata ORDER BY article_id ASC',
@@ -1961,8 +2006,14 @@ describe('personal search engine', () => {
       { article_id: 'article-hidden-escaped', analysis_status: 'pending' },
       { article_id: 'article-legacy-escaped', analysis_status: 'pending' },
       { article_id: 'article-quantum', analysis_status: 'completed' },
-      { article_id: 'article-raw-generics', analysis_status: 'pending' },
+      { article_id: 'article-raw-generics', analysis_status: 'ready' },
     ]);
+    expect(
+      db
+        .prepare('SELECT summary FROM article_ai_metadata WHERE article_id = ?')
+        .pluck()
+        .get('article-raw-generics'),
+    ).toBe('Rust Vec<String> ownership summary');
     expect(
       db
         .prepare(
@@ -1970,15 +2021,11 @@ describe('personal search engine', () => {
         )
         .pluck()
         .all(),
-    ).toEqual([
-      'article-legacy-escaped',
-      'article-raw-generics',
-      'article-script-only-escaped',
-    ]);
+    ).toEqual(['article-legacy-escaped', 'article-script-only-escaped']);
 
     // Simulate worker processing, then close and reopen DB for second startup verification
     db.prepare(
-      "UPDATE article_ai_metadata SET analysis_status = 'completed', processed_at = ?",
+      "UPDATE article_ai_metadata SET analysis_status = 'completed', summary = '', processed_at = ?",
     ).run(now);
     db.prepare('DELETE FROM ranking_refresh_queue').run();
     const mapBeforeRestart = db
