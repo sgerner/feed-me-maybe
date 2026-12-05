@@ -11,7 +11,8 @@ import {
   applyPreferenceModelToArticles,
   readStoredStrengthAndMass,
   reconcileAutoHiddenArticlesWithDetails,
-  resolveArchivedPreferences,
+  resolveNetPreferences,
+  type PreferenceMemoryInputRow,
 } from '#lib/server/preferences.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -127,11 +128,21 @@ function restoreArchivedRows(
     restoredGroups.add(`${row.type}|${row.label}`);
   }
 
+  const activeRows = db
+    .prepare(
+      `SELECT id, label, type, polarity, strength, raw_mass, evidence_count,
+              last_reinforced, explanation, created_at
+       FROM user_preference_memory`,
+    )
+    .all() as PreferenceMemoryInputRow[];
   const hasNegativeNetMass =
-    restoredRows.length > 0 &&
-    resolveArchivedPreferences(restoredRows, { now }).some(
-      (group) => group.polarity === 'negative',
-    );
+    restoredGroups.size > 0 &&
+    resolveNetPreferences(
+      activeRows.filter((row) =>
+        restoredGroups.has(`${row.type}|${row.label}`),
+      ),
+      { now },
+    ).some((group) => group.polarity === 'negative');
 
   return {
     restoredRowCount: restoredRows.length,

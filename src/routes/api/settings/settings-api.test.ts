@@ -2619,12 +2619,12 @@ describe('settings API mutations', () => {
         applySettingsMutation('restore_pref_obit-topic-pos', 'true'),
       ).toMatchObject({ success: true });
 
-      const hiddenObits = db
+      const hiddenObitsAfterMixedRestore = db
         .prepare(
           "SELECT COUNT(*) AS count FROM articles WHERE id LIKE 'obit-unread-%' AND hidden = 1",
         )
         .get() as { count: number };
-      expect(hiddenObits.count).toBe(0);
+      expect(hiddenObitsAfterMixedRestore.count).toBe(0);
 
       for (let i = 1; i <= 5; i++) {
         const row = db
@@ -2730,12 +2730,13 @@ describe('settings API mutations', () => {
           .get('crypto-unread'),
       ).toEqual({ hidden: 0, heuristic_score: 50 });
 
-      // 3. Multi-delete bulk restore preserves decayed last_reinforced timestamps, handles original_id collisions, and counts distinct (type, label) groups
+      // 3. Bulk restore combines archived and active mass before deciding whether to apply negative auto-hides
       db.prepare('DELETE FROM user_preference_memory').run();
       db.prepare('DELETE FROM user_preference_memory_archive').run();
 
       const staleTimestamp = now - 180 * dayMs;
-      // Active negative row has 2 interactions (below 2.5 auto-hide threshold) and collides with archived original_id
+      // The archived negative row decays to 0.25, while matching active positive mass makes this group net positive.
+      // The active negative row also collides with the archived original_id.
       insertActive.run(
         'rumor-collide-id',
         'topic:rumormill',
@@ -2748,7 +2749,38 @@ describe('settings API mutations', () => {
         'Recent rumor dislikes',
         now,
       );
-      // Stale archived negative row from 180 days ago (4 * 0.0625 = 0.25 decayed evidence -> total 2.25 < 2.5)
+      insertActive.run(
+        'rumor-active-pos',
+        'topic:rumormill',
+        'topic',
+        'positive',
+        1.0,
+        4.0,
+        6,
+        now,
+        'Enjoyed thoughtful rumor coverage',
+        now,
+      );
+      // This unrelated negative preference would auto-hide the obituary articles if restore
+      // incorrectly re-applied the full model based only on the archived rumor dislike.
+      insertActive.run(
+        'obit-filter-negative',
+        'negative_filter:obituary',
+        'negative_filter',
+        'negative',
+        1.0,
+        4.0,
+        4,
+        now,
+        'Avoided obituary notices',
+        now,
+      );
+      // Keep these outside the normal recent-score refresh window so only an explicit
+      // restored-negative auto-hide pass could change their visibility.
+      db.prepare(
+        "UPDATE articles SET fetched_at = ? WHERE id LIKE 'obit-unread-%'",
+      ).run(now - 90 * dayMs);
+      // Stale archived negative mass decays to 0.25 after 180 days.
       db.prepare(
         `INSERT INTO user_preference_memory_archive
            (original_id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
@@ -2795,7 +2827,7 @@ describe('settings API mutations', () => {
 
       const rumorRows = db
         .prepare(
-          "SELECT id, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:rumormill' ORDER BY last_reinforced ASC",
+          "SELECT id, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:rumormill' ORDER BY last_reinforced ASC, id ASC",
         )
         .all() as Array<{
         id: string;
@@ -2804,23 +2836,44 @@ describe('settings API mutations', () => {
         evidence_count: number;
         last_reinforced: number;
       }>;
-      expect(rumorRows).toHaveLength(2);
-      expect(rumorRows[0]).toMatchObject({
+      expect(rumorRows).toHaveLength(3);
+      expect(
+        rumorRows.find((row) => row.last_reinforced === staleTimestamp),
+      ).toMatchObject({
         strength: 1.0,
         raw_mass: 2.0,
         evidence_count: 4,
         last_reinforced: staleTimestamp,
       });
-      expect(rumorRows[0]!.id).not.toBe('rumor-collide-id');
-      expect(rumorRows[1]).toMatchObject({
+      expect(
+        rumorRows.find((row) => row.last_reinforced === staleTimestamp)?.id,
+      ).not.toBe('rumor-collide-id');
+      expect(
+        rumorRows.find((row) => row.id === 'rumor-collide-id'),
+      ).toMatchObject({
         id: 'rumor-collide-id',
         strength: 1.0,
         raw_mass: 2.5,
         evidence_count: 2,
         last_reinforced: now,
       });
+      expect(
+        rumorRows.find((row) => row.id === 'rumor-active-pos'),
+      ).toMatchObject({
+        raw_mass: 4.0,
+        evidence_count: 6,
+        last_reinforced: now,
+      });
 
-      // Because decayed negative evidence stayed at 2.25 (< 2.5), gossip-unread is NOT falsely auto-hidden
+      // The restored group is net positive across active and archived rows, so unrelated negative
+      // preferences are not re-applied as a side effect of this restore.
+      const hiddenObitsAfterNetPositiveBulkRestore = db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM articles WHERE id LIKE 'obit-unread-%' AND hidden = 1",
+        )
+        .get() as { count: number };
+      expect(hiddenObitsAfterNetPositiveBulkRestore.count).toBe(0);
+
       const gossipRow = db
         .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
         .get('gossip-unread') as { hidden: number; heuristic_score: number };
