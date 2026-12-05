@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheHistoryArticles,
-    getCachedHistoryArticles,
+    hasSyntheticOfflineFallback,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
 
@@ -26,35 +28,79 @@
       nextCursor?: string | null;
       snapshotAt: number;
       snapshotRevision?: number;
+      offlineFallback?: boolean;
     };
   } = $props();
 
-  let articles = $state<HistoryArticle[]>(untrack(() => data.articles));
-  let baseHistoryCount = $state(untrack(() => data.totalArticles));
-  let snapshotCountDelta = $state(0);
-  let historySnapshotAt = $state(untrack(() => data.snapshotAt));
-  let historySnapshotRevision = $state(
-    untrack(() => data.snapshotRevision ?? 0),
+  const initialIsPageFallback = untrack(() =>
+    hasSyntheticOfflineFallback(data),
   );
+
+  let articles = $state<HistoryArticle[]>(
+    untrack(() => (initialIsPageFallback ? [] : data.articles)),
+  );
+  let activePage = $state(untrack(() => data.page ?? 1));
+  let activeTotalPages = $state(
+    untrack(() => (initialIsPageFallback ? 1 : data.totalPages)),
+  );
+  let activeInitialHasMore = $state(
+    untrack(() =>
+      initialIsPageFallback ? false : Boolean(data.initialHasMore),
+    ),
+  );
+  let activeNextCursor = $state<string | null>(
+    untrack(() => (initialIsPageFallback ? null : (data.nextCursor ?? null))),
+  );
+  let baseHistoryCount = $state(
+    untrack(() => (initialIsPageFallback ? 0 : data.totalArticles)),
+  );
+  let snapshotCountDelta = $state(0);
+  let historySnapshotAt = $state(
+    untrack(() =>
+      !initialIsPageFallback && data.snapshotAt > 0 ? data.snapshotAt : 0,
+    ),
+  );
+  let historySnapshotRevision = $state<number | undefined>(
+    untrack(() =>
+      !initialIsPageFallback && data.snapshotAt > 0
+        ? data.snapshotRevision
+        : undefined,
+    ),
+  );
+  let privateDataCleared = $state(false);
   let lastLoadedArticles: HistoryArticle[] | null = untrack(
     () => data.articles,
   );
 
+  const isPageFallback = $derived(hasSyntheticOfflineFallback(data));
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(data, pageStore.data),
+  );
+  const hasLiveHistorySnapshot = $derived(historySnapshotAt > 0);
+
   const historyCount = $derived(
-    Math.max(
-      articles.length,
-      Math.max(0, baseHistoryCount + snapshotCountDelta),
-    ),
+    isPageFallback && !hasLiveHistorySnapshot
+      ? articles.length
+      : Math.max(
+          articles.length,
+          Math.max(0, baseHistoryCount + snapshotCountDelta),
+        ),
   );
 
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       history: '1',
     };
-    if (data.snapshotAt > 0) {
-      params.snapshotAt = String(data.snapshotAt);
-      if (data.snapshotRevision !== undefined) {
-        params.snapshotRevision = String(data.snapshotRevision);
+    const effectiveSnapshotAt = hasLiveHistorySnapshot
+      ? historySnapshotAt
+      : data.snapshotAt;
+    const effectiveRevision = hasLiveHistorySnapshot
+      ? historySnapshotRevision
+      : data.snapshotRevision;
+    if (effectiveSnapshotAt > 0) {
+      params.snapshotAt = String(effectiveSnapshotAt);
+      if (effectiveRevision !== undefined) {
+        params.snapshotRevision = String(effectiveRevision);
       }
     }
     return params;
@@ -63,23 +109,89 @@
   const loadedArticles = $derived(data.articles);
 
   $effect(() => {
-    if (loadedArticles === lastLoadedArticles) return;
-    lastLoadedArticles = loadedArticles;
-    const nextRevision = data.snapshotRevision ?? 0;
-    if (
-      data.snapshotAt !== historySnapshotAt ||
-      nextRevision !== historySnapshotRevision
-    ) {
-      historySnapshotAt = data.snapshotAt;
-      historySnapshotRevision = nextRevision;
-      snapshotCountDelta = 0;
+    const fallback = isPageFallback;
+    if (!fallback) {
+      privateDataCleared = false;
+      if (loadedArticles === lastLoadedArticles && hasLiveHistorySnapshot) {
+        return;
+      }
+      lastLoadedArticles = loadedArticles;
+      const nextRevision = data.snapshotRevision;
+      if (
+        data.snapshotAt !== historySnapshotAt ||
+        nextRevision !== historySnapshotRevision
+      ) {
+        historySnapshotAt = data.snapshotAt;
+        historySnapshotRevision = nextRevision;
+        snapshotCountDelta = 0;
+      }
+      activePage = data.page ?? 1;
+      activeTotalPages = data.totalPages;
+      activeInitialHasMore = Boolean(data.initialHasMore);
+      activeNextCursor = data.nextCursor ?? null;
+      baseHistoryCount = data.totalArticles;
+      articles = loadedArticles;
+      return;
     }
-    baseHistoryCount = data.totalArticles;
-    articles = loadedArticles;
+
+    if (
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged: false,
+        hasLiveSnapshot: hasLiveHistorySnapshot,
+        recoveredCount: articles.length,
+      })
+    ) {
+      return;
+    }
+
+    if (loadedArticles === lastLoadedArticles && !hasLiveHistorySnapshot) {
+      return;
+    }
+    lastLoadedArticles = loadedArticles;
+    historySnapshotAt = 0;
+    historySnapshotRevision = undefined;
+    snapshotCountDelta = 0;
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    baseHistoryCount = 0;
+    articles = [];
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePrivateDataCleared = () => {
+      privateDataCleared = true;
+      historySnapshotAt = 0;
+      historySnapshotRevision = undefined;
+      baseHistoryCount = 0;
+      snapshotCountDelta = 0;
+      activePage = 1;
+      activeTotalPages = 1;
+      activeInitialHasMore = false;
+      activeNextCursor = null;
+      lastLoadedArticles = null;
+      articles = [];
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
   });
 
   $effect(() => {
     if (
+      !privateDataCleared &&
+      !isFallbackData &&
+      hasLiveHistorySnapshot &&
       pageStore.data.sessionId &&
       pageStore.data.sessionId !== 'offline' &&
       navigator.onLine !== false &&
@@ -96,23 +208,6 @@
   function applySnapshotCountDelta(delta: number): void {
     snapshotCountDelta += delta;
   }
-
-  onMount(() => {
-    const isOfflineShell =
-      navigator.onLine !== false
-        ? pageStore.data.sessionId === 'offline' || data.snapshotAt === 0
-        : true;
-    if (!isOfflineShell || articles.length > 0) return;
-
-    void getCachedHistoryArticles(String(pageStore.data.userId || 'admin'))
-      .then((cached) => {
-        if (articles.length === 0 && cached.length > 0) {
-          articles = cached;
-          baseHistoryCount = cached.length;
-        }
-      })
-      .catch(() => undefined);
-  });
 </script>
 
 <svelte:head>
@@ -138,11 +233,13 @@
 
   <ArticleList
     bind:articles
-    initialPage={data.page}
-    initialHasMore={data.initialHasMore}
-    initialNextCursor={data.nextCursor}
-    totalPages={data.totalPages}
+    initialPage={activePage}
+    initialHasMore={activeInitialHasMore}
+    initialNextCursor={activeNextCursor}
+    totalPages={activeTotalPages}
     historyOnly
+    hasLiveSnapshot={hasLiveHistorySnapshot}
+    isOfflineFallback={isPageFallback && !hasLiveHistorySnapshot}
     onSnapshotCountDelta={applySnapshotCountDelta}
     {loadMoreSearchParams}
     emptyTitle="No reading history yet"

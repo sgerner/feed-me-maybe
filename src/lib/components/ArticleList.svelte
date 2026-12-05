@@ -345,7 +345,7 @@
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const categoryFilter = $derived(
-    feedId || savedOnly
+    feedId || savedOnly || isHistoryView
       ? ''
       : loadMoreSearchParams.category?.trim() ||
           (typeof pageStore.data.category === 'string'
@@ -2029,13 +2029,20 @@
       if (result.ok) {
         let appendedArticles = result.appendedArticles;
         if (appendedArticles.length > 0) {
+          const visibilityFilter =
+            !savedOnly && feedbackMode !== 'boost'
+              ? isHistoryView
+                ? 'history'
+                : 'visible'
+              : undefined;
           const reconciledArticles = (await reconcileArticlesWithOfflineState(
             offlineScope(),
             appendedArticles.map(toOfflineArticle),
             {
               savedOnly,
               unreadOnly: isUnreadOnlyView,
-              visibleOnly: !savedOnly && feedbackMode !== 'boost',
+              visibleOnly: visibilityFilter === 'visible',
+              ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
             },
           ).catch(() => appendedArticles)) as Article[];
           if (requestPaginationKey !== buildPaginationKey()) return;
@@ -2043,7 +2050,7 @@
             0,
             appendedArticles.length - reconciledArticles.length,
           );
-          if (savedOnly && filteredOutCount > 0) {
+          if ((savedOnly || isHistoryView) && filteredOutCount > 0) {
             onSnapshotCountDelta?.(-filteredOutCount);
           }
           appendedArticles = reconciledArticles;

@@ -525,16 +525,20 @@ export async function executeArticleTriage(options: {
     visibleArticleIds?.length &&
     (action === 'thumbs_down' || action === 'thumbs_up' || action === 'boost');
 
+  const snapshotPersistedViaCacheArticles =
+    Boolean(cacheSnapshot) &&
+    (action === 'save' || action === 'thumbs_up' || action === 'boost');
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    if (
-      cacheSnapshot &&
-      (action === 'save' || action === 'thumbs_up' || action === 'boost')
-    ) {
+    if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
+      ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
+        ? { articleSnapshot: cacheSnapshot }
+        : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
     addToast('Action queued — will sync when you’re online', 'info');
@@ -583,16 +587,16 @@ export async function executeArticleTriage(options: {
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
     }
-    if (
-      cacheSnapshot &&
-      (action === 'save' || action === 'thumbs_up' || action === 'boost')
-    ) {
+    if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
       blockedStatus: 401,
+      ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
+        ? { articleSnapshot: cacheSnapshot }
+        : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
     if (

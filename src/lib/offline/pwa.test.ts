@@ -2728,6 +2728,130 @@ describe('offline PWA contract', () => {
         'Saved Snapshot Second',
       ]);
     });
+
+    it('stamps history_cached on offline read/open/unsave mutations and matches renamed category briefings in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        articles: [
+          {
+            id: 'offline-unread',
+            title: 'Offline Unread Story',
+            url: 'https://example.com/offline-unread',
+            summary: 'Unread summary',
+            content: '<p>Full offline body</p>',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+          {
+            id: 'offline-saved-read',
+            title: 'Offline Saved Read Story',
+            url: 'https://example.com/offline-saved-read',
+            summary: 'Saved read summary',
+            content: '<p>Saved read body</p>',
+            read: true,
+            read_at: 10_000,
+            saved: true,
+            hidden: false,
+          },
+        ],
+      });
+
+      const unreadCard = env.results.querySelector(
+        'article[data-article-id="offline-unread"]',
+      )!;
+      const markReadBtn = Array.from(
+        unreadCard.querySelectorAll('button'),
+      ).find((btn) => btn.textContent?.includes('Mark read'))!;
+      markReadBtn.dispatchEvent(new env.LinkedomEvent('click'));
+      await env.flush();
+
+      expect(env.articleStore.get('admin\u0000offline-unread')).toMatchObject({
+        read: true,
+        history_cached: true,
+      });
+
+      // Marking unread clears history_cached back to false
+      const updatedCard = env.results.querySelector(
+        'article[data-article-id="offline-unread"]',
+      )!;
+      const markUnreadBtn = updatedCard.querySelector(
+        'button[data-action="read"]',
+      )!;
+      markUnreadBtn.dispatchEvent(new env.LinkedomEvent('click'));
+      await env.flush();
+
+      expect(env.articleStore.get('admin\u0000offline-unread')).toMatchObject({
+        read: false,
+        history_cached: false,
+      });
+
+      // Unsaving a read bookmark on /saved stamps history_cached: true
+      const savedEnv = await bootOfflinePage({
+        pathname: '/saved',
+        onLine: false,
+        articles: [
+          {
+            id: 'offline-saved-read',
+            title: 'Offline Saved Read Story',
+            url: 'https://example.com/offline-saved-read',
+            summary: 'Saved read summary',
+            content: '<p>Saved read body</p>',
+            read: true,
+            read_at: 10_000,
+            saved: true,
+            hidden: false,
+          },
+        ],
+      });
+      const savedReadCard = savedEnv.results.querySelector(
+        'article[data-article-id="offline-saved-read"]',
+      )!;
+      const unsaveBtn = savedReadCard.querySelector(
+        'button[data-action="save"]',
+      )!;
+      unsaveBtn.dispatchEvent(new savedEnv.LinkedomEvent('click'));
+      await savedEnv.flush();
+
+      expect(
+        savedEnv.articleStore.get('admin\u0000offline-saved-read'),
+      ).toMatchObject({
+        saved: false,
+        read: true,
+        history_cached: true,
+      });
+
+      // Category briefing whose payload.category was updated to Engineering matches /digest?category=Engineering in static/offline.js
+      const renamedDigestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?category=Engineering&days=7',
+        digests: [
+          {
+            id: 'briefing-cat-tech-7',
+            updatedAt: 12_000,
+            payload: {
+              windowDays: 7,
+              category: 'Engineering',
+              feedId: null,
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              headline: 'Engineering Renamed Briefing',
+              summary: 'Renamed category summary.',
+              topStories: [
+                { article: { id: 'eng-1', title: 'Engineering Lead Story' } },
+              ],
+            },
+          },
+        ],
+      });
+      expect(renamedDigestEnv.heading.textContent).toBe(
+        'Engineering Renamed Briefing',
+      );
+      expect(renamedDigestEnv.results.textContent).toContain(
+        'Engineering Lead Story',
+      );
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
