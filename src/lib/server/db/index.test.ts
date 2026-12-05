@@ -3092,10 +3092,11 @@ describe('Database initialization', () => {
         'xmlUrl="https://released.example.com/rss.xml"',
       );
       expect(exportedOpml).toContain('fmmUserAgent="UpgradedAgent/1.0"');
-      expect(exportedOpml).not.toContain('upgraded-reader');
+      expect(exportedOpml).toContain('fmmAuthUsername="upgraded-reader"');
       expect(exportedOpml).not.toContain('upgraded-secret-password');
       expect(exportedOpml).not.toContain('upgraded-cookie');
       expect(exportedOpml).not.toContain('CURLOPT_COOKIE');
+      expect(exportedOpml).not.toContain('v1:');
 
       // Re-running initializeDatabase() on the already-upgraded v172 DB is idempotent and preserves encrypted values
       closeDb();

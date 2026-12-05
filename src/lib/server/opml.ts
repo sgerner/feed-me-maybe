@@ -18,6 +18,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   cancelQueuedFeedFetchJobsForFeeds,
+  clearFailedArticleCrawlTombstonesForFeed,
   enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
@@ -50,11 +51,14 @@ type OpmlExportFeedRow = {
   use_proxy: number | null;
   fetch_full_text: number | null;
   css_selector: string | null;
+  auth_username?: string | null;
   user_agent: string | null;
   remove_selector: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
   custom_title: number | null;
+  poll_suspended_reason?: string | null;
+  redirected_from_url?: string | null;
 };
 
 type ExistingOpmlFeedRow = {
@@ -78,8 +82,20 @@ type ExistingOpmlFeedRow = {
   open_mode: string | null;
   poll_interval_mins: number | null;
   poll_suspended_reason: string | null;
+  redirected_from_url: string | null;
   updated_at: number | null;
 };
+
+const ALLOWED_OPML_SUSPENDED_REASONS = new Set([
+  'gone_410',
+  'error_limit',
+  'duplicate_redirect',
+  'auth_redirect',
+]);
+
+function isAllowedOpmlSuspendedReason(value: string): boolean {
+  return ALLOWED_OPML_SUSPENDED_REASONS.has(value);
+}
 
 export { redactUrlCredentials };
 
@@ -157,6 +173,12 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (feed.user_agent && feed.user_agent.trim()) {
     attrs.push(`fmmUserAgent="${escapeXml(feed.user_agent.trim())}"`);
   }
+  if (feed.auth_username && feed.auth_username.trim()) {
+    const validUsername = validateFeedAuthUsername(feed.auth_username);
+    if (validUsername.valid && validUsername.value) {
+      attrs.push(`fmmAuthUsername="${escapeXml(validUsername.value)}"`);
+    }
+  }
   if (feed.remove_selector && feed.remove_selector.trim()) {
     attrs.push(`fmmRemoveSelector="${escapeXml(feed.remove_selector.trim())}"`);
   }
@@ -174,6 +196,21 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
       `fmmCustomTitle="${Number(feed.custom_title) ? 'true' : 'false'}"`,
     );
   }
+  if (feed.poll_suspended_reason && feed.poll_suspended_reason.trim()) {
+    const trimmedReason = feed.poll_suspended_reason.trim();
+    if (isAllowedOpmlSuspendedReason(trimmedReason)) {
+      attrs.push(`fmmSuspendedReason="${escapeXml(trimmedReason)}"`);
+    }
+  }
+  if (feed.redirected_from_url && feed.redirected_from_url.trim()) {
+    const cleanRedirectedFrom = redactUrlCredentials(
+      feed.redirected_from_url.trim(),
+    );
+    const safeRedirectedFrom = safeHttpUrl(cleanRedirectedFrom);
+    if (safeRedirectedFrom && safeRedirectedFrom !== xmlUrl) {
+      attrs.push(`fmmRedirectedFromUrl="${escapeXml(safeRedirectedFrom)}"`);
+    }
+  }
   return attrs.join(' ');
 }
 
@@ -183,7 +220,8 @@ export function exportOpml(): string {
     .prepare(
       `SELECT url, title, site_url, description, icon_url, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
-              css_selector, remove_selector, user_agent, open_mode, poll_interval_mins, custom_title
+              css_selector, remove_selector, auth_username, user_agent, open_mode,
+              poll_interval_mins, custom_title, poll_suspended_reason, redirected_from_url
        FROM feeds
        ORDER BY category COLLATE NOCASE, title COLLATE NOCASE`,
     )
@@ -258,6 +296,9 @@ export interface OpmlOutline {
   fmmEnabled?: string;
   fmmPollIntervalMins?: string;
   fmmCustomTitle?: string;
+  fmmSuspendedReason?: string;
+  fmmRedirectedFromUrl?: string;
+  fmmAuthUsername?: string;
 }
 
 export type UpdatedOpmlFeedSummary = {
@@ -673,6 +714,9 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmEnabled = getAttr(child, 'fmmEnabled');
         const fmmPollIntervalMins = getAttr(child, 'fmmPollIntervalMins');
         const fmmCustomTitle = getAttr(child, 'fmmCustomTitle');
+        const fmmSuspendedReason = getAttr(child, 'fmmSuspendedReason');
+        const fmmRedirectedFromUrl = getAttr(child, 'fmmRedirectedFromUrl');
+        const fmmAuthUsername = getAttr(child, 'fmmAuthUsername');
         outlines.push({
           text,
           xmlUrl,
@@ -695,6 +739,11 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
           ...(fmmPollIntervalMins !== undefined ? { fmmPollIntervalMins } : {}),
           ...(fmmCustomTitle !== undefined ? { fmmCustomTitle } : {}),
+          ...(fmmSuspendedReason !== undefined ? { fmmSuspendedReason } : {}),
+          ...(fmmRedirectedFromUrl !== undefined
+            ? { fmmRedirectedFromUrl }
+            : {}),
+          ...(fmmAuthUsername !== undefined ? { fmmAuthUsername } : {}),
         });
       }
 
@@ -730,6 +779,40 @@ function parseOpmlPollInterval(value: string | undefined): number | null {
   const parsed = Number(value.trim());
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1440) return null;
   return parsed;
+}
+
+type OpmlSuspendedDirective =
+  { kind: 'unset' } | { kind: 'clear' } | { kind: 'set'; reason: string };
+
+function parseOpmlSuspendedReason(
+  value: string | undefined,
+): OpmlSuspendedDirective {
+  if (value === undefined) return { kind: 'unset' };
+  const trimmed = value.trim();
+  if (!trimmed) return { kind: 'clear' };
+  if (isAllowedOpmlSuspendedReason(trimmed)) {
+    return { kind: 'set', reason: trimmed };
+  }
+  return { kind: 'unset' };
+}
+
+function parseOpmlRedirectedFromUrl(
+  rawValue: string | undefined,
+): { kind: 'unset' } | { kind: 'clear' } | { kind: 'set'; url: string } {
+  if (rawValue === undefined) return { kind: 'unset' };
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { kind: 'clear' };
+  const extracted = extractFeedUrlCredentials(trimmed);
+  const parsed = parseHttpXmlUrl(extracted.cleanUrl);
+  if (!parsed) return { kind: 'unset' };
+  try {
+    return {
+      kind: 'set',
+      url: normalizeFeedUrl(validatePublicUrl(parsed).href),
+    };
+  } catch {
+    return { kind: 'unset' };
+  }
 }
 
 export function parseMinifluxRemoveSelector(
@@ -883,7 +966,7 @@ export function importOpml(xml: string): OpmlImportSummary {
   const initialExistingFeeds = new Map<string, ExistingOpmlFeedRow>();
   const sawDisableTransition = new Set<string>();
   const netDisabledFeedIds = new Set<string>();
-  const lastExplicitEnabledByFeed = new Map<string, boolean>();
+  const lastSuspendedDirectiveByFeed = new Map<string, 'clear' | 'set'>();
   const needsResumeReconcile = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
@@ -898,14 +981,14 @@ export function importOpml(xml: string): OpmlImportSummary {
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
         disabledStep: boolean;
-        explicitEnabled?: boolean;
+        suspendedDirective?: 'clear' | 'set';
         warning?: string | null;
       }
     | {
         status: 'unchanged';
         feedId: string;
         initialRow: ExistingOpmlFeedRow;
-        explicitEnabled?: boolean;
+        suspendedDirective?: 'clear' | 'set';
         warning?: string | null;
       };
 
@@ -913,7 +996,8 @@ export function importOpml(xml: string): OpmlImportSummary {
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
             category, enabled, use_proxy, fetch_full_text, css_selector,
             auth_username, auth_password, cookie_header, user_agent,
-            remove_selector, open_mode, poll_interval_mins, poll_suspended_reason, updated_at
+            remove_selector, open_mode, poll_interval_mins,
+            poll_suspended_reason, redirected_from_url, updated_at
      FROM feeds
      WHERE id = ?`,
   );
@@ -948,6 +1032,20 @@ export function importOpml(xml: string): OpmlImportSummary {
             throw new Error(passwordValidation.error);
           }
 
+          const fmmUsernameValidation =
+            outline.fmmAuthUsername !== undefined
+              ? validateFeedAuthUsername(outline.fmmAuthUsername)
+              : null;
+          if (fmmUsernameValidation && !fmmUsernameValidation.valid) {
+            throw new Error(fmmUsernameValidation.error);
+          }
+          const suspendedDirective = parseOpmlSuspendedReason(
+            outline.fmmSuspendedReason,
+          );
+          const redirectedFromDirective = parseOpmlRedirectedFromUrl(
+            outline.fmmRedirectedFromUrl,
+          );
+
           const rawUserAgent = outline.fmmUserAgent ?? outline.frssUserAgent;
           const validatedUserAgent =
             rawUserAgent !== undefined
@@ -976,7 +1074,18 @@ export function importOpml(xml: string): OpmlImportSummary {
                   )
                   .get(storedUrl) as { id: string } | undefined
               )?.id ??
-              null);
+              (redirectedFromDirective.kind === 'set'
+                ? ((
+                    db
+                      .prepare(
+                        'SELECT id FROM feeds WHERE url = ? OR redirected_from_url = ? LIMIT 1',
+                      )
+                      .get(
+                        redirectedFromDirective.url,
+                        redirectedFromDirective.url,
+                      ) as { id: string } | undefined
+                  )?.id ?? null)
+                : null));
 
           const now = Date.now();
           if (existingId) {
@@ -1161,11 +1270,13 @@ export function importOpml(xml: string): OpmlImportSummary {
               storedUrl,
             );
             const existingAuthUsername = existing.auth_username ?? '';
-            const nextAuthUsername =
-              sameOriginExistingScope &&
-              extractedCredentials.hadEmbeddedCredentials
+            const nextAuthUsername = sameOriginExistingScope
+              ? extractedCredentials.hadEmbeddedCredentials
                 ? usernameValidation.value
-                : existingAuthUsername;
+                : fmmUsernameValidation !== null
+                  ? fmmUsernameValidation.value
+                  : existingAuthUsername
+              : existingAuthUsername;
 
             const existingOpenMode = existing.open_mode ?? null;
             let nextOpenMode = existingOpenMode;
@@ -1196,6 +1307,29 @@ export function importOpml(xml: string): OpmlImportSummary {
               }
             } else if (isFullFmmOutline) {
               nextPollIntervalMins = null;
+            }
+
+            const existingSuspendedReason =
+              existing.poll_suspended_reason?.trim() || null;
+            let nextSuspendedReason = existingSuspendedReason;
+            if (suspendedDirective.kind === 'clear') {
+              nextSuspendedReason = null;
+            } else if (suspendedDirective.kind === 'set') {
+              nextSuspendedReason = suspendedDirective.reason;
+            } else if (!existingEnabled && Boolean(nextEnabled)) {
+              nextSuspendedReason = null;
+            }
+
+            const existingRedirectedFromUrl =
+              existing.redirected_from_url?.trim() || null;
+            let nextRedirectedFromUrl = existingRedirectedFromUrl;
+            if (redirectedFromDirective.kind === 'clear') {
+              nextRedirectedFromUrl = null;
+            } else if (redirectedFromDirective.kind === 'set') {
+              nextRedirectedFromUrl =
+                redirectedFromDirective.url === existing.url
+                  ? null
+                  : redirectedFromDirective.url;
             }
 
             const updates: string[] = [];
@@ -1282,10 +1416,26 @@ export function importOpml(xml: string): OpmlImportSummary {
               updates.push('poll_interval_mins = ?');
               values.push(nextPollIntervalMins);
             }
+            if (nextSuspendedReason !== existingSuspendedReason) {
+              updates.push('poll_suspended_reason = ?');
+              values.push(nextSuspendedReason);
+              if (nextSuspendedReason === null) {
+                updates.push(
+                  'error_count = 0',
+                  'last_error = NULL',
+                  'last_http_status = NULL',
+                  "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
+                );
+              }
+            }
+            if (nextRedirectedFromUrl !== existingRedirectedFromUrl) {
+              updates.push('redirected_from_url = ?');
+              values.push(nextRedirectedFromUrl);
+            }
 
-            const explicitEnabled =
-              outline.fmmEnabled !== undefined
-                ? Boolean(nextEnabled)
+            const suspendedOutcomeDirective =
+              suspendedDirective.kind !== 'unset'
+                ? suspendedDirective.kind
                 : undefined;
 
             if (updates.length === 0) {
@@ -1293,7 +1443,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
-                explicitEnabled,
+                suspendedDirective: suspendedOutcomeDirective,
                 warning: selectorWarning,
               };
             }
@@ -1310,7 +1460,7 @@ export function importOpml(xml: string): OpmlImportSummary {
                 status: 'unchanged',
                 feedId: existing.id,
                 initialRow: existing,
-                explicitEnabled,
+                suspendedDirective: suspendedOutcomeDirective,
                 warning: selectorWarning,
               };
             }
@@ -1320,7 +1470,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               feedId: existing.id,
               initialRow: existing,
               disabledStep,
-              explicitEnabled,
+              suspendedDirective: suspendedOutcomeDirective,
               warning: selectorWarning,
             };
           }
@@ -1366,7 +1516,11 @@ export function importOpml(xml: string): OpmlImportSummary {
             validatedCookie && validatedCookie.valid && validatedCookie.value
               ? protectFeedSecret(validatedCookie.value)
               : '';
-          const authUsername = usernameValidation.value;
+          const authUsername = extractedCredentials.hadEmbeddedCredentials
+            ? usernameValidation.value
+            : fmmUsernameValidation
+              ? fmmUsernameValidation.value
+              : '';
           const authPassword = passwordValidation.value
             ? protectFeedSecret(passwordValidation.value)
             : '';
@@ -1394,6 +1548,15 @@ export function importOpml(xml: string): OpmlImportSummary {
           const pollIntervalMins = parseOpmlPollInterval(
             outline.fmmPollIntervalMins,
           );
+          const initialSuspendedReason =
+            suspendedDirective.kind === 'set'
+              ? suspendedDirective.reason
+              : null;
+          const initialRedirectedFromUrl =
+            redirectedFromDirective.kind === 'set' &&
+            redirectedFromDirective.url !== storedUrl
+              ? redirectedFromDirective.url
+              : null;
 
           db.prepare(
             `INSERT INTO feeds (
@@ -1401,8 +1564,9 @@ export function importOpml(xml: string): OpmlImportSummary {
               source_type, source_metadata, enabled, use_proxy,
               fetch_full_text, css_selector, remove_selector,
               auth_username, auth_password, cookie_header, user_agent,
-              open_mode, custom_title, poll_interval_mins, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              open_mode, custom_title, poll_interval_mins,
+              poll_suspended_reason, redirected_from_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             id,
             storedUrl,
@@ -1427,6 +1591,8 @@ export function importOpml(xml: string): OpmlImportSummary {
             openMode,
             customTitle,
             pollIntervalMins,
+            initialSuspendedReason,
+            initialRedirectedFromUrl,
             now,
             now,
           );
@@ -1456,10 +1622,10 @@ export function importOpml(xml: string): OpmlImportSummary {
           if (outcome.status === 'updated' && outcome.disabledStep) {
             sawDisableTransition.add(outcome.feedId);
           }
-          if (outcome.explicitEnabled !== undefined) {
-            lastExplicitEnabledByFeed.set(
+          if (outcome.suspendedDirective !== undefined) {
+            lastSuspendedDirectiveByFeed.set(
               outcome.feedId,
-              outcome.explicitEnabled,
+              outcome.suspendedDirective,
             );
           }
         }
@@ -1476,13 +1642,16 @@ export function importOpml(xml: string): OpmlImportSummary {
       const finalAdded = selectExistingFeed.get(addedId) as
         ExistingOpmlFeedRow | undefined;
       if (!finalAdded) continue;
-      if (finalAdded.enabled) {
+      const addedSuspended = Boolean(finalAdded.poll_suspended_reason?.trim());
+      if (finalAdded.enabled && !addedSuspended) {
         enqueueFeedFetch(addedId, { now: reconcileNow });
         shouldWakePoller = true;
-      } else if (sawDisableTransition.has(addedId)) {
+      } else if (!finalAdded.enabled && sawDisableTransition.has(addedId)) {
         cancelQueuedFeedFetchJobsForFeeds([addedId], reconcileNow, db);
         cancelQueuedArticleWorkForFeeds([addedId], db);
         cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
+      } else if (addedSuspended) {
+        cancelQueuedFeedFetchJobsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1493,10 +1662,16 @@ export function importOpml(xml: string): OpmlImportSummary {
 
       const wasEnabled = Boolean(initial.enabled);
       const isEnabled = Boolean(final.enabled);
+      const initialSuspended = initial.poll_suspended_reason?.trim() || null;
+      const finalSuspended = final.poll_suspended_reason?.trim() || null;
+      const isSuspended = Boolean(finalSuspended);
+      const lastSuspendedDirective = lastSuspendedDirectiveByFeed.get(feedId);
+      const netReEnabled = !wasEnabled && isEnabled;
       const netResumedSuspended =
-        Boolean(initial.poll_suspended_reason?.trim()) &&
-        isEnabled &&
-        lastExplicitEnabledByFeed.get(feedId) === true;
+        Boolean(initialSuspended) &&
+        !isSuspended &&
+        (lastSuspendedDirective === 'clear' ||
+          (netReEnabled && lastSuspendedDirective !== 'set'));
       const netAuthOrHeadersChanged =
         (final.auth_username ?? '') !== (initial.auth_username ?? '') ||
         safeRevealSecretForCompare(final.auth_password) !==
@@ -1507,6 +1682,9 @@ export function importOpml(xml: string): OpmlImportSummary {
 
       const hasNetChange =
         netResumedSuspended ||
+        finalSuspended !== initialSuspended ||
+        (final.redirected_from_url?.trim() || null) !==
+          (initial.redirected_from_url?.trim() || null) ||
         (final.title ?? '') !== (initial.title ?? '') ||
         (final.custom_title ? 1 : 0) !== (initial.custom_title ? 1 : 0) ||
         (final.description ?? '') !== (initial.description ?? '') ||
@@ -1542,7 +1720,6 @@ export function importOpml(xml: string): OpmlImportSummary {
         continue;
       }
 
-      const netReEnabled = !wasEnabled && isEnabled;
       const netDisabledNow = wasEnabled && !isEnabled;
       const netUseProxyChanged =
         Boolean(final.use_proxy) !== Boolean(initial.use_proxy);
@@ -1570,7 +1747,8 @@ export function importOpml(xml: string): OpmlImportSummary {
         (netFullTextEnabledNow ||
           netReEnabled ||
           netCssSelectorChanged ||
-          netUseProxyChanged);
+          netUseProxyChanged ||
+          netAuthOrHeadersChanged);
 
       if (isEnabled && netFullTextEnabledNow) {
         db.prepare(
@@ -1579,10 +1757,11 @@ export function importOpml(xml: string): OpmlImportSummary {
       }
 
       if (
-        netAuthOrHeadersChanged ||
-        netUseProxyChanged ||
-        netReEnabled ||
-        netResumedSuspended
+        !isSuspended &&
+        (netAuthOrHeadersChanged ||
+          netUseProxyChanged ||
+          netReEnabled ||
+          netResumedSuspended)
       ) {
         db.prepare(
           `UPDATE feeds
@@ -1599,6 +1778,15 @@ export function importOpml(xml: string): OpmlImportSummary {
             : reconcileNow,
           feedId,
         );
+      } else if (isSuspended && finalSuspended !== initialSuspended) {
+        cancelQueuedFeedFetchJobsForFeeds([feedId], reconcileNow, db);
+      }
+
+      if (isEnabled && netAuthOrHeadersChanged) {
+        clearFailedArticleCrawlTombstonesForFeed(feedId, {
+          now: reconcileNow,
+          db,
+        });
       }
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
@@ -1630,7 +1818,10 @@ export function importOpml(xml: string): OpmlImportSummary {
         }
         const queuedCrawls = enqueueUnreadStubCrawlsForFeed(feedId, {
           now: reconcileNow,
-          clearTombstones: netCssSelectorChanged || netUseProxyChanged,
+          clearTombstones:
+            netCssSelectorChanged ||
+            netUseProxyChanged ||
+            netAuthOrHeadersChanged,
           reextractCrawledWithSelector: Boolean(
             netCssSelectorChanged && final.css_selector,
           ),
@@ -1640,20 +1831,22 @@ export function importOpml(xml: string): OpmlImportSummary {
         }
       }
 
-      if (netReEnabled) {
-        needsResumeReconcile.add(feedId);
-      } else if (
-        (netAuthOrHeadersChanged ||
-          netUseProxyChanged ||
-          netResumedSuspended) &&
-        isEnabled
-      ) {
-        enqueueFeedFetch(feedId, {
-          force: true,
-          resetAttempts: true,
-          now: reconcileNow,
-        });
-        shouldWakePoller = true;
+      if (!isSuspended) {
+        if (netReEnabled) {
+          needsResumeReconcile.add(feedId);
+        } else if (
+          (netAuthOrHeadersChanged ||
+            netUseProxyChanged ||
+            netResumedSuspended) &&
+          isEnabled
+        ) {
+          enqueueFeedFetch(feedId, {
+            force: true,
+            resetAttempts: true,
+            now: reconcileNow,
+          });
+          shouldWakePoller = true;
+        }
       }
 
       if (netFullTextEnabledNow && isEnabled) {

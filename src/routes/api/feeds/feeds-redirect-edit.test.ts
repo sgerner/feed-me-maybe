@@ -174,36 +174,65 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
          ('dup-interrupted', 'https://legacy-alias.example/rss.xml', NULL, 'Legacy Alias', 'Tech', 1, 1, 'duplicate_redirect', 200, 'Duplicate redirect', 'error', '', '', '', ?, ?)`,
     ).run(now, now, now, now, now, now);
 
-    // 1. Interrupted multi-hop auth_redirect completes hop-b -> hop-c migration, keeps original hop-a provenance, clears old-origin credentials, and ingests items
+    // 1a. Routine metadata save on auth_redirect returns 200 without live discovery and keeps stored credentials intact
+    const untouchedFetch = vi.fn();
+    vi.stubGlobal('fetch', untouchedFetch);
+
+    const metadataOnlyRes = await PATCH(
+      patchEvent('auth-hop', {
+        category: 'Security',
+        title: 'Hop B Organized',
+      }),
+    );
+    expect(metadataOnlyRes.status).toBe(200);
+    expect(untouchedFetch).not.toHaveBeenCalled();
+    expect((await metadataOnlyRes.json()).feed).toMatchObject({
+      url: 'https://hop-b.example/rss.xml',
+      category: 'Security',
+      title: 'Hop B Organized',
+      poll_suspended_reason: 'auth_redirect',
+    });
+
+    // 1b. Confirming multi-hop auth_redirect retries cross-origin target directly with authorized credentials when stripped redirect hop returns 401, retains credentials, and keeps hop-a provenance
+    const seenAuthCalls: Array<{ url: string; headers: Headers }> = [];
     const authFetch = vi
       .fn()
-      .mockResolvedValueOnce(
-        new Response(null, {
-          status: 301,
-          headers: { location: 'https://hop-c.example/feed.xml' },
-        }),
-      )
-      .mockResolvedValueOnce(
-        new Response(SAMPLE_RSS, {
-          status: 200,
-          headers: {
-            'content-type': 'application/rss+xml; charset=utf-8',
-            etag: '"hop-c-v1"',
-          },
-        }),
+      .mockImplementation(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const reqUrl =
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          const headers = new Headers(init?.headers);
+          seenAuthCalls.push({ url: reqUrl, headers });
+          if (reqUrl === 'https://hop-b.example/rss.xml') {
+            return new Response(null, {
+              status: 301,
+              headers: { location: 'https://hop-c.example/feed.xml' },
+            });
+          }
+          if (
+            reqUrl === 'https://hop-c.example/feed.xml' &&
+            !headers.get('authorization')
+          ) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          return new Response(SAMPLE_RSS, {
+            status: 200,
+            headers: {
+              'content-type': 'application/rss+xml; charset=utf-8',
+              etag: '"hop-c-v1"',
+            },
+          });
+        },
       );
     vi.stubGlobal('fetch', authFetch);
 
     const authRes = await PATCH(
       patchEvent('auth-hop', {
-        url: 'https://hop-b.example/rss.xml',
-        category: 'Tech',
-        enabled: true,
-        open_mode: null,
-        use_proxy: false,
-        fetch_full_text: false,
-        css_selector: '',
-        poll_interval_mins: null,
+        confirm_redirect: true,
       }),
     );
     expect(authRes.status).toBe(200);
@@ -219,15 +248,23 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     });
     expect(authBody.health.status).toBe('healthy');
     expect(
+      seenAuthCalls.some(
+        (call) =>
+          call.url === 'https://hop-c.example/feed.xml' &&
+          Boolean(call.headers.get('authorization')) &&
+          call.headers.get('cookie') === 'c=1',
+      ),
+    ).toBe(true);
+    expect(
       db
         .prepare(
           'SELECT auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
         )
         .get('auth-hop'),
     ).toEqual({
-      auth_username: '',
-      auth_password: '',
-      cookie_header: '',
+      auth_username: 'bob',
+      auth_password: 'enc-secret',
+      cookie_header: 'c=1',
     });
     expect(
       db
@@ -236,7 +273,14 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
         .get('auth-hop'),
     ).toBe(1);
 
-    // 2. Interrupted duplicate_redirect returns 409 while colliding owner exists, then migrates cleanly after owner deletion
+    // 2. Interrupted duplicate_redirect allows metadata saves without live discovery, returns 409 on confirm_redirect while colliding owner exists, then migrates cleanly after owner deletion
+    const dupMetaRes = await PATCH(
+      patchEvent('dup-interrupted', {
+        category: 'Archive',
+      }),
+    );
+    expect(dupMetaRes.status).toBe(200);
+
     const dupFetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -267,14 +311,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
 
     const conflictRes = await PATCH(
       patchEvent('dup-interrupted', {
-        url: 'https://legacy-alias.example/rss.xml',
-        category: 'Tech',
-        enabled: true,
-        open_mode: null,
-        use_proxy: false,
-        fetch_full_text: false,
-        css_selector: '',
-        poll_interval_mins: null,
+        confirm_redirect: true,
       }),
     );
     expect(conflictRes.status).toBe(409);
@@ -287,14 +324,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
 
     const resolvedRes = await PATCH(
       patchEvent('dup-interrupted', {
-        url: 'https://legacy-alias.example/rss.xml',
-        category: 'Tech',
-        enabled: true,
-        open_mode: null,
-        use_proxy: false,
-        fetch_full_text: false,
-        css_selector: '',
-        poll_interval_mins: null,
+        confirm_redirect: true,
       }),
     );
     expect(resolvedRes.status).toBe(200);
@@ -330,14 +360,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
 
     const rolledBackRes = await PATCH(
       patchEvent('auth-rolled-back', {
-        url: 'https://same-origin.example/rss.xml',
-        category: 'Tech',
-        enabled: true,
-        open_mode: null,
-        use_proxy: false,
-        fetch_full_text: false,
-        css_selector: '',
-        poll_interval_mins: null,
+        confirm_redirect: true,
       }),
     );
     expect(rolledBackRes.status).toBe(200);
