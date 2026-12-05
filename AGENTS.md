@@ -125,6 +125,10 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
 
 ## Targeted Checks & Notes
 
+- Vitest projects (`vitest.config.ts`):
+  - `node` and `dom` run non-timing suites in parallel (`sequence.groupOrder: 0`).
+  - `node-serial` runs wall-clock timing suites serially (`fileParallelism: false`, `sequence.groupOrder: 1`) after `node` and `dom` finish so CPU contention does not skew latency or scaling-ratio gates.
+  - Name new test files that call `performance.now()` as `*.timing.test.ts` (matched automatically by `SERIAL_TIMING_TESTS`), or register existing suite paths in `SERIAL_TIMING_TESTS` in `vitest.config.ts`.
 - Run a single Vitest file:
   ```bash
   APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts

@@ -109,6 +109,19 @@ function svelteClientDomPlugin(): Plugin {
   };
 }
 
+export const SERIAL_TIMING_TESTS = [
+  '{src,reddit-proxy,scripts}/**/*.timing.{test,spec}.{js,ts}',
+  'src/lib/components/RedditComments.test.ts',
+  'src/lib/server/archive.test.ts',
+  'src/lib/server/feed/fetcher.test.ts',
+  'src/lib/server/feed/resume.test.ts',
+  'src/lib/server/normalization.test.ts',
+  'src/lib/server/preferences.test.ts',
+  'src/lib/server/sources/reddit.test.ts',
+  'src/lib/utils/article-images.test.ts',
+  'src/lib/utils/format.test.ts',
+];
+
 export default defineConfig({
   // Kit loads .env files into $app/env/private under Vitest too. Point it at a
   // directory without any so tests only see what they export themselves.
@@ -124,7 +137,10 @@ export default defineConfig({
             'reddit-proxy/**/*.{test,spec}.{js,ts}',
             'scripts/**/*.{test,spec}.{js,ts}',
           ],
-          exclude: ['src/**/*.dom.{test,spec}.{js,ts}'],
+          exclude: ['src/**/*.dom.{test,spec}.{js,ts}', ...SERIAL_TIMING_TESTS],
+          sequence: {
+            groupOrder: 0,
+          },
           environment: 'node',
           globals: true,
         },
@@ -152,6 +168,23 @@ export default defineConfig({
           name: 'dom',
           include: ['src/**/*.dom.{test,spec}.{js,ts}'],
           setupFiles: ['src/test-setup.ts', 'src/lib/test-utils/dom.ts'],
+          sequence: {
+            groupOrder: 0,
+          },
+          environment: 'node',
+          globals: true,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'node-serial',
+          include: SERIAL_TIMING_TESTS,
+          exclude: ['src/**/*.dom.{test,spec}.{js,ts}'],
+          fileParallelism: false,
+          sequence: {
+            groupOrder: 1,
+          },
           environment: 'node',
           globals: true,
         },
@@ -161,6 +194,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ['src/test-setup.ts'],
     maxWorkers: '50%',
+    testTimeout: 15_000,
+    hookTimeout: 15_000,
     unstubGlobals: true,
     restoreMocks: true,
   },
