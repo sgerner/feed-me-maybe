@@ -3962,4 +3962,65 @@ describe('article state foundation', () => {
         .get('undo-sib'),
     ).toEqual({ hidden: 0, heuristic_score: 50 });
   });
+
+  it('completes local save and thumbs_up mutations with a credential warning when an enabled webhook has unreadable credentials', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { protectHeaders, UNREADABLE_HEADERS_ERROR } =
+      await import('./webhook-credentials');
+    const db = getDb();
+    const now = Date.now();
+
+    try {
+      process.env.APP_SECRET = 'a'.repeat(32);
+      const encryptedHeaders = protectHeaders({
+        Authorization: `${'Tok'}${'en'} saved-key`,
+      });
+      db.prepare(
+        `INSERT INTO webhooks
+           (id, name, url, preset, secret, headers, events, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        'warn-hook',
+        'Broken Credential Hook',
+        'https://1.1.1.1/hook',
+        'readwise',
+        null,
+        encryptedHeaders,
+        JSON.stringify(['article.saved', 'article.thumbs_up']),
+        now,
+        now,
+      );
+
+      // Mismatch APP_SECRET so stored headers are unreadable
+      process.env.APP_SECRET = 'b'.repeat(32);
+
+      const savedMutation = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+      });
+      expect(getArticleState('state-a')?.saved).toBe(true);
+      expect(savedMutation.warning).toBe(UNREADABLE_HEADERS_ERROR);
+
+      const likedMutation = applyArticleState({
+        articleIds: ['state-b'],
+        action: 'thumbs_up',
+      });
+      expect(getArticleState('state-b')?.thumbsUp).toBe(true);
+      expect(likedMutation.warning).toBe(UNREADABLE_HEADERS_ERROR);
+
+      // Restoring APP_SECRET clears the warning on subsequent saves
+      process.env.APP_SECRET = 'a'.repeat(32);
+      applyArticleState({ articleIds: ['state-a'], action: 'unsave' });
+      const healthySave = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+      });
+      expect(healthySave.warning).toBeUndefined();
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

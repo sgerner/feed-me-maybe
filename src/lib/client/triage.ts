@@ -650,6 +650,7 @@ export async function executeArticleTriage(options: {
     serverRevision?: number;
     previousServerStateAt?: number;
     serverStateAt?: number;
+    warning?: string;
     changes: Array<{
       changed: boolean;
       createdAt?: number;
@@ -662,6 +663,7 @@ export async function executeArticleTriage(options: {
       serverRevision?: number;
       previousServerStateAt?: number;
       serverStateAt?: number;
+      warning?: string;
       changes: Array<{
         changed: boolean;
         createdAt?: number;
@@ -840,6 +842,14 @@ export async function executeArticleTriage(options: {
     addToast(label, 'success');
   }
 
+  if (
+    (action === 'save' || action === 'thumbs_up' || action === 'boost') &&
+    typeof result.warning === 'string' &&
+    result.warning.trim()
+  ) {
+    addToast(result.warning.trim(), 'warning');
+  }
+
   return {
     mode: 'online',
     operationId: result.operationId,
@@ -881,7 +891,10 @@ export async function sendArticleToExternalService(article: {
     const payload = (await res.json().catch(() => ({}))) as {
       success?: boolean;
       queued?: number;
+      delivered?: number;
+      retrying?: number;
       failed?: number;
+      status?: number;
       warning?: string;
       error?: string;
     };
@@ -892,7 +905,19 @@ export async function sendArticleToExternalService(article: {
     }
 
     const queued = typeof payload.queued === 'number' ? payload.queued : 0;
-    if (queued === 0) {
+    const failed = typeof payload.failed === 'number' ? payload.failed : 0;
+    const retrying =
+      typeof payload.retrying === 'number' ? payload.retrying : 0;
+    const delivered =
+      typeof payload.delivered === 'number'
+        ? payload.delivered
+        : failed === 0 && retrying === 0
+          ? queued
+          : 0;
+    const statusSuffix =
+      typeof payload.status === 'number' ? ` (HTTP ${payload.status})` : '';
+
+    if (queued === 0 && delivered === 0 && retrying === 0 && failed === 0) {
       addToast(
         'No active external save webhooks configured — add one in Settings → Webhooks',
         'info',
@@ -900,16 +925,40 @@ export async function sendArticleToExternalService(article: {
       return { ok: true, queued: 0 };
     }
 
-    if (payload.warning) {
-      addToast(payload.warning, 'warning');
-    } else {
+    if (failed > 0 && delivered === 0 && retrying === 0) {
       addToast(
-        queued === 1
-          ? 'Sent to external service'
-          : `Sent to ${queued} external services`,
-        'success',
+        payload.error ||
+          payload.warning ||
+          `External save failed${statusSuffix}`,
+        'error',
       );
+      return { ok: false, queued };
     }
+
+    if (retrying > 0 && failed === 0) {
+      addToast(
+        payload.warning || `External save queued for retry${statusSuffix}`,
+        'warning',
+      );
+      return { ok: true, queued };
+    }
+
+    if (failed > 0 || payload.warning) {
+      addToast(
+        payload.warning ||
+          payload.error ||
+          `External save partially failed${statusSuffix}`,
+        'warning',
+      );
+      return { ok: delivered > 0 || retrying > 0, queued };
+    }
+
+    addToast(
+      delivered === 1
+        ? 'Sent to external service'
+        : `Sent to ${delivered} external services`,
+      'success',
+    );
     return { ok: true, queued };
   } catch {
     addToast('Could not send to external service', 'error');
