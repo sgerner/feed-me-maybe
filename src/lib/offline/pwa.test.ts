@@ -677,13 +677,15 @@ describe('offline PWA contract', () => {
       const digestStore = new Map<string, Record<string, unknown>>();
       for (const raw of options.digests ?? []) {
         const scope = String(raw.scope ?? options.scope ?? 'admin');
-        const id = String(raw.id);
+        const id = String(raw.id ?? 'latest');
         const record = {
           key: `${scope}\u0000${id}`,
+          id,
           scope,
           cacheVersion: 'v1',
           cachedAt: 1000,
           updatedAt: 1000,
+          payload: {},
           ...raw,
         };
         digestStore.set(record.key, record);
@@ -1446,6 +1448,41 @@ describe('offline PWA contract', () => {
       ).toBe('manual_hide');
     });
 
+    it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/digest',
+        digests: [
+          {
+            id: 'fallback-newer',
+            updatedAt: 5000,
+            payload: {
+              aiGenerated: false,
+              synthesisStatus: 'fallback',
+              headline: 'Fallback Deterministic Digest',
+              summary: 'Fallback summary',
+            },
+          },
+          {
+            id: 'ai-older',
+            updatedAt: 2000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Synthesized AI Briefing',
+                summary: 'Rich offline AI briefing summary',
+              },
+            },
+          },
+        ],
+      });
+
+      expect(env.heading.textContent).toBe('Synthesized AI Briefing');
+      expect(env.results.textContent).toContain(
+        'Rich offline AI briefing summary',
+      );
+    });
+
     it('matches category: and is:unread saved-search operators on /search in static/offline.js', async () => {
       const env = await bootOfflinePage({
         pathname: '/search',
@@ -1667,6 +1704,101 @@ describe('offline PWA contract', () => {
         hide_reason: null,
       });
       expect(recEnv.results.querySelectorAll('article').length).toBe(0);
+    });
+
+    it('renders stored archive-upgraded full text at offline /articles/<id>?mode=archive and links from offline /digest without losing fragment focus', async () => {
+      const archivedArticle = {
+        id: 'art-offline-archive',
+        title: 'Archived Offline Investigation',
+        url: 'https://publisher.example.com/paywalled/story',
+        read: true,
+        saved: true,
+        summary: 'Short paywall teaser.',
+        content: [
+          '<h2 id="findings">Key Findings</h2>',
+          '<p>Archived full-text body with inline diagram <img src="https://publisher.example.com/chart.png" alt="Throughput chart"> and footnote <a id="cite-arch" href="#fn-arch">[1]</a>.</p>',
+          '<p><a id="fn-arch"></a>Footnote body on stored archive snapshot.</p>',
+        ].join(''),
+      };
+
+      const digestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        articles: [archivedArticle],
+        digests: [
+          {
+            id: 'digest-ai-1',
+            updatedAt: 4000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Offline Weekly Briefing',
+                summary: 'AI briefing referencing stored archive story.',
+                sections: [
+                  {
+                    title: 'Systems',
+                    items: [
+                      {
+                        articleId: 'art-offline-archive',
+                        title: 'Archived Offline Investigation',
+                        summary: 'Preserved AI summary for archived item.',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      expect(digestEnv.heading.textContent).toBe('Offline Weekly Briefing');
+      expect(digestEnv.results.textContent).toContain(
+        'AI briefing referencing stored archive story.',
+      );
+
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/art-offline-archive',
+        search: '?mode=archive&from=%2Fdigest',
+        hash: '#findings',
+        articles: [archivedArticle],
+      });
+
+      expect(readerEnv.heading.textContent).toBe(
+        'Archived Offline Investigation',
+      );
+      expect(readerEnv.results.textContent).toContain(
+        'Archived full-text body with inline diagram',
+      );
+      expect(readerEnv.results.textContent).not.toContain(
+        'Short paywall teaser.',
+      );
+      expect(readerEnv.scrolledIds).toEqual(['user-content-findings']);
+      const findingsHeading = readerEnv.results.querySelector(
+        '#user-content-findings',
+      ) as HTMLElement;
+      expect(readerEnv.document.activeElement).toBe(findingsHeading);
+      expect(findingsHeading.getAttribute('tabindex')).toBe('-1');
+
+      const citeLink = readerEnv.results.querySelector(
+        '#user-content-cite-arch',
+      ) as HTMLAnchorElement;
+      const clickEvt = new readerEnv.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { button: number };
+      Object.defineProperty(clickEvt, 'button', { value: 0 });
+      citeLink.dispatchEvent(clickEvt);
+
+      const fnAnchor = readerEnv.results.querySelector(
+        '#user-content-fn-arch',
+      ) as HTMLElement;
+      const fnParagraph = fnAnchor.parentElement as HTMLElement;
+      expect(clickEvt.defaultPrevented).toBe(true);
+      expect(readerEnv.document.activeElement).toBe(fnParagraph);
+      expect(fnParagraph.getAttribute('tabindex')).toBe('-1');
+      expect(fnParagraph.textContent).toContain(
+        'Footnote body on stored archive snapshot.',
+      );
     });
 
     it('resolves legacy <a name> focus without removing <a href> from Tab order and skips initial hash scroll on triage rerender', async () => {

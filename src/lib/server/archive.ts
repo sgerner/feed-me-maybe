@@ -591,14 +591,6 @@ function extractImageFromLower(
   }
 }
 
-function extractImageFromHtml(
-  html: string,
-  pageUrl: string,
-): string | undefined {
-  const cleaned = cleanArchiveHtml(html);
-  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
-}
-
 function stripTags(value: string): string {
   let openIndex = value.indexOf('<');
   if (openIndex === -1) {
@@ -752,9 +744,10 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
-function extractCandidateHtml(html: string): string {
-  const cleaned = cleanArchiveHtml(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
+function extractCandidateHtmlFromLower(
+  cleaned: string,
+  lowerCleaned: string,
+): string {
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
     ? cleaned.slice(bodyRange.start, bodyRange.end)
@@ -1393,6 +1386,7 @@ function extractFromDocumentWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
+  originalUrl?: string,
 ): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -1416,7 +1410,7 @@ function extractFromDocumentWithCssSelector(
       return null;
     }
 
-    const content = normalizeContent(combinedHtml, pageUrl);
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
     if (
       !content.trim() ||
       plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
@@ -1504,23 +1498,6 @@ function extractFromDocumentWithReadability(
       title: article.title || '',
       content: normalizeContent(article.content, pageUrl, originalUrl),
     };
-  } catch {
-    return null;
-  }
-}
-
-function extractWithReadability(
-  html: string,
-  pageUrl: string,
-  originalUrl?: string,
-  removeSelector?: string | null,
-): { title: string; content: string } | null {
-  try {
-    const domHtml = stripDoctypeDeclarations(html);
-    if (!domHtml.trim()) return null;
-    const { document } = parseHTML(domHtml);
-    stripRemovedElements(document, removeSelector);
-    return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
   }
@@ -1805,15 +1782,20 @@ export async function fetchPublisherArticle(
   };
 }
 
-function extractWithFallback(
-  html: string,
+function extractWithFallbackFromLower(
+  cleanedHtml: string,
+  lowerHtml: string,
   pageUrl: string,
   fallbackTitle: string,
   originalUrl?: string,
+  precomputedImageUrl?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
-  const title = extractTitleFromHtml(html, fallbackTitle);
-  const imageUrl = extractImageFromHtml(html, pageUrl);
-  const extractedHtml = extractCandidateHtml(html);
+  const title = extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
+  const imageUrl =
+    precomputedImageUrl !== undefined
+      ? precomputedImageUrl
+      : extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
+  const extractedHtml = extractCandidateHtmlFromLower(cleanedHtml, lowerHtml);
   const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
   return { title, content, imageUrl };
@@ -1855,15 +1837,47 @@ function extractFromSnapshotPage(
   fallbackTitle: string,
   originalUrl?: string,
   useHtmlTitleFallback = true,
+  cssSelector?: string | null,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
+  const domHtml = stripDoctypeDeclarations(html);
+  const cleanedHtml = stripHtmlComments(domHtml);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const readabilityFallbackTitle = useHtmlTitleFallback
-    ? extractTitleFromHtml(html, fallbackTitle)
+    ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
     : fallbackTitle;
-  const imageUrl = extractImageFromHtml(html, pageUrl);
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
+
+  let document: ParsedDocument | null;
+  try {
+    ({ document } = domHtml.trim() ? parseHTML(domHtml) : { document: null });
+  } catch {
+    document = null;
+  }
+
+  const trimmedSelector = cssSelector?.trim() || '';
+  if (document && trimmedSelector) {
+    const selectorParsed = extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      trimmedSelector,
+      () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      originalUrl,
+    );
+    if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
+      return {
+        archiveUrl: pageUrl,
+        title: selectorParsed.title || readabilityFallbackTitle,
+        content: selectorParsed.content,
+        imageUrl,
+      };
+    }
+  }
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl, originalUrl);
+  const readability = document
+    ? extractFromDocumentWithReadability(document, pageUrl, originalUrl)
+    : null;
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
@@ -1873,12 +1887,14 @@ function extractFromSnapshotPage(
     };
   }
 
-  // Fallback to regex extraction
-  const fallback = extractWithFallback(
-    html,
+  // Fallback to single-pass scan extraction reusing cleanedHtml and lowerHtml
+  const fallback = extractWithFallbackFromLower(
+    cleanedHtml,
+    lowerHtml,
     pageUrl,
     fallbackTitle,
     originalUrl,
+    imageUrl,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
@@ -2148,6 +2164,7 @@ export async function fetchArchivedArticle(
   originalUrl: string,
   fallbackTitle: string,
   proxyBaseUrl?: string,
+  cssSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -2169,7 +2186,7 @@ export async function fetchArchivedArticle(
     return jinaResult;
   }
 
-  // 3. Last resort: fetch original directly with Readability
+  // 3. Last resort: fetch original directly with CSS selector or Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
   if (originalPage.ok) {
     return extractFromSnapshotPage(
@@ -2178,6 +2195,7 @@ export async function fetchArchivedArticle(
       fallbackTitle,
       originalUrl,
       false,
+      cssSelector,
     );
   }
 

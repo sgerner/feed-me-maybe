@@ -43,7 +43,14 @@ vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
     ...fetcherMocks,
   };
 });
-vi.mock('#lib/server/archive.ts', () => archiveMocks);
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    ...archiveMocks,
+  };
+});
 vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('#lib/server/ai/runtime.ts')>();
@@ -3738,5 +3745,86 @@ describe('synchronous feed resume reconciliation', () => {
       fetchSpy.mockRestore();
       getProviderSpy.mockRestore();
     }
+  });
+
+  it('stamps normalized cssSelector and useProxy onto resume-queued article_crawl jobs and honors publisher Retry-After on mode=app open', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { load: loadArticlePage } =
+      await import('../../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    archiveMocks.fetchPublisherArticle.mockClear();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, use_proxy, open_mode, created_at, updated_at)
+       VALUES ('feed-resume-settings', 'https://resume-settings.example/rss', 'Resume Settings Feed', 1, 1, '  article.story-body  ', 1, 'app', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-resume-settings', 'feed-resume-settings', 'https://resume-settings.example/post', 'Settings Stamped Story', 'Teaser.', '<p>Teaser.</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-settings'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(resumed.crawlJobsQueued).toBe(1);
+
+    const crawlRow = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .get() as { id: string; payload: string };
+    expect(JSON.parse(crawlRow.payload)).toEqual({
+      articleId: 'art-resume-settings',
+      feedId: 'feed-resume-settings',
+      cssSelector: 'article.story-body',
+      useProxy: true,
+    });
+
+    // Simulate publisher Retry-After backoff on the resume-queued crawl job
+    const retryDeadline = now + 90 * 60_000;
+    db.prepare(
+      `UPDATE jobs
+       SET scheduled_at = ?, attempts = 1, result = ?
+       WHERE id = ?`,
+    ).run(
+      retryDeadline,
+      JSON.stringify({ retryAt: retryDeadline }),
+      crawlRow.id,
+    );
+
+    // Opening in mode=app matches stamped crawl settings and promotes interactive=true without bypassing Retry-After
+    await loadArticlePage({
+      params: { id: 'art-resume-settings' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-resume-settings?mode=app'),
+    } as never);
+    expect(archiveMocks.fetchPublisherArticle).not.toHaveBeenCalled();
+
+    const afterOpen = db
+      .prepare(
+        'SELECT status, scheduled_at, attempts, payload FROM jobs WHERE id = ?',
+      )
+      .get(crawlRow.id) as {
+      status: string;
+      scheduled_at: number;
+      attempts: number;
+      payload: string;
+    };
+    expect(afterOpen.status).toBe('queued');
+    expect(afterOpen.scheduled_at).toBe(retryDeadline);
+    expect(afterOpen.attempts).toBe(1);
+    expect(JSON.parse(afterOpen.payload)).toEqual({
+      articleId: 'art-resume-settings',
+      feedId: 'feed-resume-settings',
+      cssSelector: 'article.story-body',
+      useProxy: true,
+      interactive: true,
+    });
   });
 });
