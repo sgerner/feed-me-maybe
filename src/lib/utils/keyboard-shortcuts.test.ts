@@ -647,5 +647,20 @@ describe('keyboard-shortcuts utilities', () => {
       expect(dispatcher.handleKeydown(noopToggle)).toBe(false);
       expect(noopToggle.preventDefault).not.toHaveBeenCalled();
     });
+
+    it('keeps shared shortcut-targets runtime-neutral (null doc default) while keyboard-shortcuts falls back to document', async () => {
+      const shortcutTargets = await import('./shortcut-targets');
+      vi.stubGlobal('document', {
+        activeElement: { tagName: 'DIALOG', open: true },
+        querySelector: vi.fn(() => ({ tagName: 'DIALOG', open: true })),
+      });
+
+      expect(shortcutTargets.hasShortcutModifiers).toBe(hasShortcutModifiers);
+      expect(shortcutTargets.isEditableTarget).toBe(isEditableTarget);
+      expect(shortcutTargets.isModalTargetOrOpen({ tagName: 'DIV' })).toBe(
+        false,
+      );
+      expect(isModalTargetOrOpen({ tagName: 'DIV' })).toBe(true);
+    });
   });
 });

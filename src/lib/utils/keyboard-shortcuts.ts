@@ -1,3 +1,13 @@
+import {
+  asElementLike,
+  hasShortcutModifiers,
+  isEditableTarget,
+  isModalTargetOrOpen as isModalTargetOrOpenWithDoc,
+  type DocumentLike,
+} from './shortcut-targets.ts';
+
+export { hasShortcutModifiers, isEditableTarget, type DocumentLike };
+
 const SINGLE_KEY_SHORTCUTS_KEY = 'feed-me-maybe:single-key-shortcuts';
 let sessionPreference: boolean | undefined;
 
@@ -5,29 +15,10 @@ export const SINGLE_KEY_SHORTCUTS_CHANGE_EVENT =
   'feed-me-maybe:single-key-shortcuts-change';
 export const G_CHORD_TIMEOUT_MS = 1000;
 
-const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
-const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]';
-const MODAL_SELECTOR = 'dialog[open], [role="dialog"], [aria-modal="true"]';
-const OPEN_MODAL_DOCUMENT_SELECTOR = 'dialog[open], [aria-modal="true"]';
 const MENU_SELECTOR = '[data-article-overflow], [data-reader-more]';
 const OPEN_MENU_DOCUMENT_SELECTOR =
   '[data-article-overflow][open], [data-reader-more][open]';
 const MODIFIER_ONLY_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta']);
-
-type ElementLike = {
-  tagName?: unknown;
-  open?: unknown;
-  isContentEditable?: unknown;
-  contentEditable?: unknown;
-  getAttribute?: (name: string) => string | null;
-  closest?: (selector: string) => unknown;
-};
-
-export type DocumentLike = {
-  activeElement?: unknown;
-  querySelector?: (selector: string) => unknown;
-};
 
 export type ShortcutKeyEvent = {
   key: string;
@@ -64,17 +55,6 @@ export function setSingleKeyShortcutsEnabled(enabled: boolean): void {
   }
 }
 
-export function hasShortcutModifiers(
-  event: Pick<
-    ShortcutKeyEvent,
-    'altKey' | 'ctrlKey' | 'metaKey' | 'isComposing'
-  >,
-): boolean {
-  return Boolean(
-    event.altKey || event.ctrlKey || event.metaKey || event.isComposing,
-  );
-}
-
 export function isQuickJumpShortcut(
   event: Pick<
     ShortcutKeyEvent,
@@ -101,102 +81,13 @@ export function isQuickJumpShortcut(
   return event.key.toLowerCase() === 'k';
 }
 
-function asElementLike(value: unknown): ElementLike | null {
-  return value && typeof value === 'object' ? (value as ElementLike) : null;
-}
-
-function isContentEditableValue(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  const normalized = value.toLowerCase();
-  return (
-    normalized === '' ||
-    normalized === 'true' ||
-    normalized === 'plaintext-only'
-  );
-}
-
-export function isEditableTarget(target: unknown): boolean {
-  const node = asElementLike(target);
-  if (!node) return false;
-
-  if (
-    typeof node.tagName === 'string' &&
-    EDITABLE_TAGS.has(node.tagName.toUpperCase())
-  ) {
-    return true;
-  }
-
-  if (node.isContentEditable === true) return true;
-  if (isContentEditableValue(node.contentEditable)) return true;
-
-  if (typeof node.getAttribute === 'function') {
-    const contentEditableAttr = node.getAttribute('contenteditable');
-    if (
-      contentEditableAttr !== null &&
-      isContentEditableValue(contentEditableAttr)
-    ) {
-      return true;
-    }
-    if (node.getAttribute('role') === 'textbox') {
-      return true;
-    }
-  }
-
-  if (
-    typeof node.closest === 'function' &&
-    Boolean(node.closest(EDITABLE_SELECTOR))
-  ) {
-    return true;
-  }
-
-  return false;
-}
-
-function isModalElement(target: unknown): boolean {
-  const node = asElementLike(target);
-  if (!node) return false;
-
-  if (
-    typeof node.tagName === 'string' &&
-    node.tagName.toUpperCase() === 'DIALOG' &&
-    (node.open === true ||
-      (typeof node.getAttribute === 'function' &&
-        node.getAttribute('open') !== null))
-  ) {
-    return true;
-  }
-
-  if (typeof node.getAttribute === 'function') {
-    if (node.getAttribute('role') === 'dialog') return true;
-    if (node.getAttribute('aria-modal') === 'true') return true;
-  }
-
-  if (
-    typeof node.closest === 'function' &&
-    Boolean(node.closest(MODAL_SELECTOR))
-  ) {
-    return true;
-  }
-
-  return false;
-}
-
 export function isModalTargetOrOpen(
   target: unknown,
   doc: DocumentLike | null | undefined = typeof document !== 'undefined'
     ? document
     : null,
 ): boolean {
-  if (isModalElement(target)) return true;
-  if (!doc) return false;
-  if (isModalElement(doc.activeElement)) return true;
-  if (
-    typeof doc.querySelector === 'function' &&
-    Boolean(doc.querySelector(OPEN_MODAL_DOCUMENT_SELECTOR))
-  ) {
-    return true;
-  }
-  return false;
+  return isModalTargetOrOpenWithDoc(target, doc);
 }
 
 function isOpenOrMockMenuElement(value: unknown): boolean {
