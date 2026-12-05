@@ -11,7 +11,9 @@ import {
   ARTICLE_CRAWL_JOB_TYPE,
   getProviderCooldown,
   JEV_PROCESS_JOB_TYPE,
+  WEBHOOK_DELIVER_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
+import { getWebhooks } from '#lib/server/webhooks.ts';
 
 function parseDetails(
   value: string | null | undefined,
@@ -219,12 +221,23 @@ export const load: PageServerLoad = async ({ locals }) => {
     jev_error: string;
     jev_processed_at: number | null;
   }>;
+  const jevOldestQueuedRow = db
+    .prepare(
+      "SELECT MIN(created_at) AS oldest FROM jobs WHERE type = 'jev_process' AND status IN ('queued')",
+    )
+    .get() as { oldest?: number | null } | undefined;
+  const jevOldestQueuedJobAt =
+    typeof jevOldestQueuedRow?.oldest === 'number' &&
+    Number.isFinite(jevOldestQueuedRow.oldest)
+      ? jevOldestQueuedRow.oldest
+      : null;
   const jev = {
     configured: isJevConfigured(),
     activeProvider: rankingProvider,
     activeProviderConfigured: isRankingProviderConfigured(rankingProvider),
     subqConfigured: isSubqConfigured(),
     cooldownUntil: jevCooldownUntil,
+    oldestQueuedJobAt: jevOldestQueuedJobAt,
     errors: jevErrors,
     ...(db
       .prepare(
@@ -315,6 +328,69 @@ export const load: PageServerLoad = async ({ locals }) => {
     ...row,
     details: parseDetails(row.details),
   }));
+  const webhookCountsRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+         COALESCE(SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END), 0) AS processing,
+         COALESCE(SUM(CASE WHEN status = 'retrying' THEN 1 ELSE 0 END), 0) AS retrying,
+         COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered,
+         COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+       FROM webhook_deliveries`,
+    )
+    .get() as
+    | {
+        queued: number;
+        processing: number;
+        retrying: number;
+        delivered: number;
+        failed: number;
+      }
+    | undefined;
+  const webhookOldestQueuedRow = db
+    .prepare(
+      "SELECT MIN(created_at) AS oldest FROM jobs WHERE type = ? AND status IN ('queued')",
+    )
+    .get(WEBHOOK_DELIVER_JOB_TYPE) as { oldest?: number | null } | undefined;
+  const webhookOldestQueuedJobAt =
+    typeof webhookOldestQueuedRow?.oldest === 'number' &&
+    Number.isFinite(webhookOldestQueuedRow.oldest)
+      ? webhookOldestQueuedRow.oldest
+      : null;
+  const activeWebhookFailures = getWebhooks(db)
+    .filter((hook) => Boolean(hook.enabled) && hook.last_failure !== null)
+    .map((hook) => {
+      const failure = hook.last_failure!;
+      return {
+        id: hook.id,
+        name: hook.name,
+        status: failure.status === 'retrying' ? 'retrying' : 'failed',
+        attempts:
+          typeof failure.attempts === 'number' ? failure.attempts : null,
+        maxAttempts:
+          typeof failure.maxAttempts === 'number' ? failure.maxAttempts : null,
+        responseStatus:
+          typeof failure.responseStatus === 'number'
+            ? failure.responseStatus
+            : null,
+        nextRetryAt:
+          typeof failure.nextRetryAt === 'number' ? failure.nextRetryAt : null,
+        event: failure.event ?? null,
+        errorMessage: failure.message,
+        failedAt: failure.failedAt,
+      };
+    });
+  const webhooks = {
+    counts: {
+      queued: Number(webhookCountsRow?.queued || 0),
+      processing: Number(webhookCountsRow?.processing || 0),
+      retrying: Number(webhookCountsRow?.retrying || 0),
+      delivered: Number(webhookCountsRow?.delivered || 0),
+      failed: Number(webhookCountsRow?.failed || 0),
+    },
+    oldestQueuedJobAt: webhookOldestQueuedJobAt,
+    activeFailures: activeWebhookFailures,
+  };
 
   return {
     feedCount,
@@ -323,6 +399,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     oldestQueuedJobAt,
     aiCooldownUntil,
     crawl,
+    webhooks,
     recentJobs,
     recentErrors,
     jev,
