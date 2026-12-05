@@ -29,7 +29,7 @@ export function recordInteraction(
   articleId: string,
   type: InteractionType,
   options: { visibleArticleIds?: unknown } = {},
-): { read: boolean; hidden: boolean } | null {
+): { read: boolean; hidden: boolean; warning?: string } | null {
   if (type !== 'open') {
     const action: ArticleStateAction = type === 'thumbs_down' ? 'reject' : type;
     try {
@@ -41,7 +41,13 @@ export function recordInteraction(
           : {}),
       });
       const after = result.changes[0]?.after;
-      return after ? { read: after.read, hidden: after.hidden } : null;
+      return after
+        ? {
+            read: after.read,
+            hidden: after.hidden,
+            ...(result.warning ? { warning: result.warning } : {}),
+          }
+        : null;
     } catch (error: unknown) {
       if (error instanceof ArticleStateError && error.status === 404) {
         return null;

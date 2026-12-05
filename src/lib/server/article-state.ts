@@ -28,6 +28,7 @@ import {
   bumpServerStateRevision,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
+import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
@@ -88,6 +89,7 @@ export type StateMutationResult = {
   idempotent: boolean;
   serverRevision: number;
   changes: StateChange[];
+  warning?: string;
 };
 
 export type UndoResult = {
@@ -1293,26 +1295,40 @@ function batchInsertInteractions(rows: InteractionInsertRow[]): void {
   }
 }
 
-function hasEnabledWebhookForEvent(eventType: string): boolean {
+function inspectEnabledWebhooksForEvent(eventType: string): {
+  hasMatchingWebhook: boolean;
+  credentialWarning: string | null;
+} {
   const rows = getDb()
-    .prepare('SELECT events FROM webhooks WHERE enabled = 1')
-    .all() as Array<{ events: string }>;
-  return rows.some((row) => {
+    .prepare('SELECT events, secret, headers FROM webhooks WHERE enabled = 1')
+    .all() as Array<{
+    events: string;
+    secret: string | null;
+    headers: string | null;
+  }>;
+  let hasMatchingWebhook = false;
+  let credentialWarning: string | null = null;
+  for (const row of rows) {
     try {
       const parsed: unknown = JSON.parse(row.events);
-      return (
+      const matches =
         Array.isArray(parsed) &&
         parsed.length > 0 &&
         parsed.every(
           (event) =>
             typeof event === 'string' && ALLOWED_WEBHOOK_EVENTS.has(event),
         ) &&
-        parsed.includes(eventType)
-      );
+        parsed.includes(eventType);
+      if (!matches) continue;
+      hasMatchingWebhook = true;
+      if (!credentialWarning) {
+        credentialWarning = getUnreadableCredentialError(row);
+      }
     } catch {
-      return false;
+      // Ignore malformed event list
     }
-  });
+  }
+  return { hasMatchingWebhook, credentialWarning };
 }
 
 export function applyArticleState(
@@ -1927,26 +1943,41 @@ export function applyArticleState(
         return !change.before.thumbsUp && change.after.thumbsUp;
       })
       .map((change) => change.articleId);
-    if (
-      webhookArticleIds.length > 0 &&
-      hasEnabledWebhookForEvent(webhookEventType)
-    ) {
-      const payloadsById = buildArticleWebhookPayloadsBatch(
-        webhookArticleIds,
-        db,
-      );
-      for (const articleId of webhookArticleIds) {
-        const webhookPayload = payloadsById.get(articleId);
-        if (webhookPayload) {
-          void dispatchWebhookEvent({
-            type: webhookEventType,
-            timestamp: now,
-            payload: webhookPayload,
-            idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
-          });
+    let webhookWarning: string | null = null;
+    if (webhookArticleIds.length > 0) {
+      const inspected = inspectEnabledWebhooksForEvent(webhookEventType);
+      if (inspected.hasMatchingWebhook) {
+        if (
+          webhookEventType === 'article.saved' ||
+          webhookEventType === 'article.thumbs_up'
+        ) {
+          webhookWarning = inspected.credentialWarning;
+        }
+        const payloadsById = buildArticleWebhookPayloadsBatch(
+          webhookArticleIds,
+          db,
+        );
+        for (const articleId of webhookArticleIds) {
+          const webhookPayload = payloadsById.get(articleId);
+          if (webhookPayload) {
+            void dispatchWebhookEvent({
+              type: webhookEventType,
+              timestamp: now,
+              payload: webhookPayload,
+              idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
+            });
+          }
         }
       }
     }
+    return {
+      operationId,
+      idempotencyKey,
+      idempotent: false,
+      serverRevision,
+      changes,
+      ...(webhookWarning ? { warning: webhookWarning } : {}),
+    };
   }
   return {
     operationId,

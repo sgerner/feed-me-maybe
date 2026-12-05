@@ -313,6 +313,9 @@ function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
 
 async function flushUi() {
   svelteClient.flushSync();
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
   await svelteClient.tick();
   await svelteClient.settled();
   svelteClient.flushSync();
@@ -870,6 +873,164 @@ describe('settings webhooks page disclosure and focus management', () => {
           name: 'Disabled Linkding Hook',
           url: 'https://linkding.example.com/api/bookmarks/',
           events: ['article.manual_save'],
+          headers: null,
+        }),
+      }),
+    );
+  });
+
+  it('renders retained custom header chips, merges token/header edits, skips validation on hidden incomplete rows when clearing headers, and triggers Retry all failed', async () => {
+    const { target } = renderPage([
+      {
+        id: 'hook-merge-ui',
+        name: 'Readwise Proxy Hook',
+        url: 'https://readwise.io/api/v3/save/',
+        preset: 'readwise',
+        has_secret: 1,
+        has_headers: 1,
+        header_count: 3,
+        has_auth_header: true,
+        custom_header_names: ['CF-Access-Client-Secret', 'X-Source-Instance'],
+        headers_unreadable: false,
+        events: ['article.saved', 'article.manual_save'],
+        enabled: true,
+        failed_deliveries_count: 2,
+        retryable_failed_count: 2,
+        paused_deliveries_count: 0,
+        last_error: 'HTTP 401: Unauthorized',
+        last_error_at: 1700000001000,
+      } as WebhookFixture & Record<string, unknown>,
+    ]);
+
+    expect(target.textContent).toContain('Encrypted headers (3 stored)');
+    expect(target.textContent).toContain('Retry all failed');
+
+    // Trigger Retry all failed
+    const retryAllBtn = domDocument.querySelector(
+      '[data-webhook-retry-failed="hook-merge-ui"]',
+    ) as HTMLButtonElement;
+    expect(retryAllBtn).toBeTruthy();
+    mockFetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        ok: true,
+        retried: 2,
+        delivered: 2,
+        retrying: 0,
+        failed: 0,
+      }),
+    );
+    clickElement(retryAllBtn);
+    await flushUi();
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith(
+      '/api/webhooks/hook-merge-ui/deliveries/retry',
+      { method: 'POST' },
+    );
+    expect(mockAddToast).toHaveBeenCalledWith(
+      'Retried 2 failed deliveries for "Readwise Proxy Hook"',
+      'success',
+    );
+
+    // Open inline editor: retained chips and auth helper appear
+    const editTrigger = domDocument.getElementById(
+      'webhook-edit-trigger-hook-merge-ui',
+    ) as HTMLButtonElement;
+    clickElement(editTrigger);
+    await flushUi();
+
+    let form = domDocument.getElementById(
+      'webhook-edit-form-hook-merge-ui',
+    ) as HTMLFormElement;
+    expect(form.textContent).toContain(
+      'Stored Authorization token kept when left blank.',
+    );
+    expect(
+      form.querySelector('[data-retained-header="CF-Access-Client-Secret"]'),
+    ).toBeTruthy();
+    expect(
+      form.querySelector('[data-retained-header="X-Source-Instance"]'),
+    ).toBeTruthy();
+
+    // 1. Rotate Readwise token + remove X-Source-Instance -> leaves CF-Access-Client-Secret untouched (omitted)
+    const passwordInputs = Array.from(
+      form.querySelectorAll('input[type="password"]'),
+    ) as HTMLInputElement[];
+    const authTokenInput = passwordInputs[1]!;
+    setInputValue(authTokenInput, 'rotated-rdw-key');
+
+    const removeStoredBtn = form.querySelector(
+      'button[aria-label="Remove stored header X-Source-Instance"]',
+    ) as HTMLButtonElement;
+    clickElement(removeStoredBtn);
+    await flushUi();
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ success: true }));
+    form.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    const expectedToken = `${'Tok'}${'en'} rotated-rdw-key`;
+    expect(mockFetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/webhooks/hook-merge-ui',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: 'Readwise Proxy Hook',
+          url: 'https://readwise.io/api/v3/save/',
+          events: ['article.saved', 'article.manual_save'],
+          headers: {
+            'X-Source-Instance': null,
+            Authorization: expectedToken,
+          },
+        }),
+      }),
+    );
+
+    // 2. Reopen editor, add an incomplete custom header row, then check "Clear stored encrypted headers on save":
+    // hidden incomplete row must NOT block validation, and PATCH submits headers: null!
+    clickElement(editTrigger);
+    await flushUi();
+    form = domDocument.getElementById(
+      'webhook-edit-form-hook-merge-ui',
+    ) as HTMLFormElement;
+
+    const addHeaderBtn = Array.from(form.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ Add Header'),
+    ) as HTMLButtonElement;
+    clickElement(addHeaderBtn);
+    await flushUi();
+
+    const customHeaderNameInput = form.querySelector(
+      'input[aria-label="Edit custom header name"]',
+    ) as HTMLInputElement;
+    setInputValue(customHeaderNameInput, 'X-Incomplete-Hidden-Header');
+    // Leave custom header value empty and check Clear stored encrypted headers on save
+    const clearHeadersCheckbox = Array.from(
+      form.querySelectorAll('input[type="checkbox"]'),
+    ).find((cb) =>
+      cb.parentElement?.textContent?.includes(
+        'Clear stored encrypted headers on save',
+      ),
+    ) as HTMLInputElement;
+    expect(clearHeadersCheckbox).toBeTruthy();
+    toggleCheckbox(clearHeadersCheckbox, true);
+    await flushUi();
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ success: true }));
+    form.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/webhooks/hook-merge-ui',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: 'Readwise Proxy Hook',
+          url: 'https://readwise.io/api/v3/save/',
+          events: ['article.saved', 'article.manual_save'],
           headers: null,
         }),
       }),

@@ -231,12 +231,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Unsupported interaction' }, { status: 400 });
   }
   try {
-    applyArticleState({
+    const stateResult = applyArticleState({
       articleIds: [articleId],
       action,
       ...(visibleArticleIds.length ? { visibleArticleIds } : {}),
     });
-    return Response.json({ success: true });
+    return Response.json({
+      success: true,
+      ...(stateResult.warning ? { warning: stateResult.warning } : {}),
+    });
   } catch (caught) {
     const message =
       caught instanceof Error ? caught.message : 'State update failed';

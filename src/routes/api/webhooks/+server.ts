@@ -1,5 +1,10 @@
 import type { RequestHandler } from './$types';
-import { createWebhook, isWebhookEventList } from '#lib/server/webhooks.ts';
+import {
+  createWebhook,
+  getWebhooks,
+  isWebhookEventList,
+  parseWebhookEvents,
+} from '#lib/server/webhooks.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import {
   handleWebhookDelete,
@@ -9,6 +14,17 @@ import {
   requireWebhookSession,
   webhookErrorResponse,
 } from '#lib/server/webhook-http.ts';
+
+export const GET: RequestHandler = async ({ locals }) => {
+  const unauthorized = requireWebhookSession(locals);
+  if (unauthorized) return unauthorized;
+
+  const webhooks = getWebhooks().map((hook) => ({
+    ...hook,
+    events: parseWebhookEvents(hook.events),
+  }));
+  return Response.json({ webhooks });
+};
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   const unauthorized = requireWebhookSession(locals);
