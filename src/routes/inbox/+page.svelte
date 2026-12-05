@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -282,7 +282,11 @@
     if (syncing) return false;
     syncing = true;
     try {
-      return await syncFeeds();
+      const synced = await syncFeeds();
+      if (synced || navigator.onLine !== false) {
+        await refreshAll();
+      }
+      return synced;
     } finally {
       syncing = false;
     }
